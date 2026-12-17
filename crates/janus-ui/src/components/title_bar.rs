@@ -37,6 +37,326 @@ fn wordmark(ink: u32) -> Stateful<Div> {
         .child(svg().data(WORDMARK).size_full().text_color(rgb(ink)))
 }
 
+const CHILD_MIN_TITLE: f32 = space::XL * 3.;
+
+pub(crate) fn child_window_options(title: SharedString) -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(title),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        app_owns_titlebar_drag: !cfg!(target_os = "windows"),
+        window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn configure_child_window(_window: &Window) {
+    #[cfg(target_os = "macos")]
+    _window.set_native_titlebar_visibility(false);
+}
+
+fn child_caption_metrics(width: Pixels, show_window_buttons: bool) -> (Pixels, Pixels) {
+    let window_controls = if show_window_buttons {
+        3. * shell::CAPTION_BUTTON_WIDTH
+    } else {
+        0.
+    };
+    let full_reserve = 2. * shell::CAPTION_QUICK_WIDTH + window_controls + space::SM;
+    let compact = width < px(2. * full_reserve + CHILD_MIN_TITLE);
+    let quick = if compact {
+        metrics::TERMINAL
+    } else {
+        shell::CAPTION_QUICK_WIDTH
+    };
+    let brand = 2. * space::MD + BRAND_LOGO + BRAND_GAP + shell::BRAND_WORDMARK_WIDTH;
+    (
+        px(quick),
+        px(brand.max(2. * quick + window_controls + space::SM)),
+    )
+}
+
+pub(crate) fn render_child(
+    app: &JanusApp,
+    title: SharedString,
+    t: Tokens,
+    window: &Window,
+    cx: &mut Context<JanusApp>,
+) -> AnyElement {
+    let en = app.language == Language::English;
+    let word = move |zh: &'static str, eng: &'static str| if en { eng } else { zh };
+    let accessible_title = title.clone();
+    let show_window_buttons =
+        !cfg!(target_os = "linux") || !matches!(window.window_decorations(), Decorations::Server);
+    let width = window.viewport_size().width;
+    let (quick_width, reserve) = child_caption_metrics(width, show_window_buttons);
+    // A plot placed beside a very small parent can legitimately be narrower
+    // than the 480px ordinary child-window minimum. Protect its right controls.
+    let control_width = quick_width * 2.
+        + px(if show_window_buttons {
+            3. * shell::CAPTION_BUTTON_WIDTH
+        } else {
+            0.
+        });
+    let brand_space = width - control_width - px(2. * space::MD);
+    let show_logo = brand_space >= px(BRAND_LOGO);
+    let show_wordmark = brand_space >= px(BRAND_LOGO + BRAND_GAP + shell::BRAND_WORDMARK_WIDTH);
+    let quick = |id: &'static str, name: &'static str, glyph| {
+        Button::new(id)
+            .ghost()
+            .w(quick_width)
+            .accessibility_label(name)
+            .tooltip(name)
+            .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)))
+    };
+    let language = next_language(app.language);
+    let language_button = quick(
+        "child-header-language",
+        word("切换到英语", "Switch to Simplified Chinese"),
+        IconId::Language,
+    )
+    .on_click(cx.listener(move |app, _, _, cx| app.set_language_choice(language, cx)));
+    let (mode, glyph) = theme_toggle(app.theme);
+    let theme_button = quick(
+        "child-header-appearance",
+        if mode == ThemeMode::Dark {
+            word("切换为深色", "Switch to dark mode")
+        } else {
+            word("切换为浅色", "Switch to light mode")
+        },
+        glyph,
+    )
+    .on_click(cx.listener(move |app, _, _, cx| app.set_theme_mode(mode, cx)));
+    let window_button = |id: &'static str, label: &'static str, glyph, area: WindowControlArea| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .occlude()
+            .w(px(shell::CAPTION_BUTTON_WIDTH))
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| {
+                if area == WindowControlArea::Close {
+                    s.bg(rgb(t.danger)).text_color(rgb(t.on_danger()))
+                } else {
+                    s.bg(rgb(t.surface_hover))
+                }
+            })
+            .when(cfg!(target_os = "windows"), |button| {
+                button.window_control_area(area)
+            })
+            .when(!cfg!(target_os = "windows"), |button| {
+                button.tab_index(0).on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    match area {
+                        WindowControlArea::Min => window.minimize_window(),
+                        WindowControlArea::Max => window.zoom_window(),
+                        WindowControlArea::Close => window.remove_window(),
+                        _ => {}
+                    }
+                })
+            })
+            .child(Icon::new(glyph).size(px(metrics::INLINE_ICON)))
+    };
+    let maximized = window.is_maximized();
+    observe_child_caption(div())
+        .id("janus-child-caption")
+        .relative()
+        .w_full()
+        .h(px(TITLE_ROW))
+        .flex_shrink_0()
+        .bg(rgb(t.status_surface()))
+        .text_color(rgb(t.ink))
+        .when(cfg!(target_os = "windows"), |row| {
+            row.window_control_area(WindowControlArea::Drag)
+        })
+        .children((!cfg!(target_os = "windows")).then(|| {
+            // A separate lower hit target is covered by the occluding control
+            // band, so quick actions never bubble into a drag gesture.
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, |event, window, _| {
+                    if window.default_prevented() {
+                        return;
+                    }
+                    if event.click_count == 2 {
+                        if cfg!(target_os = "macos") {
+                            window.titlebar_double_click();
+                        } else {
+                            window.zoom_window();
+                        }
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+        }))
+        .child(
+            div()
+                .absolute()
+                .left(px(space::MD))
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(BRAND_GAP))
+                .children(show_logo.then(|| BrandMark::Caption.render(px(BRAND_LOGO), t)))
+                .children(show_wordmark.then(|| wordmark(t.brand_wordmark))),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(reserve)
+                .right(reserve)
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("child-caption-title")
+                        .aria_label(title.clone())
+                        .max_w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .tooltip(move |w, cx| Tooltip::new(accessible_title.clone()).build(w, cx))
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(div().occlude().w(quick_width).child(language_button))
+                .child(div().occlude().w(quick_width).child(theme_button))
+                .when(show_window_buttons, |controls| {
+                    controls
+                        .child(window_button(
+                            "child-window-min",
+                            word("最小化", "Minimize"),
+                            IconId::WindowMinimize,
+                            WindowControlArea::Min,
+                        ))
+                        .child(window_button(
+                            "child-window-max",
+                            if maximized {
+                                word("还原", "Restore")
+                            } else {
+                                word("最大化", "Maximize")
+                            },
+                            if maximized {
+                                IconId::WindowRestore
+                            } else {
+                                IconId::WindowMaximize
+                            },
+                            WindowControlArea::Max,
+                        ))
+                        .child(window_button(
+                            "child-window-close",
+                            word("关闭", "Close"),
+                            IconId::Close,
+                            WindowControlArea::Close,
+                        ))
+                }),
+        )
+        .into_any_element()
+}
+
+type ChildCaptionBounds = [Bounds<Pixels>; 3];
+thread_local! {
+    static CHILD_CAPTION_PROBE: std::cell::Cell<Option<Option<ChildCaptionBounds>>> = const { std::cell::Cell::new(None) };
+}
+
+fn observe_child_caption(row: Div) -> Div {
+    if CHILD_CAPTION_PROBE.get().is_none() {
+        return row;
+    }
+    row.on_children_prepainted(|bounds, _, _| {
+        let measured = bounds.last_chunk::<3>().copied();
+        CHILD_CAPTION_PROBE.set(Some(measured));
+    })
+}
+
+fn smoke_child_capture(window: &mut Window, cx: &mut App) -> ChildCaptionBounds {
+    CHILD_CAPTION_PROBE.set(Some(None));
+    window.refresh();
+    window.draw(cx).clear(cx);
+    CHILD_CAPTION_PROBE
+        .take()
+        .flatten()
+        .expect("native child caption present")
+}
+
+pub(crate) fn smoke_child_caption(window: &mut Window, cx: &mut App) {
+    let [brand, title, controls] = smoke_child_capture(window, cx);
+    let left = brand.left() - px(space::MD);
+    let right = controls.right();
+    assert!(title.size.width > px(0.));
+    assert!((f32::from(title.center().x - (left + right) / 2.)).abs() <= 1.);
+    assert!(brand.right() <= title.left() && title.right() <= controls.left());
+}
+
+pub(crate) fn smoke_child_quick_click(window: &mut Window, cx: &mut App, language: bool) {
+    let [_, _, controls] = smoke_child_capture(window, cx);
+    let show_window_buttons =
+        !cfg!(target_os = "linux") || !matches!(window.window_decorations(), Decorations::Server);
+    let (quick, _) = child_caption_metrics(window.viewport_size().width, show_window_buttons);
+    let position = point(
+        controls.left() + quick * if language { 0.5 } else { 1.5 },
+        controls.center().y,
+    );
+    for event in [
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Default::default(),
+        }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Default::default(),
+            click_count: 1,
+        }),
+    ] {
+        window.dispatch_event(event, cx);
+    }
+}
+
+#[cfg(test)]
+mod child_caption_tests {
+    use super::{child_caption_metrics, metrics, shell};
+    use gpui_kit::px;
+    #[test]
+    fn child_caption_reserves_space_even_at_minimum_window_width() {
+        let (narrow, reserve) = child_caption_metrics(px(480.), true);
+        assert_eq!(narrow, px(metrics::TERMINAL));
+        assert!(reserve > 2. * narrow + px(3. * shell::CAPTION_BUTTON_WIDTH));
+        assert!(px(480.) - 2. * reserve >= px(48.));
+        let (wide, reserve) = child_caption_metrics(px(900.), true);
+        assert_eq!(wide, px(shell::CAPTION_QUICK_WIDTH));
+        assert!(px(900.) - 2. * reserve >= px(400.));
+    }
+}
+
 pub fn action(
     id: impl Into<ElementId>,
     name: String,

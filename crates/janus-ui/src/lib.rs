@@ -2017,6 +2017,11 @@ pub fn run() {
                             assert!(Instant::now() < deadline, "hidden plot window needs a real viewport");
                             cx.background_executor().timer(Duration::from_millis(20)).await;
                         }
+                        cx.update(|cx| {
+                            child.update(cx, |_, window, cx| {
+                                components::title_bar::smoke_child_caption(window, cx);
+                            }).expect("measure detached plot titlebar");
+                        });
                         detached.push((tab, child));
                     }
                     assert_ne!(detached[0].1.window_id(), detached[1].1.window_id());
@@ -2067,6 +2072,7 @@ pub fn run() {
                     }
                     assert_eq!(cx.update(|cx| state(app.read(cx))), expected, "redock must preserve edits");
                     eprintln!("JANUS_PLOT_TEAR_OFF_OK csv_and_live_returned=true linked_draft_pause=true");
+                    Box::pin(help::smoke(&app, handle, cx)).await;
                     if focused_smoke {
                         cx.update(|cx| {
                             eprintln!("JANUS_PLOT_TERMINAL_SMOKE_OK");

@@ -1,8 +1,7 @@
 //! Tear-off lifecycle. The primary model retains the documents and all L2 subscriptions.
 use super::*;
-use gpui_kit::{
-    AnyWindowHandle, TitlebarOptions, WeakEntity, WindowBounds, WindowId, WindowOptions, size,
-};
+use crate::components::title_bar::{child_window_options, configure_child_window};
+use gpui_kit::{AnyWindowHandle, WeakEntity, WindowBounds, WindowId, WindowOptions, size};
 
 #[derive(Default)]
 pub(super) struct Dock {
@@ -235,7 +234,9 @@ impl JanusApp {
         if w.dock.windows.contains_key(&tab) || (tab != 0 && w.document(tab).is_none()) {
             return;
         }
-        let title = w.tab_title(tab, self.language == janus_services::Language::English);
+        let title: SharedString = w
+            .tab_title(tab, self.language == janus_services::Language::English)
+            .into();
         w.dock.windows.insert(tab, None);
         let weak: WeakEntity<JanusApp> = cx.weak_entity();
         let visible = self.layout_probe.is_none();
@@ -300,14 +301,19 @@ impl JanusApp {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(native_minimum(device_beside.then_some(bounds.size))),
             display_id,
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
-            ..Default::default()
+            ..child_window_options(title.clone())
         };
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| super::detached_view::DetachedView::new(weak.clone(), tab, window, cx))
+            configure_child_window(window);
+            cx.new(|cx| {
+                super::detached_view::DetachedView::new(
+                    weak.clone(),
+                    tab,
+                    title.clone(),
+                    window,
+                    cx,
+                )
+            })
         });
         cx.spawn(async move |owner, cx| {
             let opened = opening.await.ok().map(|(handle, _)| handle);

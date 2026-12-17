@@ -1,16 +1,19 @@
-//! Native window chrome around the same interactive plot page as the main TAB.
+//! Window chrome around the same interactive plot page as the main TAB.
 use super::*;
+use crate::components::title_bar::render_child;
 use gpui_kit::{Render, WeakEntity};
 
 pub(super) struct DetachedView {
     owner: WeakEntity<JanusApp>,
     tab: usize,
+    native_title: SharedString,
 }
 
 impl DetachedView {
     pub(super) fn new(
         owner: WeakEntity<JanusApp>,
         tab: usize,
+        native_title: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -19,7 +22,11 @@ impl DetachedView {
             cx.observe_release_in(&entity, window, |_, _, window, _| window.remove_window())
                 .detach();
         }
-        Self { owner, tab }
+        Self {
+            owner,
+            tab,
+            native_title,
+        }
     }
 }
 
@@ -39,12 +46,17 @@ impl Render for DetachedView {
                         .panes
                         .insert(id, pane::Slot { pane: plot });
                 }
-                pane::apply(app, window, cx, |app, _, cx| {
+                pane::apply(app, window, cx, |app, window, cx| {
                     let t = app
                         .preferences
                         .appearance_for(crate::Route::Plot)
                         .appearance_tokens(Tokens::for_theme(app.theme));
                     let en = app.language == janus_services::Language::English;
+                    let title: SharedString = app.plot_workspace.tab_title(tab, en).into();
+                    if self.native_title != title {
+                        window.set_window_title(&title);
+                        self.native_title = title.clone();
+                    }
                     div()
                         .id("detached-plot")
                         .size_full()
@@ -58,6 +70,7 @@ impl Render for DetachedView {
                                 .to_owned(),
                         )
                         .text_size(px(app.visual_font_size() as f32))
+                        .child(render_child(app, title, t, window, cx))
                         .child(app.preferences.workspace_body(
                             crate::Route::Plot,
                             false,

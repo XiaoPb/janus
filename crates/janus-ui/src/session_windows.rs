@@ -1,7 +1,5 @@
 use super::*;
-use gpui_kit::{
-    AnyWindowHandle, Point, TitlebarOptions, WeakEntity, WindowBounds, WindowId, WindowOptions,
-};
+use gpui_kit::{AnyWindowHandle, Point, WeakEntity, WindowBounds, WindowId, WindowOptions};
 use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE};
 use ui::design::{shell, space};
 type Cx<'a> = Context<'a, JanusApp>;
@@ -534,19 +532,17 @@ impl JanusApp {
                     )
                 },
             );
+        let native_title = gpui_kit::SharedString::from(tabs.label(id, title));
         let options = WindowOptions {
             show: visible,
             focus: visible,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(480.), px(320.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(tabs.label(id, title).into()),
-                ..Default::default()
-            }),
-            ..Default::default()
+            ..crate::components::title_bar::child_window_options(native_title.clone())
         };
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| SessionView::new(owner.clone(), tab, window, cx))
+            crate::components::title_bar::configure_child_window(window);
+            cx.new(|cx| SessionView::new(owner.clone(), tab, native_title, window, cx))
         });
         cx.spawn(async move |owner, cx| {
             let opened = opening.await.ok().map(|(handle, _)| handle);
@@ -644,8 +640,7 @@ pub(super) async fn smoke(
         cx.update(|cx| {
             child
                 .update(cx, |_, window, cx| {
-                    window.refresh();
-                    window.draw(cx).clear(cx);
+                    crate::components::title_bar::smoke_child_caption(window, cx);
                     pages::connect::DeviceWorkspace::smoke_detached_terminal(
                         app, window, cx, route, id, false,
                     );
@@ -779,8 +774,7 @@ pub(super) async fn smoke_tools(
     cx.update(|cx| {
         child
             .update(cx, |_, window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
+                crate::components::title_bar::smoke_child_caption(window, cx);
             })
             .expect("draw the detached OTA tool");
         let main = app.read(cx);
@@ -963,8 +957,7 @@ pub(super) async fn smoke_protocol(
         });
         child
             .update(cx, |_, window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
+                crate::components::title_bar::smoke_child_caption(window, cx);
                 app.update(cx, |app, cx| {
                     app.with_session_window(window, cx, |app, _, _| {
                         assert_eq!(app.route, Route::Protocols);
@@ -982,6 +975,7 @@ pub(super) async fn smoke_protocol(
 
 struct SessionView {
     owner: WeakEntity<JanusApp>,
+    native_title: gpui_kit::SharedString,
     tab: Tab,
     fallback: gpui_kit::FocusHandle,
 }
@@ -990,6 +984,7 @@ impl SessionView {
     fn new(
         owner: WeakEntity<JanusApp>,
         tab: Tab,
+        native_title: gpui_kit::SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1000,6 +995,7 @@ impl SessionView {
         }
         Self {
             owner,
+            native_title,
             tab,
             fallback: cx.focus_handle(),
         }
@@ -1009,6 +1005,7 @@ impl SessionView {
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab;
+        let native_title = &mut self.native_title;
         let fallback = self.fallback.clone();
         if window.focused(cx).is_none() {
             fallback.focus(window, cx);
@@ -1029,11 +1026,26 @@ impl Render for SessionView {
                         app.sync_network(window, cx);
                     }
                     let t = app.ui_tokens();
+                    let tabs = app.unfiltered_tabs();
+                    let title = tabs
+                        .items
+                        .iter()
+                        .find(|(id, _)| *id == tab.1)
+                        .map(|(id, title)| tabs.label(*id, title))
+                        .unwrap_or_else(|| tab.0.title(app.language));
+                    let title = gpui_kit::SharedString::from(title);
+                    if *native_title != title {
+                        window.set_window_title(title.as_ref());
+                        *native_title = title.clone();
+                    }
+                    let caption =
+                        crate::components::title_bar::render_child(app, title, t, window, cx);
                     div()
                         .id("detached-session")
                         .track_focus(&fallback)
                         .size_full()
-                        .p(px(FRAME_INSET))
+                        .flex()
+                        .flex_col()
                         .bg(rgb(t.status_surface()))
                         .text_color(rgb(t.ink))
                         .font_family(app.preferences.interface_family(tab.0).to_owned())
@@ -1054,9 +1066,12 @@ impl Render for SessionView {
                                 }
                             },
                         ))
+                        .child(caption)
                         .child(
                             div()
-                                .size_full()
+                                .flex_1()
+                                .min_h_0()
+                                .m(px(FRAME_INSET))
                                 .flex()
                                 .flex_col()
                                 .overflow_hidden()

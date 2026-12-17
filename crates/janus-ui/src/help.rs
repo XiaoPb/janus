@@ -7,7 +7,7 @@ use gpui_kit::{
     Anchor, AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
     ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    Subscription, WeakEntity, Window, WindowBounds, WindowOptions,
     component::{
         Disableable as _,
         button::{Button, ButtonVariants as _},
@@ -24,7 +24,10 @@ use gpui_kit::{
 
 use crate::{
     JanusApp,
-    components::app_icon::{Icon, IconId},
+    components::{
+        app_icon::{Icon, IconId},
+        title_bar::{child_window_options, configure_child_window, render_child},
+    },
     ui::{
         Tokens,
         design::{control, space},
@@ -143,14 +146,13 @@ impl JanusApp {
                 focus: visible,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(word(en, "Janus 帮助", "Janus Help").into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+                ..child_window_options(help_window_title(en).into())
             },
             cx,
-            move |window, cx| cx.new(|cx| HelpView::new(owner, dest, en, tokens, window, cx)),
+            move |window, cx| {
+                configure_child_window(window);
+                cx.new(|cx| HelpView::new(owner, dest, en, tokens, window, cx))
+            },
         );
         cx.spawn(async move |owner, cx| {
             let opened = opening
@@ -186,6 +188,7 @@ impl JanusApp {
 }
 
 struct HelpView {
+    owner: WeakEntity<JanusApp>,
     en: bool,
     app_en: bool,
     tokens: Tokens,
@@ -210,6 +213,10 @@ fn word(en: bool, zh: &'static str, english: &'static str) -> &'static str {
     if en { english } else { zh }
 }
 
+fn help_window_title(en: bool) -> &'static str {
+    word(en, "Janus 帮助", "Janus Help")
+}
+
 impl HelpView {
     fn new(
         owner: WeakEntity<JanusApp>,
@@ -230,8 +237,8 @@ impl HelpView {
                     }
                 }),
             ];
-        if let Some(owner) = owner.upgrade() {
-            subscriptions.push(cx.observe_in(&owner, window, |this, owner, window, cx| {
+        if let Some(app) = owner.upgrade() {
+            subscriptions.push(cx.observe_in(&app, window, |this, owner, window, cx| {
                 let app = owner.read(cx);
                 let en = crate::locale_id(app.language) == "en";
                 let tokens = app.ui_tokens();
@@ -241,10 +248,13 @@ impl HelpView {
                 }
                 if this.app_en != en {
                     this.app_en = en;
+                    window.set_window_title(help_window_title(en));
                     this.language(en, window, cx);
+                    // The chrome can change while the article is already in that locale.
+                    cx.notify();
                 }
             }));
-            subscriptions.push(cx.observe_release_in(&owner, window, |_, _, window, _| {
+            subscriptions.push(cx.observe_release_in(&app, window, |_, _, window, _| {
                 window.remove_window();
             }));
         }
@@ -267,6 +277,7 @@ impl HelpView {
         }));
         let body = cx.new(|cx| TextViewState::markdown("", cx));
         let mut view = Self {
+            owner,
             en,
             app_en: en,
             tokens,
@@ -301,7 +312,6 @@ impl HelpView {
             input.set_placeholder(word(en, "搜索帮助", "Search help"), window, cx);
         });
         self.current_result = 0;
-        window.set_window_title(word(en, "Janus 帮助", "Janus Help"));
         let items = catalog().map_or_else(Vec::new, |book| tree_items(book, en, &self.expanded));
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
         self.select_tree(cx);
@@ -833,11 +843,18 @@ impl Render for HelpView {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
                     })
             });
-        div()
-            .id("janus-help-window")
-            .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|this, e, window, cx| this.keys(e, window, cx)))
-            .size_full()
+        let caption = self
+            .owner
+            .update(cx, |app, cx| {
+                let en = app.language == janus_services::Language::English;
+                render_child(app, word(en, "帮助", "Help").into(), tokens, window, cx)
+            })
+            .ok();
+        let content = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(space::SM))
@@ -875,8 +892,148 @@ impl Render for HelpView {
                             ),
                     )
                     .children(contents),
-            )
+            );
+        div()
+            .id("janus-help-window")
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, e, window, cx| this.keys(e, window, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .children(caption)
+            .child(content)
     }
+}
+
+/// Exercise the real GPUI caption in a hidden, isolated Mock Help window.
+/// Native minimize/restore/close use the OS hit-test path, not this replay.
+pub(crate) async fn smoke(
+    app: &Entity<JanusApp>,
+    parent: AnyWindowHandle,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    use std::time::{Duration, Instant};
+
+    use crate::components::title_bar::{smoke_child_caption, smoke_child_quick_click};
+
+    let (original_language, effective_theme, requested_theme, route) = cx.update(|cx| {
+        parent
+            .update(cx, |_, window, cx| {
+                app.update(cx, |model, cx| {
+                    assert!(model.is_mock() && model.layout_probe.is_some());
+                    assert!(model.help_window.handle.is_none());
+                    let restore = (
+                        model.language,
+                        model.theme,
+                        model.service.settings().theme_mode(),
+                        model.route,
+                    );
+                    model.open_help("lua.api", window, cx);
+                    restore
+                })
+            })
+            .expect("open isolated Help")
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let (help, view) = loop {
+        if let Some(child) = cx.update(|cx| app.read(cx).help_window.handle.clone()) {
+            break child;
+        }
+        assert!(Instant::now() < deadline, "hidden Help did not open");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    };
+    cx.update(|cx| {
+        help.update(cx, |_, window, _| {
+            if window.viewport_size().width <= px(0.) {
+                window.resize(size(px(MIN_WIDTH), px(MIN_HEIGHT)));
+            }
+        })
+        .expect("size hidden Help");
+    });
+    while !cx.update(|cx| {
+        help.update(cx, |_, window, _| {
+            let viewport = window.viewport_size();
+            viewport.width > px(0.) && viewport.height > px(0.)
+        })
+        .unwrap_or(false)
+    }) {
+        assert!(Instant::now() < deadline, "hidden Help has no layout");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+
+    let app_en = crate::locale_id(original_language) == "en";
+    let target = Destination {
+        page: "lua.api".to_owned(),
+        anchor: catalog()
+            .and_then(|book| book.page("lua.api"))
+            .and_then(|page| page.anchors.first())
+            .map(|anchor| anchor.id.clone()),
+    };
+    assert!(target.anchor.is_some());
+    cx.update(|cx| {
+        help.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.go(target.clone(), cx);
+                // The same path is used when following a link to the other
+                // translation; updating reader language must not change chrome.
+                view.language(!app_en, window, cx);
+                assert_eq!(view.nav, target);
+                assert_eq!(view.app_en, app_en);
+                assert_eq!(view.en, !app_en);
+            })
+            .expect("stage corresponding localized article");
+            smoke_child_caption(window, cx);
+            smoke_child_quick_click(window, cx, false);
+        })
+        .expect("click Help theme");
+    });
+
+    cx.update(|cx| {
+        let model = app.read(cx);
+        assert_ne!(model.theme, effective_theme);
+        assert_eq!(model.language, original_language);
+        assert_eq!(model.route, route);
+        let tokens = model.ui_tokens();
+        help.update(cx, |_, window, cx| {
+            view.update(cx, |view, _| {
+                assert_eq!(view.tokens, tokens);
+                assert_eq!(view.app_en, app_en);
+                assert_eq!(view.en, !app_en);
+                assert_eq!(view.nav, target);
+            })
+            .expect("Help applied theme without switching article language");
+            smoke_child_quick_click(window, cx, true);
+        })
+        .expect("click Help language");
+    });
+
+    cx.update(|cx| {
+        assert_ne!(app.read(cx).language, original_language);
+        assert_eq!(app.read(cx).route, route);
+        help.update(cx, |_, window, cx| {
+            view.update(cx, |view, _| {
+                assert_eq!(view.app_en, !app_en);
+                assert_eq!(view.en, !app_en);
+                assert_eq!(view.nav, target);
+            })
+            .expect("Help localized chrome without losing article or anchor");
+            smoke_child_caption(window, cx);
+            window.remove_window();
+        })
+        .expect("close isolated Help");
+        app.update(cx, |model, cx| {
+            model.set_language_choice(original_language, cx);
+            model.set_theme_mode(requested_theme, cx);
+        });
+    });
+    eprintln!(
+        "JANUS_HELP_CAPTION_OK theme_global=true language_global=true reader_anchor_retained=true"
+    );
 }
 
 #[cfg(test)]
