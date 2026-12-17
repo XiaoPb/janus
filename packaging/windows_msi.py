@@ -6,7 +6,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections import Counter
 from pathlib import Path
 from uuid import UUID, uuid5
 from xml.etree import ElementTree as ET
@@ -91,6 +90,24 @@ def fingerprint(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def verify_payload(decompiled, extracted, source, paths):
+    tree = ET.parse(decompiled)
+    ns = {"w": WIX_NS}
+    file_rows = tree.findall(".//w:File", ns)
+    if len(file_rows) != len(paths):
+        raise ValueError("Unexpected Windows MSI file manifest")
+    for path in paths:
+        directory = "LuaFolder" if path.suffix == ".lua" else "JANUSFOLDER"
+        file_id = "F" + uuid5(MSI_NAMESPACE, path.as_posix()).hex
+        rows = tree.findall(
+            f".//w:Directory[@Id='{directory}']/w:Component/w:File[@Id='{file_id}']", ns,
+        )
+        if len(rows) != 1 or rows[0].get("Name") != path.name:
+            raise ValueError(f"Missing or misplaced Windows MSI payload: {path}")
+        if fingerprint(source / path) != fingerprint(extracted / "File" / file_id):
+            raise ValueError(f"Altered Windows MSI payload: {path}")
+
+
 def build_msi(source: Path, installer: Path, version: str, with_lua: bool) -> None:
     """Compile with WiX and compare the extracted cabinet against the staged files."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
@@ -118,10 +135,8 @@ def build_msi(source: Path, installer: Path, version: str, with_lua: bool) -> No
             wix_tool("light"), "-nologo", "-wx", "-sice:ICE91", "-spdb", "-out", installer, obj,
         ], check=True)
         extracted = work / "extract"
+        decompiled = work / "verified.wxs"
         subprocess.run([
-            wix_tool("dark"), "-nologo", "-x", extracted, "-o", work / "verified.wxs", installer,
+            wix_tool("dark"), "-nologo", "-x", extracted, "-o", decompiled, installer,
         ], check=True)
-        expected = Counter(fingerprint(source / path) for path in paths)
-        found = Counter(fingerprint(path) for path in extracted.rglob("*") if path.is_file())
-        if expected - found:
-            raise ValueError("Windows MSI cabinet is missing or altered staged payload")
+        verify_payload(decompiled, extracted, source, paths)
