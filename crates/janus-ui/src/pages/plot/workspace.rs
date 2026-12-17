@@ -585,7 +585,6 @@ pub struct PlotWorkspace {
 }
 
 struct Pane {
-    axis_text: Rc<gpui_kit::WindowTextSystem>,
     detached: bool,
     navigate: Option<usize>,
     entry: SourcePage,
@@ -740,7 +739,6 @@ impl PlotWorkspace {
         })
         .detach();
         Pane {
-            axis_text: window.text_system().clone(),
             detached: false,
             navigate: None,
             entry: SourcePage::Choose,
@@ -1960,6 +1958,7 @@ const CSV_ROW_NUMBER_WIDTH: f32 = 48.;
 const CSV_ROW_ROLE_WIDTH: f32 = 65.;
 const Y_TICK_WIDTH: f32 = space::SM;
 const Y_LABEL_INSET: f32 = space::XS;
+const Y_LANE_WIDTH: f32 = control::FORM * 2.;
 const OVERVIEW_TRACE_STROKE: f32 = space::HAIRLINE;
 const CHART_TRACE_STROKE: f32 = 1.7;
 const OVERVIEW_SAMPLE_RADIUS: f32 = space::XXS;
@@ -3058,8 +3057,6 @@ fn chart_art(
 struct ChartStyle<'a> {
     tokens: Tokens,
     zone: &'a jiff::tz::TimeZone,
-    axis_family: &'a str,
-    axis_text: &'a gpui_kit::WindowTextSystem,
 }
 
 fn zoom_overlay(
@@ -3901,21 +3898,30 @@ fn y_exponent_label(power: i32) -> String {
 }
 
 fn y_scale_coefficient(value: f64, power: Option<i32>) -> String {
-    let Some(power) = power else {
-        return y_tick_label(value);
-    };
     if !value.is_finite() || value == 0. {
         return y_tick_label(value);
     }
-    // Scale only the formatted mantissa, never evaluate 10^324 or divide by 10^-324.
-    let scientific = format!("{value:.4e}");
-    let (mantissa, exponent) = scientific.split_once('e').expect("exponential formatting");
-    let shift = exponent.parse::<i32>().expect("formatted exponent") - power;
-    if shift < -7 {
-        return "0".into();
-    }
-    let coefficient = mantissa.parse::<f64>().expect("formatted mantissa") * 10_f64.powi(shift);
-    let places = (4 - shift).clamp(0, 7) as usize;
+    let coefficient = match power {
+        None => value,
+        Some(power) => {
+            // Only scale the significand: never evaluate 10^324 or divide by 10^-324.
+            let scientific = format!("{value:.4e}");
+            let (mantissa, exponent) = scientific.split_once('e').expect("exponential formatting");
+            let shift = exponent.parse::<i32>().expect("formatted exponent") - power;
+            if shift < -5 {
+                return "0".into();
+            }
+            mantissa.parse::<f64>().expect("formatted mantissa") * 10_f64.powi(shift)
+        }
+    };
+    // The leading zero is a visible digit too. Reserve five digit positions
+    // plus the decimal point and sign in every chart, regardless of the data.
+    let integer_digits = if coefficient.abs() < 1. {
+        1
+    } else {
+        coefficient.abs().trunc().to_string().len()
+    };
+    let places = 5_usize.saturating_sub(integer_digits);
     let mut label = format!("{coefficient:.places$}");
     if label.contains('.') {
         label.truncate(label.trim_end_matches('0').trim_end_matches('.').len());
@@ -3926,60 +3932,17 @@ fn y_scale_coefficient(value: f64, power: Option<i32>) -> String {
 const Y_MULTIPLIER_TOP: f32 = space::XXL;
 const Y_MULTIPLIER_INSET: f32 = Y_MULTIPLIER_TOP + space::XS;
 
-fn y_lane_width(widest: f32) -> f32 {
-    // One additional pixel covers text raster rounding without rounding every lane to a grid step.
-    widest.ceil() + Y_TICK_WIDTH + 2. * Y_LABEL_INSET + space::HAIRLINE
-}
-
-fn measured_y_lane(
-    axis: Option<YProjection>,
-    family: &str,
-    text: &gpui_kit::WindowTextSystem,
-) -> f32 {
-    let ticks = axis.map(YProjection::ticks);
-    let power = ticks.as_ref().and_then(y_scale_exponent);
-    let labels = ticks.map_or_else(
-        || std::array::from_fn(|_| "—".to_string()),
-        |values| values.map(|value| y_scale_coefficient(value, power)),
-    );
-    // Reserve the wider weight so selecting the readout axis leaves the canvas stable.
-    let widest = labels
-        .into_iter()
-        .chain(power.map(y_exponent_label))
-        .map(|label| {
-            let measure = |weight| {
-                let mut font = gpui_kit::font(family);
-                font.weight = weight;
-                let run = gpui_kit::TextRun {
-                    len: label.len(),
-                    font,
-                    ..Default::default()
-                };
-                f32::from(
-                    text.shape_line(label.clone().into(), px(AXIS_TEXT_SIZE), &[run], None)
-                        .width,
-                )
-            };
-            measure(FontWeight::NORMAL).max(measure(FontWeight::SEMIBOLD))
-        })
-        .fold(0., f32::max);
-    y_lane_width(widest)
-}
-
 fn scale_labels(
     axis: Option<YProjection>,
     c: &Chart,
     color: u32,
     left: bool,
     active: bool,
-    width: f32,
-    family: &str,
 ) -> gpui_kit::Div {
     let axis_color = rgb(color);
     let mut side = div()
         .relative()
-        .w(px(width))
-        .font_family(family.to_owned())
+        .w(px(Y_LANE_WIDTH))
         .flex_none()
         .h(px(c.height))
         .text_size(px(AXIS_TEXT_SIZE))
@@ -4059,8 +4022,19 @@ fn y_ticks_are_compact_signed_and_fit_four_lanes() {
     ] {
         assert_eq!(y_tick_label(value), label);
     }
-    assert_eq!(y_lane_width(25.2), 43.);
-    assert!(y_lane_width(38.) * 5. < 300.);
+    for label in [
+        y_scale_coefficient(-0.012346, None),
+        y_scale_coefficient(-99.123456, None),
+        y_scale_coefficient(-4.9407e-15, Some(-14)),
+        y_scale_coefficient(-f64::MAX, Some(308)),
+    ] {
+        assert!(label.bytes().filter(u8::is_ascii_digit).count() <= 5);
+        assert!(label.len() as f32 * 6. + Y_TICK_WIDTH + 2. * Y_LABEL_INSET <= Y_LANE_WIDTH);
+    }
+    assert_eq!(y_scale_coefficient(-0.012346, None), "-0.0123");
+    assert_eq!(y_gutters(1), (Y_LANE_WIDTH, 0.));
+    assert_eq!(y_gutters(4), (128., 128.));
+    assert_eq!(y_gutters(5), (192., 128.));
 }
 
 #[test]
@@ -4081,6 +4055,32 @@ fn scientific_y_axes_share_one_exponent_with_non_overlapping_header() {
     assert_eq!(y_scale_exponent(&[10.; 5]), None);
     assert_eq!(y_scale_coefficient(10., None), "10");
     assert!(std::hint::black_box(Y_MULTIPLIER_TOP) >= AXIS_LINE_HEIGHT * 1.5);
+}
+
+fn visible_y_axes(chart: &Chart) -> usize {
+    let visible = chart.lines.iter().filter(|line| line.visible);
+    if chart.shared || chart.fixed.is_some() {
+        return usize::from(visible.count() > 0);
+    }
+    let mut groups = [(false, 0); 5];
+    let mut count = 0;
+    for line in visible {
+        let key = chart
+            .y_group(line.col)
+            .map_or((false, line.col), |group| (true, group));
+        if !groups[..count].contains(&key) && count < groups.len() {
+            groups[count] = key;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn y_gutters(axes: usize) -> (f32, f32) {
+    (
+        axes.div_ceil(2) as f32 * Y_LANE_WIDTH,
+        (axes / 2) as f32 * Y_LANE_WIDTH,
+    )
 }
 
 fn plot_frame(
@@ -4104,12 +4104,15 @@ fn plot_frame(
         (lo, hi),
         d.ordered_lines(c).into_iter().map(|line| line.col),
     );
-    let widths: Vec<_> = scales
+    let slots = d
+        .charts
         .iter()
-        .map(|(_, axis, _)| measured_y_lane(*axis, style.axis_family, style.axis_text))
-        .collect();
-    let left_width: f32 = widths.iter().step_by(2).sum();
-    let right_width: f32 = widths.iter().skip(1).step_by(2).sum();
+        .map(visible_y_axes)
+        .max()
+        .unwrap_or_default();
+    let (left_width, right_width) = y_gutters(slots.max(scales.len()));
+    left = left.flex_none().w(px(left_width)).justify_end();
+    right = right.flex_none().w(px(right_width)).justify_start();
     let show_multiplier = scales
         .iter()
         .any(|(_, axis, _)| axis.is_some_and(|axis| y_scale_exponent(&axis.ticks()).is_some()));
@@ -4120,27 +4123,11 @@ fn plot_frame(
     // Reverse the left lanes so Y1 is closest to the canvas, as is Y2 on the right.
     for (i, (color, axis, active)) in scales.iter().copied().enumerate().rev() {
         if i % 2 == 0 {
-            left = left.child(scale_labels(
-                axis,
-                c,
-                color,
-                true,
-                active,
-                widths[i],
-                style.axis_family,
-            ))
+            left = left.child(scale_labels(axis, c, color, true, active))
         }
     }
-    for (i, (color, axis, active)) in scales.into_iter().enumerate().filter(|(i, _)| i % 2 != 0) {
-        right = right.child(scale_labels(
-            axis,
-            c,
-            color,
-            false,
-            active,
-            widths[i],
-            style.axis_family,
-        ));
+    for (_, (color, axis, active)) in scales.into_iter().enumerate().filter(|(i, _)| i % 2 != 0) {
+        right = right.child(scale_labels(axis, c, color, false, active));
     }
     let mut ticks = div()
         .relative()
@@ -4949,8 +4936,6 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         janus_core::time::system_zone()
     };
     let chart_style = ChartStyle {
-        axis_text: &w.pane.axis_text,
-        axis_family: context.preferences.interface_family(crate::Route::Plot),
         tokens: t,
         zone: &zone,
     };
