@@ -327,6 +327,14 @@ impl JanusApp {
     pub(crate) fn ensure_automation_storage(&mut self, w: &mut Window, cx: &mut Ctx<'_>) {
         self.toolbox
             .ensure_automation(self.effective_automation_root(), w, cx);
+        if self
+            .toolbox
+            .automation
+            .as_ref()
+            .is_some_and(|ws| ws.section == 3)
+        {
+            self.ensure_lua_connection_catalog(w, cx);
+        }
     }
     pub(crate) fn open_automation(
         &mut self,

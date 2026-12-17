@@ -1,9 +1,13 @@
 use super::*;
+#[path = "lua_connect_ui.rs"]
+mod open_ui;
 use gpui_kit::{
     base::input::TextareaState,
     component::{checkbox::Checkbox, input::Textarea},
 };
-use janus_automation_lua::{Host, Options, Preview, Report, run, worker_path};
+use janus_automation_lua::{
+    Device, Host, Options, Preview, Report, WORKER_MISMATCH, run, worker_path,
+};
 use janus_services::{SessionKey, automation::ExternalHost, automation_plans::Script};
 use std::sync::{
     Arc,
@@ -20,12 +24,33 @@ struct Grant {
     routes: Option<(Wire, Wire)>,
     read: bool,
     write: bool,
+    additional: Vec<ExtraGrant>,
+    opening: Vec<open_ui::Grant>,
 }
 impl Grant {
     fn current(&self, source: &str, key: Option<SessionKey>) -> bool {
         key.is_some() && key == self.key && source == self.source
     }
 }
+const MAX_LUA_DEVICES: usize = 8;
+
+#[derive(Clone)]
+struct ExtraGrant {
+    key: SessionKey,
+    route: (Wire, Wire),
+    read: bool,
+    write: bool,
+}
+
+fn device_transport(service: &AppService, key: SessionKey) -> Option<&'static str> {
+    Some(match service.live_device_identity(key)? {
+        DeviceIdentity::Uart { .. } => "uart",
+        DeviceIdentity::Ble { .. } => "ble",
+        DeviceIdentity::Tcp { .. } => "tcp",
+        DeviceIdentity::Mqtt { .. } => "mqtt",
+    })
+}
+
 const TEMPLATES: &[(&str, &str)] = &[
     (
         "PING/PONG",
@@ -73,6 +98,9 @@ pub(super) struct Editor {
     command: Option<Command>,
     selected: Option<(String, u64)>,
     grant: Grant,
+    extra_rx: std::collections::HashMap<SessionKey, Wire>,
+    mqtt_tx: Entity<InputState>,
+    mqtt_rx: Entity<InputState>,
     cancel: Option<Arc<AtomicBool>>,
     output: Vec<String>,
 }
@@ -103,6 +131,22 @@ impl Editor {
             }
         })
         .detach();
+        let mqtt_tx = cx.new(|cx| InputState::new(w, cx));
+        let mqtt_rx = cx.new(|cx| InputState::new(w, cx));
+        for input in [&mqtt_tx, &mqtt_rx] {
+            cx.subscribe(input, move |app, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change)
+                    && let Some(ws) = app.toolbox.editor_for_mut(owner)
+                {
+                    ws.lua
+                        .grant
+                        .opening
+                        .retain(|g| !matches!(g.candidate, open_ui::Candidate::Mqtt(..)));
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         Self {
             template: None,
             local_file: None,
@@ -115,6 +159,9 @@ impl Editor {
             sample: cx.new(|cx| TextareaState::new(w, cx).rows(2).submit_on_enter(false)),
             selected: None,
             grant: Grant::default(),
+            extra_rx: Default::default(),
+            mqtt_tx,
+            mqtt_rx,
             cancel: None,
             output: vec![],
         }
@@ -496,18 +543,234 @@ fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     }
     cx.notify();
 }
-struct Live(ExternalHost);
-impl Host for Live {
-    fn set_deadline(&mut self, deadline: std::time::Instant) {
-        self.0.set_deadline(deadline);
+struct Live {
+    primary: ExternalHost,
+    primary_read: bool,
+    primary_write: bool,
+    control: Option<open_ui::HostLink>,
+    others: std::collections::BTreeMap<String, (ExtraGrant, ExternalHost)>,
+}
+
+impl Live {
+    fn authorized_host(
+        &mut self,
+        id: &str,
+        read: bool,
+        write: bool,
+    ) -> Result<&mut ExternalHost, String> {
+        let (can_read, can_write, host) = if id == "current" {
+            (self.primary_read, self.primary_write, &mut self.primary)
+        } else {
+            let (grant, host) = self
+                .others
+                .get_mut(id)
+                .ok_or_else(|| "not_found".to_owned())?;
+            (grant.read, grant.write, host)
+        };
+        if read && !can_read || write && !can_write {
+            return Err("permission_denied".into());
+        }
+        if host.cancellation().load(Ordering::Acquire) {
+            return Err("disconnected".into());
+        }
+        Ok(host)
     }
-    fn send(&mut self, b: &[u8]) -> Result<u64, String> {
-        self.0.send(b)
-    }
-    fn read(&mut self, max: usize, ms: u64) -> Result<Vec<u8>, String> {
-        self.0.read(max, ms)
+
+    fn finish(&mut self, outcome: Result<(), String>) {
+        self.primary.finish(outcome.clone());
+        for (_, host) in self.others.values_mut() {
+            host.finish(outcome.clone());
+        }
     }
 }
+
+impl Host for Live {
+    fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.primary.set_deadline(deadline);
+        if let Some(control) = self.control.as_mut() {
+            control.deadline(deadline);
+        }
+        for (_, host) in self.others.values_mut() {
+            host.set_deadline(deadline);
+        }
+    }
+    fn send(&mut self, b: &[u8]) -> Result<u64, String> {
+        self.send_to("current", b)
+    }
+    fn read(&mut self, max: usize, ms: u64) -> Result<Vec<u8>, String> {
+        self.read_from("current", max, ms)
+    }
+    fn send_to(&mut self, id: &str, bytes: &[u8]) -> Result<u64, String> {
+        self.authorized_host(id, false, true)?.send(bytes)
+    }
+    fn transport(
+        &mut self,
+        id: &str,
+        op: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if op == "mqtt_publish" {
+            let opts = params
+                .get("opts")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| "invalid_argument".to_owned())?;
+            if opts
+                .keys()
+                .any(|key| !matches!(key.as_str(), "topic" | "qos" | "retain"))
+            {
+                return Err("invalid_argument".into());
+            }
+            let topic = opts
+                .get("topic")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "invalid_argument".to_owned())?;
+            use janus_services::mqtt::MqttQos;
+            let qos = match opts.get("qos") {
+                None => MqttQos::AtMostOnce,
+                Some(v) => match v.as_u64() {
+                    Some(0) => MqttQos::AtMostOnce,
+                    Some(1) => MqttQos::AtLeastOnce,
+                    Some(2) => MqttQos::ExactlyOnce,
+                    _ => return Err("invalid_argument".into()),
+                },
+            };
+            let retain = match opts.get("retain") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| "invalid_argument".to_owned())?,
+            };
+            let body = params
+                .get("body_hex")
+                .and_then(serde_json::Value::as_str)
+                .filter(|b| {
+                    b.len() <= 131_072
+                        && b.len().is_multiple_of(2)
+                        && b.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .ok_or_else(|| "invalid_argument".to_owned())?;
+            let payload: Vec<u8> = (0..body.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&body[i..i + 2], 16).expect("validated hex"))
+                .collect();
+            let id = self
+                .authorized_host(id, false, true)?
+                .publish_mqtt(topic, &payload, qos, retain)?;
+            return Ok(serde_json::Value::from(id));
+        }
+        let timeout = packet_timeout(&params)?;
+        let host = self.authorized_host(id, true, false)?;
+        let packet = match op {
+            "next_message" => host.next_message(timeout)?,
+            "next_notification" => host.next_notification(timeout)?,
+            _ => return Err("unsupported".into()),
+        }
+        .ok_or_else(|| "timeout".to_owned())?;
+        packet_result(packet, op)
+    }
+
+    fn protocol(
+        &mut self,
+        id: &str,
+        op: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let (read, write) = match op {
+            "list" | "current" | "schema" | "commands" | "close" => (false, false),
+            "bind" | "configure" | "next_frame" => (true, false),
+            "send" | "send_frame" => (false, true),
+            "request" => (true, true),
+            _ => return Err("unsupported".into()),
+        };
+        self.authorized_host(id, read, write)?.protocol(op, params)
+    }
+
+    fn connect(&mut self, alias: &str, timeout_ms: u64) -> Result<Device, String> {
+        if self.others.len() >= MAX_LUA_DEVICES - 1 {
+            return Err("device_limit".into());
+        }
+        let (device, grant, host) = self
+            .control
+            .as_ref()
+            .ok_or_else(|| "permission_denied".to_owned())?
+            .connect(alias, timeout_ms)?;
+        if device.id == "current" || self.others.contains_key(&device.id) {
+            return Err("device_conflict".into());
+        }
+        self.others.insert(device.id.clone(), (grant, host));
+        Ok(device)
+    }
+
+    fn close_device(&mut self, id: &str) -> Result<(), String> {
+        if !id.starts_with("provisioned-") || !self.others.contains_key(id) {
+            return Err("permission_denied".into());
+        }
+        let r = self
+            .control
+            .as_ref()
+            .ok_or_else(|| "not_found".to_owned())?
+            .close(id);
+        if r.is_ok() {
+            self.others.remove(id);
+        }
+        r
+    }
+
+    fn device_status(&mut self, id: &str) -> Result<(), String> {
+        self.authorized_host(id, false, false).map(|_| ())
+    }
+    fn read_from(&mut self, id: &str, max: usize, ms: u64) -> Result<Vec<u8>, String> {
+        self.authorized_host(id, true, false)?.read(max, ms)
+    }
+}
+fn packet_timeout(params: &serde_json::Value) -> Result<u64, String> {
+    let opts = params
+        .get("opts")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "invalid_argument".to_owned())?;
+    if opts.keys().any(|key| key != "timeout_ms") {
+        return Err("invalid_argument".into());
+    }
+    match opts.get("timeout_ms") {
+        None => Ok(1000),
+        Some(ms) => ms
+            .as_u64()
+            .filter(|ms| *ms <= 600_000)
+            .ok_or_else(|| "invalid_argument".to_owned()),
+    }
+}
+
+fn packet_result(
+    packet: janus_services::Packet,
+    operation: &str,
+) -> Result<serde_json::Value, String> {
+    let value_hex = bytes(&packet.payload);
+    let timestamp_unix_ms = janus_core::time::unix_ms_at_capture(packet.timestamp);
+    match packet.route {
+        Wire::Topic(topic) if operation == "next_message" => {
+            use janus_services::mqtt::MqttQos;
+            let qos = packet.mqtt_qos.map(|qos| match qos {
+                MqttQos::AtMostOnce => 0,
+                MqttQos::AtLeastOnce => 1,
+                MqttQos::ExactlyOnce => 2,
+            });
+            Ok(
+                serde_json::json!({ "topic": topic, "qos": qos, "retain": packet.retain,
+                "value_hex": value_hex, "timestamp_unix_ms": timestamp_unix_ms }),
+            )
+        }
+        Wire::Gatt {
+            service,
+            characteristic,
+        } if operation == "next_notification" => Ok(
+            serde_json::json!({ "service_uuid": format!("{service:032x}"),
+                "characteristic_uuid": format!("{characteristic:032x}"),
+                "value_hex": value_hex, "timestamp_unix_ms": timestamp_unix_ms }),
+        ),
+        _ => Err("invalid_route".into()),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Check,
@@ -602,6 +865,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             options.commands.insert("selected".to_string(), bytes);
         }
     }
+    let opening = rights.opening.clone();
     let mut live = None;
     if action == Action::Live {
         let Some((key, (request, rx))) = key.zip(ws.routes(app, cx)) else {
@@ -613,26 +877,33 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 .iter()
                 .find(|s| s.id == *id && s.revision == *rev && !s.archived)
         });
-        if app
-            .service
-            .automation_validate_device_binding(
-                key,
-                &request.route,
-                &rx,
-                bound.and_then(|s| s.binding.as_ref()),
-            )
-            .is_err()
+        // A manual, explicitly granted launch may use an unbound draft. A
+        // saved binding must still match exactly; a removed revision is stale.
+        if ws.lua.selected.is_some() && bound.is_none()
+            || bound
+                .and_then(|s| s.binding.as_ref())
+                .is_some_and(|binding| {
+                    app.service
+                        .automation_validate_device_binding(key, &request.route, &rx, Some(binding))
+                        .is_err()
+                })
         {
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
             cx.notify();
             return;
         }
-        if ws.lua.command.as_ref().is_some_and(|cmd| {
-            app.service
-                .automation_validate_device_binding(key, &request.route, &rx, cmd.binding.as_ref())
-                .is_err()
-        }) {
+        if ws
+            .lua
+            .command
+            .as_ref()
+            .and_then(|cmd| cmd.binding.as_ref())
+            .is_some_and(|binding| {
+                app.service
+                    .automation_validate_device_binding(key, &request.route, &rx, Some(binding))
+                    .is_err()
+            })
+        {
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
             cx.notify();
@@ -643,13 +914,65 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         {
             return;
         }
+        let targets = app.devices_ui.automation_targets(&app.service);
+        let build_meta = |key, id, read, write| {
+            Some(Device {
+                id,
+                name: targets.iter().find(|(k, _)| *k == key)?.1.clone(),
+                transport: device_transport(&app.service, key)?.into(),
+                read,
+                write,
+            })
+        };
+        let planned = (|| {
+            let primary = build_meta(key, "current".into(), options.read, options.write)?;
+            let mut metadata = vec![primary];
+            let mut requests = vec![(key, request, rx)];
+            for grant in &rights.additional {
+                let (req, candidates) = app.devices_ui.automation_routes(grant.key, cx)?;
+                let rx = chosen_rx(ws.lua.extra_rx.get(&grant.key), &candidates)?;
+                if (&req.route, &rx) != (&grant.route.0, &grant.route.1) {
+                    return None;
+                }
+                metadata.push(build_meta(
+                    grant.key,
+                    metadata.len().to_string(),
+                    grant.read,
+                    grant.write,
+                )?);
+                requests.push((grant.key, req, rx));
+            }
+            Some((metadata, requests))
+        })();
+        let extras = rights.additional.clone();
+        let Some((metadata, requests)) = planned else {
+            app.toolbox.automation.as_mut().unwrap().notice =
+                Some(("会话不可用", "Session unavailable"));
+            cx.notify();
+            return;
+        };
         match app
             .service
-            .automation_external(key, request, rx, Instant::now())
+            .automation_external_batch(requests, Instant::now())
         {
-            Ok((_, host)) => {
-                live = Some(Live(host));
-                options.transport = "session".into();
+            Ok(hosts) => {
+                let mut hosts = hosts.into_iter();
+                let primary = hosts.next().expect("validated nonempty roster");
+                let others = metadata
+                    .iter()
+                    .skip(1)
+                    .map(|dev| dev.id.clone())
+                    .zip(extras.into_iter().zip(hosts))
+                    .collect();
+                options.transport = metadata[0].transport.clone();
+                options.devices = metadata;
+                live = Some(Live {
+                    primary,
+                    primary_read: options.read,
+                    primary_write: options.write,
+                    control: None,
+                    others,
+                });
             }
             Err(_) => {
                 app.toolbox.automation.as_mut().unwrap().notice =
@@ -659,9 +982,69 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             }
         }
     }
-    let cancel = live
-        .as_ref()
-        .map_or_else(|| Arc::new(AtomicBool::new(false)), |h| h.0.cancellation());
+    let cancel = live.as_ref().map_or_else(
+        || Arc::new(AtomicBool::new(false)),
+        |h| h.primary.cancellation(),
+    );
+    if let Some(host) = live.as_mut() {
+        options.connect_aliases = opening
+            .iter()
+            .map(|grant| grant.candidate.alias())
+            .collect();
+        let candidates_valid = opening.iter().all(|grant| match &grant.candidate {
+            open_ui::Candidate::Uart(params) => {
+                let current = janus_services::ConnectParams {
+                    port_name: params.port_name.clone(),
+                    ..app.serial_params.clone()
+                };
+                &current == params
+                    && app
+                        .available_ports
+                        .iter()
+                        .any(|p| p.port_name == params.port_name)
+                    && !app
+                        .live_configs
+                        .values()
+                        .any(|p| p.port_name == params.port_name)
+            }
+            open_ui::Candidate::Tcp(host, port) => app
+                .devices_ui
+                .lua_tcp_profiles()
+                .any(|(h, p)| h == host && p == *port),
+            open_ui::Candidate::Ble(..) => app
+                .devices_ui
+                .lua_ble_profiles(cx)
+                .into_iter()
+                .map(|(peer, rx, tx)| open_ui::Candidate::Ble(peer, rx, tx))
+                .any(|candidate| candidate.same(&grant.candidate)),
+            open_ui::Candidate::Mqtt(profile, tx, rx) => {
+                app.devices_ui.lua_mqtt_profiles().contains(profile)
+                    && ws.lua.mqtt_tx.read(cx).value().as_str() == tx
+                    && ws.lua.mqtt_rx.read(cx).value().as_str() == rx
+            }
+        });
+        let control = if candidates_valid {
+            open_ui::start(
+                opening,
+                cancel.clone(),
+                Instant::now() + Duration::from_millis(options.timeout_ms),
+                cx,
+            )
+        } else {
+            Err("profile_unavailable".into())
+        };
+        match control {
+            Ok(control) => host.control = control,
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
+                host.finish(Err("profile unavailable".into()));
+                app.toolbox.automation.as_mut().unwrap().notice =
+                    Some(("会话不可用", "Session unavailable"));
+                cx.notify();
+                return;
+            }
+        }
+    }
     let ws = app.toolbox.automation.as_mut().unwrap();
     ws.lua.cancel = Some(cancel.clone());
     ws.lua.grant = Grant::default();
@@ -678,7 +1061,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 };
                 let result = if let Some(mut host) = live {
                     let result = run(&path, &script, &options, &cancel, &mut host);
-                    host.0.finish(
+                    host.finish(
                         result
                             .as_ref()
                             .map_err(|_| "script failed".to_owned())
@@ -722,6 +1105,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                             ("已停止", "Stopped")
                         } else if e == "timeout" {
                             ("超时", "Timeout")
+                        } else if e == WORKER_MISMATCH {
+                            ("Lua 组件版本不匹配", "Lua worker version mismatch")
                         } else {
                             ("脚本执行失败", "Script failed")
                         });
@@ -1009,6 +1394,8 @@ pub(super) fn view(
         },
         cx,
     );
+    let additional = additional_devices(ctx, ws, en, cx);
+    let opening = opening_devices(ctx, ws, en, cx);
     let mut page = div()
         .min_w_0()
         .flex()
@@ -1038,16 +1425,508 @@ pub(super) fn view(
                 .w_full()
                 .h(px(control::FORM * 2.)),
         )
-        .child(actions);
+        .child(actions)
+        .children(additional)
+        .children(opening);
     for v in e.output.iter().take(64) {
         page = page.child(div().min_w_0().truncate().child(v.clone()));
     }
     card(&t, None, page.into_any_element())
 }
 
+fn additional_devices(
+    ctx: &PageContext<'_>,
+    ws: &Workspace,
+    en: bool,
+    cx: &mut Ctx<'_>,
+) -> Option<Div> {
+    let primary = ws.key?;
+    let editor = &ws.lua;
+    let owner = ws.owner;
+    let busy = editor.cancel.is_some();
+    let mut targets = ctx.devices_ui.automation_targets(ctx.service);
+    targets.retain(|(key, _)| *key != primary);
+    targets.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.session_id.cmp(&b.0.session_id)));
+    if targets.is_empty() {
+        return None;
+    }
+    let mut panel = col().child(tr(en, "联动设备", "Linked devices"));
+    for (key, name) in targets {
+        let routes = ctx.devices_ui.automation_routes(key, cx);
+        let resolved = routes.as_ref().and_then(|(req, candidates)| {
+            chosen_rx(editor.extra_rx.get(&key), candidates).map(|rx| (req.route.clone(), rx))
+        });
+        let granted = editor
+            .grant
+            .additional
+            .iter()
+            .find(|g| g.key == key && Some(&g.route) == resolved.as_ref());
+        let mut item = line().child(div().flex_1().min_w_0().truncate().child(name));
+        if let Some((_, candidates)) = routes
+            && candidates.len() > 1
+            && !busy
+        {
+            let entries = candidates
+                .into_iter()
+                .map(|r| (r.clone(), route_label(&r)))
+                .collect();
+            item = item.child(select(
+                format!("lua-linked-rx-{}-{}", key.session_id, key.epoch),
+                "RX",
+                "RX",
+                editor.extra_rx.get(&key).cloned(),
+                entries,
+                move |app, selected, _, cx| {
+                    if let Some(ws) = current_editor(app, owner)
+                        && ws.lua.cancel.is_none()
+                    {
+                        ws.lua.grant.additional.retain(|g| g.key != key);
+                        ws.lua.extra_rx.insert(key, selected);
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
+        }
+        for (write, label) in [
+            (false, tr(en, "读取", "Read")),
+            (true, tr(en, "写入", "Write")),
+        ] {
+            item = item.child(
+                Checkbox::new(format!(
+                    "lua-linked-{}-{}-{write}",
+                    key.session_id, key.epoch
+                ))
+                .label(label)
+                .checked(granted.is_some_and(|g| if write { g.write } else { g.read }))
+                .disabled(
+                    busy || resolved.is_none()
+                        || granted.is_none()
+                            && editor.grant.additional.len() + editor.grant.opening.len()
+                                >= MAX_LUA_DEVICES - 1,
+                )
+                .on_change(cx.listener(move |app, selected: &bool, _, cx| {
+                    let Some(active) = app.toolbox.automation.as_ref().filter(|ws| {
+                        ws.owner == owner && ws.key == Some(primary) && ws.lua.cancel.is_none()
+                    }) else {
+                        return;
+                    };
+                    let Some((primary_req, primary_rx)) = active.routes(app, cx) else {
+                        return;
+                    };
+                    let Some((req, candidates)) = app.devices_ui.automation_routes(key, cx) else {
+                        return;
+                    };
+                    let Some(rx) = chosen_rx(active.lua.extra_rx.get(&key), &candidates) else {
+                        return;
+                    };
+                    let route = (req.route, rx);
+                    let Some(ws) = current_editor(app, owner) else {
+                        return;
+                    };
+                    let source = ws.lua.source.read(cx).value().to_string();
+                    let primary_route = (primary_req.route, primary_rx);
+                    let grant = &mut ws.lua.grant;
+                    if !grant.current(&source, Some(primary))
+                        || grant.routes.as_ref() != Some(&primary_route)
+                    {
+                        *grant = Grant {
+                            source,
+                            key: Some(primary),
+                            routes: Some(primary_route),
+                            ..Grant::default()
+                        };
+                    }
+                    grant
+                        .additional
+                        .retain(|g| g.key != key || g.route == route);
+                    if let Some(extra) = grant.additional.iter_mut().find(|g| g.key == key) {
+                        if write {
+                            extra.write = *selected;
+                        } else {
+                            extra.read = *selected;
+                        }
+                    } else if *selected
+                        && grant.additional.len() + grant.opening.len() < MAX_LUA_DEVICES - 1
+                    {
+                        grant.additional.push(ExtraGrant {
+                            key,
+                            route,
+                            read: !write,
+                            write,
+                        });
+                    }
+                    grant.additional.retain(|g| g.read || g.write);
+                    cx.notify();
+                })),
+            );
+        }
+        panel = panel.child(item);
+    }
+    Some(panel)
+}
+
+fn opening_devices(
+    ctx: &PageContext<'_>,
+    ws: &Workspace,
+    en: bool,
+    cx: &mut Ctx<'_>,
+) -> Option<Div> {
+    let primary = ws.key?;
+    let editor = &ws.lua;
+    let owner = ws.owner;
+    let busy = editor.cancel.is_some();
+    let has_mqtt = !ctx.devices_ui.lua_mqtt_profiles().is_empty() && !ctx.mock();
+    let (tx, rx) = (
+        editor.mqtt_tx.read(cx).value(),
+        editor.mqtt_rx.read(cx).value(),
+    );
+    let mut items = open_ui::candidates(ctx, cx, (&tx, &rx));
+    items.sort_by_key(open_ui::Candidate::alias);
+    items.dedup_by(|a, b| a.alias() == b.alias());
+    if items.is_empty() && !has_mqtt {
+        return None;
+    }
+    let mut panel = col().child(tr(en, "可主动连接", "Connectable devices"));
+    if has_mqtt {
+        let mqtt_topic = |state, label| {
+            col().flex_1().min_w(px(MS)).child(label).child(
+                regular_input(state)
+                    .aria_label(label)
+                    .disabled(busy)
+                    .w_full(),
+            )
+        };
+        panel = panel.child(
+            line()
+                .child(mqtt_topic(
+                    &editor.mqtt_tx,
+                    tr(en, "MQTT 发布主题", "MQTT publish topic"),
+                ))
+                .child(mqtt_topic(
+                    &editor.mqtt_rx,
+                    tr(en, "MQTT 订阅主题", "MQTT subscription topic"),
+                )),
+        );
+    }
+    for candidate in items {
+        let label = candidate.label();
+        let alias = candidate.alias();
+        let granted = editor
+            .grant
+            .opening
+            .iter()
+            .find(|g| g.candidate.same(&candidate));
+        let mut row = line().child(div().min_w_0().flex_1().truncate().child(label));
+        for (write, label) in [
+            (false, tr(en, "读取", "Read")),
+            (true, tr(en, "写入", "Write")),
+        ] {
+            let candidate = candidate.clone();
+            row = row.child(
+                Checkbox::new(format!("lua-open-{alias}-{write}"))
+                    .label(label)
+                    .checked(granted.is_some_and(|g| if write { g.write } else { g.read }))
+                    .disabled(
+                        busy || write
+                            && candidate.requires_read()
+                            && !granted.is_some_and(|g| g.read)
+                            || granted.is_none()
+                                && editor.grant.additional.len() + editor.grant.opening.len()
+                                    >= MAX_LUA_DEVICES - 1,
+                    )
+                    .on_change(cx.listener(move |app, set: &bool, _, cx| {
+                        let Some((req, rx)) = app
+                            .toolbox
+                            .automation
+                            .as_ref()
+                            .filter(|ws| {
+                                ws.owner == owner
+                                    && ws.key == Some(primary)
+                                    && ws.lua.cancel.is_none()
+                            })
+                            .and_then(|active| active.routes(app, cx))
+                        else {
+                            return;
+                        };
+                        let Some(ws) = current_editor(app, owner) else {
+                            return;
+                        };
+                        let source = ws.lua.source.read(cx).value().to_string();
+                        let routes = (req.route, rx);
+                        let grant = &mut ws.lua.grant;
+                        if !grant.current(&source, Some(primary))
+                            || grant.routes.as_ref() != Some(&routes)
+                        {
+                            *grant = Grant {
+                                source,
+                                key: Some(primary),
+                                routes: Some(routes),
+                                ..Grant::default()
+                            };
+                        }
+                        grant.opening.retain(|g| {
+                            g.candidate.alias() != candidate.alias() || g.candidate.same(&candidate)
+                        });
+                        if let Some(g) = grant
+                            .opening
+                            .iter_mut()
+                            .find(|g| g.candidate.same(&candidate))
+                        {
+                            if write {
+                                g.write = *set;
+                            } else {
+                                g.read = *set;
+                                if !*set && g.candidate.requires_read() {
+                                    g.write = false;
+                                }
+                            }
+                        } else if *set
+                            && grant.additional.len() + grant.opening.len() < MAX_LUA_DEVICES - 1
+                        {
+                            grant.opening.push(open_ui::Grant {
+                                candidate: candidate.clone(),
+                                read: !write,
+                                write,
+                            });
+                        }
+                        grant.opening.retain(|g| g.read || g.write);
+                        cx.notify();
+                    })),
+            );
+        }
+        panel = panel.child(row);
+    }
+    Some(panel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Options, parse_parameters};
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit Windows COM9/COM10 virtual loopback fixture only"]
+    fn worker_uses_both_virtual_uart_routes() {
+        use super::*;
+        assert_eq!(
+            std::env::var("JANUS_TEST_PAIR").as_deref(),
+            Ok("COM9:COM10")
+        );
+        let path = std::path::PathBuf::from(std::env::var_os("JANUS_TEST_LUA_WORKER").unwrap());
+        let mut app = AppService::new();
+        let key = ["COM9", "COM10"].map(|port| {
+            let dev = app
+                .connect(janus_services::ConnectParams {
+                    port_name: port.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            app.session_key(dev).unwrap()
+        });
+        let now = Instant::now();
+        let requests = key
+            .iter()
+            .map(|&k| (k, SendRequest::bytes(Vec::new()), Wire::Default))
+            .collect();
+        let mut hosts = app
+            .automation_external_batch(requests, now)
+            .unwrap()
+            .into_iter();
+        let primary = hosts.next().unwrap();
+        let other = hosts.next().unwrap();
+        let cancel = primary.cancellation();
+        let mut live = Live {
+            primary,
+            primary_read: true,
+            primary_write: true,
+            control: None,
+            others: [(
+                "1".into(),
+                (
+                    ExtraGrant {
+                        key: key[1],
+                        route: (Wire::Default, Wire::Default),
+                        read: true,
+                        write: true,
+                    },
+                    other,
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let options = Options {
+            read: true,
+            write: true,
+            transport: "uart".into(),
+            devices: [("current", "COM9"), ("1", "COM10")]
+                .into_iter()
+                .map(|(id, name)| Device {
+                    id: id.into(),
+                    name: name.into(),
+                    transport: "uart".into(),
+                    read: true,
+                    write: true,
+                })
+                .collect(),
+            ..Options::default()
+        };
+        let script = r#"
+assert(#janus.serial.list() == 2)
+local a = janus.device.current()
+local b = assert(janus.device.attach(assert(janus.device.find("COM10"))))
+assert(a:send_text("一"))
+assert(b:read(3, 2000) == janus.from_hex("E4B880"))
+assert(b:set_encoding("GBK"))
+assert(b:send_text("一"))
+assert(a:read(2, 2000) == janus.from_hex("D2BB"))
+janus.finish(true, "uart_pair")
+"#;
+        let worker = std::thread::spawn(move || {
+            let result = run(&path, script, &options, &cancel, &mut live);
+            live.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
+            result
+        });
+        let deadline = now + Duration::from_secs(6);
+        while !worker.is_finished() {
+            app.pump();
+            app.automation_tick(Instant::now());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(worker.join().unwrap().unwrap().results["code"], "uart_pair");
+    }
+
+    #[test]
+    #[ignore = "requires the separately built Lua worker and local TCP loopback"]
+    fn two_tcp_sessions_are_isolated_through_the_worker() {
+        use super::*;
+        use std::{
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpListener},
+            time::Duration,
+        };
+
+        let path = std::path::PathBuf::from(std::env::var_os("JANUS_TEST_LUA_WORKER").unwrap());
+        let mut app = AppService::new();
+        let mut pairs = Vec::new();
+        for _ in 0..2 {
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let id = app.connect_tcp(socket.local_addr().unwrap()).unwrap();
+            let (peer, _) = socket.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            pairs.push((app.session_key(id).unwrap(), peer));
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while !pairs.iter().all(|(k, _)| {
+            app.live_session(*k)
+                .is_some_and(|s| s.state == janus_services::TransportState::Open)
+        }) {
+            app.pump();
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let requests = pairs
+            .iter()
+            .map(|(k, _)| (*k, SendRequest::bytes(Vec::new()), Wire::Default))
+            .collect();
+        let mut hosts = app
+            .automation_external_batch(requests, Instant::now())
+            .unwrap()
+            .into_iter();
+        let first = hosts.next().unwrap();
+        let second = hosts.next().unwrap();
+        let cancel = first.cancellation();
+        let mut host = Live {
+            primary: first,
+            primary_read: true,
+            primary_write: true,
+            control: None,
+            others: [(
+                "1".into(),
+                (
+                    ExtraGrant {
+                        key: pairs[1].0,
+                        route: (Wire::Default, Wire::Default),
+                        read: true,
+                        write: true,
+                    },
+                    second,
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let device = |id: &str, name: &str| Device {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            transport: "tcp".to_owned(),
+            read: true,
+            write: true,
+        };
+        let options = Options {
+            read: true,
+            write: true,
+            transport: "tcp".into(),
+            devices: vec![device("current", "primary"), device("1", "secondary")],
+            ..Options::default()
+        };
+        let script = r#"
+local primary = janus.device.current()
+local ref = assert(janus.device.find("secondary"))
+local secondary = assert(janus.device.attach(ref))
+assert(primary:get_encoding() == "UTF-8")
+secondary:set_encoding("GBK")
+janus.send_text("一")
+secondary:send_text("一")
+local a = assert(primary:read(2, 2000))
+local b = assert(secondary:read(2, 2000))
+assert(a == "P1" and b == "P2")
+local proto = assert(janus.protocol.bind(primary, "line-delimited", {pattern=",", mapping="1:x,2:y"}))
+assert(proto:send_frame({text="REQUEST"}))
+local frame = assert(proto:next_frame({timeout_ms=2000}))
+assert(frame.fields[1][1] == "x" and frame.fields[1][2] == 12)
+assert(frame.fields[2][1] == "y" and frame.fields[2][2] == 34)
+janus.finish(true, "two_tcp")
+"#;
+        let worker = std::thread::spawn(move || {
+            let result = run(&path, script, &options, &cancel, &mut host);
+            host.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
+            result
+        });
+        let peers: Vec<_> = pairs
+            .into_iter()
+            .zip([(&[0xE4, 0xB8, 0x80][..], b"P1"), (&[0xD2, 0xBB][..], b"P2")])
+            .map(|((_, mut peer), (expected, response))| {
+                std::thread::spawn(move || {
+                    let mut actual = vec![0; expected.len()];
+                    peer.read_exact(&mut actual).unwrap();
+                    assert_eq!(actual, expected);
+                    peer.write_all(response).unwrap();
+                    if response == b"P1" {
+                        let mut command = [0; 8];
+                        peer.read_exact(&mut command).unwrap();
+                        assert_eq!(&command, b"REQUEST\n");
+                        peer.write_all(b"12,34\n").unwrap();
+                    }
+                    peer
+                })
+            })
+            .collect();
+        let until = Instant::now() + Duration::from_secs(6);
+        while !worker.is_finished() {
+            app.pump();
+            app.automation_tick(Instant::now());
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let report = worker.join().unwrap().unwrap();
+        assert_eq!(report.results["code"], "two_tcp");
+        for peer in peers {
+            drop(peer.join().unwrap());
+        }
+    }
     #[test]
     fn typed_lua_input() {
         let mut o = Options::default();

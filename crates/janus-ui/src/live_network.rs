@@ -14,6 +14,7 @@ use super::*;
 use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
@@ -102,6 +103,50 @@ impl MqttConnect {
             }
             _ => return Err("unexpected MQTT connection target".into()),
         })
+    }
+}
+
+impl DeviceWorkspace {
+    /// Open Lua-owned MQTT sessions with a distinct, non-resuming client ID.
+    pub(crate) fn lua_mqtt_target(
+        profile: &janus_services::MqttProfile,
+    ) -> Result<NetworkTarget, String> {
+        use std::sync::atomic::AtomicU32;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u32;
+        let id = format!(
+            "JL{:04x}{:08x}{:08x}",
+            std::process::id() as u16,
+            now,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut profile_editor = Profile::sample("mqtt", 0);
+        profile_editor.host = profile.host.clone();
+        profile_editor.port = profile.port.to_string();
+        profile_editor.client = id.clone();
+        profile_editor.tls = !profile.plain_tcp;
+        let base = target("mqtt", &profile_editor, &profile.ca_path, false)?;
+        let opts = Mqtt311Options::new(id)
+            .and_then(|opts| {
+                opts.with_clean_session(true)
+                    .with_keep_alive(std::time::Duration::from_secs(u64::from(
+                        profile.keep_alive,
+                    )))
+            })
+            .map_err(|_| "invalid MQTT profile")?;
+        MqttConnect {
+            options: opts,
+            clean: true,
+            recovery: false,
+            keep_alive: profile.keep_alive,
+            mqtt5_session_expiry: 0,
+            version: profile.protocol,
+            websocket_path: profile.websocket_path.clone(),
+        }
+        .target(base)
     }
 }
 
@@ -250,6 +295,7 @@ impl GattDraft {
 pub(super) struct Network {
     // Scope drafts by native peer, not mutable scan index or advertised name.
     gatt_drafts: Vec<(ScanDevice, GattDraft)>,
+    lua_ble_reservations: Vec<(ScanDevice, std::sync::Weak<()>)>,
     busy: HashSet<Route>,
     errors: HashMap<Route, String>,
     book: Option<mqtt::Book>,
@@ -598,6 +644,98 @@ impl Link {
 }
 
 impl DeviceWorkspace {
+    /// Cached history only: rendering a Lua grant never reads disk or dials a host.
+    pub(crate) fn lua_tcp_profiles(&self) -> impl Iterator<Item = (&str, u16)> {
+        self.network
+            .as_ref()
+            .and_then(|net| net.history.as_ref())
+            .into_iter()
+            .flat_map(|history| history.clients.iter())
+            .map(|client| (client.host.as_str(), client.port))
+    }
+
+    pub(crate) fn lua_mqtt_profiles(&self) -> &[janus_services::MqttProfile] {
+        self.network
+            .as_ref()
+            .and_then(|net| net.book.as_ref())
+            .map(mqtt::Book::lua_profiles)
+            .unwrap_or_default()
+    }
+
+    /// Use only the user's current discovery cache and current GATT choices.
+    pub(crate) fn lua_ble_profiles(&self, cx: &gpui_kit::App) -> Vec<(ScanDevice, String, String)> {
+        if !cfg!(windows) {
+            return vec![];
+        }
+        let Some(net) = self.network.as_ref() else {
+            return vec![];
+        };
+        let Some(Ok(devices)) = net.scan.result.as_ref() else {
+            return vec![];
+        };
+        devices
+            .iter()
+            .filter(|dev| {
+                !self.mock.sessions.values().any(|s| {
+                    s.online
+                        && s.network
+                            .as_ref()
+                            .and_then(|link| link.ble_peer.as_ref())
+                            .is_some_and(|peer| peer.same_device(dev))
+                })
+            })
+            .map(|dev| {
+                let (rx, tx) = net
+                    .draft(dev)
+                    .map(|d| {
+                        (
+                            d.notify.read(cx).value().to_string(),
+                            d.write.read(cx).value().to_string(),
+                        )
+                    })
+                    .unwrap_or_default();
+                (dev.clone(), rx, tx)
+            })
+            .collect()
+    }
+
+    pub(crate) fn reserve_lua_ble(&mut self, peer: &ScanDevice) -> Result<Arc<()>, &'static str> {
+        let Some(net) = self.network.as_mut() else {
+            return Err("not_found");
+        };
+        if net.scan.busy
+            || net.busy.contains(&Route::Ble)
+            || !net
+                .scan
+                .result
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|devices| devices.iter().any(|d| d.same_device(peer)))
+            || self.mock.sessions.values().any(|s| {
+                s.online
+                    && s.network
+                        .as_ref()
+                        .and_then(|link| link.ble_peer.as_ref())
+                        .is_some_and(|p| p.same_device(peer))
+            })
+        {
+            return Err("busy");
+        }
+        net.lua_ble_reservations
+            .retain(|(_, hold)| hold.strong_count() != 0);
+        if net
+            .lua_ble_reservations
+            .iter()
+            .any(|(dev, _)| dev.same_device(peer))
+        {
+            return Err("busy");
+        }
+        let hold = Arc::new(());
+        net.lua_ble_reservations
+            .push((peer.clone(), Arc::downgrade(&hold)));
+        Ok(hold)
+    }
+
     pub(crate) fn automation_routes(
         &self,
         key: SessionKey,
@@ -950,6 +1088,21 @@ impl JanusApp {
             }
         }
         changed
+    }
+
+    pub(crate) fn ensure_lua_connection_catalog(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
+        if self.is_mock() {
+            return;
+        }
+        let net = self.devices_ui.network.get_or_insert_with(Default::default);
+        if net.history.is_none() {
+            let cache = history::History::local();
+            net.history_error = cache.is_err();
+            net.history = Some(cache.unwrap_or_default());
+        }
+        if net.book.is_none() {
+            net.book = Some(mqtt::Book::new(w, cx));
+        }
     }
 
     pub(crate) fn sync_network(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
@@ -1364,6 +1517,24 @@ impl JanusApp {
                 return;
             };
             if net.scan.busy || !net.busy.insert(route) {
+                return;
+            }
+            if net
+                .lua_ble_reservations
+                .iter()
+                .any(|(peer, hold)| peer.same_device(&device) && hold.strong_count() != 0)
+            {
+                net.busy.remove(&route);
+                net.errors.insert(
+                    route,
+                    if self.language == Language::English {
+                        "Device already connected"
+                    } else {
+                        "设备已连接"
+                    }
+                    .into(),
+                );
+                cx.notify();
                 return;
             }
             net.errors.remove(&route);

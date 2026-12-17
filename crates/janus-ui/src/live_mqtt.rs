@@ -289,6 +289,10 @@ pub(super) struct Book {
     one_shot: OneShot,
 }
 impl Book {
+    pub(super) fn lua_profiles(&self) -> &[MqttProfile] {
+        &self.profiles
+    }
+
     pub(super) fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
         let loaded = path().and_then(|p| MqttProfile::load_book(&p).ok());
         let query = field(w, cx, "");
