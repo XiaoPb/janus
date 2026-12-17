@@ -5,10 +5,13 @@ const IMPORT_DIALOG_WIDTH: f32 = 780.;
 
 impl PlotWorkspace {
     pub(crate) fn dismiss_import(&mut self) {
-        if self.pane.import_owner.take().is_some()
-            || (self.pane.active != 0 && self.pane.entry == SourcePage::Csv)
-        {
-            if self.pane.active != 0 {
+        let confirming = std::mem::take(&mut self.pane.confirming_csv);
+        let editing = self.pane.import_owner.take().is_some();
+        if confirming || editing || (self.pane.active != 0 && self.pane.entry == SourcePage::Csv) {
+            if confirming {
+                self.pane.draft_path = None;
+            }
+            if confirming || self.pane.active != 0 {
                 self.pane.entry = SourcePage::Choose;
             }
             self.invalidate();

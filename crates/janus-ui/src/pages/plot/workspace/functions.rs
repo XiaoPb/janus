@@ -4,8 +4,6 @@ use super::*;
 use gpui_kit::base::Disableable;
 use janus_services::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhGroup, StreamBinding};
 
-const FPS_FIELD_WIDTH: f32 = 78.;
-
 #[cfg(any(test, debug_assertions))]
 #[path = "function_probe.rs"]
 mod probe;
@@ -606,56 +604,6 @@ pub(super) fn column_hint(d: &Dataset, col: usize, en: bool) -> String {
         );
     }
     key.clone()
-}
-
-pub(super) fn rate_editor(
-    w: &PlotWorkspace,
-    f: &FunctionTab,
-    en: bool,
-    cx: &mut Cx<'_>,
-) -> AnyElement {
-    let tab = w.pane.active;
-    let title = if en {
-        "Relative time · frames/s"
-    } else {
-        "相对时间 · 帧/秒"
-    };
-    if w.pane.editing_fps == Some(tab) {
-        return action_group()
-            .child(title)
-            .child(
-                div().w(px(FPS_FIELD_WIDTH)).child(Styled::h(
-                    Input::new(&w.pane.fps)
-                        .aria_label(title)
-                        .with_size(Size::Small),
-                    px(TOOLBAR_HEIGHT),
-                )),
-            )
-            .into_any_element();
-    }
-    let rate = f.fps();
-    button(
-        "gh-rate",
-        format!("{title}  {rate}"),
-        cx,
-        move |w, win, cx| {
-            if w.pane.active != tab {
-                return;
-            }
-            w.pane.editing_fps = Some(tab);
-            w.pane.fps.update(cx, |i, cx| {
-                i.set_value(rate.to_string(), win, cx);
-                i.focus(win, cx);
-                i.select_all(win, cx);
-            });
-        },
-    )
-    .tooltip(if en {
-        "Edit the rate used to estimate relative time"
-    } else {
-        "编辑相对时间换算帧率"
-    })
-    .into_any_element()
 }
 
 /// When all charts are removed, columns can seed a new editable chart.

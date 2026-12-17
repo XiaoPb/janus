@@ -22,60 +22,190 @@ impl Trace {
         })
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub(super) struct YProjection {
+    low: f64,
+    high: f64,
+}
+
+pub(super) const Y_TICK_COUNT: usize = 5;
+
+impl YProjection {
+    fn new((min, max): (f64, f64), scale: f64, fixed: bool) -> Self {
+        // Halves avoid overflow for e.g. [-MAX, MAX]. Bounds that would fall
+        // outside the representable range are clipped *before* projection so
+        // ticks still describe the plotted coordinates.
+        let scale = if scale.is_finite() && scale > 0. {
+            scale
+        } else {
+            1.
+        };
+        let mid = min * 0.5 + max * 0.5;
+        let half = if min == max {
+            (min.abs() * 0.05).max(0.5) / scale
+        } else {
+            (max * 0.5 - min * 0.5) / if fixed { 1. } else { 0.88 } / scale
+        };
+        let low = (mid - half).max(f64::MIN);
+        let high = (mid + half).min(f64::MAX);
+        if low < high {
+            Self { low, high }
+        } else {
+            // Very small adjacent values may round the computed half to zero.
+            Self {
+                low: min,
+                high: max,
+            }
+        }
+    }
+
+    fn project(self, value: f64) -> f32 {
+        let span = self.high - self.low;
+        let value = value.clamp(self.low, self.high);
+        let fraction = if span == 0. {
+            0.5
+        } else if span.is_finite() {
+            (value - self.low) / span
+        } else {
+            (value * 0.5 - self.low * 0.5) / (self.high * 0.5 - self.low * 0.5)
+        };
+        (1. - fraction) as f32
+    }
+
+    pub(super) fn ticks(self) -> [f64; Y_TICK_COUNT] {
+        std::array::from_fn(|i| self.value_at(i as f64 / (Y_TICK_COUNT - 1) as f64))
+    }
+
+    pub(super) fn value_at(self, fraction_from_top: f64) -> f64 {
+        let f = fraction_from_top.clamp(0., 1.);
+        self.high * (1. - f) + self.low * f
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AxisKey {
+    Separate(usize),
+    Group(usize),
+    Combined,
+}
+
+fn key(c: &Chart, line: &Line, fixed: Option<(f64, f64)>) -> AxisKey {
+    if fixed.is_some() || c.shared {
+        AxisKey::Combined
+    } else if let Some(group) = line.y_group {
+        AxisKey::Group(group)
+    } else {
+        AxisKey::Separate(line.col)
+    }
+}
+
+type LaneBounds = (AxisKey, usize, Option<(f64, f64)>);
+
+fn lane_bounds(
+    c: &Chart,
+    fixed: Option<(f64, f64)>,
+    bounds: impl Iterator<Item = (usize, Option<(f64, f64)>)>,
+) -> Vec<LaneBounds> {
+    let mut lanes = Vec::<(_, _, Option<(f64, f64)>)>::new();
+    for (col, range) in bounds {
+        let line = c
+            .lines
+            .iter()
+            .find(|line| line.col == col)
+            .expect("selected trace");
+        let axis = key(c, line, fixed);
+        if let Some((_, _, combined)) = lanes.iter_mut().find(|(k, _, _)| *k == axis) {
+            if let Some((lo, hi)) = range {
+                *combined = Some(combined.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+            }
+        } else {
+            lanes.push((axis, line.color, range));
+        }
+    }
+    lanes
+}
+
+pub(super) fn y_axes(
+    data: &Dataset,
+    c: &Chart,
+    t: Tokens,
+    range: (i64, i64),
+    order: impl Iterator<Item = usize>,
+) -> Vec<(u32, Option<YProjection>, bool)> {
+    let reading = c.read_y_col.and_then(|col| {
+        c.lines
+            .iter()
+            .find(|line| line.col == col && line.visible)
+            .map(|line| key(c, line, c.fixed))
+    });
+    lane_bounds(
+        c,
+        c.fixed,
+        order.filter_map(|col| {
+            let l = c.lines.iter().find(|l| l.visible && l.col == col)?;
+            Some((col, data.y_bounds(col, range, l.delta)))
+        }),
+    )
+    .into_iter()
+    .map(|(axis, color, bounds)| {
+        let color = if axis == AxisKey::Combined {
+            t.ink_muted
+        } else {
+            channel_color(&t, color)
+        };
+        let y = c
+            .fixed
+            .or(bounds)
+            .map(|range| YProjection::new(range, c.scale, c.fixed.is_some()));
+        (color, y, Some(axis) == reading)
+    })
+    .collect()
+}
+
 pub(super) fn project(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> Vec<Trace> {
     let (a, b) = if overview { data.extent() } else { c.range };
     let windows: Vec<_> = c
         .lines
         .iter()
         .filter(|l| l.visible)
-        .map(|l| {
-            (
-                channel_color(&t, l.color),
-                data.window(l.col, (a, b), l.delta),
-            )
-        })
+        .map(|l| (l, data.window(l.col, (a, b), l.delta)))
         .collect();
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for (_, v) in &windows {
-        if v.stats.n > 0 {
-            low = low.min(v.stats.min);
-            high = high.max(v.stats.max);
-        }
-    }
     let fixed = if overview { None } else { c.fixed };
     let scale = if overview { 1. } else { c.scale };
+    let lanes = lane_bounds(
+        c,
+        fixed,
+        windows
+            .iter()
+            .map(|(l, v)| (l.col, (v.stats.n > 0).then_some((v.stats.min, v.stats.max)))),
+    );
     windows
         .into_iter()
-        .map(|(color, v)| {
-            let (min, max) = fixed.unwrap_or({
-                if c.shared {
-                    (low, high)
-                } else {
-                    (v.stats.min, v.stats.max)
-                }
+        .map(|(line, v)| {
+            let axis = key(c, line, fixed);
+            let bounds = fixed.or_else(|| {
+                lanes
+                    .iter()
+                    .find(|(key, _, _)| *key == axis)
+                    .and_then(|(_, _, bounds)| *bounds)
             });
-            let points = v
-                .points
-                .into_iter()
-                .filter_map(|(x, y, gap)| {
-                    let frac = if min == max {
-                        0.5
-                    } else if (max - min).is_finite() {
-                        (y - min) / (max - min)
-                    } else {
-                        (y * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
-                    };
-                    let y = (0.5 - (frac - 0.5) * if fixed.is_some() { 1. } else { 0.88 } * scale)
-                        .clamp(0., 1.);
-                    y.is_finite().then_some((
-                        ((x - a) as f64 / (b - a) as f64) as f32,
-                        y as f32,
-                        gap,
-                    ))
-                })
-                .collect();
-            Trace { color, points }
+            let points = bounds.map_or_else(Vec::new, |bounds| {
+                let y = YProjection::new(bounds, scale, fixed.is_some());
+                v.points
+                    .into_iter()
+                    .map(|(x, value, gap)| {
+                        (
+                            ((x - a) as f64 / (b - a) as f64) as f32,
+                            y.project(value),
+                            gap,
+                        )
+                    })
+                    .collect()
+            });
+            Trace {
+                color: channel_color(&t, line.color),
+                points,
+            }
         })
         .collect()
 }
@@ -176,6 +306,69 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicitly_grouped_traces_share_projection_but_others_stay_independent() {
+        let data = Import::picked("A,B,C\n0,1000,-100\n10,1100,100".into())
+            .parse()
+            .unwrap();
+        let mut chart = Chart::new(&data, 0..3);
+        let separate = project(&data, &chart, Tokens::LIGHT, false);
+        assert_eq!(separate[0].points[0].1, separate[1].points[0].1);
+        assert!(chart.set_y_group(0, Some(0)));
+        assert!(chart.set_y_group(1, Some(0)));
+        let grouped = project(&data, &chart, Tokens::LIGHT, false);
+        assert!(grouped[0].points[0].1 > grouped[1].points[0].1);
+        assert_eq!(grouped[2].points, separate[2].points);
+    }
+    #[test]
+    fn y_ticks_invert_trace_projection_including_fixed_constant_and_extremes() {
+        for (bounds, scale, fixed) in [
+            ((0., 10.), 1., false),
+            ((-50., -25.), 2., false),
+            ((-2., 8.), 1., true),
+            ((42., 42.), 1., false),
+            ((f64::MIN, f64::MAX), 1., false),
+        ] {
+            let axis = YProjection::new(bounds, scale, fixed);
+            for (i, value) in axis.ticks().into_iter().enumerate() {
+                assert!(value.is_finite());
+                let expected = i as f32 / (Y_TICK_COUNT - 1) as f32;
+                assert!((axis.project(value) - expected).abs() <= 1e-6);
+            }
+        }
+    }
+    #[test]
+    fn axis_list_follows_source_order_and_does_not_count_hidden_group_members() {
+        let data = Import::picked("A,B,C\n1,1000,20\n2,1100,30".into())
+            .parse()
+            .unwrap();
+        let mut chart = Chart::new(&data, 0..3);
+        chart.set_y_group(0, Some(5));
+        chart.set_y_group(1, Some(5));
+        chart.lines[1].set_visible(false);
+        chart.read_y_col = Some(0);
+        let axes = y_axes(
+            &data,
+            &chart,
+            Tokens::LIGHT,
+            chart.range,
+            [2, 1, 0].into_iter(),
+        );
+        assert_eq!(axes.len(), 2);
+        assert!(axes[0].1.unwrap().ticks()[0] < 40.);
+        assert!(axes[1].1.unwrap().ticks()[0] < 3.);
+        assert!(!axes[0].2 && axes[1].2);
+        chart.fixed = Some((0., 100.));
+        let axes = y_axes(
+            &data,
+            &chart,
+            Tokens::LIGHT,
+            chart.range,
+            [2, 1, 0].into_iter(),
+        );
+        assert_eq!(axes.len(), 1);
+        assert_eq!(axes[0].1.unwrap().ticks(), [100., 75., 50., 25., 0.]);
+    }
     #[test]
     fn isolated_runs_preserve_time_and_do_not_join_across_na_or_blank() {
         let mut input = Import::picked("Time (s),IR,Red\n0,101,210\n0.01,N/A,211\n0.02,103,212\n0.03,,213\n0.04,104,214\n0.05,105,215".into());

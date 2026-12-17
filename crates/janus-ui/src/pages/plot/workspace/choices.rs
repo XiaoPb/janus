@@ -2,7 +2,7 @@
 use super::add_chart::target;
 use super::*;
 use gpui_kit::{
-    Anchor, App, RenderOnce,
+    Anchor, App, RenderOnce, Subscription,
     component::{
         Disableable,
         checkbox::Checkbox,
@@ -18,8 +18,7 @@ const CHANNEL_LIST_MAX_HEIGHT: f32 = 196.;
 const CHANNEL_POPUP_WIDTH: f32 = 252.;
 const BINDING_WIDTH: f32 = 288.;
 const BINDING_LABEL_WIDTH: f32 = 72.;
-const HEIGHT_MENU_WIDTH_ZH: f32 = 128.;
-const HEIGHT_MENU_WIDTH_EN: f32 = 140.;
+const NUMERIC_FIELD_WIDTH: f32 = PLOT_ACTION_WIDTH;
 
 // The toolkit clamps a legacy corner anchor rather than flipping it. Remember
 // the last painted trigger position without invalidating a frame on scroll.
@@ -148,6 +147,153 @@ impl HeightTarget {
     }
 }
 
+type NumericCommit = Rc<dyn Fn(f64, &mut Window, &mut App)>;
+struct NumericBinding {
+    input: Entity<InputState>,
+    committed: String,
+    write: NumericCommit,
+    range: (f64, f64),
+    integer: bool,
+    enabled: bool,
+    _subscription: Subscription,
+}
+
+fn parse_number(raw: &str, range: (f64, f64), integer: bool) -> Option<f64> {
+    raw.trim().parse::<f64>().ok().filter(|value| {
+        value.is_finite()
+            && (range.0..=range.1).contains(value)
+            && (!integer || value.fract() == 0.)
+    })
+}
+
+#[derive(IntoElement)]
+struct NumericAuto {
+    key: String,
+    name: String,
+    value: f64,
+    presets: &'static [u16],
+    range: (f64, f64),
+    integer: bool,
+    enabled: bool,
+    write: NumericCommit,
+}
+impl RenderOnce for NumericAuto {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let committed = self.value.to_string();
+        let initial = committed.clone();
+        let write = self.write.clone();
+        let binding = window.use_keyed_state(
+            self.key.clone(),
+            cx,
+            |window, cx: &mut Context<NumericBinding>| {
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
+                let subscription = cx.subscribe_in(
+                    &input,
+                    window,
+                    |binding, input, event: &InputEvent, window, cx| match event {
+                        InputEvent::PressEnter { .. } if binding.enabled => {
+                            let raw = input.read(cx).value();
+                            if let Some(value) =
+                                parse_number(raw.as_ref(), binding.range, binding.integer)
+                                && value.to_string() != binding.committed
+                            {
+                                let write = binding.write.clone();
+                                cx.defer_in(window, move |_, window, cx| write(value, window, cx));
+                                return;
+                            }
+                            input.update(cx, |input, cx| {
+                                input.set_value(binding.committed.clone(), window, cx)
+                            });
+                        }
+                        InputEvent::Blur
+                            if input.read(cx).value().as_ref() != binding.committed =>
+                        {
+                            input.update(cx, |input, cx| {
+                                input.set_value(binding.committed.clone(), window, cx)
+                            });
+                        }
+                        _ => {}
+                    },
+                );
+                NumericBinding {
+                    input,
+                    committed: initial,
+                    write,
+                    range: self.range,
+                    integer: self.integer,
+                    enabled: self.enabled,
+                    _subscription: subscription,
+                }
+            },
+        );
+        let input = binding.update(cx, |binding, cx| {
+            if binding.committed != committed {
+                binding.committed = committed.clone();
+                binding
+                    .input
+                    .update(cx, |input, cx| input.set_value(committed, window, cx));
+            }
+            binding.write = self.write.clone();
+            binding.enabled = self.enabled;
+            binding.input.clone()
+        });
+        let channel = binding.downgrade();
+        let presets = self.presets;
+        let unit = if self.integer { "px" } else { "Hz" };
+        let trigger = Button::new(format!("{}-presets", self.key))
+            .ghost()
+            .xsmall()
+            .label(unit)
+            .accessibility_label(self.name.clone())
+            .child(Icon::new(IconId::Expand).size(px(COMPACT_GLYPH)))
+            .disabled(!self.enabled)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for &item in presets {
+                    let binding = channel.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("{item} {unit}")).on_click(
+                        move |_, window, cx| {
+                            let Some(binding) = binding.upgrade() else {
+                                return;
+                            };
+                            let writer = binding.read(cx).write.clone();
+                            if binding.read(cx).enabled {
+                                writer(f64::from(item), window, cx);
+                            }
+                        },
+                    ));
+                }
+                menu
+            });
+        div().flex_none().w(px(NUMERIC_FIELD_WIDTH)).child(
+            Input::new(&input)
+                .aria_label(self.name)
+                .with_size(Size::Small)
+                .h(px(TOOLBAR_HEIGHT))
+                .disabled(!self.enabled)
+                .suffix(trigger),
+        )
+    }
+}
+
+fn numeric_writer(
+    tab: usize,
+    cx: &mut Cx<'_>,
+    set: impl Fn(&mut PlotWorkspace, f64) + 'static,
+) -> NumericCommit {
+    let view = cx.entity().downgrade();
+    Rc::new(move |value, window, cx| {
+        let _ = view.update(cx, |app, cx| {
+            pane::apply(app, window, cx, |app, _, cx| {
+                let w = &mut app.plot_workspace;
+                if w.pane.active == tab {
+                    set(w, value);
+                    cx.notify();
+                }
+            })
+        });
+    })
+}
+
 pub(super) fn height(
     c: &Chart,
     tab: usize,
@@ -155,43 +301,71 @@ pub(super) fn height(
     en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let title = if en { "Height" } else { "高度" };
-    let label = if en {
-        format!("Chart {} height: {} px", c.number, c.height)
-    } else {
-        format!("图 {} 高度：{} px", c.number, c.height)
-    };
-    div()
-        .flex_none()
-        .w(px(if en {
-            HEIGHT_MENU_WIDTH_EN
+    NumericAuto {
+        key: format!("plot-{tab}-{target:?}-height"),
+        name: if en {
+            format!("Chart {} height", c.number)
         } else {
-            HEIGHT_MENU_WIDTH_ZH
-        }))
-        .child(crate::pages::choice::select_at_height(
-            chart_choice_height(matches!(target, HeightTarget::Chart(_))),
-            format!("plot-{tab}-{target:?}-height"),
-            label,
-            title,
-            Some(c.height as u16),
-            [116u16, 132, 183, 210, 285]
-                .into_iter()
-                .map(|v| (v, format!("{title} {v} px")))
-                .collect(),
-            move |app, value, window, cx| {
-                pane::apply(app, window, cx, |app, _, _| {
-                    let w = &mut app.plot_workspace;
-                    if w.pane.active != tab {
-                        return;
+            format!("图 {} 高度", c.number)
+        },
+        value: f64::from(c.height),
+        presets: &[150, 200, 300, 400],
+        range: (80., 1200.),
+        integer: true,
+        enabled: true,
+        write: numeric_writer(tab, cx, move |w, value| {
+            if let Some(chart) = w.current_mut().and_then(|doc| target.resolve(doc)) {
+                chart.height = value as f32;
+            }
+        }),
+    }
+    .into_any_element()
+}
+
+pub(super) fn frequency(d: &Document, w: &PlotWorkspace, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let tab = w.pane.active;
+    let (value, enabled) = match d.data.axis {
+        Axis::Regular { hz } | Axis::Frames { fps: hz, .. } => (hz, true),
+        Axis::Index => (25., true),
+        _ => (25., false),
+    };
+    NumericAuto {
+        key: format!("plot-{tab}-frequency"),
+        name: if en { "Sample rate" } else { "频率" }.into(),
+        value,
+        enabled,
+        presets: &[10, 25, 50, 100, 200, 250, 500, 1000],
+        range: (0.001, 1_000_000.),
+        integer: false,
+        write: numeric_writer(tab, cx, move |w, rate| {
+            if let Some(function) = w.functions.get_mut(&tab) {
+                function.set_fps(&rate.to_string());
+            } else if let Some(doc) = w.current_mut() {
+                for data in std::iter::once(&mut doc.data).chain(doc.queued.iter_mut()) {
+                    match &mut data.axis {
+                        Axis::Regular { hz } => *hz = rate,
+                        Axis::Index => data.axis = Axis::Regular { hz: rate },
+                        Axis::Frames { fps, .. } => *fps = rate,
+                        _ => return,
                     }
-                    if let Some(chart) = w.current_mut().and_then(|doc| target.resolve(doc)) {
-                        chart.height = f32::from(value);
-                    }
-                });
-            },
-            cx,
-        ))
-        .into_any_element()
+                }
+                if let Some(file) = doc.original_file.as_mut() {
+                    file.rate = rate.to_string();
+                }
+                doc.running = false;
+                doc.output = None;
+            }
+        }),
+    }
+    .into_any_element()
+}
+
+#[test]
+fn numeric_presets_and_free_values_use_one_validation() {
+    assert_eq!(parse_number("237", (80., 1200.), true), Some(237.));
+    assert_eq!(parse_number("237.5", (80., 1200.), true), None);
+    assert_eq!(parse_number("37.5", (0.001, 1_000_000.), false), Some(37.5));
+    assert_eq!(parse_number("NaN", (0.001, 1_000_000.), false), None);
 }
 
 pub(super) fn speed(value: f64, tab: usize, en: bool, cx: &mut Cx<'_>) -> AnyElement {
@@ -294,6 +468,7 @@ pub(super) fn axis(
             } else if let Some(c) = target(w, id) {
                 c.fixed = None;
                 c.scale = 1.;
+                c.clear_y_groups();
                 c.shared = i == 1;
                 c.error = None;
             }
@@ -425,7 +600,12 @@ pub(super) fn channels(
                         .disabled(full && !checked)
                         .on_change(pane::listen(cx, move |app, _, _, cx| {
                             if let Some(c) = target(&mut app.plot_workspace, id) {
-                                c.toggle_channel(col, total);
+                                if id.is_some() {
+                                    c.assign(col);
+                                    c.channel_draft = Some(c.lines.iter().map(|l| l.col).collect());
+                                } else {
+                                    c.toggle_channel(col, total);
+                                }
                                 cx.notify();
                             }
                         })),
@@ -440,42 +620,44 @@ pub(super) fn channels(
                 .gap(px(space::SM))
                 .text_sm()
                 .child(list)
-                .child(
-                    row()
-                        .child(format!("{}/{limit}", cols.len()))
-                        .child(div().flex_1())
-                        .child(button(
-                            &format!("{key}-cancel"),
-                            if en { "Cancel" } else { "取消" },
-                            cx,
-                            move |w, _, _| {
-                                if let Some(c) = target(w, id) {
-                                    c.channel_draft = None;
-                                }
-                            },
-                        ))
-                        .child(
-                            button(
-                                &format!("{key}-apply"),
-                                if en { "Apply" } else { "应用" },
+                .when(id.is_none(), |popup| {
+                    popup.child(
+                        row()
+                            .child(format!("{}/{limit}", cols.len()))
+                            .child(div().flex_1())
+                            .child(button(
+                                &format!("{key}-cancel"),
+                                if en { "Cancel" } else { "取消" },
                                 cx,
                                 move |w, _, _| {
-                                    if let Some(c) = target(w, id)
-                                        && c.commit_channels(total)
-                                        && id.is_some()
-                                    {
-                                        w.pane.editor = None;
-                                        w.pane.error = None;
-                                        if let Some(doc) = w.current_mut() {
-                                            doc.output = None;
-                                        }
+                                    if let Some(c) = target(w, id) {
+                                        c.channel_draft = None;
                                     }
                                 },
-                            )
-                            .primary()
-                            .disabled(cols.is_empty()),
-                        ),
-                ),
+                            ))
+                            .child(
+                                button(
+                                    &format!("{key}-apply"),
+                                    if en { "Apply" } else { "应用" },
+                                    cx,
+                                    move |w, _, _| {
+                                        if let Some(c) = target(w, id)
+                                            && c.commit_channels(total)
+                                            && id.is_some()
+                                        {
+                                            w.pane.editor = None;
+                                            w.pane.error = None;
+                                            if let Some(doc) = w.current_mut() {
+                                                doc.output = None;
+                                            }
+                                        }
+                                    },
+                                )
+                                .primary()
+                                .disabled(cols.is_empty()),
+                            ),
+                    )
+                }),
         );
     }
     Anchored {

@@ -5,6 +5,49 @@ const UNIT_WIDTH: f32 = 65.;
 const OPTION_WIDTH: f32 = 68.;
 const CHANNEL_LIST_MAX_HEIGHT: f32 = 234.;
 
+pub(super) fn append_empty(doc: &mut Document) -> bool {
+    if doc.charts.len() >= 6 {
+        doc.notice = Some("最多六张分图".into());
+        return false;
+    }
+    let number = doc.charts.last().map_or(1, |c| c.number + 1);
+    let mut chart = Chart::new(&doc.data, std::iter::empty()).numbered(number);
+    chart.height = 200.;
+    if let Some(first) = doc
+        .charts
+        .first()
+        .filter(|_| doc.linked || doc.source.is_some())
+    {
+        chart.range = first.range;
+        if doc.linked {
+            chart.history.clone_from(&first.history);
+        }
+    }
+    doc.draft = None;
+    doc.notice = None;
+    doc.reveal_chart.set(Some(doc.charts.len()));
+    doc.charts.push(chart);
+    true
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn empty_chart_is_appended_without_replacing_current_workspace() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        let n = doc.charts.len();
+        let old_range = doc.charts[0].range;
+        assert!(append_empty(&mut doc));
+        assert!(doc.draft.is_none());
+        assert_eq!(doc.charts.len(), n + 1);
+        assert_eq!(doc.charts[0].range, old_range);
+        assert!(doc.charts[n].lines.is_empty());
+        assert_eq!(doc.charts[n].height, 200.);
+    }
+}
+
 pub(super) fn panel(
     doc: &Document,
     draft: &Chart,

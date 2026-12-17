@@ -31,15 +31,20 @@ fn known_signal(name: &str) -> bool {
     })
 }
 
-// Never skip past a plausible table or hunt beyond the first five physical lines.
-fn header(raw: &str) -> Option<usize> {
-    let mut key_width = None;
-    for (i, line) in raw
-        .trim_start_matches('\u{feff}')
+/// The exact first five physical lines, including blank and metadata lines.
+/// Numbers here are one-based, as in the CSV editor and diagnostics.
+pub(super) fn first_five_physical_lines(raw: &str) -> impl Iterator<Item = (usize, &str)> {
+    raw.trim_start_matches('\u{feff}')
         .lines()
         .take(5)
         .enumerate()
-    {
+        .map(|(index, line)| (index + 1, line))
+}
+
+// Never skip past a plausible table or hunt beyond the first five physical lines.
+fn header(raw: &str) -> Option<usize> {
+    let mut key_width = None;
+    for (number, line) in first_five_physical_lines(raw) {
         let line = line.trim();
         if line.starts_with('{') {
             let info =
@@ -71,11 +76,50 @@ fn header(raw: &str) -> Option<usize> {
             .iter()
             .all(|s| !s.trim().is_empty() && s.trim().parse::<f64>().is_err())
         {
-            return Some(i);
+            return Some(number - 1);
         }
         break;
     }
     None
+}
+
+#[derive(Clone)]
+pub(super) struct Accepted {
+    content: (u64, usize),
+    options: Import,
+}
+
+impl Accepted {
+    pub(super) fn new(file: &mut Import) -> Self {
+        let content = fingerprint(&file.raw);
+        let raw = std::mem::take(&mut file.raw);
+        let options = file.clone();
+        file.raw = raw;
+        Self { content, options }
+    }
+
+    pub(super) fn restore(&self, file: &mut Import) -> bool {
+        if self.content != fingerprint(&file.raw) {
+            return false;
+        }
+        let raw = std::mem::take(&mut file.raw);
+        *file = self.options.clone();
+        file.raw = raw;
+        true
+    }
+}
+
+fn fingerprint(raw: &str) -> (u64, usize) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    (hasher.finish(), raw.len())
+}
+
+pub(super) fn picked_for_workspace() -> Import {
+    let mut file = Import::picked(String::new());
+    file.rate = "25".into();
+    file
 }
 
 pub(super) fn prepare(file: &mut Import) -> Result<Dataset, CsvIssue> {
@@ -172,6 +216,70 @@ pub(super) fn charts(data: &Dataset) -> Vec<super::Chart> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_workspace_csv_defaults_to_25_hz_unless_an_x_column_is_selected() {
+        use super::super::Axis;
+
+        let mut regular = picked_for_workspace();
+        regular.raw = "signal,smoothed\n1,2\n3,4".into();
+        let parsed = prepare(&mut regular).unwrap();
+        assert_eq!(parsed.axis, Axis::Regular { hz: 25. });
+        assert!(!charts(&parsed).is_empty());
+
+        let mut time = picked_for_workspace();
+        time.raw = "time,signal\n0,2\n0.1,4".into();
+        assert!(matches!(
+            prepare(&mut time).unwrap().axis,
+            Axis::Time { .. }
+        ));
+
+        let mut numeric = picked_for_workspace();
+        numeric.raw = "axis,signal\n0.5,2\n2.25,4".into();
+        numeric.numeric_x = true;
+        numeric.time_column = Some(0);
+        assert_eq!(
+            prepare(&mut numeric).unwrap().axis,
+            Axis::Numeric {
+                name: "axis".into()
+            }
+        );
+    }
+
+    #[test]
+    fn acceptance_restores_live_parser_options_only_for_matching_bytes() {
+        let mut original = Import::picked("# meta\na,b\n1,2\n3,4".into());
+        original.skip = "1".into();
+        original.rate = "40".into();
+        original.auto_time = false;
+        original.columns = "2".into();
+        original.numeric_x = true;
+        original.time_column = Some(0);
+        let accepted = Accepted::new(&mut original);
+        assert!(accepted.options.raw.is_empty());
+
+        let mut same_bytes = Import::picked(original.raw.clone());
+        assert!(accepted.restore(&mut same_bytes));
+        assert_eq!(same_bytes, original);
+        assert!(parse_selected(&mut same_bytes).is_ok());
+
+        let mut changed = Import::picked("# meta\na,b\n1,2\n3,5".into());
+        let expected = changed.clone();
+        assert!(!accepted.restore(&mut changed));
+        assert_eq!(changed, expected);
+    }
+
+    #[test]
+    fn preview_keeps_first_five_physical_lines_including_blanks() {
+        let raw = "\u{feff}# note\r\n\r\na,b\r\n1,2\r\n3,4\r\n5,6\r\n";
+        let rows: Vec<_> = first_five_physical_lines(raw).collect();
+        assert_eq!(
+            rows,
+            [(1, "# note"), (2, ""), (3, "a,b"), (4, "1,2"), (5, "3,4")]
+        );
+        assert_eq!(header(raw), Some(2));
+        assert!(first_five_physical_lines("").next().is_none());
+    }
 
     #[test]
     fn json_preamble_can_contain_commas_and_empty_values() {

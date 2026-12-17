@@ -94,7 +94,7 @@ impl DeviceWave {
             return;
         }
         self.projection_pending = false;
-        let data = wave_data(&self.feed.wave);
+        let data = retain_frequency(doc, wave_data(&self.feed.wave));
         if data.x.is_empty() {
             return;
         }
@@ -116,7 +116,7 @@ impl DeviceWave {
         if doc.stale || !std::mem::take(&mut self.projection_pending) {
             return;
         }
-        let data = wave_data(&self.feed.wave);
+        let data = retain_frequency(doc, wave_data(&self.feed.wave));
         if data.x.is_empty() {
             return;
         }
@@ -137,6 +137,15 @@ impl DeviceWave {
         }
         doc.toggle_live_pause();
     }
+}
+
+fn retain_frequency(doc: &Document, mut data: Dataset) -> Dataset {
+    if let Axis::Regular { ref mut hz } = data.axis
+        && let Axis::Regular { hz: prior } | Axis::Frames { fps: prior, .. } = doc.data.axis
+    {
+        *hz = prior;
+    }
+    data
 }
 
 pub(super) fn wave_data(table: &janus_services::WaveTable) -> Dataset {
@@ -349,7 +358,7 @@ impl Binding {
             return;
         }
         self.seen = series.samples();
-        let data = snapshot(&self.name, series);
+        let data = retain_frequency(doc, snapshot(&self.name, series));
         if doc.paused {
             doc.queued = Some(data);
             return;
@@ -571,7 +580,7 @@ impl JanusApp {
             return;
         }
         if let Some(doc) = w.live.as_mut() {
-            let data = feed.data(&src.name);
+            let data = retain_frequency(doc, feed.data(&src.name));
             if doc.paused {
                 doc.queued = Some(data);
             } else {

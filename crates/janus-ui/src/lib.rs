@@ -2248,10 +2248,37 @@ pub fn run() {
                         }
                     }
                     eprintln!("JANUS_PLOT_CSV_RELOAD_OK detached_input_and_cached_reload=true");
+                    let (zoom_tab, zoom_window) = detached[0];
+                    let zoom_state = |cx: &mut App| app.read(cx).plot_workspace.smoke_zoom_state(zoom_tab);
+                    let (extent, base, history) = cx.update(zoom_state);
+                    for control in [false, true] {
+                        cx.update(|cx| zoom_window.update(cx, |_, win, cx| {
+                            plot_smoke::zoom_wheel(win, cx, control);
+                        }).expect("native wheel dispatch"));
+                        if !control {
+                            assert_eq!(cx.update(zoom_state), (extent, base, history), "ordinary wheel must not change chart X");
+                        }
+                    }
+                    let (_, zoomed, history_zoomed) = cx.update(zoom_state);
+                    assert!(zoomed.1 - zoomed.0 < base.1 - base.0);
+                    assert_eq!(history_zoomed, history + 1);
+                    let fraction = ((zoomed.1 - extent.0) as f64 / (extent.1 - extent.0) as f64) as f32;
+                    let position = cx.update(|cx| zoom_window.update(cx, |_, win, cx| {
+                        plot_smoke::zoom_drag_edge(win, cx, fraction)
+                    }).expect("overview right-edge drag"));
+                    assert_eq!(cx.update(zoom_state), (extent, zoomed, history_zoomed), "overview preview must not commit");
+                    cx.update(|cx| zoom_window.update(cx, |_, win, cx| {
+                        plot_smoke::zoom_release(win, cx, position);
+                    }).expect("overview right-edge release"));
+                    let (_, resized, history_resized) = cx.update(zoom_state);
+                    assert_eq!(resized.0, zoomed.0);
+                    assert!(resized.1 < zoomed.1);
+                    assert_eq!(history_resized, history_zoomed + 1);
+                    eprintln!("JANUS_PLOT_ZOOM_OK ordinary_scroll=true modifier_zoom=true preview_only=true edge_commits_once=true");
                     use plot_smoke::Control;
                     let state = |model: &JanusApp| [0usize, 1].map(|i| model.plot_workspace.smoke_plot_state(detached[i].0));
                     let mut expected = cx.update(|cx| state(app.read(cx)));
-                    assert!(!expected[0].0, "CSV must start without a draft");
+                    assert!(!expected[0].0, "CSV must start without an empty chart");
                     for (index, control) in [(0, Control::Link), (0, Control::Add), (1, Control::Pause)] {
                         cx.update(|cx| detached[index].1.update(cx, |_, window, cx| {
                             plot_smoke::click(window, cx, control);
@@ -2272,7 +2299,7 @@ pub fn run() {
                         }
                     }
                     assert_eq!(cx.update(|cx| state(app.read(cx))), expected, "redock must preserve edits");
-                    eprintln!("JANUS_PLOT_TEAR_OFF_OK csv_and_live_returned=true linked_draft_pause=true");
+                    eprintln!("JANUS_PLOT_TEAR_OFF_OK csv_and_live_returned=true linked_inline_chart_pause=true");
                     Box::pin(help::smoke(&app, handle, cx)).await;
                     if focused_smoke {
                         cx.update(|cx| {

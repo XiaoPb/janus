@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 pub(super) const MAX_TRACES: usize = 4;
 const NS: i64 = 1_000_000_000;
+const NUMERIC_X_SCALE: u64 = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Axis {
@@ -13,6 +14,9 @@ pub(super) enum Axis {
         breaks: std::collections::BTreeSet<i64>,
     },
     Index,
+    Numeric {
+        name: String,
+    },
     Regular {
         hz: f64,
     },
@@ -25,6 +29,7 @@ impl Axis {
     pub fn unit(&self) -> &'static str {
         match self {
             Self::Index => "行",
+            Self::Numeric { .. } => "单位",
             Self::Regular { .. } => "点",
             Self::Frames { .. } => "帧",
             Self::Time { .. } => "ms",
@@ -43,6 +48,7 @@ impl Axis {
     pub fn display(&self, x: i64) -> String {
         match self {
             Self::Index => x.to_string(),
+            Self::Numeric { .. } => numeric_x_display(x),
             Self::Frames { fps, .. } => format!("{x} · ≈{:.3} s", (x as f64 - 1.) / fps),
             Self::Regular { hz } => format!("{:.4} s", x as f64 / hz),
             Self::Time { .. } => format!(
@@ -64,11 +70,10 @@ impl Axis {
                 }
                 Ok(delta)
             }
+            Self::Numeric { .. } => numeric_x(s).ok_or("请输入有效的数字 X 偏移".into()),
             _ => s
                 .parse::<i64>()
-                .ok()
-                .filter(|v| (-1000..=1000).contains(v))
-                .ok_or_else(|| format!("请输入 −1000 至 1000 的整数{}", self.unit())),
+                .map_err(|_| format!("请输入整数{}", self.unit())),
         }
     }
     pub fn step(&self) -> i64 {
@@ -80,6 +85,7 @@ impl Axis {
     pub fn amount(&self, v: i64) -> String {
         match self {
             Self::Time { .. } => format!("{}", v as f64 / 1e6),
+            Self::Numeric { .. } => numeric_x_display(v),
             _ => v.to_string(),
         }
     }
@@ -128,6 +134,56 @@ fn decimal(s: &str, precision: u32) -> Option<i64> {
     }
 }
 
+/// Exact fixed-point ticks (six decimal places) for arbitrary numeric X.
+fn numeric_x(text: &str) -> Option<i64> {
+    let sign = if text.starts_with('-') { -1_i128 } else { 1 };
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (coefficient, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = coefficient.split_once('.').unwrap_or((coefficient, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut value = 0_i128;
+    let mut zeroes = 0_u32;
+    for digit in whole.bytes().chain(fraction.bytes()) {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        if digit == b'0' {
+            zeroes += 1;
+        } else {
+            if value != 0 {
+                value = value.checked_mul(10_i128.checked_pow(zeroes + 1)?)?;
+            }
+            value = value.checked_add(i128::from(digit - b'0'))?;
+            zeroes = 0;
+        }
+    }
+    if value == 0 {
+        return Some(0);
+    }
+    let power =
+        6_i64 + i64::from(exponent) - i64::try_from(fraction.len()).ok()? + i64::from(zeroes);
+    let ticks = value.checked_mul(10_i128.checked_pow(u32::try_from(power).ok()?)?)?;
+    i64::try_from(sign.checked_mul(ticks)?).ok()
+}
+
+fn numeric_x_display(value: i64) -> String {
+    let magnitude = value.unsigned_abs();
+    let decimals = magnitude % NUMERIC_X_SCALE;
+    let whole = magnitude / NUMERIC_X_SCALE;
+    let sign = if value < 0 { "-" } else { "" };
+    if decimals == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let fraction = format!("{decimals:06}");
+        format!("{sign}{whole}.{}", fraction.trim_end_matches('0'))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Dataset {
     pub axis: Axis,
@@ -168,6 +224,27 @@ impl Dataset {
             output.stats.push(v);
         }
         output
+    }
+
+    pub(super) fn y_bounds(
+        &self,
+        column: usize,
+        (start, end): (i64, i64),
+        delta: i64,
+    ) -> Option<(f64, f64)> {
+        let shift = |x: i64| i128::from(x) + i128::from(delta);
+        let first = self.x.partition_point(|&x| shift(x) < i128::from(start));
+        let last = self.x.partition_point(|&x| shift(x) < i128::from(end));
+        let mut values = self
+            .values
+            .get(column)?
+            .get(first..last)?
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite());
+        let first = values.next()?;
+        Some(values.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v))))
     }
     #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
     pub(super) fn mcp_stats(
@@ -246,8 +323,17 @@ impl Dataset {
             Axis::Index => "Index",
             Axis::Frames { .. } => "Frame",
             Axis::Regular { .. } => "Time",
+            Axis::Numeric { ref name } => name,
         };
-        let mut s = format!("{axis},\"{}\"\n", self.names[column].replace('"', "\"\""));
+        let mut s = if matches!(self.axis, Axis::Numeric { .. }) {
+            format!(
+                "\"{}\",\"{}\"\n",
+                axis.replace('"', "\"\""),
+                self.names[column].replace('"', "\"\"")
+            )
+        } else {
+            format!("{axis},\"{}\"\n", self.names[column].replace('"', "\"\""))
+        };
         for (i, &x) in self.x.iter().enumerate() {
             let dx = x as i128 + delta as i128;
             if dx < lo as i128 || dx >= hi as i128 {
@@ -256,6 +342,7 @@ impl Dataset {
             let key = match self.axis {
                 Axis::Index | Axis::Frames { .. } => x.to_string(),
                 Axis::Regular { hz } => (x as f64 / hz).to_string(),
+                Axis::Numeric { .. } => numeric_x_display(x),
                 Axis::Time { .. } => format!(
                     "{}{}.{:09}",
                     if x < 0 { "-" } else { "" },
@@ -308,6 +395,7 @@ pub(super) struct Import {
     pub allow_na: bool,
     pub auto_time: bool,
     pub time_column: Option<usize>,
+    pub numeric_x: bool,
     pub columns: String,
 }
 
@@ -317,6 +405,7 @@ pub(super) enum CsvIssue {
     Message(String),
     Header(usize, usize),
     ReusedColumn(usize),
+    NumericReusedColumn(usize),
     Width {
         line: usize,
         expected: usize,
@@ -324,6 +413,8 @@ pub(super) enum CsvIssue {
     },
     InvalidNumber(usize, usize),
     TimeOrder(usize, usize),
+    NumericOrder(usize, usize),
+    NumericValue(usize, usize),
     InvalidQuote(usize),
     OpenQuote(usize),
 }
@@ -344,6 +435,7 @@ impl Import {
             allow_na: false,
             auto_time: true,
             time_column: None,
+            numeric_x: false,
             columns: String::new(),
         }
     }
@@ -378,6 +470,7 @@ impl Import {
             allow_na: false,
             auto_time: true,
             time_column: None,
+            numeric_x: false,
             columns: String::new(),
         }
     }
@@ -414,18 +507,33 @@ impl Import {
                 return Err(CsvIssue::Header(skip + 1, i + 1));
             }
         }
-        let time = self.time_column.or_else(|| {
-            names
-                .iter()
-                .position(|n| self.auto_time && seconds_header(n).is_some())
-        });
+        let time = if self.numeric_x {
+            Some(self.time_column.ok_or("请选择数字 X 列")?)
+        } else {
+            self.time_column.or_else(|| {
+                names
+                    .iter()
+                    .position(|n| self.auto_time && seconds_header(n).is_some())
+            })
+        };
         if time.is_some_and(|i| i >= width) {
-            return Err("时间列超出范围".into());
+            return Err(if self.numeric_x {
+                "数字 X 列超出范围"
+            } else {
+                "时间列超出范围"
+            }
+            .into());
         }
         let mut axis = if let Some(i) = time {
-            Axis::Time {
-                unix: seconds_header(&names[i]).unwrap_or(false),
-                quantum: NS,
+            if self.numeric_x {
+                Axis::Numeric {
+                    name: names[i].clone(),
+                }
+            } else {
+                Axis::Time {
+                    unix: seconds_header(&names[i]).unwrap_or(false),
+                    quantum: NS,
+                }
             }
         } else if self.rate.trim().is_empty() {
             Axis::Index
@@ -450,7 +558,11 @@ impl Import {
                     .filter(|&i| i < width)
                     .ok_or("数据列请填从 1 开始的列号，用逗号分隔")?;
                 if use_col[index] || Some(index) == time {
-                    return Err(CsvIssue::ReusedColumn(index + 1));
+                    return Err(if self.numeric_x {
+                        CsvIssue::NumericReusedColumn(index + 1)
+                    } else {
+                        CsvIssue::ReusedColumn(index + 1)
+                    });
                 }
                 use_col[index] = true;
             }
@@ -483,7 +595,11 @@ impl Import {
                 let s = cell.trim();
                 let err = || CsvIssue::InvalidNumber(line, i + 1);
                 if time == Some(i) {
-                    ts = decimal(s, 9).ok_or_else(err)?;
+                    ts = if self.numeric_x {
+                        numeric_x(s).ok_or(CsvIssue::NumericValue(line, i + 1))?
+                    } else {
+                        decimal(s, 9).ok_or_else(err)?
+                    };
                     if let Axis::Time {
                         ref mut quantum, ..
                     } = axis
@@ -492,7 +608,11 @@ impl Import {
                         *quantum = (*quantum).min(10_i64.pow(9 - precision as u32));
                     }
                     if x.last().is_some_and(|last| *last > ts) {
-                        return Err(CsvIssue::TimeOrder(line, i + 1));
+                        return Err(if self.numeric_x {
+                            CsvIssue::NumericOrder(line, i + 1)
+                        } else {
+                            CsvIssue::TimeOrder(line, i + 1)
+                        });
                     }
                 } else if use_col[i] {
                     let value = if s.is_empty() {
@@ -528,7 +648,12 @@ impl Import {
         };
         let (start, end) = data.extent();
         if end == i64::MAX || end.checked_sub(start).is_none() {
-            return Err("时间跨度超出范围".into());
+            return Err(if self.numeric_x {
+                "数字 X 跨度超出范围"
+            } else {
+                "时间跨度超出范围"
+            }
+            .into());
         }
         Ok(data)
     }
@@ -697,6 +822,7 @@ pub(super) struct Line {
     pub col: usize,
     pub visible: bool,
     pub delta: i64,
+    pub(super) y_group: Option<usize>,
 }
 impl Line {
     fn new(col: usize) -> Self {
@@ -707,6 +833,7 @@ impl Line {
             color: col,
             visible: true,
             delta: 0,
+            y_group: None,
         }
     }
 
@@ -751,7 +878,9 @@ pub(super) struct Chart {
     pub tools: bool,
     pub shared: bool,
     pub fixed: Option<(f64, f64)>,
+    pub(super) read_y_col: Option<usize>,
     pub box_zoom: bool,
+    pub(super) overview_visible: bool,
     pub height: f32,
     pub channel_draft: Option<Vec<usize>>,
     pub replacement: Option<(usize, usize)>,
@@ -762,6 +891,27 @@ pub(super) struct Chart {
     pub scale: f64,
 }
 impl Chart {
+    pub fn y_group(&self, col: usize) -> Option<usize> {
+        self.lines.iter().find(|l| l.col == col)?.y_group
+    }
+    pub fn set_y_group(&mut self, col: usize, group: Option<usize>) -> bool {
+        let Some(line) = self.lines.iter_mut().find(|l| l.col == col) else {
+            return false;
+        };
+        let changed = line.y_group != group || self.shared || self.fixed.is_some();
+        if changed {
+            line.y_group = group;
+            self.shared = false;
+            self.fixed = None;
+            self.scale = 1.;
+        }
+        changed
+    }
+    pub fn clear_y_groups(&mut self) {
+        for line in &mut self.lines {
+            line.y_group = None;
+        }
+    }
     pub fn new(data: &Dataset, cols: impl Iterator<Item = usize>) -> Self {
         Self {
             number: 1,
@@ -773,8 +923,10 @@ impl Chart {
             tools: false,
             shared: false,
             fixed: None,
+            read_y_col: None,
             box_zoom: false,
-            height: 116.,
+            overview_visible: true,
+            height: 200.,
             channel_draft: None,
             replacement: None,
             history: vec![],
@@ -855,6 +1007,9 @@ impl Chart {
             return false;
         };
         *slot = Line::new(new);
+        if self.read_y_col == Some(old) {
+            self.read_y_col = None;
+        }
         self.shared = false;
         self.selection = None;
         self.cursor = None;
@@ -910,6 +1065,9 @@ impl Chart {
         self.error = None;
         if let Some(i) = self.lines.iter().position(|l| l.col == col) {
             self.lines.remove(i);
+            if self.read_y_col == Some(col) {
+                self.read_y_col = None;
+            }
         } else if self.lines.len() >= self.trace_limit {
             self.error = Some(format!(
                 "每图限 {} 条。请先移除一条，或新建分图。",
@@ -1051,7 +1209,7 @@ impl Document {
             // while a later chart still displays its original number.
             let number = self.charts.last().map_or(1, |c| c.number + 1);
             let mut draft = Chart::new(&self.data, std::iter::empty()).numbered(number);
-            draft.height = 183.;
+            draft.height = 200.;
             self.draft = Some(draft);
         }
         self.notice = None;
@@ -1097,7 +1255,7 @@ impl Document {
             return None;
         }
         match self.data.axis {
-            Axis::Index | Axis::Frames { .. } => None,
+            Axis::Index | Axis::Frames { .. } | Axis::Numeric { .. } => None,
             Axis::Time { .. } => Some(NS as f64),
             Axis::Regular { hz } => Some(hz),
         }
@@ -1167,6 +1325,7 @@ impl Document {
         self.running = false;
         self.navigate(id, start, start + new_width)
     }
+    #[cfg(test)]
     pub fn reset_viewports(&mut self) {
         self.running = false;
         self.output = None;
@@ -1357,6 +1516,7 @@ mod tests {
             allow_na: false,
             auto_time: true,
             time_column: None,
+            numeric_x: false,
             columns: String::new(),
         }
     }
@@ -1467,6 +1627,51 @@ mod tests {
     }
 
     #[test]
+    fn explicit_numeric_csv_axis_uses_exact_units_without_time_or_rate() {
+        let mut file = Import::picked("time,signal\n-0.125,7\n.25,8\n2.5e-1,9\n3e+2,10".into());
+        file.time_column = Some(0);
+        file.numeric_x = true;
+        file.rate = "not a rate".into();
+        let data = file.parse().unwrap();
+        assert_eq!(
+            data.axis,
+            Axis::Numeric {
+                name: "time".into()
+            }
+        );
+        assert_eq!(data.x, [-125_000, 250_000, 250_000, 300_000_000]);
+        assert_eq!(data.names, ["signal"]);
+        assert_eq!(
+            data.axis.display_at(-125_000, &jiff::tz::TimeZone::UTC),
+            "-0.125"
+        );
+        assert_eq!(data.axis.offset("1250.25").unwrap(), 1_250_250_000);
+        assert_eq!(Axis::Index.offset("2500").unwrap(), 2500);
+        assert_eq!(
+            data.slice_csv(0, data.extent(), 0),
+            "\"time\",\"signal\"\n-0.125,7\n0.25,8\n0.25,9\n300,10\n"
+        );
+    }
+
+    #[test]
+    fn explicit_numeric_csv_axis_rejects_missing_unordered_or_unrepresentable_values() {
+        let mut file = Import::picked("x,y\n1,2\n0,3".into());
+        file.numeric_x = true;
+        assert!(file.parse().is_err());
+        file.time_column = Some(0);
+        assert_eq!(file.parse().unwrap_err(), CsvIssue::NumericOrder(3, 1));
+        for cell in ["NaN", "inf", "1e-7", "1e20", ""] {
+            file.raw = format!("x,y\n{cell},3");
+            assert_eq!(
+                file.parse().unwrap_err(),
+                CsvIssue::NumericValue(2, 1),
+                "{cell}"
+            );
+        }
+        assert_eq!(numeric_x("1000e-9"), Some(1));
+    }
+
+    #[test]
     fn csv_preview_transaction() {
         let mut preview = Preview::default();
         let data = fixture().parse().unwrap();
@@ -1550,11 +1755,12 @@ mod tests {
         let b = Chart::new(&data, 0..2);
         a.edit(&data.axis, 0, "+8").unwrap();
         assert_eq!(data.axis.display(8), "0.0800 s");
-        for bad in ["3.2", "1001", "-", "999999999999999999999999"] {
+        for bad in ["3.2", "-", "999999999999999999999999"] {
             assert!(a.edit(&data.axis, 0, bad).is_err());
         }
         assert_eq!(a.lines[0].delta, 8);
         assert_eq!(b.lines[0].delta, 0);
+        assert_eq!(data.axis.offset("1001"), Ok(1001));
         for (shift, mean) in [(0, 30.), (1, 15.), (-1, 45.)] {
             assert_eq!(data.window(0, (1, 4), shift).stats.mean, mean)
         }
