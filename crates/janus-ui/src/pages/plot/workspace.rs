@@ -3892,6 +3892,10 @@ fn y_scale_exponent(ticks: &[f64; Y_TICK_COUNT]) -> Option<i32> {
     (!(-2..=4).contains(&power)).then_some(power)
 }
 
+fn y_exponent_label(power: i32) -> String {
+    format!("e{power:+}")
+}
+
 fn y_scale_coefficient(value: f64, power: Option<i32>) -> String {
     let Some(power) = power else {
         return y_tick_label(value);
@@ -3957,7 +3961,7 @@ fn scale_labels(
             .h(px(AXIS_LINE_HEIGHT))
             .px(px(Y_TICK_WIDTH + space::XS))
             .truncate()
-            .child(format!("×10^{power}"));
+            .child(y_exponent_label(power));
         side = side.child(if left { caption.text_right() } else { caption });
     }
     for i in 0..Y_TICK_COUNT {
@@ -4014,6 +4018,8 @@ fn y_ticks_are_compact_signed_and_fit_four_lanes() {
 
 #[test]
 fn scientific_y_axes_share_one_exponent_with_non_overlapping_header() {
+    assert_eq!(y_exponent_label(28), "e+28");
+    assert_eq!(y_exponent_label(-12), "e-12");
     let ticks = [-f64::MAX, -3.1e307, 0., 3.1e307, f64::MAX];
     let power = y_scale_exponent(&ticks);
     assert_eq!(power, Some(308));
