@@ -711,6 +711,27 @@ pub(super) fn start(
                                     }
                                 };
                                 let mut host = hosts.remove(0);
+                                #[cfg(windows)]
+                                if grant.read
+                                    && matches!(grant.candidate, Candidate::Ble(..))
+                                    && let Wire::Gatt {
+                                        service,
+                                        characteristic,
+                                    } = &rx
+                                {
+                                    // Optional: ordinary notifications and writes remain
+                                    // available if this exact RX cannot be actively read.
+                                    let path = janus_services::ble::Path {
+                                        service: *service,
+                                        characteristic: *characteristic,
+                                    };
+                                    let _ = connections.authorize_ble_read(
+                                        &mut app.service,
+                                        &alias,
+                                        path,
+                                        &host,
+                                    );
+                                }
                                 if grant.read
                                     && let Candidate::Mqtt(_, _, topic) = &grant.candidate
                                 {

@@ -705,6 +705,26 @@ impl Host for Live {
                 .cloned()
                 .ok_or_else(|| "unsupported".into());
         }
+        if op == "ble_read" {
+            #[cfg(not(windows))]
+            return Err("unsupported".into());
+
+            #[cfg(windows)]
+            {
+                if !id.starts_with("provisioned-") {
+                    return Err("permission_denied".into());
+                }
+                let (path, timeout) = parse_ble_read(&params)?;
+                let (_, granted_rx) = &self.others.get(id).ok_or("not_found")?.0.route;
+                if *granted_rx != Wire::from(path) {
+                    return Err("permission_denied".into());
+                }
+                let value = self
+                    .authorized_host(id, true, false)?
+                    .read_ble_characteristic(path, timeout)?;
+                return Ok(ble_read_reply(&value));
+            }
+        }
         if op == "ble_write" {
             let path = params
                 .get("path")
@@ -935,6 +955,78 @@ fn ble_catalog(service: &AppService, key: SessionKey) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+#[cfg(any(windows, test))]
+fn ble_read_reply(value: &[u8]) -> serde_json::Value {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut hex = String::with_capacity(value.len() * 2);
+    for &byte in value {
+        hex.push(char::from(HEX[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    serde_json::json!({ "value_hex": hex })
+}
+
+#[cfg(any(windows, test))]
+fn parse_ble_read(
+    params: &serde_json::Value,
+) -> Result<(janus_services::ble::Path, u64), &'static str> {
+    use serde_json::Value;
+
+    fn uuid(value: &str) -> Option<u128> {
+        let dashed = match value.len() {
+            32 => false,
+            36 => true,
+            _ => return None,
+        };
+        let mut result = 0;
+        for (i, byte) in value.bytes().enumerate() {
+            if dashed && matches!(i, 8 | 13 | 18 | 23) {
+                if byte != b'-' {
+                    return None;
+                }
+                continue;
+            }
+            result = (result << 4) | u128::from(char::from(byte).to_digit(16)?);
+        }
+        Some(result)
+    }
+
+    let fields = params
+        .as_object()
+        .filter(|fields| fields.len() == 2)
+        .ok_or("invalid_argument")?;
+    let path = fields
+        .get("path")
+        .and_then(Value::as_object)
+        .filter(|path| path.len() == 2)
+        .ok_or("invalid_argument")?;
+    let guid = |name| {
+        path.get(name)
+            .and_then(Value::as_str)
+            .and_then(uuid)
+            .ok_or("invalid_argument")
+    };
+    let opts = fields
+        .get("opts")
+        .and_then(Value::as_object)
+        .filter(|opts| opts.keys().all(|key| key == "timeout_ms"))
+        .ok_or("invalid_argument")?;
+    let timeout = match opts.get("timeout_ms") {
+        None => 1000,
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=600_000).contains(n))
+            .ok_or("invalid_argument")?,
+    };
+    Ok((
+        janus_services::ble::Path {
+            service: guid("service_uuid")?,
+            characteristic: guid("characteristic_uuid")?,
+        },
+        timeout,
+    ))
 }
 
 fn parse_body_hex(value: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
@@ -1951,6 +2043,65 @@ fn opening_devices(
 #[cfg(test)]
 mod tests {
     use super::{Options, parse_parameters};
+
+    #[test]
+    fn ble_read_reply_preserves_binary_and_empty_values() {
+        use super::ble_read_reply;
+        use serde_json::json;
+        assert_eq!(
+            ble_read_reply(&[0, 127, 255, 0]),
+            json!({"value_hex":"007FFF00"})
+        );
+        assert_eq!(ble_read_reply(&[]), json!({"value_hex":""}));
+    }
+
+    #[test]
+    fn ble_read_requires_exact_uuid_shapes_options_and_timeout() {
+        use super::parse_ble_read;
+        use serde_json::json;
+
+        let path = json!({
+            "service_uuid": "0000180f-0000-1000-8000-00805F9B34FB",
+            "characteristic_uuid": "00002a1900001000800000805f9b34fb"
+        });
+        let (parsed, default_timeout) = parse_ble_read(&json!({"path":path,"opts":{}})).unwrap();
+        assert_eq!(parsed.service, 0x0000180f00001000800000805f9b34fb);
+        assert_eq!(parsed.characteristic, 0x00002a1900001000800000805f9b34fb);
+        assert_eq!(default_timeout, 1000);
+        assert_eq!(
+            parse_ble_read(&json!({"path":path,"opts":{"timeout_ms":600000}}))
+                .unwrap()
+                .1,
+            600000
+        );
+        for invalid in [
+            json!({ "path": path }),
+            json!({ "path": path, "opts": {}, "route": "override" }),
+            json!({ "path": path, "opts": { "cache": true } }),
+            json!({ "path": path, "opts": { "timeout_ms": 0 } }),
+            json!({ "path": path, "opts": { "timeout_ms": 600001 } }),
+            json!({ "path": path, "opts": { "timeout_ms": 1.5 } }),
+            json!({ "path": path, "opts": { "timeout_ms": "123" } }),
+            json!({
+                "path": {"service_uuid":"180f","characteristic_uuid":path["characteristic_uuid"]},
+                "opts":{}
+            }),
+            json!({
+                "path": {"service_uuid":"0000180-f0000-1000-8000-00805F9B34FB","characteristic_uuid":path["characteristic_uuid"]},
+                "opts":{}
+            }),
+            json!({
+                "path": {"service_uuid":path["service_uuid"],"characteristic_uuid":path["characteristic_uuid"],"index":1},
+                "opts":{}
+            }),
+        ] {
+            assert_eq!(
+                parse_ble_read(&invalid),
+                Err("invalid_argument"),
+                "{invalid}"
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
