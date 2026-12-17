@@ -1,4 +1,6 @@
 //! Worker owns no transport. One outstanding request; writes complete on the matching TX.
+#[cfg(all(windows, feature = "ble-native"))]
+use super::ble_read::Call as BleRead;
 use super::mqtt_control::{Action as MqttAction, MqttControl, Queued as MqttQueued};
 use super::serial_config::{Call as SerialCall, Reply as SerialReply};
 use super::*;
@@ -15,6 +17,8 @@ enum Request {
     PublishMqtt(Vec<u8>, MqttQos, bool, Sender<u64>),
     #[cfg(feature = "ble-native")]
     WriteBle(Vec<u8>, crate::ble::WriteMode, Sender<u64>),
+    #[cfg(all(windows, feature = "ble-native"))]
+    ReadBle(BleRead),
     Read(usize, Instant, Sender<Vec<u8>>),
     ReadPacket(PacketKind, Instant, PacketReply),
     Finish(Result<(), String>),
@@ -29,6 +33,8 @@ pub struct ExternalHost {
     cancel: Arc<AtomicBool>,
     mqtt_tx: Option<String>,
     mqtt_rx_control: Option<String>,
+    #[cfg(all(windows, feature = "ble-native"))]
+    ble_read_path: Arc<std::sync::OnceLock<crate::ble::Path>>,
     #[cfg(feature = "ble-native")]
     ble_tx_capabilities: Option<(bool, bool)>,
 }
@@ -37,6 +43,10 @@ pub(super) struct Bridge {
     serial_grant: Arc<AtomicBool>,
     serial: Option<SerialCall>,
     mqtt: Option<MqttControl>,
+    #[cfg(all(windows, feature = "ble-native"))]
+    ble_read_path: Arc<std::sync::OnceLock<crate::ble::Path>>,
+    #[cfg(all(windows, feature = "ble-native"))]
+    ble_read: Option<BleRead>,
     protocol_owner: Option<(crate::StreamBinding, u64)>,
     deadline: Arc<std::sync::OnceLock<Instant>>,
     requests: Receiver<Request>,
@@ -221,6 +231,52 @@ impl ExternalHost {
             .map_err(|_| "host unavailable")?;
         self.wait(rx)
     }
+    /// Request an ATT read of the exact granted RX path. The reply is private
+    /// to the initiating worker and is not a terminal/notification event.
+    #[cfg(all(windows, feature = "ble-native"))]
+    pub fn read_ble_characteristic(
+        &mut self,
+        path: crate::ble::Path,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        if self.ble_read_path.get() != Some(&path) {
+            return Err("permission_denied".into());
+        }
+        if !(1..=600_000).contains(&timeout_ms) {
+            return Err("invalid_timeout".into());
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = self
+            .deadline
+            .get()
+            .map_or(deadline, |script| deadline.min(*script));
+        let (tx, rx) = flume::bounded(1);
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        self.requests
+            .try_send(Request::ReadBle(BleRead::new(path, deadline, tx)))
+            .map_err(|_| "host unavailable")?;
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timeout".into());
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+                Ok(answer) if Instant::now() < deadline && !self.cancel.load(Ordering::Acquire) => {
+                    return answer.map_err(str::to_owned);
+                }
+                Ok(_) if self.cancel.load(Ordering::Acquire) => return Err("cancelled".into()),
+                Ok(_) => return Err("timeout".into()),
+                Err(flume::RecvTimeoutError::Disconnected) => return Err("cancelled".into()),
+                Err(flume::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     /// Read one complete BLE notification on this run's granted RX route.
     pub fn next_notification(&mut self, timeout_ms: u64) -> Result<Option<Packet>, String> {
         self.read_packet(PacketKind::BleNotification, timeout_ms)
@@ -250,6 +306,8 @@ impl ExternalHost {
 impl Bridge {
     pub(super) fn new() -> (Self, ExternalHost) {
         let (tx, rx) = flume::bounded(1);
+        #[cfg(all(windows, feature = "ble-native"))]
+        let ble_read_path = Arc::new(std::sync::OnceLock::new());
         let serial_grant = Arc::new(AtomicBool::new(false));
         let deadline = Arc::new(std::sync::OnceLock::new());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -262,6 +320,10 @@ impl Bridge {
                 serial_grant: serial_grant.clone(),
                 serial: None,
                 mqtt: None,
+                #[cfg(all(windows, feature = "ble-native"))]
+                ble_read_path: ble_read_path.clone(),
+                #[cfg(all(windows, feature = "ble-native"))]
+                ble_read: None,
                 protocol_owner: None,
                 read: None,
                 write: None,
@@ -277,6 +339,8 @@ impl Bridge {
                 cancel,
                 mqtt_tx: None,
                 mqtt_rx_control: None,
+                #[cfg(all(windows, feature = "ble-native"))]
+                ble_read_path,
                 #[cfg(feature = "ble-native")]
                 ble_tx_capabilities: None,
             },
@@ -538,8 +602,52 @@ impl Bridge {
         }
     }
 
+    #[cfg(all(windows, feature = "ble-native"))]
+    pub(super) fn grant_ble_read(
+        &self,
+        path: crate::ble::Path,
+        host: &ExternalHost,
+    ) -> Result<(), &'static str> {
+        if !Arc::ptr_eq(&host.ble_read_path, &self.ble_read_path) || self.check().is_err() {
+            return Err("permission_denied");
+        }
+        self.ble_read_path
+            .set(path)
+            .map_err(|_| "permission_denied")
+    }
+
+    #[cfg(all(windows, feature = "ble-native"))]
+    pub(super) fn owns_ble_read(&self, app: &AppService, key: SessionKey) -> bool {
+        self.ble_read
+            .as_ref()
+            .is_some_and(|read| read.owns_busy(self.ble_read_path.get(), app, key))
+    }
+
+    #[cfg(all(windows, feature = "ble-native"))]
+    pub(super) fn poll_ble_read(
+        &mut self,
+        app: &AppService,
+        key: SessionKey,
+    ) -> Result<(), String> {
+        if self.ble_read.is_some() {
+            self.check()?;
+            if self
+                .ble_read
+                .as_mut()
+                .is_some_and(|read| read.poll(self.ble_read_path.get(), app, key))
+            {
+                self.ble_read = None;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn poll(&mut self) -> Result<Next, String> {
         self.check()?;
+        #[cfg(all(windows, feature = "ble-native"))]
+        if self.ble_read.is_some() {
+            return Ok(Next::Idle);
+        }
         if self.protocol.is_some()
             || self.serial.is_some()
             || self.mqtt.as_ref().is_some_and(MqttControl::busy)
@@ -548,6 +656,11 @@ impl Bridge {
         }
         if self.read.is_none() {
             match self.requests.try_recv() {
+                #[cfg(all(windows, feature = "ble-native"))]
+                Ok(Request::ReadBle(call)) => {
+                    self.ble_read = Some(call);
+                    return Ok(Next::Idle);
+                }
                 Ok(Request::MqttControl(call)) => {
                     if let Some(mqtt) = self.mqtt.as_mut() {
                         mqtt.queue(call);

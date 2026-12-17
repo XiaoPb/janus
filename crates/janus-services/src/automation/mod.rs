@@ -14,6 +14,8 @@ use std::{
 };
 mod devices;
 pub(crate) use devices::serial_identity;
+#[cfg(all(windows, feature = "ble-native"))]
+mod ble_read;
 mod external;
 mod mqtt_control;
 mod serial_config;
@@ -680,6 +682,25 @@ impl AppService {
         bridge.grant_serial_config(host)
     }
 
+    #[cfg(all(windows, feature = "ble-native"))]
+    pub(crate) fn grant_lua_ble_read(
+        &mut self,
+        key: SessionKey,
+        path: crate::ble::Path,
+        host: &ExternalHost,
+    ) -> Result<(), &'static str> {
+        let run = self
+            .automation
+            .runs
+            .get(&key)
+            .filter(|r| r.snap.state == Running && r.rx.as_ref() == Some(&path.into()))
+            .ok_or("permission_denied")?;
+        let Plan::External(b) = &run.plan else {
+            return Err("permission_denied");
+        };
+        b.grant_ble_read(path, host)
+    }
+
     pub(crate) fn grant_lua_mqtt_control(
         &mut self,
         key: SessionKey,
@@ -839,6 +860,9 @@ impl AppService {
                     // progress its own pending command or multi-step factory transaction.
                     let owns_protocol =
                         matches!(&r.plan,Plan::External(b) if b.owns_protocol(self,r.binding));
+                    #[cfg(all(windows, feature = "ble-native"))]
+                    let owns_protocol = owns_protocol
+                        || matches!(&r.plan,Plan::External(b) if b.owns_ble_read(self,*key));
                     if (!self.automation_ready(*key) && !owns_protocol)
                         || r.binding != self.stream_binding(key.session_id).ok()
                     {
@@ -859,12 +883,16 @@ impl AppService {
                 }
                 if r.snap.state == Running
                     && let Plan::External(b) = &mut r.plan
-                    && let Err(e) = b
+                {
+                    let progress = b
                         .poll_protocol(self, r.binding, &r.request.route, r.rx.as_ref())
                         .and_then(|()| b.poll_serial(self, *key))
-                        .and_then(|()| b.poll_mqtt(self, *key, now))
-                {
-                    r.fail(&e);
+                        .and_then(|()| b.poll_mqtt(self, *key, now));
+                    #[cfg(all(windows, feature = "ble-native"))]
+                    let progress = progress.and_then(|()| b.poll_ble_read(self, *key));
+                    if let Err(e) = progress {
+                        r.fail(&e);
+                    }
                 }
                 match r.poll(now) {
                     Ok(true) => {

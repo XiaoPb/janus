@@ -5,6 +5,43 @@ use crate::{
 };
 
 impl AppService {
+    #[cfg(windows)]
+    pub(crate) fn lua_ble_read_ready(
+        &self,
+        key: crate::SessionKey,
+        path: crate::ble::Path,
+    ) -> bool {
+        self.lua_owns_ble_rx(key, path)
+            && self
+                .devices
+                .ble_session(key)
+                .is_some_and(|s| s.ble_readable_paths().contains(&path))
+            && matches!(self.connections.get(&key.session_id), Some(Connection::Hardware{stream,..})
+                if stream.history.transactions.check_external().is_ok())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn lua_begin_ble_read(
+        &self,
+        key: crate::SessionKey,
+        path: crate::ble::Path,
+        deadline: Instant,
+    ) -> Result<crate::ble::PendingGattRead, &'static str> {
+        if Instant::now() >= deadline {
+            return Err("timeout");
+        }
+        let s = self
+            .devices
+            .ble_session(key)
+            .filter(|_| self.lua_ble_read_ready(key, path))
+            .ok_or("permission_denied")?;
+        if s.gatt_busy() {
+            return Err("busy");
+        }
+        s.begin_gatt_read(path, deadline)
+            .map_err(|_| "read_unavailable")
+    }
+
     pub fn ble_channels(&self, key: crate::SessionKey) -> Vec<crate::ble::Channel> {
         self.devices
             .ble_session(key)

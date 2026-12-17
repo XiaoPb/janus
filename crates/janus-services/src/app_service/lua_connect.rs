@@ -216,6 +216,15 @@ impl AppService {
             .then(|| self.lua_leases.owned[&key].retire.clone())
     }
 
+    #[cfg(all(windows, feature = "ble-native"))]
+    pub(crate) fn lua_owns_ble_rx(&self, key: SessionKey, path: crate::ble::Path) -> bool {
+        self.lua_leases.owned.get(&key).is_some_and(Lease::active)
+            && self.session_key(key.session_id) == Some(key)
+            && self.live_session(key).is_some_and(|session| {
+                session.state == TransportState::Open && session.capabilities.rx == path.into()
+            })
+    }
+
     /// Resolve the immutable endpoint only for an exact live Lua-owned UART.
     pub(crate) fn lua_serial_port(&self, key: SessionKey) -> Option<&str> {
         let lease = self.lua_leases.owned.get(&key)?;
@@ -420,6 +429,31 @@ impl LuaConnections {
             return Err(INVALID);
         }
         app.grant_lua_serial_config(key, host)
+    }
+
+    /// Approve a read only on the actually readable RX characteristic of a
+    /// newly opened run-owned BLE session, never a borrowed user connection.
+    #[cfg(all(windows, feature = "ble-native"))]
+    pub fn authorize_ble_read(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        path: crate::ble::Path,
+        host: &crate::automation::ExternalHost,
+    ) -> Outcome<()> {
+        self.check_service(app)?;
+        if !self.run.active() {
+            return Err(EXPIRED);
+        }
+        let grant = self.grants.get(alias).ok_or(INVALID)?;
+        let State::Live(key) = grant.state else {
+            return Err(UNAVAILABLE);
+        };
+        Self::check_live(app, &self.run, key)?;
+        if grant.transport != TransportType::BleNative || !app.lua_ble_read_ready(key, path) {
+            return Err("permission_denied");
+        }
+        app.grant_lua_ble_read(key, path, host)
     }
 
     /// Freeze the exact approved RX topic onto this run's own worker bridge.
@@ -883,6 +917,8 @@ mod tests {
         struct Fixture {
             subscribed: flume::Sender<Path>,
             close_gate: Option<(flume::Sender<()>, flume::Receiver<()>)>,
+            #[cfg(windows)]
+            read_gate: Option<(flume::Sender<Path>, flume::Receiver<()>)>,
         }
         impl BleBackend for Fixture {
             type Id = u8;
@@ -914,6 +950,18 @@ mod tests {
             async fn write(&self, _: Path, _: &[u8], _: bool) -> Res<()> {
                 panic!("unsolicited write")
             }
+            #[cfg(windows)]
+            fn readable(&self, path: Path) -> bool {
+                self.read_gate.is_some() && matches!(path, RX | OTHER)
+            }
+            #[cfg(windows)]
+            async fn read(&self, path: Path) -> Res<Vec<u8>> {
+                let (signal, wait) = self.read_gate.as_ref().unwrap();
+                assert_eq!(path, RX);
+                signal.try_send(path).unwrap();
+                wait.recv_async().await.unwrap();
+                Ok(vec![0, 255, 17])
+            }
             async fn disconnect(self) -> Res<()> {
                 if let Some((closing, wait)) = self.close_gate {
                     let _ = closing.try_send(());
@@ -931,6 +979,8 @@ mod tests {
                     Fixture {
                         subscribed: tx,
                         close_gate: None,
+                        #[cfg(windows)]
+                        read_gate: None,
                     },
                     BleConfig {
                         id: 3,
@@ -962,6 +1012,8 @@ mod tests {
                     Fixture {
                         subscribed,
                         close_gate: Some((closing, wait)),
+                        #[cfg(windows)]
+                        read_gate: None,
                     },
                     BleConfig {
                         id: 3,
@@ -991,6 +1043,100 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(2));
             }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn private_ble_read_requires_exact_opened_rx_and_keeps_notifications_unchanged() {
+            let (subscribed, sub) = flume::bounded(1);
+            let (started, seen) = flume::bounded(1);
+            let (complete, wait) = flume::bounded(1);
+            let mut app = AppService::new();
+            let mut run = roster(
+                LuaProfile::ble(
+                    Fixture {
+                        subscribed,
+                        close_gate: None,
+                        read_gate: Some((started, wait)),
+                    },
+                    BleConfig {
+                        id: 3,
+                        rx: RX,
+                        tx: TX,
+                        without_response: false,
+                    },
+                )
+                .unwrap(),
+            );
+            run.begin(&app, "aux").unwrap();
+            let key = opened(&mut run, &mut app);
+            assert_eq!(sub.recv_timeout(Duration::from_secs(2)), Ok(RX));
+            let mut send = SendRequest::bytes(Vec::new());
+            send.route = TX.into();
+            let mut host = app
+                .automation_external_batch(vec![(key, send, RX.into())], Instant::now())
+                .unwrap()
+                .remove(0);
+            assert_eq!(
+                host.read_ble_characteristic(RX, 100),
+                Err("permission_denied".into())
+            );
+            assert!(
+                run.authorize_ble_read(&mut app, "missing", RX, &host)
+                    .is_err()
+            );
+            assert!(
+                run.authorize_ble_read(&mut app, "aux", OTHER, &host)
+                    .is_err()
+            );
+            run.authorize_ble_read(&mut app, "aux", RX, &host).unwrap();
+            assert_eq!(
+                host.read_ble_characteristic(OTHER, 100),
+                Err("permission_denied".into())
+            );
+            let events = app.subscribe(crate::EventFilter::all());
+            let (result, read) = flume::bounded(1);
+            thread::scope(|s| {
+                s.spawn(move || {
+                    result.send(host.read_ble_characteristic(RX, 2000)).unwrap();
+                });
+                let until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    assert!(Instant::now() < until);
+                    app.pump();
+                    app.automation_tick_non_timers(Instant::now());
+                    if let Ok(path) = seen.try_recv() {
+                        assert_eq!(path, RX);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // Own private operation must not deadlock or be treated as
+                // someone else taking the GATT lease.
+                app.automation_tick_non_timers(Instant::now());
+                assert!(read.is_empty());
+                complete.send(()).unwrap();
+                loop {
+                    assert!(Instant::now() < until);
+                    app.pump();
+                    app.automation_tick_non_timers(Instant::now());
+                    if let Ok(value) = read.try_recv() {
+                        assert_eq!(value, Ok(vec![0, 255, 17]));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            assert_eq!(app.devices_stats(key.session_id), Some((0, 0)));
+            assert!(!events.try_iter().any(|event| matches!(
+                event,
+                crate::AppEvent::Transport {
+                    event: crate::TransportEvent::Data { .. },
+                    ..
+                }
+            )));
+            run.shutdown(&mut app);
+            closed(&mut app, key);
         }
     }
 }
