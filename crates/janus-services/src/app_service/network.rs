@@ -15,6 +15,11 @@ use std::{
 
 pub enum NetworkTarget {
     Tcp(SocketAddr),
+    TcpScoped {
+        host: String,
+        port: u16,
+        scope: janus_transports::DialScope,
+    },
     TcpHost {
         host: String,
         port: u16,
@@ -80,6 +85,23 @@ pub struct PreparedNetwork {
 }
 
 impl NetworkTarget {
+    /// Preserve broker DNS name, CA and WS authority while limiting resolved addresses.
+    pub fn with_mqtt_dial_scope(
+        mut self,
+        scope: janus_transports::DialScope,
+    ) -> Result<Self, &'static str> {
+        let options = match &mut self {
+            Self::MqttTcpConfigured { options, .. }
+            | Self::MqttTlsConfigured { options, .. }
+            | Self::Mqtt5TcpConfigured { options, .. }
+            | Self::Mqtt5TlsConfigured { options, .. }
+            | Self::MqttWebSocketConfigured { options, .. } => options,
+            _ => return Err("A configured MQTT transport is required"),
+        };
+        options.set_dial_scope(scope);
+        Ok(self)
+    }
+
     /// Blocking handshake, for use on a background executor.
     pub fn open(self) -> io::Result<PreparedNetwork> {
         let started = Instant::now();
@@ -304,6 +326,9 @@ impl NetworkTarget {
                 let tcp = match target {
                     Self::Tcp(addr) => TcpTransport::new(addr),
                     Self::TcpHost { host, port } => TcpTransport::with_host(&host, port),
+                    Self::TcpScoped { host, port, scope } => {
+                        TcpTransport::with_host_scoped(&host, port, scope)
+                    }
                     Self::LocalEcho => {
                         let listener = TcpListener::bind("127.0.0.1:0")?;
                         let addr = listener.local_addr()?;

@@ -29,6 +29,43 @@ use std::{
 use janus_core::Direction;
 use thiserror::Error;
 
+/// Outbound dial policy for a trusted local MCP client's direct connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialScope {
+    Local,
+    Public,
+}
+
+impl DialScope {
+    /// Apply to the exact numeric address passed to connect, including mapped IPv4.
+    pub fn allows(self, address: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        let ip = address.to_canonical();
+        if ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        let local = match ip {
+            IpAddr::V4(ip) => {
+                if ip.is_link_local()
+                    || ip.is_broadcast()
+                    || ip.octets()[0] == 0
+                    || ip.octets()[0] >= 240
+                {
+                    return false;
+                }
+                ip.is_loopback() || ip.is_private()
+            }
+            IpAddr::V6(ip) => {
+                if ip.is_unicast_link_local() {
+                    return false;
+                }
+                ip.is_loopback() || ip.is_unique_local()
+            }
+        };
+        local || self == Self::Public
+    }
+}
+
 /// Errors shared by every transport implementation.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum TransportError {

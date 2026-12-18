@@ -62,6 +62,7 @@ pub struct Mqtt311Options {
     keep_alive: u16,
     credentials: Option<Credentials>,
     will: Option<MqttWill>,
+    dial_scope: Option<crate::DialScope>,
 }
 impl fmt::Debug for Mqtt311Options {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -89,7 +90,15 @@ impl Mqtt311Options {
             keep_alive: 0,
             credentials: None,
             will: None,
+            dial_scope: None,
         }
+    }
+    /// Enable address filtering for a managed direct connection.
+    pub fn set_dial_scope(&mut self, scope: crate::DialScope) {
+        self.dial_scope = Some(scope);
+    }
+    pub(super) fn dial_scope(&self) -> Option<crate::DialScope> {
+        self.dial_scope
     }
     pub fn client_id(&self) -> &str {
         &self.client_id

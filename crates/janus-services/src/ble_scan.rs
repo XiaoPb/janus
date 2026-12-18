@@ -509,6 +509,32 @@ fn smoke_flags_are_exclusive_and_plot_is_debug_only() {
 }
 
 impl ScanDevice {
+    /// Inspect a recently scanned native device without subscribing, writing,
+    /// pairing, or returning its platform identity. The caller holds a Janus
+    /// reservation, and ambiguous OS ownership fails closed.
+    pub fn inspect_mcp_channels(&self) -> Result<Vec<crate::ble::Channel>, String> {
+        #[cfg(not(windows))]
+        return Err("BLE occupancy checks are unavailable".into());
+        #[cfg(windows)]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|error| error.to_string())?
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let backend = crate::ble::NativeBle::new()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    require_idle(backend.has_connection(&self.native_id).await)?;
+                    crate::ble::discover(&backend, &self.native_id)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|_| "BLE discovery timed out".to_owned())?
+            })
+    }
+
     pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
         self.open_checked(false, true, None)
             .map(|(ready, _, _, _)| ready)

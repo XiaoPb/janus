@@ -87,6 +87,7 @@ pub struct TcpTransport {
     reader: Option<JoinHandle<()>>,
     incoming: Option<TcpStream>,
     server_peer: bool,
+    dial_scope: Option<crate::DialScope>,
 }
 
 impl TcpTransport {
@@ -128,6 +129,17 @@ impl TcpTransport {
         }))
     }
 
+    /// Resolve inside the existing TCP driver, and dial only a permitted result.
+    pub fn with_host_scoped(
+        host: &str,
+        port: u16,
+        scope: crate::DialScope,
+    ) -> Result<Self, TransportError> {
+        let mut transport = Self::with_host(host, port)?;
+        transport.dial_scope = Some(scope);
+        Ok(transport)
+    }
+
     fn for_endpoint(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
@@ -135,6 +147,7 @@ impl TcpTransport {
             reader: None,
             incoming: None,
             server_peer: false,
+            dial_scope: None,
         }
     }
 
@@ -150,12 +163,28 @@ impl TcpTransport {
 
     fn connect_peer(&self) -> io::Result<TcpStream> {
         let (host, port) = match &self.endpoint {
-            Endpoint::Address(addr) => return TcpStream::connect_timeout(addr, IO_TIMEOUT),
+            Endpoint::Address(addr) => {
+                if self
+                    .dial_scope
+                    .is_some_and(|scope| !scope.allows(addr.ip()))
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                return TcpStream::connect_timeout(addr, IO_TIMEOUT);
+            }
+
             Endpoint::Host { host, port } => (host, *port),
         };
         let addresses = (host.as_str(), port)
             .to_socket_addrs()?
-            .filter(|addr| valid_peer(*addr))
+            .take(if self.dial_scope.is_some() {
+                32
+            } else {
+                usize::MAX
+            })
+            .filter(|addr| {
+                valid_peer(*addr) && self.dial_scope.is_none_or(|scope| scope.allows(addr.ip()))
+            })
             .collect::<Vec<_>>();
         let start = Instant::now();
         let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no usable TCP address");

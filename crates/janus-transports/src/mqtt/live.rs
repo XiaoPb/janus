@@ -290,6 +290,7 @@ fn build(
                     hello,
                     Cycle {
                         limit,
+                        dial_scope: options.dial_scope(),
                         commands: &commands,
                         out: &out,
                         ready: &ready,
@@ -374,17 +375,38 @@ impl<'a> Target<'a> {
         &self,
         limit: Duration,
         pinned: Option<SocketAddr>,
+        scope: Option<crate::DialScope>,
     ) -> io::Result<(Stream, SocketAddr)> {
         bounded(limit, async {
             let tcp = if let Some(peer) = pinned {
+                if scope.is_some_and(|policy| !policy.allows(peer.ip())) {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
                 TcpStream::connect(peer).await?
             } else {
                 match self {
-                    Self::Socket(addr) => TcpStream::connect(addr).await?,
+                    Self::Socket(addr) => {
+                        if scope.is_some_and(|policy| !policy.allows(addr.ip())) {
+                            return Err(ErrorKind::PermissionDenied.into());
+                        }
+                        TcpStream::connect(addr).await?
+                    }
                     Self::Host(host, port)
                     | Self::Tls { host, port, .. }
                     | Self::WebSocket { host, port, .. } => {
-                        TcpStream::connect((*host, *port)).await?
+                        if let Some(policy) = scope {
+                            let addrs: Vec<_> = tokio::net::lookup_host((*host, *port))
+                                .await?
+                                .take(32)
+                                .filter(|addr| policy.allows(addr.ip()))
+                                .collect();
+                            if addrs.is_empty() {
+                                return Err(ErrorKind::PermissionDenied.into());
+                            }
+                            TcpStream::connect(addrs.as_slice()).await?
+                        } else {
+                            TcpStream::connect((*host, *port)).await?
+                        }
                     }
                 }
             };
@@ -414,6 +436,7 @@ impl<'a> Target<'a> {
 
 struct Cycle<'a> {
     limit: Duration,
+    dial_scope: Option<crate::DialScope>,
     commands: &'a flume::Receiver<Command>,
     out: &'a Output,
     ready: &'a MqttReady,
@@ -447,7 +470,7 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
         cycle.ready,
         cycle.recover,
     );
-    let dial = target.connect(limit, None);
+    let dial = target.connect(limit, None, cycle.dial_scope);
     let (stream, peer) = if cycle.mqtt5 {
         tokio::select! {
             biased;
@@ -508,7 +531,7 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
     let ceiling = write_deadline(Instant::now(), recovery_limit, cycle.flights.deadline());
     let dial = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        target.connect(limit, Some(peer)).await
+        target.connect(limit, Some(peer), cycle.dial_scope).await
     };
     let (stream, _) = tokio::select! {
         biased;
@@ -822,6 +845,7 @@ async fn exchange(
         effective_expiry,
         acknowledged,
         flights,
+        ..
     } = cycle;
     let (limit, commands, out, ready, recover) = (*limit, *commands, *out, *ready, *recover);
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -1452,6 +1476,7 @@ mod tests {
                     let mut hello = Connect::new("cancel-test");
                     hello.clean_session = false;
                     let mut cycle = Cycle {
+                        dial_scope: None,
                         limit: timeout,
                         commands: &commands,
                         out: &out,
@@ -1509,7 +1534,7 @@ mod tests {
                 let limit = Duration::from_secs(1);
                 let (first, peer) =
                     Target::Host("127.0.0.1", original.local_addr().unwrap().port())
-                        .connect(limit, None)
+                        .connect(limit, None, None)
                         .await
                         .unwrap();
                 let _ = original.accept().await.unwrap();
@@ -1517,7 +1542,7 @@ mod tests {
                 drop(first);
                 let (_next, actual) =
                     Target::Host("127.0.0.1", replacement.local_addr().unwrap().port())
-                        .connect(limit, Some(peer))
+                        .connect(limit, Some(peer), None)
                         .await
                         .unwrap();
                 assert_eq!(actual, peer);

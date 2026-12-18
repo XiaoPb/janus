@@ -105,3 +105,5 @@ pub use protocol_csv::ProtocolCsvStatus;
 
 #[cfg(feature = "ble-native")]
 pub use app_service::ota_target::{OtaEvent, OtaJob};
+
+pub use janus_transports::DialScope;
