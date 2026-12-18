@@ -204,6 +204,7 @@ impl Editor {
 
 #[derive(Default)]
 struct LogTools {
+    uart_lines: session_params::UartLines,
     serial_pending: Option<(
         janus_services::SessionKey,
         janus_services::RequestId,

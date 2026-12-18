@@ -425,6 +425,59 @@ impl JanusApp {
             _ => {}
         }
     }
+    pub(super) fn uart_line_action(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        inline: bool,
+        command: Option<janus_services::SerialLineControl>,
+        window: &Window,
+    ) {
+        if self.is_mock()
+            || self.route != crate::Route::Uart
+            || self.live_tab != Some(id)
+            || self.searching
+            || self.session_action_window(crate::Route::Uart, id) != window.window_handle()
+            || !self.live_configs.contains_key(&id)
+            || !self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+                s.hardware
+                    && s.online
+                    && s.kind == "uart"
+                    && if inline {
+                        s.epoch == epoch && s.panel.is_none()
+                    } else {
+                        s.panel == Some(Panel::Config) && s.config_epoch == epoch
+                    }
+            })
+        {
+            return;
+        }
+        let Some(key) = self.service.session_key(id) else {
+            return;
+        };
+        let Some(f) = self.devices_ui.fields.get_mut(&id) else {
+            return;
+        };
+        let state = &mut f.tools.uart_lines;
+        if state.owner != Some(key) {
+            *state = session_params::UartLines::default();
+            state.owner = Some(key);
+        }
+        if state.pending.is_some() || f.tools.serial_pending.is_some() {
+            return;
+        }
+        let control = command.map_or(
+            janus_services::Control::ReadSerialLines,
+            janus_services::Control::SetSerialLine,
+        );
+        match self.service.execute(key, control) {
+            Ok(request) => {
+                state.pending = Some((request, command));
+                state.failed = false;
+            }
+            Err(_) => state.failed = true,
+        }
+    }
     pub(crate) fn observe_serial_settings(
         &mut self,
         key: janus_services::SessionKey,
@@ -435,18 +488,19 @@ impl JanusApp {
         let Some(f) = self.devices_ui.fields.get_mut(&id) else {
             return false;
         };
+        let changed = f.tools.uart_lines.observe(key, event);
         let Some((pending, request, _, _)) = &f.tools.serial_pending else {
-            return false;
+            return changed;
         };
         if key != *pending {
-            return false;
+            return changed;
         }
         let success = match event {
             TransportEvent::CommandCompleted { request_id, result } if request_id == request => {
                 result.is_ok()
             }
             TransportEvent::Closed { .. } => false,
-            _ => return false,
+            _ => return changed,
         };
         let Some((_, _, profile, next)) = f.tools.serial_pending.take() else {
             return false;

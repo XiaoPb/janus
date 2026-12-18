@@ -1,5 +1,124 @@
 use super::*;
-use janus_services::{ConnectParams, Parity};
+use janus_services::{
+    ConnectParams, Parity, RequestId, SerialLineControl, SerialLineStatus, SessionKey,
+    TransportEvent,
+};
+
+#[derive(Default)]
+pub(super) struct UartLines {
+    pub owner: Option<SessionKey>,
+    pub pending: Option<(RequestId, Option<SerialLineControl>)>,
+    pub failed: bool,
+    status: Option<SerialLineStatus>,
+    outputs: [bool; 3],
+}
+
+impl UartLines {
+    pub(super) fn observe(&mut self, key: SessionKey, event: &TransportEvent) -> bool {
+        if self.owner != Some(key) {
+            return false;
+        }
+        if matches!(event, TransportEvent::Closed { .. }) {
+            *self = Self::default();
+            return true;
+        }
+        let Some((request, command)) = self.pending else {
+            return false;
+        };
+        match event {
+            TransportEvent::SerialLinesRead { request_id, status }
+                if *request_id == request && command.is_none() =>
+            {
+                self.status = Some(*status);
+                true
+            }
+            TransportEvent::CommandCompleted { request_id, result } if *request_id == request => {
+                self.pending = None;
+                self.failed = result.is_err();
+                if result.is_ok() {
+                    match command {
+                        Some(SerialLineControl::Dtr(v)) => self.outputs[0] = v,
+                        Some(SerialLineControl::Rts(v)) => self.outputs[1] = v,
+                        Some(SerialLineControl::Break(v)) => self.outputs[2] = v,
+                        None => {}
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn line_controls(
+    s: &Session,
+    f: &Fields,
+    t: &Tokens,
+    en: bool,
+    inline: bool,
+    cx: &mut Cx<'_>,
+) -> Div {
+    use SerialLineControl::{Break, Dtr, Rts};
+    let state = &f.tools.uart_lines;
+    let id = s.id;
+    let epoch = if inline { s.epoch } else { s.config_epoch };
+    let busy = state.pending.is_some() || f.tools.serial_pending.is_some();
+    let mut controls = line();
+    let l = |zh, english| if en { english } else { zh };
+    let labels = [
+        l("开启 DTR", "Assert DTR"),
+        l("开启 RTS", "Assert RTS"),
+        l("发送 Break", "Assert Break"),
+    ];
+    let clear = [
+        l("关闭 DTR", "Clear DTR"),
+        l("关闭 RTS", "Clear RTS"),
+        l("解除 Break", "Clear Break"),
+    ];
+    let requests = [
+        Dtr(!state.outputs[0]),
+        Rts(!state.outputs[1]),
+        Break(!state.outputs[2]),
+    ];
+    for (index, command) in requests.into_iter().map(Some).chain([None]).enumerate() {
+        let label = if index == 3 {
+            l("读取线路状态", "Read line status")
+        } else if state.outputs[index] {
+            clear[index]
+        } else {
+            labels[index]
+        };
+        controls = controls.child(
+            crate::ui::regular_button(Button::new(format!("uart-line-{id}-{index}")))
+                .label(label)
+                .disabled(busy)
+                .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                    app.uart_line_action(id, epoch, inline, command, w);
+                    cx.notify();
+                })),
+        );
+    }
+    let mut body = col().child(controls);
+    if let Some(status) = state.status {
+        body = body.child(text(
+            format!(
+                "CTS {}  DSR {}  DCD {}  RI {}",
+                u8::from(status.cts),
+                u8::from(status.dsr),
+                u8::from(status.dcd),
+                u8::from(status.ri)
+            ),
+            t.ink,
+        ));
+    }
+    if state.failed {
+        body = body.child(text(
+            l("串口线路操作失败", "Serial line operation failed"),
+            t.danger,
+        ));
+    }
+    body
+}
 
 const PARAMETER_LABEL_WIDTH: f32 = 110.;
 pub(super) fn available(s: &Session) -> bool {
@@ -60,7 +179,7 @@ pub(super) fn sidebar(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx
         if !s.config_error.is_empty() {
             body = body.child(text(tr(en, s.config_error), t.danger));
         }
-        return body;
+        return body.child(line_controls(s, f, t, en, true, cx));
     }
     for (label, value) in super::session_sidebar::parameters(s, f, en) {
         if !value.is_empty() {
@@ -132,7 +251,8 @@ pub(super) fn render(
                     .unwrap_or_default(),
                 t.ink,
             ))
-            .child(profile_form::session_controls(s, f, en, cx));
+            .child(profile_form::session_controls(s, f, en, cx))
+            .child(line_controls(s, f, t, en, false, cx));
         if !s.config_error.is_empty() {
             card = card.child(text(tr(en, s.config_error), t.danger));
         }
@@ -239,5 +359,41 @@ mod tests {
         s.lost();
         assert!(available(&s));
         assert_eq!(rows(&s, None, true), fields);
+    }
+}
+
+#[cfg(test)]
+mod line_control_tests {
+    use super::*;
+
+    #[test]
+    fn line_control_requires_matching_session_epoch_and_request() {
+        let key = SessionKey {
+            session_id: 9,
+            epoch: 17,
+        };
+        let old = SessionKey { epoch: 16, ..key };
+        let mut target = UartLines {
+            owner: Some(key),
+            pending: Some((2, Some(SerialLineControl::Rts(true)))),
+            ..Default::default()
+        };
+        let completion = |request_id| TransportEvent::CommandCompleted {
+            request_id,
+            result: Ok(()),
+        };
+        assert!(!target.observe(old, &completion(2)));
+        assert!(!target.observe(key, &completion(1)));
+        assert!(!target.outputs[1]);
+        assert!(target.observe(key, &completion(2)));
+        assert!(target.outputs[1]);
+        assert!(target.pending.is_none());
+        assert!(target.observe(
+            key,
+            &TransportEvent::Closed {
+                reason: String::new()
+            }
+        ));
+        assert!(!target.outputs[1]);
     }
 }
