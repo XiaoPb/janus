@@ -309,6 +309,40 @@ pub(super) struct Book {
     one_shot: OneShot,
 }
 impl Book {
+    pub(super) fn mcp_tls_login(
+        &self,
+        editor: &Editor,
+        cx: &Cx<'_>,
+    ) -> Option<(MqttProfile, String, Option<String>)> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| Some(&p.id) == self.selected.as_ref())?;
+        let draft = editor.snapshot(cx);
+        if profile.plain_tcp
+            || !draft.tls
+            || draft.host != profile.host
+            || draft.port.parse::<u16>().ok() != Some(profile.port)
+            || self.protocol != profile.protocol
+            || self.ws_path(cx) != profile.websocket_path
+        {
+            return None;
+        }
+        if value(&editor.values[3].1, cx).trim() != profile.ca_path {
+            return None;
+        }
+        let username = value(&self.one_shot.username, cx);
+        let password = value(&self.one_shot.password, cx);
+        if username.is_empty() || username.len() > 1024 || password.len() > 4096 {
+            return None;
+        }
+        Some((
+            profile.clone(),
+            username,
+            (!password.is_empty()).then_some(password),
+        ))
+    }
+
     pub(super) fn lua_profiles(&self) -> &[MqttProfile] {
         &self.profiles
     }

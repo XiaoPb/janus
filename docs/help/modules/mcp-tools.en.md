@@ -29,12 +29,32 @@ The status card counts trusted clients. Copy instructions and Copy endpoint do n
 | Claude Code | `mcpServers.janus` in the local personal MCP JSON; `headers.Authorization` carries the token. |
 | VS Code | `servers.janus` in the user-level MCP JSON; `headers.Authorization` carries the token. |
 
+## Direct discovery and connections
+
+Under the selected trusted client, enable **Direct discovery and connections**. The global Manage connections switch is still required. Discovery, opening, and direct read/send/line control are separate. When enabled, a capability does not require ticking individual ports or hosts. Previously approved profiles and manually granted streams still work.
+
+- Serial: discover local ports, then choose one exact port and optional settings (115200, 8N1 by default).
+- BLE (Windows native): scan, poll results, and optionally run GATT inspection for one result. Inspection does not subscribe or write. Open with exact RX/TX characteristic UUIDs or leave both blank for one unambiguous route. Scan results expire after 60 seconds; an inspection result is available for one read.
+- TCP/MQTT: loopback and private addresses by default. Public access needs the separate public-network capability. DNS results are filtered before dialing; TLS still authenticates the original host. Direct public MQTT requires TLS/WSS. MQTT TCP/WS accepts an explicit broker and a single optional WebSocket path; TLS/WSS uses a unique local saved profile for the CA and TLS identity. Choose at least one exact RX or TX topic. TX and RX require their corresponding direct permissions. An RX connection is not available before SUBACK.
+- For authenticated MQTT, select the saved TLS/WSS profile in the MQTT editor, fill the masked credential fields, then click **Grant current MQTT credentials** for the chosen MCP client. Call mqtt_open with profile_name and authenticated=true. Credentials stay in Janus memory, are scoped to that profile and never returned by MCP. Revoking the grant retires connections using it.
+- For every direct open, poll with the returned profile handle. On success, use the device handle with the existing data tools. Close with connection_close. Removing a capability retires only the relevant client-owned connections; bytes already submitted cannot be recalled. Agent-created profiles are not saved.
+
 ## Tools and arguments
 
 Each argument list below describes a JSON object. No unknown fields are allowed. A `device` is a positive integer from `devices_list`. It is optional only when the client has exactly one granted route. A `profile` is a positive integer from `connection_profiles`; it is not a device handle. Handles are local to the client and invalidated by revocation, regrant or device reconnection. Every transport tool must match the selected handle's transport.
 
 | Tool | Capability | Arguments | Result |
 | --- | --- | --- | --- |
+| `uart_discover` | Serial discovery | `{}` | Local port names, manufacturer and product. |
+| `uart_open` | Open serial | `{port, baud_rate?, data_bits?, parity?, stop_bits?}` | Pending profile. |
+| `ble_scan` | Scan BLE | `{seconds?}` | Scan ID, range 1–20 seconds. |
+| `ble_scan_results` | Scan BLE | `{scan}` | Status or peer IDs, display names, MAC if available, RSSI. |
+| `ble_inspect` | Connect BLE | `{scan, peer}` | GATT inspection ID. |
+| `ble_inspect_result` | Connect BLE | `{inspection}` | Service and characteristic UUIDs and properties. |
+| `ble_open` | Connect BLE | `{scan, peer, rx_uuid?, tx_uuid?}` | Pending profile. |
+| `ble_characteristics` | Connect BLE | `{device}` | Characteristics of an owned live BLE connection. |
+| `tcp_open` | Connect TCP | `{host, port}` | Pending profile. |
+| `mqtt_open` | Connect MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | Pending profile; specify a host and port or saved profile, not both. |
 | `devices_list` | Any device capability | `{}` | `devices` array of the caller’s live grants: `device`, `name`, `transport`, `status`, `owned`. |
 | `connection_profiles` | Manage connections | `{}` | `profiles` array: `profile`, `name`, `transport`, `status` (`available`, `connecting`, `connected`), `device` (number or null). |
 | `connection_open` | Manage connections | `{profile}` | `status: "connecting"` (or the already connected handle). |

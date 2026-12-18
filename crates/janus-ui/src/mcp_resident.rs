@@ -199,11 +199,144 @@ struct DeviceGrant {
     route: RouteState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direct {
+    SerialDiscovery,
+    Uart,
+    BleDiscovery,
+    Ble,
+    Tcp,
+    Mqtt,
+    Public,
+    Receive,
+    Send,
+    Lines,
+}
+
+impl Direct {
+    const ALL: [Self; 10] = [
+        Self::SerialDiscovery,
+        Self::Uart,
+        Self::BleDiscovery,
+        Self::Ble,
+        Self::Tcp,
+        Self::Mqtt,
+        Self::Public,
+        Self::Receive,
+        Self::Send,
+        Self::Lines,
+    ];
+
+    const fn bit(self) -> u16 {
+        1 << self as u8
+    }
+
+    fn label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::SerialDiscovery, false) => "发现串口",
+            (Self::SerialDiscovery, true) => "Discover serial ports",
+            (Self::Uart, false) => "打开串口",
+            (Self::Uart, true) => "Open serial ports",
+            (Self::BleDiscovery, false) => "扫描 BLE",
+            (Self::BleDiscovery, true) => "Scan BLE",
+            (Self::Ble, false) => "连接 BLE",
+            (Self::Ble, true) => "Connect BLE",
+            (Self::Tcp, false) => "连接 TCP",
+            (Self::Tcp, true) => "Connect TCP",
+            (Self::Mqtt, false) => "连接 MQTT",
+            (Self::Mqtt, true) => "Connect MQTT",
+            (Self::Public, false) => "连接公网",
+            (Self::Public, true) => "Connect to public networks",
+            (Self::Receive, false) => "读取主动连接",
+            (Self::Receive, true) => "Read direct connections",
+            (Self::Send, false) => "向主动连接发送",
+            (Self::Send, true) => "Send on direct connections",
+            (Self::Lines, false) => "控制主动连接的串口线路",
+            (Self::Lines, true) => "Control direct serial lines",
+        }
+    }
+
+    fn route_permissions(mask: u16, mut global: Permissions) -> Permissions {
+        global.receive &= mask & Self::Receive.bit() != 0;
+        global.send &= mask & Self::Send.bit() != 0;
+        global.serial_lines &= mask & Self::Lines.bit() != 0;
+        global
+    }
+
+    fn tool(name: &str) -> Option<Self> {
+        Some(match name {
+            "uart_discover" => Self::SerialDiscovery,
+            "uart_open" => Self::Uart,
+            "ble_scan" | "ble_scan_results" => Self::BleDiscovery,
+            "ble_open" | "ble_characteristics" | "ble_inspect" | "ble_inspect_result" => Self::Ble,
+            "tcp_open" => Self::Tcp,
+            "mqtt_open" => Self::Mqtt,
+            _ => return None,
+        })
+    }
+}
+
+struct DirectScan {
+    id: u32,
+    pending: Option<std::sync::mpsc::Receiver<Option<Vec<janus_services::ScanDevice>>>>,
+    cancel: Option<janus_services::BleScanCancel>,
+    rows: Vec<janus_services::ScanDevice>,
+    failed: bool,
+    deadline: Instant,
+}
+
+struct DirectInspect {
+    id: u32,
+    result: std::sync::mpsc::Receiver<Option<Vec<janus_services::ble::Channel>>>,
+    deadline: Instant,
+}
+
+struct LocalMqttLogin {
+    profile: janus_services::MqttProfile,
+    username: String,
+    password: Option<String>,
+}
+
 struct TrustedClient {
     id: ClientId,
     number: usize,
     devices: Vec<DeviceGrant>,
     profiles: Vec<connection::Profile>,
+    direct: u16,
+    scan: Option<DirectScan>,
+    inspect: Option<DirectInspect>,
+    mqtt_login: Option<Arc<LocalMqttLogin>>,
+}
+
+impl TrustedClient {
+    fn retire_direct_subscriptions(&mut self) {
+        let mut retired = Vec::new();
+        self.profiles.retain(|p| {
+            let stop = p.direct == Some(Direct::Mqtt) && p.target.has_mqtt_subscription();
+            if stop && let Some((id, _)) = p.job.as_ref().and_then(|j| j.handle) {
+                retired.push(id);
+            }
+            !stop
+        });
+        self.devices.retain(|d| !retired.contains(&d.id));
+    }
+
+    fn reset_routes(&mut self, global: Permissions) {
+        for device in &mut self.devices {
+            let direct = self.profiles.iter().any(|p| {
+                p.direct.is_some()
+                    && p.job
+                        .as_ref()
+                        .and_then(|job| job.handle)
+                        .is_some_and(|(id, _)| id == device.id)
+            });
+            device.route.reset_buffers(if direct {
+                Direct::route_permissions(self.direct, global)
+            } else {
+                global
+            });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -218,6 +351,8 @@ pub(crate) struct Resident {
     editing: Option<ClientId>,
     next_device: u32,
     next_profile: u32,
+    next_scan: u32,
+    next_ble_radio_use: Option<Instant>,
     next_client: usize,
     binding_cycle: Arc<AtomicU64>,
     trust_in_progress: bool,
@@ -251,19 +386,21 @@ impl Resident {
             return;
         }
         let drop_owned = self.permissions.connections && !permissions.connections;
+        let drop_subscriptions = self.permissions.receive && !permissions.receive;
         self.permissions = permissions;
         if drop_owned {
             for client in &mut self.clients {
                 client.profiles.clear();
+                client.scan = None;
+                client.inspect = None;
                 client.devices.retain(|device| !device.route.owned);
             }
         }
-        for state in self
-            .clients
-            .iter_mut()
-            .flat_map(|client| &mut client.devices)
-        {
-            state.route.reset_buffers(self.permissions);
+        for client in &mut self.clients {
+            if drop_subscriptions {
+                client.retire_direct_subscriptions();
+            }
+            client.reset_routes(permissions);
         }
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
@@ -278,10 +415,80 @@ impl Resident {
             number: self.next_client,
             devices: Vec::new(),
             profiles: Vec::new(),
+            direct: 0,
+            scan: None,
+            inspect: None,
+            mqtt_login: None,
         });
         if self.editing.is_none() {
             self.editing = Some(id);
         }
+    }
+
+    fn toggle_direct(&mut self, owner: ClientId, direct: Direct) {
+        if self.editing != Some(owner) || !self.permissions.connections {
+            return;
+        }
+        let Some(client) = self.clients.iter_mut().find(|c| c.id == owner) else {
+            return;
+        };
+        let bit = direct.bit();
+        let was_on = client.direct & bit != 0;
+        client.direct ^= bit;
+        if was_on {
+            if matches!(direct, Direct::BleDiscovery | Direct::Ble) {
+                // The scan sender is bounded. A cancelled result cannot be reused.
+                client.scan = None;
+                client.inspect = None;
+            }
+            if direct == Direct::Mqtt {
+                client.mqtt_login = None;
+            }
+            let mut retired = Vec::new();
+            client.profiles.retain(|p| {
+                let drop = p.direct == Some(direct)
+                    || (direct == Direct::Public && p.direct.is_some() && p.target.needs_public());
+                if drop && let Some((id, _)) = p.job.as_ref().and_then(|j| j.handle) {
+                    retired.push(id);
+                }
+                !drop
+            });
+            client.devices.retain(|d| !retired.contains(&d.id));
+        }
+        if was_on && direct == Direct::Receive {
+            client.retire_direct_subscriptions();
+        }
+        if matches!(direct, Direct::Receive | Direct::Send | Direct::Lines) {
+            client.reset_routes(self.permissions);
+        }
+        self.binding_cycle.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn set_mqtt_login(&mut self, owner: ClientId, login: Option<LocalMqttLogin>) {
+        if self.editing != Some(owner) || !self.permissions.connections {
+            return;
+        }
+        let Some(client) = self
+            .clients
+            .iter_mut()
+            .find(|c| c.id == owner && c.direct & Direct::Mqtt.bit() != 0)
+        else {
+            return;
+        };
+        client.mqtt_login = login.map(Arc::new);
+        let mut retired = Vec::new();
+        client.profiles.retain(|p| {
+            if p.direct == Some(Direct::Mqtt) && p.target.has_mqtt_login() {
+                if let Some((id, _)) = p.job.as_ref().and_then(|j| j.handle) {
+                    retired.push(id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        client.devices.retain(|d| !retired.contains(&d.id));
+        self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
 
     fn selected(&self, owner: ClientId, key: SessionKey, scope: &Scope) -> bool {
@@ -349,6 +556,7 @@ impl Resident {
                 id,
                 target,
                 job: None,
+                direct: None,
             });
         }
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
@@ -359,6 +567,11 @@ impl Resident {
             if p.job.as_ref().is_some_and(connection::Job::expired) {
                 p.job = None;
             }
+        }
+        for client in &mut self.clients {
+            client
+                .profiles
+                .retain(|p| p.direct.is_none() || p.job.is_some());
         }
     }
 
@@ -482,7 +695,12 @@ impl RouteState {
     }
 }
 
+#[cfg(test)]
 fn tools(permissions: Permissions) -> Value {
+    tools_for(permissions, 0)
+}
+
+fn tools_for(permissions: Permissions, direct: u16) -> Value {
     let object = || json!({"type":"object","additionalProperties":false});
     let mut definitions = json!([
         {"name":"uart_status","description":"Read counters for the locally selected live UART session.", "inputSchema":object()},
@@ -538,8 +756,533 @@ fn tools(permissions: Permissions) -> Value {
             .as_str()
             .is_some_and(|name| permissions.allows(name))
     });
+    if permissions.connections {
+        definitions.extend(direct_tools(direct));
+    }
     Value::Array(definitions)
 }
+fn direct_tools(mask: u16) -> Vec<Value> {
+    let string = || json!({"type":"string"});
+    let number = |min: u64, max: u64| json!({"type":"integer","minimum":min,"maximum":max});
+    let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
+        json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","additionalProperties":false,"required":required,"properties":properties
+        }})
+    };
+    [
+        tool("uart_discover", "Enumerate serial ports on this computer.", &[], json!({})),
+        tool("uart_open", "Open one enumerated serial port using the supplied settings.", &["port"], json!({
+            "port":string(),"baud_rate":number(1,4_000_000),"data_bits":number(5,8),
+            "parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2)
+        })),
+        tool("ble_scan", "Start a bounded local BLE scan.", &[], json!({"seconds":number(1,20)})),
+        tool("ble_scan_results", "Check a scan from this client. Use the scan and result IDs to connect.", &["scan"], json!({"scan":number(1,u32::MAX.into())})),
+        tool("ble_inspect", "Discover GATT characteristics of a scanned peer without subscribing or writing.", &["scan","peer"], json!({
+            "scan":number(1,u32::MAX.into()),"peer":number(1,64)
+        })),
+        tool("ble_inspect_result", "Get the result of this client's GATT discovery.", &["inspection"], json!({"inspection":number(1,u32::MAX.into())})),
+        tool("ble_open", "Connect to a result of your BLE scan. Blank UUIDs require an unambiguous RX and TX.", &["scan","peer"], json!({
+            "scan":number(1,u32::MAX.into()),"peer":number(1,64),"rx_uuid":string(),"tx_uuid":string()
+        })),
+        tool("ble_characteristics", "List characteristic UUIDs and properties on your own connected BLE session.", &["device"], json!({"device":number(1,u32::MAX.into())})),
+        tool("tcp_open", "Connect to one TCP endpoint by host or IP address.", &["host","port"], json!({
+            "host":string(),"port":number(1,65_535)
+        })),
+        tool("mqtt_open", "Connect to one MQTT broker. Configure the exact topics used by this connection; TLS/WSS use a local saved profile.", &[], json!({
+            "host":string(),"port":number(1,65_535),"profile_name":string(),
+            "version":{"enum":["3.1.1","5"]},"ws_path":string(),"rx_topic":string(),"tx_topic":string(),"authenticated":{"type":"boolean"}
+        })),
+    ].into_iter().filter(|t| {
+        t["name"].as_str().and_then(Direct::tool).is_some_and(|group| mask & group.bit() != 0)
+    }).collect()
+}
+
+fn direct_number<T>(
+    args: &serde_json::Map<String, Value>,
+    key: &str,
+    default: Option<T>,
+) -> Option<T>
+where
+    T: TryFrom<u64>,
+{
+    match args.get(key) {
+        None => default,
+        Some(value) => T::try_from(value.as_u64()?).ok(),
+    }
+}
+
+fn direct_string<'a>(
+    args: &'a serde_json::Map<String, Value>,
+    key: &str,
+    default: Option<&'a str>,
+    max: usize,
+) -> Option<&'a str> {
+    let value = match args.get(key) {
+        Some(v) => v.as_str()?,
+        None => default?,
+    };
+    (value.len() <= max && !value.chars().any(char::is_control)).then_some(value)
+}
+
+fn direct_topic(topic: &str) -> bool {
+    !topic.contains(['+', '#']) && !topic.starts_with('$')
+}
+
+fn direct_channels(channels: Vec<janus_services::ble::Channel>) -> Vec<Value> {
+    channels
+        .into_iter()
+        .take(128)
+        .map(|c| {
+            json!({
+                "service_uuid":format!("{:032x}",c.path.service),
+                "characteristic_uuid":format!("{:032x}",c.path.characteristic),
+                "notify":c.notify,"write":c.write,"write_without_response":c.write_without_response
+            })
+        })
+        .collect()
+}
+
+fn execute_direct(
+    app: &mut JanusApp,
+    client: ClientId,
+    group: Direct,
+    method: &str,
+    args: Value,
+) -> Value {
+    let resident = &mut app.preferences.mcp_resident;
+    if app.service.mode() != ServiceMode::Hardware || !resident.permissions.connections {
+        return failure("Direct connection tools are disabled");
+    }
+    let Some(owner) = resident
+        .clients
+        .iter_mut()
+        .find(|c| c.id == client && c.direct & group.bit() != 0)
+    else {
+        return failure("Capability not enabled for this client");
+    };
+    let Some(args) = args.as_object() else {
+        return failure("Invalid arguments");
+    };
+    let only = |keys: &[&str]| args.keys().all(|key| keys.contains(&key.as_str()));
+    let integer = |key| direct_number::<u32>(args, key, None).filter(|&n| n > 0);
+    let optional = |key, max| direct_string(args, key, Some(""), max);
+    let allow_public = owner.direct & Direct::Public.bit() != 0;
+    let target = match method {
+        "uart_discover" if args.is_empty() => {
+            let Ok(ports) = app.service.scan_serial_checked() else {
+                return failure("Cannot enumerate serial ports");
+            };
+            return output(json!({"ports":ports.into_iter().take(128).map(|port| {
+                json!({"port":port.port_name,"manufacturer":port.manufacturer,"product":port.product})
+            }).collect::<Vec<_>>() }));
+        }
+        "uart_open" if only(&["port", "baud_rate", "data_bits", "parity", "stop_bits"]) => {
+            let Some(port) = direct_string(args, "port", None, 256) else {
+                return failure("Invalid serial port");
+            };
+            let Some(baud_rate) = direct_number(args, "baud_rate", Some(115200_u32))
+                .filter(|n| (1..=4_000_000).contains(n))
+            else {
+                return failure("Invalid baud rate");
+            };
+            let Some(data_bits) =
+                direct_number(args, "data_bits", Some(8_u8)).filter(|n| (5..=8).contains(n))
+            else {
+                return failure("Invalid data bits");
+            };
+            let Some(stop_bits) =
+                direct_number(args, "stop_bits", Some(1_u8)).filter(|n| (1..=2).contains(n))
+            else {
+                return failure("Invalid stop bits");
+            };
+            let parity = match direct_string(args, "parity", Some("none"), 4) {
+                Some("none") => janus_services::Parity::None,
+                Some("even") => janus_services::Parity::Even,
+                Some("odd") => janus_services::Parity::Odd,
+                _ => return failure("Invalid parity"),
+            };
+            if !app
+                .service
+                .scan_serial_checked()
+                .is_ok_and(|ports| ports.iter().any(|p| p.port_name == port))
+            {
+                return failure("Serial port not present in the local inventory");
+            }
+            connection::Target::Uart(janus_services::ConnectParams {
+                port_name: port.to_owned(),
+                baud_rate,
+                data_bits,
+                parity,
+                stop_bits,
+            })
+        }
+        "ble_scan" if only(&["seconds"]) => {
+            if owner
+                .scan
+                .as_ref()
+                .is_some_and(|scan| scan.pending.is_some() && Instant::now() < scan.deadline)
+            {
+                return failure("A scan is already running for this client");
+            }
+            let Some(seconds) =
+                direct_number(args, "seconds", Some(10_u64)).filter(|s| (1..=20).contains(s))
+            else {
+                return failure("Invalid scan duration");
+            };
+            let Some(id) = resident.next_scan.checked_add(1) else {
+                return failure("Scan ID exhausted");
+            };
+            if resident
+                .next_ble_radio_use
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return failure("The MCP BLE scanner is busy");
+            }
+            let Ok((rx, cancel)) = janus_services::scan_ble_stream(Duration::from_secs(seconds))
+            else {
+                return failure("Cannot start local BLE scan");
+            };
+            let (tx, ready) = std::sync::mpsc::sync_channel(1);
+            if std::thread::Builder::new()
+                .name("janus-mcp-ble-scan".into())
+                .spawn(move || {
+                    let limit = Instant::now() + Duration::from_secs(seconds + 3);
+                    while let Ok(event) =
+                        rx.recv_timeout(limit.saturating_duration_since(Instant::now()))
+                    {
+                        if let janus_services::BleScanUpdate::Finished(result) = event {
+                            let _ = tx.try_send(result.ok());
+                            return;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                return failure("Cannot start scan receiver");
+            }
+            resident.next_ble_radio_use = Some(Instant::now() + Duration::from_secs(seconds));
+            resident.next_scan = id;
+            owner.scan = Some(DirectScan {
+                id,
+                pending: Some(ready),
+                cancel: Some(cancel),
+                rows: Vec::new(),
+                failed: false,
+                deadline: Instant::now() + Duration::from_secs(seconds + 3),
+            });
+            return output(json!({"scan":id,"status":"scanning"}));
+        }
+        "ble_scan_results" if only(&["scan"]) => {
+            let Some(scan) = owner
+                .scan
+                .as_mut()
+                .filter(|s| Some(s.id) == integer("scan"))
+            else {
+                return failure("Unknown BLE scan");
+            };
+            if let Some(pending) = &scan.pending {
+                match pending.try_recv() {
+                    Ok(Some(rows)) => {
+                        scan.rows = rows.into_iter().take(64).collect();
+                        scan.pending = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < scan.deadline => {
+                        return output(json!({"scan":scan.id,"status":"scanning"}));
+                    }
+                    _ => {
+                        scan.failed = true;
+                        scan.pending = None;
+                    }
+                }
+                scan.cancel = None;
+                scan.deadline = Instant::now() + Duration::from_secs(60);
+            }
+            if scan.failed || Instant::now() >= scan.deadline {
+                return failure("BLE scan failed or expired");
+            }
+            let peers: Vec<_> = scan
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, p)| json!({"peer":i+1,"name":p.name,"mac":p.mac,"rssi":p.rssi}))
+                .collect();
+            return output(json!({"scan":scan.id,"status":"complete","peers":peers}));
+        }
+        "ble_inspect" if only(&["scan", "peer"]) => {
+            let Some(scan) = owner.scan.as_ref().filter(|s| {
+                Some(s.id) == integer("scan")
+                    && s.pending.is_none()
+                    && !s.failed
+                    && Instant::now() < s.deadline
+            }) else {
+                return failure("Poll the current BLE scan first");
+            };
+            let Some(peer) = integer("peer").and_then(|i| scan.rows.get(i as usize - 1)) else {
+                return failure("Unknown BLE peer");
+            };
+            if owner
+                .inspect
+                .as_ref()
+                .is_some_and(|i| Instant::now() < i.deadline)
+                || resident
+                    .next_ble_radio_use
+                    .is_some_and(|until| Instant::now() < until)
+            {
+                return failure("The MCP BLE discovery worker is busy");
+            }
+            let Some(id) = resident.next_scan.checked_add(1) else {
+                return failure("Inspection ID exhausted");
+            };
+            let Ok(reservation) = app.devices_ui.reserve_lua_ble(peer) else {
+                return failure("BLE peripheral unavailable or busy");
+            };
+            let peer = peer.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            if std::thread::Builder::new()
+                .name("janus-mcp-gatt-inspect".into())
+                .spawn(move || {
+                    let result = peer.inspect_mcp_channels();
+                    drop(reservation);
+                    let _ = tx.try_send(result.ok());
+                })
+                .is_err()
+            {
+                return failure("Cannot start GATT discovery");
+            }
+            resident.next_scan = id;
+            resident.next_ble_radio_use = Some(Instant::now() + Duration::from_secs(2));
+            owner.inspect = Some(DirectInspect {
+                id,
+                result: rx,
+                deadline: Instant::now() + Duration::from_secs(15),
+            });
+            return output(json!({"inspection":id,"status":"discovering"}));
+        }
+        "ble_inspect_result" if only(&["inspection"]) => {
+            let Some(job) = owner
+                .inspect
+                .as_ref()
+                .filter(|i| Some(i.id) == integer("inspection"))
+            else {
+                return failure("Unknown GATT inspection");
+            };
+            let result = job.result.try_recv();
+            if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty))
+                && Instant::now() < job.deadline
+            {
+                return output(json!({"status":"discovering"}));
+            }
+            let expired = Instant::now() >= job.deadline;
+            owner.inspect = None;
+            if !expired && let Ok(Some(channels)) = result {
+                return output(
+                    json!({"status":"complete","characteristics":direct_channels(channels)}),
+                );
+            }
+            return failure("GATT discovery failed or expired");
+        }
+        "ble_open" if only(&["scan", "peer", "rx_uuid", "tx_uuid"]) => {
+            let Some(scan) = owner.scan.as_ref().filter(|s| {
+                Some(s.id) == integer("scan")
+                    && s.pending.is_none()
+                    && !s.failed
+                    && Instant::now() < s.deadline
+            }) else {
+                return failure("Poll the current BLE scan first");
+            };
+            let Some(peer) = integer("peer").and_then(|n| scan.rows.get(n as usize - 1)) else {
+                return failure("Unknown BLE peer");
+            };
+            let (Some(rx), Some(tx)) = (optional("rx_uuid", 36), optional("tx_uuid", 36)) else {
+                return failure("Invalid BLE characteristic UUID");
+            };
+            connection::Target::Ble(peer.clone(), rx.to_owned(), tx.to_owned())
+        }
+        "ble_characteristics" if only(&["device"]) => {
+            let Some(device) = owner.devices.iter().find(|d| {
+                Some(d.id) == integer("device")
+                    && d.route.owned
+                    && matches!(d.route.scope, Scope::Ble { .. })
+            }) else {
+                return failure("Unknown owned BLE device");
+            };
+            let Some(key) = device.route.binding.filter(|key| {
+                resident_lease_is_live(&owner.profiles, *key)
+                    && app
+                        .service
+                        .live_session(*key)
+                        .is_some_and(|v| v.state == TransportState::Open)
+            }) else {
+                return failure("BLE device is closed");
+            };
+            return output(
+                json!({"characteristics":direct_channels(app.service.ble_channels(key))}),
+            );
+        }
+        "tcp_open" if only(&["host", "port"]) => {
+            let Some((host, scope)) = direct_string(args, "host", None, 253)
+                .and_then(|h| connection::direct_host(h, allow_public))
+            else {
+                return failure("Use a permitted TCP host or address");
+            };
+            let Some(port) = direct_number::<u16>(args, "port", None).filter(|p| *p != 0) else {
+                return failure("Invalid TCP port");
+            };
+            connection::Target::DirectTcp(host, port, scope)
+        }
+        "mqtt_open"
+            if only(&[
+                "host",
+                "port",
+                "profile_name",
+                "version",
+                "ws_path",
+                "rx_topic",
+                "tx_topic",
+                "authenticated",
+            ]) =>
+        {
+            let (Some(rx), Some(tx)) = (optional("rx_topic", 256), optional("tx_topic", 256))
+            else {
+                return failure("Invalid MQTT topics");
+            };
+            if (rx.is_empty() && tx.is_empty()) || !direct_topic(rx) || !direct_topic(tx) {
+                return failure("Use a nonempty exact publish or subscribe topic");
+            }
+            let effective = Direct::route_permissions(owner.direct, resident.permissions);
+            if (!rx.is_empty() && !effective.receive) || (!tx.is_empty() && !effective.send) {
+                return failure("Enable the corresponding MQTT receive or send permission");
+            }
+            let Some(name) = optional("profile_name", 128) else {
+                return failure("Invalid profile name");
+            };
+            let mut profile = if !name.is_empty() {
+                if args
+                    .keys()
+                    .any(|k| matches!(k.as_str(), "host" | "port" | "version" | "ws_path"))
+                {
+                    return failure("Do not override fields of a saved MQTT profile");
+                }
+                let mut matches = app
+                    .devices_ui
+                    .lua_mqtt_profiles()
+                    .iter()
+                    .filter(|p| p.name == name);
+                let Some(profile) = matches.next() else {
+                    return failure("Saved MQTT profile not found");
+                };
+                if matches.next().is_some() {
+                    return failure("Ambiguous saved MQTT profile");
+                }
+                profile.clone()
+            } else {
+                let Some(host) = direct_string(args, "host", None, 253) else {
+                    return failure("Specify an MQTT broker");
+                };
+                let Some(port) = direct_number::<u16>(args, "port", None).filter(|p| *p != 0)
+                else {
+                    return failure("Invalid MQTT port");
+                };
+                let version = match direct_string(args, "version", Some("3.1.1"), 5) {
+                    Some("3.1.1") => janus_services::mqtt::MqttVersion::V311,
+                    Some("5") => janus_services::mqtt::MqttVersion::V5,
+                    _ => return failure("Invalid MQTT protocol version"),
+                };
+                let Some(path) = optional("ws_path", 768) else {
+                    return failure("Invalid MQTT WebSocket path");
+                };
+                janus_services::MqttProfile {
+                    host: host.to_owned(),
+                    port,
+                    plain_tcp: true,
+                    protocol: version,
+                    keep_alive: 30,
+                    websocket_path: (!path.is_empty()).then(|| path.to_owned()),
+                    ..Default::default()
+                }
+            };
+            let Some((host, scope)) =
+                connection::direct_host(&profile.host, allow_public && !profile.plain_tcp)
+            else {
+                return failure("Invalid broker host or public MQTT without TLS");
+            };
+            // DNS names remain intact for SNI and WebSocket authority. The
+            // transport uses only resolved addresses permitted by the scope.
+            if profile.plain_tcp {
+                profile.host = host;
+            }
+            let login = match args.get("authenticated") {
+                None | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) if !name.is_empty() && !profile.plain_tcp => {
+                    let Some(login) = owner
+                        .mqtt_login
+                        .as_ref()
+                        .filter(|login| login.profile == profile)
+                    else {
+                        return failure("No local MQTT credentials granted for this TLS profile");
+                    };
+                    Some(login.clone())
+                }
+                _ => return failure("Authenticated MQTT requires the granted TLS profile"),
+            };
+            connection::Target::Mqtt(
+                Box::new(profile),
+                rx.to_owned(),
+                tx.to_owned(),
+                scope,
+                login,
+            )
+        }
+        _ => return failure("Invalid direct connection arguments"),
+    };
+    if !target.valid() {
+        return failure("Invalid connection settings");
+    }
+    if let Some(existing) = owner
+        .profiles
+        .iter()
+        .find(|p| p.direct == Some(group) && p.target == target && p.job.is_some())
+    {
+        return output(
+            json!({"profile":existing.id,"status":if existing.job.as_ref().is_some_and(|job| job.handle.is_some()) { "connected" } else { "connecting" }}),
+        );
+    }
+    if owner.profiles.len() >= MAX_DEVICE_GRANTS_PER_CLIENT
+        || owner.devices.len() >= MAX_DEVICE_GRANTS_PER_CLIENT
+    {
+        return failure("Connection limit reached");
+    }
+    if resident
+        .clients
+        .iter()
+        .flat_map(|c| &c.profiles)
+        .filter(|p| p.job.is_some())
+        .count()
+        >= connection::MAX_OPEN
+    {
+        return failure("Connection limit reached");
+    }
+    let Some(id) = resident.next_profile.checked_add(1) else {
+        return failure("Connection ID exhausted");
+    };
+    let Ok(guard) = target.reserve(&mut app.devices_ui) else {
+        return failure("Device unavailable or busy");
+    };
+    let Ok(job) = connection::Job::start_guarded(&app.service, &target, guard) else {
+        return failure("Unable to open connection");
+    };
+    resident.next_profile = id;
+    if let Some(owner) = resident.clients.iter_mut().find(|c| c.id == client) {
+        owner.profiles.push(connection::Profile {
+            id,
+            target,
+            job: Some(job),
+            direct: Some(group),
+        });
+    }
+    output(json!({"profile":id,"status":"connecting"}))
+}
+
 fn failure(message: &'static str) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":message}]})
 }
@@ -590,6 +1333,9 @@ fn select_device(devices: &mut [DeviceGrant], requested: Option<u32>) -> Option<
 }
 
 fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) -> Value {
+    if let Some(group) = Direct::tool(method) {
+        return execute_direct(app, client, group, method, args);
+    }
     let resident = &mut app.preferences.mcp_resident;
     if !resident.permissions.allows(method) {
         return failure("Tool not enabled in Janus");
@@ -641,6 +1387,13 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
                             }
                     })
                     && !app.service.ble_unavailable_notifications(key).contains(rx);
+            }
+            if let Scope::Mqtt { rx, .. } = &state.scope {
+                return rx.is_empty()
+                    || app
+                        .service
+                        .mqtt_snapshot_since(key, u64::MAX)
+                        .is_some_and(|snapshot| snapshot.granted_qos.contains_key(rx));
             }
             return true;
         }
@@ -793,7 +1546,12 @@ fn connection_call(
                         return failure("Unable to resolve approved connection routes");
                     };
                     resident.next_device = id;
-                    let mut route = RouteState::new(key, scope, resident.permissions);
+                    let effective = if p.direct.is_some() {
+                        Direct::route_permissions(owner.direct, resident.permissions)
+                    } else {
+                        resident.permissions
+                    };
+                    let mut route = RouteState::new(key, scope, effective);
                     route.owned = true;
                     owner.devices.push(DeviceGrant {
                         id,
@@ -820,6 +1578,11 @@ fn connection_call(
             }
             if let Some((id, _)) = p.job.take().and_then(|j| j.handle) {
                 owner.devices.retain(|device| device.id != id);
+            }
+            if p.direct.is_some() {
+                owner
+                    .profiles
+                    .retain(|profile| Some(profile.id) != requested);
             }
             output(json!({"status":"disconnected"}))
         }
@@ -915,6 +1678,9 @@ fn execute_bound(
                     ),
                 ),
                 Scope::Mqtt { tx, .. } => {
+                    if tx.is_empty() {
+                        return failure("MQTT publishing not configured");
+                    }
                     service.send_request(key, SendRequest::topic(tx.clone(), bytes))
                 }
             };
@@ -1005,6 +1771,7 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
     {
         return;
     }
+    app.ensure_lua_connection_catalog(window, cx);
     let grants = Grants::default();
     let (tx, mut rx) = mpsc::channel(16);
     let (shutdown, cancelled) = oneshot::channel();
@@ -1140,12 +1907,15 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                 return true;
                             }
                             let mut rpc = std::mem::take(&mut app.preferences.mcp_resident.rpc);
+                            let resident = &app.preferences.mcp_resident;
+                            let manifest = tools_for(resident.permissions, resident.clients.iter()
+                                .find(|client| client.id == id).map_or(0, |client| client.direct));
                             let reply = rpc.handle(
                                 id,
                                 call.session_id.as_deref(),
                                 call.body,
                                 Instant::now(),
-                                &tools(app.preferences.mcp_resident.permissions),
+                                &manifest,
                                 |name, args| execute(app, id, name, args),
                             );
                             app.preferences.mcp_resident.rpc = rpc;
@@ -1436,6 +2206,69 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         return root;
     };
     if s.permissions.connections {
+        let direct = s
+            .clients
+            .iter()
+            .find(|client| client.id == owner)
+            .map_or(0, |c| c.direct);
+        let mut direct_controls = controls();
+        for (i, capability) in Direct::ALL.into_iter().enumerate() {
+            let label = capability.label(en);
+            direct_controls = direct_controls.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
+                    .child(label)
+                    .child(
+                        Switch::new(("resident-mcp-direct", i))
+                            .accessibility_label(label)
+                            .checked(direct & capability.bit() != 0)
+                            .on_change(cx.listener(move |app, _: &bool, _, cx| {
+                                app.preferences
+                                    .mcp_resident
+                                    .toggle_direct(owner, capability);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if direct & Direct::Mqtt.bit() != 0 {
+            let granted = s
+                .clients
+                .iter()
+                .find(|c| c.id == owner)
+                .is_some_and(|c| c.mqtt_login.is_some());
+            direct_controls = direct_controls.child(
+                regular_button(Button::new("resident-mcp-mqtt-login").outline())
+                    .label(if granted {
+                        w("撤销 MQTT 凭据", "Revoke MQTT credentials")
+                    } else {
+                        w("授权当前 MQTT 凭据", "Grant current MQTT credentials")
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if granted {
+                            app.preferences.mcp_resident.set_mqtt_login(owner, None);
+                        } else if let Some((profile, username, password)) =
+                            app.devices_ui.mcp_tls_login(cx)
+                        {
+                            app.preferences.mcp_resident.set_mqtt_login(
+                                owner,
+                                Some(LocalMqttLogin {
+                                    profile,
+                                    username,
+                                    password,
+                                }),
+                            );
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        root = root.child(card(
+            Some(w("主动发现与连接", "Direct discovery and connections")),
+            direct_controls,
+        ));
         let existing = s
             .clients
             .iter()
@@ -1706,9 +2539,74 @@ mod tests {
     }
 
     #[test]
+    fn direct_permission_catalog_is_client_specific_and_default_closed() {
+        let mut resident = Resident::default();
+        resident.permissions = Level::Advanced.permissions();
+        let a = LocalAuth::default().issue(Instant::now()).unwrap().0;
+        let b = LocalAuth::default().issue(Instant::now()).unwrap().0;
+        resident.admit_client(a);
+        resident.admit_client(b);
+        resident.toggle_direct(a, Direct::Uart);
+        resident.toggle_direct(a, Direct::Send);
+        let has = |p, mask, name| {
+            tools_for(p, mask)
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name)
+        };
+        assert!(has(
+            resident.permissions,
+            resident.clients[0].direct,
+            "uart_open"
+        ));
+        assert!(!has(
+            resident.permissions,
+            resident.clients[0].direct,
+            "uart_discover"
+        ));
+        assert!(!has(
+            resident.permissions,
+            resident.clients[1].direct,
+            "uart_open"
+        ));
+        assert!(!has(
+            Level::ReadOnly.permissions(),
+            resident.clients[0].direct,
+            "uart_open"
+        ));
+        assert!(
+            !Direct::route_permissions(resident.clients[0].direct, resident.permissions).receive
+        );
+        assert!(Direct::route_permissions(resident.clients[0].direct, resident.permissions).send);
+        let mut service = janus_services::AppService::with_mode(ServiceMode::Hardware);
+        let legacy = connection::Target::Uart(Default::default());
+        resident.toggle_profile(a, legacy);
+        assert_eq!(resident.clients[0].profiles.len(), 1);
+        resident.toggle_direct(a, Direct::Uart);
+        assert!(!has(
+            resident.permissions,
+            resident.clients[0].direct,
+            "uart_open"
+        ));
+        assert!(
+            connection_call(
+                &mut resident,
+                &mut service,
+                a,
+                "connection_profiles",
+                &Default::default()
+            )["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("uart")
+        );
+    }
+
+    #[test]
     fn bilingual_help_catalog_matches_every_shipped_resident_tool() {
         use std::collections::BTreeSet;
-        let catalog = tools(Level::Advanced.permissions());
+        let catalog = tools_for(Level::Advanced.permissions(), u16::MAX);
         let names: BTreeSet<_> = catalog
             .as_array()
             .unwrap()

@@ -937,6 +937,13 @@
               }
             },
             {
+              "id": "direct-connections",
+              "headings": {
+                "zh-CN": "主动发现与连接",
+                "en": "Direct discovery and connections"
+              }
+            },
+            {
               "id": "tools",
               "headings": {
                 "zh-CN": "工具与参数",

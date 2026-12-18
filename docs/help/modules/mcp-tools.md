@@ -29,12 +29,32 @@
 | Claude Code | 本机个人 MCP JSON 的 `mcpServers.janus`，通过 `headers.Authorization` 发送令牌。 |
 | VS Code | 用户级 MCP JSON 的 `servers.janus`，通过 `headers.Authorization` 发送令牌。 |
 
+## 主动发现与连接
+
+在已信任的客户端下开启「主动发现与连接」。仍需开启全局的「管理连接」。发现、打开、主动连接的收发与线路控制分别授权，无需逐台勾选设备。以前保存的连接授权和手动授权仍可用。
+
+- 串口：发现本机端口，指定其中一个端口，按需传入连接参数，默认 115200、8N1。
+- BLE（Windows 原生）：扫描并查询结果，可先对某一个扫描结果查询 GATT 特征，查询不会订阅或写入。连接时可填 RX/TX 的特征 UUID；两项留空时，只选能够明确确定的路径。扫描结果有效期为 60 秒，特征查询结果只读取一次。
+- TCP/MQTT：默认允许本机和私有地址；公网另有独立开关。域名解析后只拨号到允许的地址，TLS 仍验证原域名。公网 MQTT 必须使用 TLS/WSS。TCP/WS 可填写 Broker，TLS/WSS 使用本地保存的唯一配置及 CA。至少设置一个精确 RX 或 TX 主题，并开启对应的主动连接权限；有 RX 时，收到 SUBACK 才返回设备句柄。
+- MQTT 若需认证：在 MQTT 页选中已保存的 TLS/WSS 配置，填写脱敏凭据；在该 MCP 客户端下点「授权当前 MQTT 凭据」。调用 mqtt_open 时传 profile_name 和 authenticated=true。凭据只留在 Janus 内存，绑定该配置，不通过 MCP 返回；撤销凭据会关闭使用它的连接。
+- 主动连接返回 profile，使用 connection_poll 获取设备句柄，再调用原有收发工具；connection_close 可断开。撤销能力只回收相关客户端自建连接，已送出的数据无法撤回；Agent 创建的配置不保存。
+
 ## 工具与参数
 
 参数是 JSON 对象，不接受未列出的字段。`device` 是 `devices_list` 返回的正整数；仅当客户端恰有一个授权路由时可省略。`profile` 是 `connection_profiles` 返回的正整数，不是设备编号。编号仅当前客户端可用；撤销、重新授权或设备重连后旧编号失效。调用的工具前缀必须与设备的传输类型一致。
 
 | 工具 | 所需能力 | 参数 | 返回内容 |
 | --- | --- | --- | --- |
+| `uart_discover` | 串口发现 | `{}` | 本机端口名、厂商和产品。 |
+| `uart_open` | 打开串口 | `{port, baud_rate?, data_bits?, parity?, stop_bits?}` | 连接中的配置句柄。 |
+| `ble_scan` | 扫描 BLE | `{seconds?}` | 扫描句柄，1–20 秒。 |
+| `ble_scan_results` | 扫描 BLE | `{scan}` | 状态或设备句柄、名称、可用的 MAC 和 RSSI。 |
+| `ble_inspect` | 连接 BLE | `{scan, peer}` | GATT 查询句柄。 |
+| `ble_inspect_result` | 连接 BLE | `{inspection}` | 服务、特征 UUID 和属性。 |
+| `ble_open` | 连接 BLE | `{scan, peer, rx_uuid?, tx_uuid?}` | 连接中的配置句柄。 |
+| `ble_characteristics` | 连接 BLE | `{device}` | 当前自建 BLE 连接的特征。 |
+| `tcp_open` | 连接 TCP | `{host, port}` | 连接中的配置句柄。 |
+| `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
 | `devices_list` | 任一设备能力 | `{}` | `devices`：当前客户端的在线授权列表，含 `device`、`name`、`transport`、`status`、`owned`。 |
 | `connection_profiles` | 管理连接 | `{}` | `profiles`：含 `profile`、`name`、`transport`、`status`（`available`、`connecting`、`connected`）、`device`（编号或 null）。 |
 | `connection_open` | 管理连接 | `{profile}` | 返回 `status: "connecting"`，或已连接的设备编号。 |
@@ -57,7 +77,7 @@
 - **串口**：授权现有数据流，或批准一个本机连接配置。DTR/RTS 可能影响硬件，只在需要时开启高级权限。
 - **TCP**：可授权普通客户端、单个已接受对端或 RFC 2217 客户端数据流。授权对端不等于授权监听器或其他对端。普通 TCP 与 RFC 2217 客户端都可从批准配置主动打开。RFC 2217 先在 Janus 的 TCP/RFC 2217 页面填写草稿，再到 MCP 设置批准。通过 `tcp_*` 收发数据，不开放远端串口控制或服务端管理。
 - **BLE（Windows）**：可授权现有连接的确切 RX/TX 特征路径，也可从 Janus 的发现缓存批准连接配置。先在 Janus 扫描并明确选择 RX 和 TX 特征 UUID。批准时锁定原生设备身份和所选 UUID；连接时解析完整的服务与特征路径，支持有响应写入时优先采用，否则使用无响应写入。接收只返回授权 RX 路径最近的完整包。MCP 不会主动扫描。
-- **MQTT**：授予已确认的精确 RX 订阅及已配置的精确 TX 主题。发布用 QoS 0；不使用通配符、保留发布，不管理订阅或主动打开连接。
+- **MQTT**：授予已确认的精确 RX 订阅及已配置的精确 TX 主题。发布用 QoS 0；不使用通配符或保留发布；主动连接可配置精确订阅。
 - 每个客户端最多八条在线授权和八个批准配置。批准串口、TCP 客户端、RFC 2217 客户端或 Windows BLE 配置时不会立即连接。等待连接最多 15 秒；客户端自有连接的授权最多 24 小时。按配置关闭只作用于客户端自行打开的会话，不会断开 Janus 手动连接。撤销配置、关闭连接管理或停止服务会回收对应连接。
 - 当前目录没有协议绑定、解码或命令、自动化、图表、产测和 OTA 工具，也不开放通用系统命令、任意文件或任意目标。
 

@@ -171,6 +171,13 @@ impl DeviceWorkspace {
     pub(crate) fn lua_mqtt_target(
         profile: &janus_services::MqttProfile,
     ) -> Result<NetworkTarget, String> {
+        Self::mcp_mqtt_target(profile, None)
+    }
+
+    pub(crate) fn mcp_mqtt_target(
+        profile: &janus_services::MqttProfile,
+        login: Option<(&str, Option<&str>)>,
+    ) -> Result<NetworkTarget, String> {
         use std::sync::atomic::AtomicU32;
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let now = std::time::SystemTime::now()
@@ -189,7 +196,7 @@ impl DeviceWorkspace {
         profile_editor.client = id.clone();
         profile_editor.tls = !profile.plain_tcp;
         let base = target("mqtt", &profile_editor, &profile.ca_path, false)?;
-        let opts = Mqtt311Options::new(id)
+        let mut opts = Mqtt311Options::new(id)
             .and_then(|opts| {
                 opts.with_clean_session(true)
                     .with_keep_alive(std::time::Duration::from_secs(u64::from(
@@ -197,6 +204,18 @@ impl DeviceWorkspace {
                     )))
             })
             .map_err(|_| "invalid MQTT profile")?;
+        if let Some((username, password)) = login {
+            if profile.plain_tcp {
+                return Err("MQTT credentials require TLS".into());
+            }
+            opts = opts
+                .with_credentials(
+                    username.to_owned(),
+                    password.map(str::to_owned),
+                    janus_services::mqtt::CleartextCredentials::Reject,
+                )
+                .map_err(|_| "Invalid MQTT credentials")?;
+        }
         MqttConnect {
             options: opts,
             clean: true,
@@ -750,6 +769,17 @@ impl DeviceWorkspace {
             .and_then(|net| net.history.as_ref())
             .into_iter()
             .flat_map(|history| history.listeners.iter().copied())
+    }
+
+    pub(crate) fn mcp_tls_login(
+        &self,
+        cx: &Cx<'_>,
+    ) -> Option<(janus_services::MqttProfile, String, Option<String>)> {
+        let network = self.network.as_ref()?;
+        network
+            .book
+            .as_ref()?
+            .mcp_tls_login(self.editors.get(&("mqtt", 0))?, cx)
     }
 
     pub(crate) fn lua_mqtt_profiles(&self) -> &[janus_services::MqttProfile] {

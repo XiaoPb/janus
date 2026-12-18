@@ -43,4 +43,4 @@ Changing the root does not move existing files. Active recordings keep the path 
 
 ## Local MCP
 
-In **Settings → MCP**, use the local access switch, check the listener status, and select the minimum permission level. Copy setup instructions or a client-specific template. Trust the client locally, then grant its device routes and connection profiles separately. Approved UART, TCP and RFC 2217 client profiles can open on request. Windows BLE can also open from previously discovered devices with explicitly selected RX/TX UUIDs. MQTT active opening is not exposed yet. For token handling, connection limits, every supported AI tool and troubleshooting, see [Janus MCP tool reference](mcp-tools.en.md).
+In **Settings → MCP**, enable the listener, select an access level, and trust the client. For each trusted client, choose direct serial discovery and open, BLE scan and connect, TCP or MQTT connect, and the permitted data operations. Individual profiles and existing live routes can also be granted. See [Janus MCP tool reference](mcp-tools.en.md).

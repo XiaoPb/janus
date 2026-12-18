@@ -12,8 +12,16 @@ pub(super) const MAX_OPEN: usize = 8;
 pub(super) enum Target {
     Uart(ConnectParams),
     Tcp(String, u16),
+    DirectTcp(String, u16, janus_services::DialScope),
     Rfc2217(String, u16, ConnectParams),
     Ble(janus_services::ScanDevice, String, String),
+    Mqtt(
+        Box<janus_services::MqttProfile>,
+        String,
+        String,
+        janus_services::DialScope,
+        Option<Arc<LocalMqttLogin>>,
+    ),
 }
 impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
@@ -26,6 +34,20 @@ impl PartialEq for Target {
             (Self::Ble(a, ar, at), Self::Ble(b, br, bt)) => {
                 a.same_device(b) && ar == br && at == bt
             }
+            (Self::DirectTcp(ah, ap, a), Self::DirectTcp(bh, bp, b)) => {
+                ah == bh && ap == bp && a == b
+            }
+            (Self::Mqtt(a, ar, at, ascope, al), Self::Mqtt(b, br, bt, bscope, bl)) => {
+                a == b
+                    && ar == br
+                    && at == bt
+                    && ascope == bscope
+                    && match (al, bl) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        _ => false,
+                    }
+            }
             _ => false,
         }
     }
@@ -36,11 +58,14 @@ impl Target {
     pub(super) fn label(&self) -> String {
         match self {
             Self::Uart(p) => format!("{} · {} bps", p.port_name, p.baud_rate),
-            Self::Tcp(host, port) if host.contains(':') => format!("[{host}]:{port}"),
-            Self::Tcp(host, port) => format!("{host}:{port}"),
+            Self::Tcp(host, port) | Self::DirectTcp(host, port, _) if host.contains(':') => {
+                format!("[{host}]:{port}")
+            }
+            Self::Tcp(host, port) | Self::DirectTcp(host, port, _) => format!("{host}:{port}"),
             Self::Rfc2217(host, port, params) => {
                 format!("RFC 2217 {host}:{port} · {} bps", params.baud_rate)
             }
+            Self::Mqtt(profile, ..) => format!("MQTT {}:{}", profile.host, profile.port),
             Self::Ble(peer, rx, tx) => format!(
                 "BLE {} · RX {rx} · TX {tx}",
                 peer.mac
@@ -58,23 +83,36 @@ impl Target {
                 host: host.clone(),
                 port: *port,
             }),
+            Self::DirectTcp(host, port, scope) => LuaProfile::network(NetworkTarget::TcpScoped {
+                host: host.clone(),
+                port: *port,
+                scope: *scope,
+            }),
             Self::Rfc2217(host, port, serial) => LuaProfile::network(NetworkTarget::Rfc2217 {
                 host: host.clone(),
                 port: *port,
                 serial: serial.clone(),
             }),
-            Self::Ble(peer, rx, tx) if !rx.is_empty() && !tx.is_empty() => {
-                LuaProfile::native_ble(peer.clone(), rx, tx)
-            }
-            Self::Ble(..) => Err("Select BLE RX and TX in Janus first"),
+            Self::Ble(peer, rx, tx) => LuaProfile::native_ble(peer.clone(), rx, tx),
+            Self::Mqtt(profile, _, _, scope, login) => LuaProfile::network(
+                crate::pages::connect::DeviceWorkspace::mcp_mqtt_target(
+                    profile,
+                    login
+                        .as_ref()
+                        .map(|a| (a.username.as_str(), a.password.as_deref())),
+                )
+                .map_err(|_| "Invalid MQTT connection")?
+                .with_mqtt_dial_scope(*scope)?,
+            ),
         }
     }
 
     pub(super) fn domain(&self) -> &'static str {
         match self {
             Self::Uart(_) => "uart",
-            Self::Tcp(..) | Self::Rfc2217(..) => "tcp",
+            Self::Tcp(..) | Self::DirectTcp(..) | Self::Rfc2217(..) => "tcp",
             Self::Ble(..) => "ble",
+            Self::Mqtt(..) => "mqtt",
         }
     }
 
@@ -88,21 +126,85 @@ impl Target {
         }
     }
 
+    pub(super) fn has_mqtt_subscription(&self) -> bool {
+        matches!(self, Self::Mqtt(_,rx,_,_,_) if !rx.is_empty())
+    }
+
+    pub(super) fn has_mqtt_login(&self) -> bool {
+        matches!(self, Self::Mqtt(_, _, _, _, Some(_)))
+    }
+
+    pub(super) fn needs_public(&self) -> bool {
+        matches!(
+            self,
+            Self::DirectTcp(_, _, janus_services::DialScope::Public)
+                | Self::Mqtt(_, _, _, janus_services::DialScope::Public, _)
+        )
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.profile().is_ok()
     }
+}
+
+pub(super) fn direct_host(
+    host: &str,
+    allow_public: bool,
+) -> Option<(String, janus_services::DialScope)> {
+    use janus_services::DialScope;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(("127.0.0.1".into(), DialScope::Local));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let ip = ip.to_canonical();
+        let scope = if DialScope::Local.allows(ip) {
+            DialScope::Local
+        } else {
+            DialScope::Public
+        };
+        return ((scope == DialScope::Local || allow_public) && scope.allows(ip))
+            .then(|| (ip.to_string(), scope));
+    }
+    if host.len() > 253
+        || !host.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
+    Some((
+        host.to_owned(),
+        if allow_public {
+            DialScope::Public
+        } else {
+            DialScope::Local
+        },
+    ))
 }
 
 pub(super) struct Profile {
     pub(super) id: u32,
     pub(super) target: Target,
     pub(super) job: Option<Job>,
+    pub(super) direct: Option<Direct>,
 }
 
 pub(super) struct Job {
     runner: LuaConnections,
     deadline: Instant,
     pub(super) handle: Option<(u32, SessionKey)>,
+    mqtt_rx: Option<String>,
+    mqtt_submitted: bool,
 }
 
 impl Job {
@@ -127,6 +229,11 @@ impl Job {
             runner,
             deadline: now + OPEN_BUDGET,
             handle: None,
+            mqtt_rx: match target {
+                Target::Mqtt(_, rx, _, _, _) if !rx.is_empty() => Some(rx.clone()),
+                _ => None,
+            },
+            mqtt_submitted: false,
         })
     }
 
@@ -137,7 +244,24 @@ impl Job {
         if self.expired() {
             return Err("Connection open timed out");
         }
-        self.runner.poll(app, ALIAS)
+        let ready = self.runner.poll(app, ALIAS)?;
+        if let (Some(key), Some(rx)) = (ready, self.mqtt_rx.as_ref()) {
+            if !self.mqtt_submitted {
+                app.execute(
+                    key,
+                    Control::MqttSubscribe(rx.clone(), janus_services::mqtt::MqttQos::AtMostOnce),
+                )
+                .map_err(|_| "MQTT subscription could not be submitted")?;
+                self.mqtt_submitted = true;
+            }
+            if !app
+                .mqtt_snapshot_since(key, u64::MAX)
+                .is_some_and(|s| s.granted_qos.contains_key(rx))
+            {
+                return Ok(None);
+            }
+        }
+        Ok(ready)
     }
 
     pub(super) fn scope(
@@ -148,7 +272,11 @@ impl Job {
     ) -> Result<Scope, &'static str> {
         match target {
             Target::Uart(_) => Ok(Scope::Uart),
-            Target::Tcp(..) | Target::Rfc2217(..) => Ok(Scope::Tcp),
+            Target::Tcp(..) | Target::DirectTcp(..) | Target::Rfc2217(..) => Ok(Scope::Tcp),
+            Target::Mqtt(_, rx, tx, _, _) => Ok(Scope::Mqtt {
+                rx: rx.clone(),
+                tx: tx.clone(),
+            }),
             Target::Ble(..) => {
                 let (tx, rx) = self.runner.routes(app, ALIAS)?;
                 let tx = janus_services::ble::Path::from_route(&tx).ok_or("Missing BLE TX")?;
@@ -194,6 +322,140 @@ fn ble_scope(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn address_policy_disallows_metadata_ranges_even_with_public_access() {
+        use janus_services::DialScope;
+        assert_eq!(
+            direct_host("localhost", false),
+            Some(("127.0.0.1".into(), DialScope::Local))
+        );
+        assert_eq!(
+            direct_host("dev-broker.example", false),
+            Some(("dev-broker.example".into(), DialScope::Local))
+        );
+        assert!(direct_host("169.254.169.254", true).is_none());
+        assert!(direct_host("::ffff:169.254.169.254", true).is_none());
+        assert!(direct_host("fe80::1", true).is_none());
+        assert!(direct_host("https://broker.example", true).is_none());
+        assert!(direct_host("203.0.113.5", false).is_none());
+        assert!(direct_host("203.0.113.5", true).is_some());
+    }
+
+    #[test]
+    fn scoped_tcp_resolves_localhost_and_retires_only_its_lease() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        let target = Target::DirectTcp("localhost".into(), port, janus_services::DialScope::Local);
+        let mut job = Job::start(&app, &target).unwrap();
+        let limit = Instant::now() + Duration::from_secs(4);
+        let key = loop {
+            app.pump();
+            if let Some(key) = job.poll(&mut app).unwrap() {
+                break key;
+            }
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (peer, _) = listener.accept().unwrap();
+        assert!(peer.peer_addr().unwrap().ip().is_loopback());
+        job.handle = Some((1, key));
+        assert_eq!(job.scope(&app, &target, key).unwrap(), Scope::Tcp);
+        job.close(&mut app).unwrap();
+    }
+
+    #[test]
+    fn direct_mqtt_waits_for_the_exact_subscription_ack() {
+        use std::io::{Read, Write};
+        fn packet(peer: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+            let mut header = [0; 2];
+            peer.read_exact(&mut header).unwrap();
+            assert!(header[1] < 128);
+            let mut body = vec![0; header[1] as usize];
+            peer.read_exact(&mut body).unwrap();
+            (header[0], body)
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (submitted, received) = std::sync::mpsc::sync_channel(1);
+        let (release, hold) = std::sync::mpsc::sync_channel(1);
+        let broker = std::thread::spawn(move || {
+            let limit = Instant::now() + Duration::from_secs(4);
+            let mut peer = loop {
+                match listener.accept() {
+                    Ok((peer, _)) => break peer,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < limit =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("broker accept failed: {e}"),
+                }
+            };
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let (head, _) = packet(&mut peer);
+            assert_eq!(head, 0x10);
+            peer.write_all(&[0x20, 2, 0, 0]).unwrap();
+            let (head, sub) = packet(&mut peer);
+            assert_eq!(head, 0x82);
+            assert_eq!(&sub[4..sub.len() - 1], b"janus/direct/rx");
+            submitted.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(4)).unwrap();
+            peer.write_all(&[0x90, 3, sub[0], sub[1], 0]).unwrap();
+            let mut close = [0; 2];
+            let _ = peer.read(&mut close);
+        });
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        let profile = janus_services::MqttProfile {
+            host: "localhost".into(),
+            port,
+            plain_tcp: true,
+            ..Default::default()
+        };
+        let target = Target::Mqtt(
+            Box::new(profile),
+            "janus/direct/rx".into(),
+            "janus/direct/tx".into(),
+            janus_services::DialScope::Local,
+            None,
+        );
+        let mut job = Job::start(&app, &target).unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.pump();
+            assert!(
+                job.poll(&mut app).unwrap().is_none(),
+                "not ready before SUBACK"
+            );
+            if received.try_recv().is_ok() {
+                break;
+            }
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        let key = loop {
+            app.pump();
+            if let Some(key) = job.poll(&mut app).unwrap() {
+                break key;
+            }
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        job.handle = Some((1, key));
+        assert_eq!(
+            job.scope(&app, &target, key).unwrap(),
+            Scope::Mqtt {
+                rx: "janus/direct/rx".into(),
+                tx: "janus/direct/tx".into()
+            }
+        );
+        job.close(&mut app).unwrap();
+        broker.join().unwrap();
+    }
 
     #[test]
     fn opens_preapproved_tcp_without_ui_session_and_closes_only_owned_socket() {

@@ -117,3 +117,5 @@
 - 「导入设置 / CSV settings」「频率 / Sample rate」「数值 X / Numeric X」「高度 / Height」「区间放大 / Box zoom」「撤销缩放 / Undo zoom」「全范围 / Full range」「缩略轴 / Overview」。
 - X 列及跳行错误属于动作所需的结构化反馈；无效值不清空既有绘图，不把 CSV 内容单独复制到调试文字。
 - 窄工具栏短标签：「加图」「数据源」「导入 / Import」「框选」；用途与完整名称一致。
+
+- MCP 客户端主动连接：主动发现与连接 / Direct discovery and connections、发现串口 / Discover serial ports、打开串口 / Open serial ports、扫描 BLE / Scan BLE、连接 BLE / Connect BLE、连接 TCP / Connect TCP、连接 MQTT / Connect MQTT、连接公网 / Connect to public networks、读取主动连接 / Read direct connections、向主动连接发送 / Send on direct connections、控制主动连接的串口线路 / Control direct serial lines、授权当前 MQTT 凭据 / Grant current MQTT credentials、撤销 MQTT 凭据 / Revoke MQTT credentials。
