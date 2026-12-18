@@ -27,6 +27,93 @@ impl ProtocolConfig {
     }
 }
 
+/// A passive decoder for a complete message, not a persistent byte-stream
+/// binding. Parser state is finalized at every message boundary.
+pub struct MessageProtocol {
+    codec: Session,
+    id: &'static str,
+}
+
+impl MessageProtocol {
+    pub fn supports(id: &str) -> bool {
+        matches!(
+            id,
+            "plain-text"
+                | "json-lines"
+                | "line-delimited"
+                | "line-regex"
+                | "wave-text"
+                | "wave-regex"
+                | "justfloat"
+                | "wave-binary"
+        )
+    }
+
+    pub fn open(config: ProtocolConfig) -> Result<Self, Error> {
+        if !Self::supports(&config.id) {
+            return Err(Error::InvalidConfiguration(
+                "unsupported message protocol".into(),
+            ));
+        }
+        let (codec, descriptor) = config.open()?;
+        Ok(Self {
+            codec,
+            id: descriptor.id,
+        })
+    }
+
+    pub fn id(&self) -> &'static str {
+        self.id
+    }
+
+    pub fn receive(
+        &mut self,
+        bytes: &[u8],
+        mut row: impl FnMut(Vec<(String, f64)>, Vec<(String, String)>),
+    ) -> (u64, u64) {
+        use janus_protocols::DecodeEvent;
+        // MQTT supplies the final text boundary itself. Binary decoders keep
+        // their own framing; never add a byte to a binary message.
+        let add_lf = !bytes.is_empty()
+            && !bytes.ends_with(b"\n")
+            && !matches!(self.id, "justfloat" | "wave-binary");
+        let mut errors = 0;
+        let mut unmatched = 0;
+        match &mut self.codec {
+            Session::Structured(codec) => {
+                let mut event = |event| match event {
+                    StructuredEvent::Line { fields, text } => row(fields, text),
+                    StructuredEvent::Record(fields) => row(fields, Vec::new()),
+                    StructuredEvent::Unmatched => unmatched += 1,
+                    StructuredEvent::Diagnostic(_) => errors += 1,
+                    _ => {}
+                };
+                codec.feed_into(bytes, &mut event);
+                if add_lf {
+                    codec.feed_into(b"\n", event);
+                }
+                errors += u64::from(codec.finish().is_some());
+            }
+            Session::Lines(codec) => {
+                let mut event = |event| match event {
+                    DecodeEvent::Text(text) => row(Vec::new(), vec![(TEXT_CHANNEL.into(), text)]),
+                    DecodeEvent::Sample { channel, value } => {
+                        row(vec![(channel, value)], Vec::new())
+                    }
+                    DecodeEvent::Diagnostic(_) => errors += 1,
+                };
+                codec.feed(bytes).into_iter().for_each(&mut event);
+                if add_lf {
+                    codec.feed(b"\n").into_iter().for_each(event);
+                }
+                errors += u64::from(codec.finish().is_some());
+            }
+            Session::Rpc(_) => unreachable!("not in the passive message catalog"),
+        }
+        (errors, unmatched)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProtocolRecord {
     pub gh: Option<GhFrame>,

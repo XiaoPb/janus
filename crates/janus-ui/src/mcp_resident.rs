@@ -194,6 +194,8 @@ struct RouteState {
     owned: bool,
     recent: VecDeque<u8>,
     protocol: Option<protocol::Access>,
+    mqtt_protocol: Option<protocol::MqttDecoder>,
+    mqtt_generation: u64,
     protocol_seed: Option<janus_services::StreamBinding>,
     requests: Vec<Pending>,
 }
@@ -326,6 +328,9 @@ impl TrustedClient {
         for d in &mut self.devices {
             if let Some(protocol) = d.route.protocol.as_mut() {
                 protocol.invalidate(data);
+            }
+            if data {
+                d.route.mqtt_protocol = None;
             }
         }
     }
@@ -719,6 +724,9 @@ impl RouteState {
                         && self.scope.receive(packet)
                         && self.bound_at.is_some_and(|at| packet.timestamp >= at) =>
                 {
+                    if let Some(decoder) = &mut self.mqtt_protocol {
+                        decoder.observe(packet);
+                    }
                     let packet_scope = matches!(self.scope, Scope::Ble { .. } | Scope::Mqtt { .. });
                     if packet_scope {
                         self.recent.clear();
@@ -735,6 +743,7 @@ impl RouteState {
                 TransportEvent::Closing | TransportEvent::Closed { .. } => {
                     self.binding = None;
                     self.bound_at = None;
+                    self.mqtt_protocol = None;
                     self.recent.clear();
                     self.requests.clear();
                 }

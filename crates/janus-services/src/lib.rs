@@ -22,11 +22,11 @@ mod settings;
 
 pub use app_service::{
     AppService, CommandPreview, GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup,
-    ListenerStartReason, NetworkTarget, PreparedNetwork, ProtocolCommand, ProtocolConfig,
-    ProtocolRecord, ProtocolSnapshot, ProtocolSummary, Rfc2217ServerState, Rfc2217ServerStatus,
-    RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL, TcpAcceptedPeer,
-    TcpListenerStatus, TypedPhase, TypedPreview, TypedStatus, gh_field_label, parse_key_value,
-    preview_json_lines, preview_protocol, validate_params,
+    ListenerStartReason, MessageProtocol, NetworkTarget, PreparedNetwork, ProtocolCommand,
+    ProtocolConfig, ProtocolRecord, ProtocolSnapshot, ProtocolSummary, Rfc2217ServerState,
+    Rfc2217ServerStatus, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL,
+    TcpAcceptedPeer, TcpListenerStatus, TypedPhase, TypedPreview, TypedStatus, gh_field_label,
+    parse_key_value, preview_json_lines, preview_protocol, validate_params,
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use app_service::{McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant};

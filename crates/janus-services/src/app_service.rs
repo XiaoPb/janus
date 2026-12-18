@@ -58,9 +58,9 @@ pub use mcp_recording::{
 pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
 mod protocol;
 pub use protocol::{
-    GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord,
-    ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus, gh_field_label,
-    preview_json_lines, preview_protocol,
+    GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, MessageProtocol, ProtocolConfig,
+    ProtocolRecord, ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus,
+    gh_field_label, preview_json_lines, preview_protocol,
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use protocol::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};

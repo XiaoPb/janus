@@ -1,9 +1,9 @@
-//! Typed protocol operations on MCP-owned streams. The protocol workspace
+//! Typed protocol operations on MCP-owned streams and exact MQTT topics. The protocol workspace
 //! and any decoder selected there retain ownership of their own bindings.
 use super::*;
 use janus_services::{
-    AppService, Gh3220Command, GhRpcCommand, ProtocolConfig, ProtocolRecord, StreamBinding,
-    TypedPhase,
+    AppService, Gh3220Command, GhRpcCommand, MessageProtocol, ProtocolConfig, ProtocolRecord,
+    StreamBinding, TypedPhase,
     line_rules::{LineField, LineKind, LineRule, LineSource, PayloadSelector, TextPayloadBase},
 };
 
@@ -60,16 +60,16 @@ pub(super) fn tools(global: Permissions, mask: u16) -> Vec<Value> {
     for (name, description, requirements, options) in [
         (
             "protocol_catalog",
-            "List available resident stream decoders.",
+            "List available resident stream and MQTT message decoders.",
             vec![],
             json!({}),
         ),
         (
             "protocol_bind",
-            "Bind a decoder to a stream opened by this MCP client.",
+            "Bind a decoder to a stream or its exact MQTT subscription opened by this MCP client.",
             vec!["device", "protocol"],
             json!({
-                "protocol":{"type":"string"},"rule":{"type":"object","additionalProperties":false,"properties":{
+                "protocol":{"type":"string"},"topic":{"type":"string","description":"Required for MQTT, exact authorized RX topic"},"rule":{"type":"object","additionalProperties":false,"properties":{
                     "pointer":{"type":"string"},"channel":{"type":"string"},"delimiter":{"type":"string"},"pattern":{"type":"string"},"layout":{"type":"string"},"sync":{"type":"string"},
                     "fields":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["index","name"],"properties":{
                         "index":{"type":"integer","minimum":0,"maximum":255},"name":{"type":"string"},"text":{"type":"boolean"}
@@ -142,9 +142,10 @@ pub(super) fn catalog(app: &AppService) -> Value {
     output(
         json!({"protocols":app.protocol_catalog().iter().filter(|d| d.id!="rpc")
         .map(|d|json!({"id":d.id,"version":d.version,"name":d.name,
+            "mqtt_topic":MessageProtocol::supports(d.id),
             "rule_required":matches!(d.id,"json-lines"|"line-regex"|"line-delimited"|"wave-regex"|"wave-binary")}))
         .collect::<Vec<_>>(),
-        "transports":["uart","tcp","ble"]}),
+        "transports":["uart","tcp","ble","mqtt"]}),
     )
 }
 
@@ -253,11 +254,14 @@ pub(super) fn execute(
     may_query: bool,
 ) -> Value {
     if !state.owned || !state.permissions.receive {
-        return failure("Protocol tools require a readable stream opened by this client");
+        return failure("Protocol tools require a readable connection opened by this client");
     }
     let Some(key) = state.binding else {
         return failure("Device session ended");
     };
+    if matches!(state.scope, Scope::Mqtt { .. }) {
+        return mqtt_execute(state, name, args);
+    }
     let Ok(current) = app.stream_binding(key.session_id) else {
         return failure("Protocol tools require UART, TCP or BLE");
     };
@@ -392,6 +396,154 @@ pub(super) fn execute(
             )
         }
         _ => failure("Invalid or unauthorized protocol method"),
+    }
+}
+
+const MQTT_CACHE: usize = 24;
+
+pub(super) struct MqttDecoder {
+    codec: MessageProtocol,
+    topic: String,
+    generation: u64,
+    bound_at: Instant,
+    errors: u64,
+    unmatched: u64,
+    messages: u64,
+    oversized: u64,
+    latest: u64,
+    records: VecDeque<Value>,
+}
+
+impl MqttDecoder {
+    pub(super) fn observe(&mut self, packet: &janus_services::Packet) {
+        use janus_services::{Boundary, Route};
+        if packet.boundary != Boundary::Message
+            || !matches!(&packet.route, Route::Topic(topic) if topic == &self.topic)
+            || packet.direction != janus_core::Direction::Rx
+            || packet.timestamp < self.bound_at
+        {
+            return;
+        }
+        self.messages = self.messages.saturating_add(1);
+        if packet.payload.len() > MAX_BYTES {
+            self.oversized = self.oversized.saturating_add(1);
+            return;
+        }
+        let time_ms = packet
+            .timestamp
+            .saturating_duration_since(self.bound_at)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let (errors, unmatched) = self.codec.receive(&packet.payload, |fields, text| {
+            if self.records.len() == MQTT_CACHE {
+                self.records.pop_front();
+            }
+            self.latest = self.latest.saturating_add(1);
+            self.records.push_back(record(&ProtocolRecord {
+                gh: None,
+                metadata: Vec::new(),
+                seq: self.latest,
+                time_ms,
+                route: String::new(),
+                fields,
+                text,
+            }));
+        });
+        self.errors = self.errors.saturating_add(errors);
+        self.unmatched = self.unmatched.saturating_add(unmatched);
+    }
+
+    fn oldest(&self) -> u64 {
+        self.latest.saturating_sub(self.records.len() as u64)
+    }
+}
+
+fn mqtt_execute(state: &mut RouteState, name: &str, args: &Args) -> Value {
+    let Scope::Mqtt { rx, .. } = &state.scope else {
+        return failure("Expected an MQTT device");
+    };
+    if rx.is_empty() {
+        return failure("MQTT device has no exact receive topic");
+    }
+    if name == "protocol_bind" && only(args, &["protocol", "rule", "topic"]) {
+        if args.get("topic").and_then(Value::as_str) != Some(rx.as_str()) {
+            return failure("Bind only the exact MQTT topic granted to this device");
+        }
+        let Some(codec) = config(args).and_then(|config| MessageProtocol::open(config).ok()) else {
+            return failure("Invalid protocol rule or unsupported MQTT message protocol");
+        };
+        let Some(generation) = state.mqtt_generation.checked_add(1) else {
+            return failure("MQTT protocol generation exhausted");
+        };
+        let protocol = codec.id();
+        state.mqtt_generation = generation;
+        state.mqtt_protocol = Some(MqttDecoder {
+            codec,
+            topic: rx.clone(),
+            generation,
+            bound_at: Instant::now(),
+            errors: 0,
+            unmatched: 0,
+            messages: 0,
+            oversized: 0,
+            latest: 0,
+            records: VecDeque::new(),
+        });
+        return output(json!({"protocol":protocol,"topic":rx,"generation":generation,"after":0}));
+    }
+    let Some(active) = state
+        .mqtt_protocol
+        .as_ref()
+        .filter(|binding| binding.topic == *rx)
+    else {
+        return failure("No current MQTT protocol binding owned by this client");
+    };
+    let oldest = active.oldest();
+    if name == "protocol_status" && args.is_empty() {
+        return output(json!({
+            "protocol":active.codec.id(),"topic":rx,"generation":active.generation,
+            "messages":active.messages,"records":active.latest,"cached":active.records.len(),
+            "dropped":oldest,"oldest_after":oldest,"parse_errors":active.errors,
+            "oversized":active.oversized,"unmatched":active.unmatched
+        }));
+    }
+    if args.get("generation").and_then(Value::as_u64) != Some(active.generation) {
+        return failure("Protocol generation changed; refresh protocol_status");
+    }
+    match name {
+        "protocol_unbind" if only(args, &["generation"]) => {
+            state.mqtt_protocol = None;
+            output(json!({"protocol":"raw","topic":rx}))
+        }
+        "protocol_read" if only(args, &["generation", "after", "limit"]) => {
+            let Some(after) =
+                direct_number(args, "after", Some(0_u64)).filter(|n| *n <= active.latest)
+            else {
+                return failure("Invalid protocol cursor");
+            };
+            let Some(limit) =
+                direct_number(args, "limit", Some(MAX_READ)).filter(|n| (1..=MAX_READ).contains(n))
+            else {
+                return failure("Invalid decoded record limit");
+            };
+            if after < oldest {
+                return output(
+                    json!({"status":"cursor_expired","oldest_after":oldest,"latest":active.latest}),
+                );
+            }
+            let rows: Vec<_> = active
+                .records
+                .iter()
+                .skip((after - oldest) as usize)
+                .take(limit)
+                .collect();
+            output(
+                json!({"status":"ok","topic":rx,"generation":active.generation,
+                "after":after + rows.len() as u64,"records":rows}),
+            )
+        }
+        _ => failure("MQTT decoders are passive; typed commands require a supported byte stream"),
     }
 }
 
@@ -543,6 +695,139 @@ mod tests {
             app.pump();
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn mqtt_requires_exact_topic_and_isolates_packets_cursors_and_generations() {
+        use janus_core::Direction::{Rx, Tx};
+        use janus_services::{Boundary, Packet, Route};
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 7,
+        };
+        let mut state = RouteState::new(
+            key,
+            Scope::Mqtt {
+                rx: "fixture/in".into(),
+                tx: "fixture/out".into(),
+            },
+            Level::Advanced.permissions(),
+        );
+        let mut app = AppService::with_mode(ServiceMode::Mock);
+        let bind = |topic| json!({"protocol":"json-lines","topic":topic,"rule":{"pointer":"/x","channel":"temperature"}});
+        assert_eq!(
+            call(&mut app, &mut state, "protocol_bind", bind("fixture/in"))["isError"],
+            true
+        );
+        state.owned = true;
+        assert_eq!(
+            call(&mut app, &mut state, "protocol_bind", bind("fixture/+"))["isError"],
+            true
+        );
+        assert_eq!(
+            call(
+                &mut app,
+                &mut state,
+                "protocol_bind",
+                json!({"protocol":"gh-uprotocol","topic":"fixture/in"})
+            )["isError"],
+            true
+        );
+        let bound = body(call(
+            &mut app,
+            &mut state,
+            "protocol_bind",
+            bind("fixture/in"),
+        ));
+        assert_eq!(bound["generation"], 1);
+        let event = |session, topic: &str, dir, bytes: &[u8]| AppEvent::Transport {
+            session,
+            sequence: 1,
+            event: TransportEvent::Data {
+                packet: Packet {
+                    timestamp: Instant::now(),
+                    direction: dir,
+                    route: Route::Topic(topic.into()),
+                    boundary: Boundary::Message,
+                    payload: bytes.into(),
+                    retain: false,
+                    mqtt_qos: None,
+                },
+                request_id: None,
+            },
+        };
+        state.observe(&event(key, "fixture/other", Rx, br#"{"x":99}"#));
+        state.observe(&event(key, "fixture/in", Tx, br#"{"x":98}"#));
+        state.observe(&event(
+            SessionKey { epoch: 8, ..key },
+            "fixture/in",
+            Rx,
+            br#"{"x":97}"#,
+        ));
+        state.observe(&event(key, "fixture/in", Rx, br#"{"x":"#));
+        state.observe(&event(key, "fixture/in", Rx, b"12}"));
+        state.observe(&event(key, "fixture/in", Rx, br#"{"x":27.5}"#));
+        let read = |app: &mut AppService, state: &mut RouteState, after| {
+            body(call(
+                app,
+                state,
+                "protocol_read",
+                json!({"generation":1,"after":after}),
+            ))
+        };
+        let result = read(&mut app, &mut state, 0);
+        assert_eq!(result["records"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["records"][0]["fields"],
+            json!([["temperature", 27.5]])
+        );
+        state.observe(&event(key, "fixture/in", Rx, &vec![b'x'; MAX_BYTES + 1]));
+        let status = body(call(&mut app, &mut state, "protocol_status", json!({})));
+        assert_eq!(status["messages"], 4);
+        assert_eq!(status["parse_errors"], 2);
+        assert_eq!(status["oversized"], 1);
+        for _ in 0..MQTT_CACHE {
+            state.observe(&event(key, "fixture/in", Rx, br#"{"x":1}"#));
+        }
+        assert_eq!(read(&mut app, &mut state, 0)["status"], "cursor_expired");
+        assert_eq!(read(&mut app, &mut state, 1)["after"], 9);
+        assert_eq!(
+            body(call(
+                &mut app,
+                &mut state,
+                "protocol_bind",
+                bind("fixture/in")
+            ))["generation"],
+            2
+        );
+        assert_eq!(
+            call(
+                &mut app,
+                &mut state,
+                "protocol_read",
+                json!({"generation":1})
+            )["isError"],
+            true
+        );
+        assert_eq!(
+            call(
+                &mut app,
+                &mut state,
+                "protocol_commands",
+                json!({"generation":2})
+            )["isError"],
+            true
+        );
+        body(call(
+            &mut app,
+            &mut state,
+            "protocol_unbind",
+            json!({"generation":2}),
+        ));
+        assert_eq!(
+            call(&mut app, &mut state, "protocol_status", json!({}))["isError"],
+            true
+        );
     }
 
     #[test]

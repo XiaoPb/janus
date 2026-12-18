@@ -58,7 +58,7 @@
 | `rfc2217_open` | 连接 TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | 连接中的 RFC 2217 客户端配置（用 tcp_* 收发）。 |
 | `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
 | `protocol_catalog` | 绑定与读取协议 | `{}` | 解析器 ID 与配置要求。 |
-| `protocol_bind` | 绑定与读取协议 | `{device, protocol, rule?}` | 绑定解析器，返回代次及初始游标。 |
+| `protocol_bind` | 绑定与读取协议 | `{device, protocol, topic?, rule?}` | 绑定解析器，返回代次及初始游标。 |
 | `protocol_unbind` | 绑定与读取协议 | `{device, generation}` | 仅卸载本客户端的解析器。 |
 | `protocol_status` | 绑定与读取协议 | `{device}` | 解析器代次、历史计数与错误数。 |
 | `protocol_read` | 绑定与读取协议 | `{device, generation, after?, limit?}` | 读取最多 8 条解析记录；游标失效时明确返回。 |
@@ -83,7 +83,9 @@
 成功结果的 JSON 位于 MCP 的 `content` 文本项内；失败返回 `isError` 与原因文本。用原客户端、原设备和非负整数请求编号轮询；回执 30 秒过期，每路最多保留 32 项。完成回执只说明本地操作完成，不代表对端设备已执行。
 
 
-协议工具只作用于客户端自己打开的串口、TCP/RFC 2217 或 BLE 字节流。不会接管界面绑定的解析器，不回放旧接收，也不解码 MQTT 主题。BLE 使用连接时选定的收发特征。需同时启用「绑定与读取协议」和「读取主动连接」；类型化查询还需启用「发送只读协议查询」和「向主动连接发送」。
+协议工具只作用于客户端自己打开的串口、TCP/RFC 2217、BLE 或 MQTT。不会接管界面绑定的解析器，也不回放绑定前的接收。BLE 使用连接时选定的收发特征。需同时启用「绑定与读取协议」和「读取主动连接」；字节流的类型化查询还需启用「发送只读协议查询」和「向主动连接发送」。
+
+MQTT 调用 `protocol_bind` 时必须填写该设备已收到 SUBACK 的精确 RX `topic`。例如以 `json-lines` 解析 `sensor/in`，传 `{"device":1,"topic":"sensor/in","protocol":"json-lines","rule":{"pointer":"/temperature","channel":"temperature"}}`。每条消息独立解析，文本不要求尾部换行，二进制仍须包含完整协议帧。超过 2 KiB 的消息计入 `oversized`，不截断解析。每个主题句柄独立保留最近 24 条解析记录；不会自动订阅其他主题、拼接跨消息数据，或通过 MQTT 执行 GH 类型化查询。
 
 JSON Lines 的规则填写 pointer（JSON Pointer）和 channel。分割符或正则规则的字段填写 index/name，可选 text=true。分割列从 0 开始，正则捕获组从 1 开始。波形正则填写 pattern，二进制波形填写 layout 和 sync。读数或查询须传入绑定返回的 generation；游标失效时用 oldest_after 明确选择继续位置。命令从 protocol_commands 获取，当前只支持 GH3220 版本、状态和寄存器查询及 GH RPC 链路、寄存器查询，不含寄存器写入、启停或 OTA。发送完成不代表设备已应答。
 

@@ -58,7 +58,7 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `rfc2217_open` | Connect TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | Pending RFC 2217 client profile (data tools use tcp_*). |
 | `mqtt_open` | Connect MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | Pending profile; specify a host and port or saved profile, not both. |
 | `protocol_catalog` | Bind and read protocols | `{}` | Decoder IDs and rule requirements. |
-| `protocol_bind` | Bind and read protocols | `{device, protocol, rule?}` | Bind a decoder and return its generation and initial cursor. |
+| `protocol_bind` | Bind and read protocols | `{device, protocol, topic?, rule?}` | Bind a decoder and return its generation and initial cursor. |
 | `protocol_unbind` | Bind and read protocols | `{device, generation}` | Detach this client's decoder only. |
 | `protocol_status` | Bind and read protocols | `{device}` | Decoder generation, history counts and errors. |
 | `protocol_read` | Bind and read protocols | `{device, generation, after?, limit?}` | Read up to eight decoded records; explicit cursor expiry. |
@@ -83,7 +83,9 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 Tool success is wrapped in MCP `content`; the text item contains JSON. A tool failure sets `isError` and returns an explanatory text item. Poll with the original client, handle and nonnegative integer request ID; receipts expire after 30 seconds and are bounded to 32 per route. Completion confirms local operation, not a device-level response.
 
 
-The protocol tools work only on a UART, TCP/RFC 2217, or BLE stream opened by the caller. They do not take over a decoder set by the Janus UI, replay old RX, or decode MQTT topics. A BLE binding keeps its negotiated RX/TX pair. Enable **Bind and read protocols** and the direct receive capability; typed queries additionally require **Send read-only protocol queries** and the direct send capability.
+The protocol tools work on a UART, TCP/RFC 2217, BLE or MQTT connection opened by the caller. They do not take over a UI decoder or replay RX received before binding. A BLE binding keeps its negotiated RX/TX pair. Enable **Bind and read protocols** and the direct receive capability. Typed stream queries also require **Send read-only protocol queries** and the direct send capability.
+
+For MQTT, `protocol_bind` requires the exact RX `topic` acknowledged by the broker. Example: `{"device":1,"topic":"sensor/in","protocol":"json-lines","rule":{"pointer":"/temperature","channel":"temperature"}}`. Each message is decoded independently; text needs no trailing newline, and binary data must contain complete protocol frames. Messages over 2 KiB are counted as `oversized` rather than truncated. Each topic handle keeps 24 decoded records. The decoder adds no subscriptions, never joins multiple messages, and cannot issue typed GH commands over MQTT.
 
 For JSON Lines, set pointer (a JSON Pointer) and channel. For delimiter or regex rules, supply field entries with index/name and optional text=true. Column indices are zero-based and regex captures are one-based. For waveform regex set pattern; for binary waveform set layout and sync. Pass the returned generation to reads and queries. If the cursor expired, use oldest_after to resume explicitly. Only use command IDs from protocol_commands. Firmware/version and register queries for GH3220, and link/register queries for GH RPC, do not include register writes, start/stop or OTA. A transmitted query is not a matched device reply.
 
