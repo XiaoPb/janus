@@ -1,6 +1,7 @@
 //! User-reviewed, local-only feedback. GitHub receives just a fixed issue type.
 use super::*;
 use crate::runtime_log::{self, Recent};
+use gpui_kit::component::Sizable as _;
 use std::{cell::OnceCell, io::Write, path::Path};
 
 const EMAIL: &str = "lzh175603@163.com";
@@ -192,6 +193,9 @@ pub(super) fn panel(
         .gap(px(space::MD))
         .child(
             Checkbox::new("feedback-hide")
+                .with_size(gpui_kit::component::Size::Large)
+                .min_h(px(crate::ui::design::control::FORM))
+                .items_center()
                 .label(w("隐藏文件和文件夹名称", "Hide file and folder names"))
                 .checked(!s.reveal)
                 .on_change(cx.listener(|app, value: &bool, _, cx| {
@@ -202,6 +206,9 @@ pub(super) fn panel(
         )
         .child(
             Checkbox::new("feedback-recent")
+                .with_size(gpui_kit::component::Size::Large)
+                .min_h(px(crate::ui::design::control::FORM))
+                .items_center()
                 .label(w("附上最近的日志", "Include recent logs"))
                 .checked(!s.omit_logs)
                 .on_change(cx.listener(|app, value: &bool, _, cx| {

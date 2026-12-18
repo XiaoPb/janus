@@ -1649,6 +1649,9 @@ pub(super) fn view(
     ] {
         actions = actions.child(
             Checkbox::new(id)
+                .with_size(gpui_kit::component::Size::Large)
+                .min_h(px(crate::ui::design::control::FORM))
+                .items_center()
                 .label(label)
                 .checked(valid && if write { e.grant.write } else { e.grant.read })
                 .disabled(busy || ws.key.is_none())

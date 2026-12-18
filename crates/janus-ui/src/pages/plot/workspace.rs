@@ -2756,6 +2756,9 @@ fn csv_options(
             ))
             .child(
                 gpui_kit::component::checkbox::Checkbox::new("csv-numeric-x")
+                    .with_size(gpui_kit::component::Size::Large)
+                    .min_h(px(crate::ui::design::control::FORM))
+                    .items_center()
                     .label(if en { "Numeric X" } else { "数字 X" })
                     .checked(w.pane.file.numeric_x)
                     .on_change(pane::listen(cx, |app, _, _, cx| {
@@ -2855,6 +2858,9 @@ fn csv_options(
     if !w.pane.pending && (w.pane.file.allow_na || w.pane.preview.error.is_some()) {
         panel = panel.child(
             gpui_kit::component::checkbox::Checkbox::new("csv-allow-na")
+                .with_size(gpui_kit::component::Size::Large)
+                .min_h(px(crate::ui::design::control::FORM))
+                .items_center()
                 .label(if en { "Allow N/A" } else { "允许 N/A" })
                 .checked(w.pane.file.allow_na)
                 .on_change(pane::listen(cx, |app, _, window, cx| {
@@ -4523,6 +4529,9 @@ fn render_chart(
         body = body.child(
             actions.child(choices::axis(d, c, Some(id), en, cx)).child(
                 gpui_kit::component::checkbox::Checkbox::new(format!("{prefix}-csv-stats"))
+                    .with_size(gpui_kit::component::Size::Large)
+                    .min_h(px(crate::ui::design::control::FORM))
+                    .items_center()
                     .label(include)
                     .checked(d.include_stats)
                     .on_change(pane::listen(cx, |app, _, _, cx| {

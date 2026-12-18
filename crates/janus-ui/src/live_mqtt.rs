@@ -2402,7 +2402,9 @@ pub(in super::super) fn session(
         .child(div().w(px(ENCODING_WIDTH)).child(format))
         .child(
             Checkbox::new("mqtt-retain")
-                .h(px(control::FORM))
+                .with_size(gpui_kit::component::Size::Large)
+                .min_h(px(crate::ui::design::control::FORM))
+                .items_center()
                 .checked(v.retain)
                 .disabled(off)
                 .label(l("保留", "Retain"))

@@ -352,7 +352,9 @@ impl Form {
                 let form = self.clone();
                 checks.push(
                     Checkbox::new(format!("profile-{:?}-{key:?}", self.field.entity_id()))
-                        .h(px(control::FORM))
+                        .with_size(gpui_kit::component::Size::Large)
+                        .min_h(px(crate::ui::design::control::FORM))
+                        .items_center()
                         .label(label)
                         .checked(current == 1)
                         .disabled(self.busy || (key == Rts && p.flow == 1))

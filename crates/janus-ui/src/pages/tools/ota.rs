@@ -1,6 +1,7 @@
 //! Two protocol-specific drafts. Only AppService owns a live BLE transport.
 use super::*;
 use crate::ui::grid::{Columns, Grid};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::checkbox::Checkbox;
 use janus_services::{OtaEvent, OtaJob, ota::UpgradeOptions};
 use janus_services::{
@@ -583,6 +584,9 @@ fn settings(
                  change: fn(&mut UpgradeOptions, bool),
                  cx: &mut Context<JanusApp>| {
         Checkbox::new(id)
+            .with_size(gpui_kit::component::Size::Large)
+            .min_h(px(crate::ui::design::control::FORM))
+            .items_center()
             .label(label)
             .checked(checked)
             .disabled(d.busy())

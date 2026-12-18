@@ -494,6 +494,9 @@ fn v5_controls(
         .gap(px(space::XS))
         .child(
             Checkbox::new("mqtt5-no-local")
+                .with_size(gpui_kit::component::Size::Large)
+                .min_h(px(crate::ui::design::control::FORM))
+                .items_center()
                 .checked(v5.no_local)
                 .disabled(off)
                 .label(l("不接收本地发布", "No Local"))
@@ -503,6 +506,9 @@ fn v5_controls(
         )
         .child(
             Checkbox::new("mqtt5-retain-as-published")
+                .with_size(gpui_kit::component::Size::Large)
+                .min_h(px(crate::ui::design::control::FORM))
+                .items_center()
                 .checked(v5.retain_as_published)
                 .disabled(off)
                 .label(l("保留发布标记", "Retain as Published"))
