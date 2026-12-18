@@ -1,0 +1,742 @@
+//! Typed protocol operations on MCP-owned streams. The protocol workspace
+//! and any decoder selected there retain ownership of their own bindings.
+use super::*;
+use janus_services::{
+    AppService, Gh3220Command, GhRpcCommand, ProtocolConfig, ProtocolRecord, StreamBinding,
+    TypedPhase,
+    line_rules::{LineField, LineKind, LineRule, LineSource, PayloadSelector, TextPayloadBase},
+};
+
+const METHODS: &[&str] = &[
+    "protocol_catalog",
+    "protocol_bind",
+    "protocol_unbind",
+    "protocol_status",
+    "protocol_read",
+    "protocol_commands",
+    "protocol_query",
+    "protocol_poll",
+];
+const MAX_READ: usize = 8;
+
+pub(super) struct Access {
+    binding: StreamBinding,
+    query: Option<u64>,
+    rebind: bool,
+}
+impl Access {
+    pub(super) fn invalidate(&mut self, data: bool) {
+        self.query = None;
+        self.rebind |= data;
+    }
+}
+
+pub(super) fn handles(method: &str) -> bool {
+    METHODS.contains(&method)
+}
+
+pub(super) fn allows(global: Permissions, mask: u16, method: &str) -> bool {
+    let scope = Direct::route_permissions(mask, global);
+    if !handles(method)
+        || !global.connections
+        || !scope.receive
+        || mask & Direct::Protocol.bit() == 0
+    {
+        return false;
+    }
+    if matches!(
+        method,
+        "protocol_query" | "protocol_poll" | "protocol_commands"
+    ) {
+        return scope.send && mask & Direct::ProtocolQuery.bit() != 0;
+    }
+    true
+}
+
+pub(super) fn tools(global: Permissions, mask: u16) -> Vec<Value> {
+    let device = json!({"type":"integer","minimum":1});
+    let generation = json!({"type":"integer","minimum":0});
+    let mut list = Vec::new();
+    for (name, description, requirements, options) in [
+        (
+            "protocol_catalog",
+            "List available resident stream decoders.",
+            vec![],
+            json!({}),
+        ),
+        (
+            "protocol_bind",
+            "Bind a decoder to a stream opened by this MCP client.",
+            vec!["device", "protocol"],
+            json!({
+                "protocol":{"type":"string"},"rule":{"type":"object","additionalProperties":false,"properties":{
+                    "pointer":{"type":"string"},"channel":{"type":"string"},"delimiter":{"type":"string"},"pattern":{"type":"string"},"layout":{"type":"string"},"sync":{"type":"string"},
+                    "fields":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["index","name"],"properties":{
+                        "index":{"type":"integer","minimum":0,"maximum":255},"name":{"type":"string"},"text":{"type":"boolean"}
+                    }}}
+                }}
+            }),
+        ),
+        (
+            "protocol_unbind",
+            "Detach only this client's exact current decoder.",
+            vec!["device", "generation"],
+            json!({}),
+        ),
+        (
+            "protocol_status",
+            "Inspect decoder generation and bounded history counters.",
+            vec!["device"],
+            json!({}),
+        ),
+        (
+            "protocol_read",
+            "Read new decoded records after a caller-owned cursor.",
+            vec!["device", "generation"],
+            json!({
+                "after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":MAX_READ}
+            }),
+        ),
+        (
+            "protocol_commands",
+            "List only the read-only commands available to this client on this protocol.",
+            vec!["device", "generation"],
+            json!({}),
+        ),
+        (
+            "protocol_query",
+            "Send a typed read-only command. A request ID is not a device reply.",
+            vec!["device", "generation", "command"],
+            json!({
+                "command":{"type":"string"},"kind":{"type":"integer","minimum":0,"maximum":255},
+                "address":{"type":"integer","minimum":0,"maximum":65535},"count":{"type":"integer","minimum":1,"maximum":16}
+            }),
+        ),
+        (
+            "protocol_poll",
+            "Read the result of the caller's own typed query.",
+            vec!["device", "generation", "request"],
+            json!({
+                "request":{"type":"integer","minimum":1}
+            }),
+        ),
+    ] {
+        if !allows(global, mask, name) {
+            continue;
+        }
+        let mut options = options;
+        if requirements.contains(&"device") {
+            options["device"] = device.clone();
+        }
+        if requirements.contains(&"generation") {
+            options["generation"] = generation.clone();
+        }
+        list.push(json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","additionalProperties":false,"required":requirements,"properties":options
+        }}));
+    }
+    list
+}
+
+pub(super) fn catalog(app: &AppService) -> Value {
+    output(
+        json!({"protocols":app.protocol_catalog().iter().filter(|d| d.id!="rpc")
+        .map(|d|json!({"id":d.id,"version":d.version,"name":d.name,
+            "rule_required":matches!(d.id,"json-lines"|"line-regex"|"line-delimited"|"wave-regex"|"wave-binary")}))
+        .collect::<Vec<_>>(),
+        "transports":["uart","tcp","ble"]}),
+    )
+}
+
+type Args = serde_json::Map<String, Value>;
+
+fn only(args: &Args, keys: &[&str]) -> bool {
+    args.keys().all(|k| keys.contains(&k.as_str()))
+}
+
+fn config(args: &Args) -> Option<ProtocolConfig> {
+    let id = direct_string(args, "protocol", None, 32)?;
+    if matches!(id, "raw" | "rpc") {
+        return None;
+    }
+    let rule = match args.get("rule") {
+        None if matches!(
+            id,
+            "json-lines" | "line-regex" | "line-delimited" | "wave-regex" | "wave-binary"
+        ) =>
+        {
+            return None;
+        }
+        None => None,
+        Some(data) => {
+            let obj = data.as_object()?;
+            Some(match id {
+                "json-lines" if only(obj, &["pointer", "channel"]) => LineRule::TextPayload {
+                    selector: PayloadSelector::Whole,
+                    base: TextPayloadBase::Json {
+                        pointer: direct_string(obj, "pointer", None, 256)?.to_owned(),
+                        channel: direct_string(obj, "channel", None, 64)?.to_owned(),
+                    },
+                },
+                "wave-regex" if only(obj, &["pattern"]) => LineRule::WaveRegex {
+                    pattern: direct_string(obj, "pattern", None, 2048)?.to_owned(),
+                },
+                "wave-binary" if only(obj, &["layout", "sync"]) => LineRule::WaveBinary {
+                    layout: direct_string(obj, "layout", None, 1024)?.to_owned(),
+                    sync: direct_string(obj, "sync", None, 256)?.to_owned(),
+                },
+                "line-delimited" if only(obj, &["delimiter", "fields"]) => LineRule::Delimited {
+                    delimiter: direct_string(obj, "delimiter", None, 16)?.to_owned(),
+                    fields: fields(obj, false)?,
+                },
+                "line-regex" if only(obj, &["pattern", "fields"]) => LineRule::Regex {
+                    pattern: direct_string(obj, "pattern", None, 2048)?.to_owned(),
+                    fields: fields(obj, true)?,
+                },
+                _ => return None,
+            })
+        }
+    };
+    Some(ProtocolConfig {
+        id: id.to_owned(),
+        version: 1,
+        line: rule,
+    })
+}
+
+fn fields(obj: &Args, captures: bool) -> Option<Vec<LineField>> {
+    let entries = obj.get("fields")?.as_array()?;
+    if entries.is_empty() || entries.len() > 32 {
+        return None;
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let o = entry.as_object()?;
+            if !only(o, &["index", "name", "text"]) {
+                return None;
+            }
+            let n = direct_number::<usize>(o, "index", None)
+                .filter(|n| *n <= 255 && (!captures || *n > 0))?;
+            let alias = direct_string(o, "name", None, 64)?.to_owned();
+            let kind = match o.get("text") {
+                None | Some(Value::Bool(false)) => LineKind::Number,
+                Some(Value::Bool(true)) => LineKind::Text,
+                _ => return None,
+            };
+            Some(LineField {
+                source: if captures {
+                    LineSource::Group(n)
+                } else {
+                    LineSource::Column(n)
+                },
+                alias,
+                kind,
+            })
+        })
+        .collect()
+}
+
+fn routes_match(service: &AppService, state: &RouteState, binding: StreamBinding) -> bool {
+    match &state.scope {
+        Scope::Uart | Scope::Tcp => true,
+        Scope::Ble { rx, tx, .. } => service.protocol_ble_paths(binding) == Some([*rx, *tx]),
+        Scope::Mqtt { .. } => false,
+    }
+}
+
+pub(super) fn execute(
+    state: &mut RouteState,
+    app: &mut AppService,
+    name: &str,
+    args: &Args,
+    may_query: bool,
+) -> Value {
+    if !state.owned || !state.permissions.receive {
+        return failure("Protocol tools require a readable stream opened by this client");
+    }
+    let Some(key) = state.binding else {
+        return failure("Device session ended");
+    };
+    let Ok(current) = app.stream_binding(key.session_id) else {
+        return failure("Protocol tools require UART, TCP or BLE");
+    };
+    if app.session_key(key.session_id) != Some(key) || !routes_match(app, state, current) {
+        return failure("Protocol stream or BLE routes changed");
+    }
+    if name == "protocol_bind" && only(args, &["protocol", "rule"]) {
+        if state.protocol_seed != Some(current)
+            && !state
+                .protocol
+                .as_ref()
+                .is_some_and(|p| p.binding == current)
+        {
+            return failure("Decoder is controlled by Janus, not this client");
+        }
+        let Some(config) = config(args) else {
+            return failure("Invalid or unsupported protocol rule");
+        };
+        let next = match state.scope {
+            Scope::Ble { rx, tx, .. } => {
+                app.bind_ble_protocol(current, [rx, tx], config, None, None)
+            }
+            _ => app.bind_protocol_config(current, config),
+        };
+        let Ok(binding) = next else {
+            return failure(
+                "Could not bind protocol; check decoder options and active recording or commands",
+            );
+        };
+        state.protocol_seed = None;
+        state.protocol = Some(Access {
+            binding,
+            query: None,
+            rebind: false,
+        });
+        return output(
+            json!({"protocol":binding.protocol.id,"generation":binding.generation,"after":0}),
+        );
+    }
+    let Some(access) = state.protocol.as_mut().filter(|p| p.binding == current) else {
+        return failure("No current protocol binding owned by this client");
+    };
+    if name == "protocol_status" && args.is_empty() {
+        if access.rebind {
+            return output(json!({"protocol":current.protocol.id,"requires_rebind":true}));
+        }
+        let Ok(status) = app.protocol_summary(current) else {
+            return failure("Protocol binding expired");
+        };
+        return output(
+            json!({"protocol":current.protocol.id,"generation":current.generation,
+            "records":status.records,"cached":status.cached_frames,"dropped":status.dropped,
+            "oldest_after":status.records.saturating_sub(status.cached_frames),
+            "parse_errors":status.errors,"replies":status.replies,"unmatched":status.unmatched}),
+        );
+    }
+    if args.get("generation").and_then(Value::as_u64) != Some(current.generation) {
+        return failure("Protocol generation changed; refresh protocol_status");
+    }
+    if name == "protocol_unbind" && only(args, &["generation"]) {
+        let Ok(raw) = app.unbind_protocol(current) else {
+            return failure("Cannot detach active protocol recording or command");
+        };
+        state.protocol = None;
+        state.protocol_seed = Some(raw);
+        return output(json!({"protocol":"raw"}));
+    }
+    if access.rebind {
+        return failure("Bind the decoder again after changing access");
+    }
+    match name {
+        "protocol_read" if only(args, &["generation", "after", "limit"]) => {
+            let Some(after) = direct_number(args, "after", Some(0_u64)) else {
+                return failure("Invalid protocol cursor");
+            };
+            let Some(limit) =
+                direct_number(args, "limit", Some(MAX_READ)).filter(|n| (1..=MAX_READ).contains(n))
+            else {
+                return failure("Invalid decoded record limit");
+            };
+            read(app, current, after, limit)
+        }
+        "protocol_commands" if may_query && only(args, &["generation"]) => {
+            output(json!({"queries":queries(current.protocol.id)}))
+        }
+        "protocol_query" if may_query => submit(app, access, args),
+        "protocol_poll" if may_query && only(args, &["generation", "request"]) => {
+            let Some(request) = access
+                .query
+                .filter(|n| Some(*n) == args.get("request").and_then(Value::as_u64))
+            else {
+                return failure("Unknown protocol request");
+            };
+            let Some(status) = app
+                .typed_status(current)
+                .filter(|s| s.request_id == request)
+            else {
+                return failure("Protocol request no longer available");
+            };
+            let name = match status.phase {
+                TypedPhase::Queued => "queued",
+                TypedPhase::Transmitted => "transmitted",
+                TypedPhase::Matched => "matched",
+                TypedPhase::Rejected => "rejected",
+                TypedPhase::Failed => "failed",
+                TypedPhase::TimedOut => "timed_out",
+                TypedPhase::Cancelled => "cancelled",
+                TypedPhase::SentWithoutReply => "sent_without_reply",
+            };
+            let payload = status
+                .value
+                .as_deref()
+                .filter(|_| status.phase == TypedPhase::Matched);
+            let bytes = payload.map(|p| {
+                p.iter()
+                    .take(1024)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            });
+            let version_text = payload
+                .filter(|_| status.id == "gh3220.version")
+                .and_then(|p| std::str::from_utf8(p).ok())
+                .map(|s| {
+                    s.trim_end_matches('\0')
+                        .chars()
+                        .take(256)
+                        .collect::<String>()
+                });
+            output(
+                json!({"request":request,"status":name,"elapsed_ms":status.elapsed_ms,"value_hex":bytes,
+                "version_text":version_text,"truncated":payload.is_some_and(|p|p.len()>1024)}),
+            )
+        }
+        _ => failure("Invalid or unauthorized protocol method"),
+    }
+}
+
+fn read(app: &AppService, binding: StreamBinding, after: u64, limit: usize) -> Value {
+    let Ok(s) = app.protocol_summary(binding) else {
+        return failure("Protocol binding expired");
+    };
+    if after > s.records {
+        return failure("Protocol cursor is ahead of the stream");
+    }
+    let oldest = s.records.saturating_sub(s.cached_frames);
+    if after < oldest {
+        return output(json!({"status":"cursor_expired","oldest_after":oldest,"latest":s.records}));
+    }
+    let mut cursor = after;
+    let mut records = Vec::new();
+    for _ in 0..limit {
+        match app.protocol_next_record(binding, cursor) {
+            Ok(Some(r)) => {
+                cursor = r.seq;
+                records.push(record(&r));
+            }
+            Ok(None) => break,
+            Err(_) => return failure("Decoded record no longer available"),
+        }
+    }
+    output(json!({"status":"ok","generation":binding.generation,"after":cursor,"records":records}))
+}
+
+fn record(row: &ProtocolRecord) -> Value {
+    let bounded = |s: &str, n| s.chars().take(n).collect::<String>();
+    let numeric = |values: &[(String, f64)]| {
+        values
+            .iter()
+            .take(64)
+            .map(|(name, value)| (bounded(name, 64), *value))
+            .collect::<Vec<_>>()
+    };
+    json!({"seq":row.seq,"time_ms":row.time_ms,"gh":row.gh.map(|gh|json!({
+        "function_id":gh.function_id,"frame_id":gh.frame_id,"ordinal":gh.ordinal,"channel_mask":gh.channel_mask
+    })),"fields":numeric(&row.fields),"metadata":numeric(&row.metadata),
+        "text":row.text.iter().take(4).map(|(key,text)|(bounded(key,64),bounded(text,160))).collect::<Vec<_>>(),
+        "truncated":row.fields.len()>64 || row.metadata.len()>64 || row.text.len()>4
+            || row.fields.iter().chain(&row.metadata).any(|(k,_)|k.chars().count()>64)
+            || row.text.iter().any(|(k,v)|k.chars().count()>64 || v.chars().count()>160)})
+}
+
+fn queries(id: &str) -> &'static [&'static str] {
+    match id {
+        "gh-uprotocol" => &[
+            "gh3220.version",
+            "gh3220.max_len",
+            "gh3220.opened_func",
+            "gh3220.reg_read",
+        ],
+        "gh-rpc" => &["gh3036.link_status", "gh3036.reg_read"],
+        _ => &[],
+    }
+}
+
+fn submit(app: &mut AppService, access: &mut Access, args: &Args) -> Value {
+    let binding = access.binding;
+    let Some(id) = direct_string(args, "command", None, 48)
+        .filter(|id| queries(binding.protocol.id).contains(id))
+    else {
+        return failure("Only listed read-only commands are available");
+    };
+    let ticket = match id {
+        "gh3220.version" if only(args, &["generation", "command", "kind"]) => {
+            let Some(kind) = direct_number(args, "kind", Some(1_u8)) else {
+                return failure("Invalid version kind");
+            };
+            app.prepare_typed(binding, id, Some(kind))
+        }
+        "gh3220.max_len" | "gh3220.opened_func" if only(args, &["generation", "command"]) => {
+            app.prepare_typed(binding, id, None)
+        }
+        "gh3036.link_status" if only(args, &["generation", "command"]) => {
+            app.prepare_gh_rpc(binding, &GhRpcCommand::LinkStatus { kind: 0 })
+        }
+        "gh3220.reg_read" | "gh3036.reg_read"
+            if only(args, &["generation", "command", "address", "count"]) =>
+        {
+            let (Some(addr), Some(count)) = (
+                direct_number::<u16>(args, "address", None),
+                direct_number(args, "count", Some(1_u8)).filter(|c| (1..=16).contains(c)),
+            ) else {
+                return failure("Invalid register query range");
+            };
+            if id == "gh3220.reg_read" {
+                app.prepare_gh3220(binding, &Gh3220Command::RegRead { addr, count })
+            } else {
+                app.prepare_gh_rpc(binding, &GhRpcCommand::RegRead { addr, count })
+            }
+        }
+        _ => return failure("Invalid read-only query arguments"),
+    };
+    let Ok(ticket) = ticket else {
+        return failure("Query is not allowed or the protocol is busy");
+    };
+    let Ok(request) = app.submit_typed(ticket) else {
+        return failure("Unable to submit typed query");
+    };
+    access.query = Some(request);
+    output(json!({"request":request,"generation":binding.generation,"status":"queued"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+
+    fn tcp() -> (AppService, RouteState, TcpStream) {
+        let fixture = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        let id = app.connect_tcp(fixture.local_addr().unwrap()).unwrap();
+        let (peer, _) = fixture.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut state = RouteState::new(
+            app.session_key(id).unwrap(),
+            Scope::Tcp,
+            Level::Advanced.permissions(),
+        );
+        state.owned = true;
+        state.protocol_seed = app.stream_binding(id).ok();
+        (app, state, peer)
+    }
+
+    fn call(app: &mut AppService, state: &mut RouteState, name: &str, args: Value) -> Value {
+        execute(state, app, name, args.as_object().unwrap(), true)
+    }
+
+    fn body(reply: Value) -> Value {
+        assert_ne!(
+            reply.get("isError").and_then(Value::as_bool),
+            Some(true),
+            "{reply}"
+        );
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn wait(app: &mut AppService, until: impl Fn(&AppService) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(3);
+        while !until(app) {
+            assert!(Instant::now() < limit, "local protocol event timed out");
+            app.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn protocol_tools_require_explicit_read_and_query_capabilities() {
+        let global = Level::Advanced.permissions();
+        let read = Direct::Protocol.bit() | Direct::Receive.bit();
+        let query = read | Direct::ProtocolQuery.bit() | Direct::Send.bit();
+        assert!(tools(global, 0).is_empty());
+        assert!(allows(global, read, "protocol_bind"));
+        assert!(!allows(global, read, "protocol_query"));
+        assert!(allows(global, query, "protocol_query"));
+        assert!(!allows(
+            Level::ReadOnly.permissions(),
+            query,
+            "protocol_query"
+        ));
+        assert!(!queries("gh-uprotocol").contains(&"gh3220.reg_write"));
+    }
+
+    #[test]
+    fn local_tcp_binding_reads_numbers_and_rejects_other_owner_and_old_generation() {
+        let (mut app, mut state, mut peer) = tcp();
+        let reply = body(call(
+            &mut app,
+            &mut state,
+            "protocol_bind",
+            json!({
+                "protocol":"line-delimited","rule":{"delimiter":",","fields":[{"index":0,"name":"sample"},{"index":1,"name":"note","text":true}]}
+            }),
+        ));
+        let g = reply["generation"].as_u64().unwrap();
+        let key = state.binding.unwrap();
+        peer.write_all(b"42,valid\n").unwrap();
+        wait(&mut app, |app| {
+            app.stream_binding(key.session_id)
+                .ok()
+                .and_then(|b| app.protocol_summary(b).ok())
+                .is_some_and(|s| s.records == 1)
+        });
+        let data = body(call(
+            &mut app,
+            &mut state,
+            "protocol_read",
+            json!({"generation":g,"after":0}),
+        ));
+        assert_eq!(data["after"], 1);
+        assert_eq!(data["records"][0]["fields"], json!([["sample", 42.0]]));
+        assert_eq!(data["records"][0]["text"], json!([["note", "valid"]]));
+        let mut other = RouteState::new(key, Scope::Tcp, state.permissions);
+        let invalid = call(
+            &mut app,
+            &mut other,
+            "protocol_bind",
+            json!({"protocol":"plain-text"}),
+        );
+        assert_eq!(invalid["isError"], true);
+        let wrong = call(
+            &mut app,
+            &mut state,
+            "protocol_read",
+            json!({"generation":g+1,"after":0}),
+        );
+        assert_eq!(wrong["isError"], true);
+        state.protocol.as_mut().unwrap().invalidate(true);
+        let revoked = call(
+            &mut app,
+            &mut state,
+            "protocol_read",
+            json!({"generation":g,"after":0}),
+        );
+        assert_eq!(revoked["isError"], true);
+        assert_eq!(
+            body(call(
+                &mut app,
+                &mut state,
+                "protocol_unbind",
+                json!({"generation":g})
+            ))["protocol"],
+            "raw"
+        );
+    }
+
+    #[test]
+    fn json_pointer_can_read_a_value_but_an_external_rebind_cannot_be_taken_over() {
+        let (mut app, mut state, mut peer) = tcp();
+        let bind = json!({"protocol":"json-lines","rule":{"pointer":"/x","channel":"CH0"}});
+        let g = body(call(&mut app, &mut state, "protocol_bind", bind.clone()))["generation"]
+            .as_u64()
+            .unwrap();
+        let key = state.binding.unwrap();
+        peer.write_all(b"{\"x\":1.25,\"other\":9}\n").unwrap();
+        wait(&mut app, |app| {
+            app.stream_binding(key.session_id)
+                .ok()
+                .and_then(|b| app.protocol_summary(b).ok())
+                .is_some_and(|s| s.records == 1)
+        });
+        assert_eq!(
+            body(call(
+                &mut app,
+                &mut state,
+                "protocol_read",
+                json!({"generation":g})
+            ))["records"][0]["fields"],
+            json!([["CH0", 1.25]])
+        );
+        let mine = state.protocol.as_ref().unwrap().binding;
+        let external = app
+            .bind_protocol_config(
+                mine,
+                ProtocolConfig {
+                    id: "plain-text".into(),
+                    version: 1,
+                    line: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            call(&mut app, &mut state, "protocol_bind", bind)["isError"],
+            true
+        );
+        assert_eq!(app.stream_binding(key.session_id).unwrap(), external);
+    }
+
+    #[test]
+    fn gh3220_query_transmits_a_typed_version_request_but_wire_echo_is_not_a_reply() {
+        let (mut app, mut state, mut peer) = tcp();
+        let g = body(call(
+            &mut app,
+            &mut state,
+            "protocol_bind",
+            json!({"protocol":"gh-uprotocol"}),
+        ))["generation"]
+            .as_u64()
+            .unwrap();
+        let wrong = call(
+            &mut app,
+            &mut state,
+            "protocol_query",
+            json!({"generation":g,"command":"gh3220.reg_write"}),
+        );
+        assert_eq!(wrong["isError"], true);
+        let request = body(call(
+            &mut app,
+            &mut state,
+            "protocol_query",
+            json!({"generation":g,"command":"gh3220.version","kind":1}),
+        ))["request"]
+            .as_u64()
+            .unwrap();
+        let mut frame = [0_u8; 6];
+        peer.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, janus_services::gh3220_version_query());
+        peer.write_all(&frame).unwrap();
+        let key = state.binding.unwrap();
+        wait(&mut app, |app| {
+            app.stream_binding(key.session_id)
+                .ok()
+                .and_then(|b| app.typed_status(b))
+                .is_some_and(|s| s.phase == TypedPhase::Transmitted)
+        });
+        let poll = body(call(
+            &mut app,
+            &mut state,
+            "protocol_poll",
+            json!({"generation":g,"request":request}),
+        ));
+        assert_eq!(poll["status"], "transmitted");
+        assert!(poll["value_hex"].is_null());
+        peer.write_all(&[0xaa, 0x11, 0x19, 3, 1, 1, 0x41, 0x46])
+            .unwrap();
+        wait(&mut app, |app| {
+            app.stream_binding(key.session_id)
+                .ok()
+                .and_then(|b| app.typed_status(b))
+                .is_some_and(|s| s.phase == TypedPhase::Matched)
+        });
+        let matched = body(call(
+            &mut app,
+            &mut state,
+            "protocol_poll",
+            json!({"generation":g,"request":request}),
+        ));
+        assert_eq!(matched["status"], "matched");
+        assert_eq!(matched["value_hex"], "41");
+        assert_eq!(matched["version_text"], "A");
+        assert_eq!(
+            call(
+                &mut app,
+                &mut state,
+                "protocol_poll",
+                json!({"generation":g,"request":request+1})
+            )["isError"],
+            true
+        );
+    }
+}

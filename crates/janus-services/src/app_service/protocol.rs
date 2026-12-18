@@ -374,7 +374,7 @@ impl AppService {
     }
     /// One immutable row at a time; an evicted cursor must never silently jump
     /// to a newer sample. The existing L2 decoder owns all UI field mappings.
-    pub(crate) fn lua_next_record(
+    pub fn protocol_next_record(
         &self,
         expected: StreamBinding,
         after: u64,

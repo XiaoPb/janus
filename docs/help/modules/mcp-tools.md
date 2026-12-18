@@ -56,6 +56,14 @@
 | `tcp_open` | 连接 TCP | `{host, port}` | 连接中的配置句柄。 |
 | `rfc2217_open` | 连接 TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | 连接中的 RFC 2217 客户端配置（用 tcp_* 收发）。 |
 | `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
+| `protocol_catalog` | 绑定与读取协议 | `{}` | 解析器 ID 与配置要求。 |
+| `protocol_bind` | 绑定与读取协议 | `{device, protocol, rule?}` | 绑定解析器，返回代次及初始游标。 |
+| `protocol_unbind` | 绑定与读取协议 | `{device, generation}` | 仅卸载本客户端的解析器。 |
+| `protocol_status` | 绑定与读取协议 | `{device}` | 解析器代次、历史计数与错误数。 |
+| `protocol_read` | 绑定与读取协议 | `{device, generation, after?, limit?}` | 读取最多 8 条解析记录；游标失效时明确返回。 |
+| `protocol_commands` | 只读协议查询 | `{device, generation}` | 当前绑定支持的只读命令。 |
+| `protocol_query` | 只读协议查询 | `{device, generation, command, kind?, address?, count?}` | 提交类型化只读查询，返回请求编号。 |
+| `protocol_poll` | 只读协议查询 | `{device, generation, request}` | 只读取该客户端请求的匹配应答或状态。 |
 | `devices_list` | 任一设备能力 | `{}` | `devices`：当前客户端的在线授权列表，含 `device`、`name`、`transport`、`status`、`owned`。 |
 | `connection_profiles` | 管理连接 | `{}` | `profiles`：含 `profile`、`name`、`transport`、`status`（`available`、`connecting`、`connected`）、`device`（编号或 null）。 |
 | `connection_open` | 管理连接 | `{profile}` | 返回 `status: "connecting"`，或已连接的设备编号。 |
@@ -72,6 +80,11 @@
 | `tcp_poll`、`ble_poll`、`mqtt_poll` | 发送数据 | `{id, device?}` | 同样的回执格式，`lines: null`。 |
 
 成功结果的 JSON 位于 MCP 的 `content` 文本项内；失败返回 `isError` 与原因文本。用原客户端、原设备和非负整数请求编号轮询；回执 30 秒过期，每路最多保留 32 项。完成回执只说明本地操作完成，不代表对端设备已执行。
+
+
+协议工具只作用于客户端自己打开的串口、TCP/RFC 2217 或 BLE 字节流。不会接管界面绑定的解析器，不回放旧接收，也不解码 MQTT 主题。BLE 使用连接时选定的收发特征。需同时启用「绑定与读取协议」和「读取主动连接」；类型化查询还需启用「发送只读协议查询」和「向主动连接发送」。
+
+JSON Lines 的规则填写 pointer（JSON Pointer）和 channel。分割符或正则规则的字段填写 index/name，可选 text=true。分割列从 0 开始，正则捕获组从 1 开始。波形正则填写 pattern，二进制波形填写 layout 和 sync。读数或查询须传入绑定返回的 generation；游标失效时用 oldest_after 明确选择继续位置。命令从 protocol_commands 获取，当前只支持 GH3220 版本、状态和寄存器查询及 GH RPC 链路、寄存器查询，不含寄存器写入、启停或 OTA。发送完成不代表设备已应答。
 
 ## 路由与连接边界
 

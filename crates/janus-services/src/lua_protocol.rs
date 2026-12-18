@@ -371,7 +371,7 @@ impl Invocation {
             }
             Operation::Frame { after, until } => {
                 if let Some(row) = service
-                    .lua_next_record(b, *after)
+                    .protocol_next_record(b, *after)
                     .map_err(|e| e.to_string())?
                 {
                     Ok(Some(

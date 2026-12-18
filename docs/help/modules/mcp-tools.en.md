@@ -56,6 +56,14 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `tcp_open` | Connect TCP | `{host, port}` | Pending profile. |
 | `rfc2217_open` | Connect TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | Pending RFC 2217 client profile (data tools use tcp_*). |
 | `mqtt_open` | Connect MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | Pending profile; specify a host and port or saved profile, not both. |
+| `protocol_catalog` | Bind and read protocols | `{}` | Decoder IDs and rule requirements. |
+| `protocol_bind` | Bind and read protocols | `{device, protocol, rule?}` | Bind a decoder and return its generation and initial cursor. |
+| `protocol_unbind` | Bind and read protocols | `{device, generation}` | Detach this client's decoder only. |
+| `protocol_status` | Bind and read protocols | `{device}` | Decoder generation, history counts and errors. |
+| `protocol_read` | Bind and read protocols | `{device, generation, after?, limit?}` | Read up to eight decoded records; explicit cursor expiry. |
+| `protocol_commands` | Protocol query | `{device, generation}` | Read-only commands supported by this binding. |
+| `protocol_query` | Protocol query | `{device, generation, command, kind?, address?, count?}` | Submit a typed read-only query; returns a request ID. |
+| `protocol_poll` | Protocol query | `{device, generation, request}` | Read only the submitting client's matching reply or status. |
 | `devices_list` | Any device capability | `{}` | `devices` array of the caller’s live grants: `device`, `name`, `transport`, `status`, `owned`. |
 | `connection_profiles` | Manage connections | `{}` | `profiles` array: `profile`, `name`, `transport`, `status` (`available`, `connecting`, `connected`), `device` (number or null). |
 | `connection_open` | Manage connections | `{profile}` | `status: "connecting"` (or the already connected handle). |
@@ -72,6 +80,11 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `tcp_poll`, `ble_poll`, `mqtt_poll` | Send data | `{id, device?}` | Same receipt format, with `lines: null`. |
 
 Tool success is wrapped in MCP `content`; the text item contains JSON. A tool failure sets `isError` and returns an explanatory text item. Poll with the original client, handle and nonnegative integer request ID; receipts expire after 30 seconds and are bounded to 32 per route. Completion confirms local operation, not a device-level response.
+
+
+The protocol tools work only on a UART, TCP/RFC 2217, or BLE stream opened by the caller. They do not take over a decoder set by the Janus UI, replay old RX, or decode MQTT topics. A BLE binding keeps its negotiated RX/TX pair. Enable **Bind and read protocols** and the direct receive capability; typed queries additionally require **Send read-only protocol queries** and the direct send capability.
+
+For JSON Lines, set pointer (a JSON Pointer) and channel. For delimiter or regex rules, supply field entries with index/name and optional text=true. Column indices are zero-based and regex captures are one-based. For waveform regex set pattern; for binary waveform set layout and sync. Pass the returned generation to reads and queries. If the cursor expired, use oldest_after to resume explicitly. Only use command IDs from protocol_commands. Firmware/version and register queries for GH3220, and link/register queries for GH RPC, do not include register writes, start/stop or OTA. A transmitted query is not a matched device reply.
 
 ## Route and connection limits
 

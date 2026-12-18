@@ -118,3 +118,5 @@
 - 窄工具栏短标签：「加图」「数据源」「导入 / Import」「框选」；用途与完整名称一致。
 
 - MCP 客户端主动连接：主动发现与连接 / Direct discovery and connections、发现串口 / Discover serial ports、打开串口 / Open serial ports、扫描 BLE / Scan BLE、连接 BLE / Connect BLE、连接 TCP / Connect TCP、连接 MQTT / Connect MQTT、连接公网 / Connect to public networks、读取主动连接 / Read direct connections、向主动连接发送 / Send on direct connections、控制主动连接的串口线路 / Control direct serial lines、授权当前 MQTT 凭据 / Grant current MQTT credentials、撤销 MQTT 凭据 / Revoke MQTT credentials。
+
+- MCP 协议能力：绑定与读取协议 / Bind and read protocols、发送只读协议查询 / Send read-only protocol queries。

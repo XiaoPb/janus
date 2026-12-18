@@ -28,6 +28,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 mod connection;
+mod protocol;
 
 const PORT: u16 = 37387;
 const MAX_BYTES: usize = 2048;
@@ -190,6 +191,8 @@ struct RouteState {
     bound_at: Option<Instant>,
     owned: bool,
     recent: VecDeque<u8>,
+    protocol: Option<protocol::Access>,
+    protocol_seed: Option<janus_services::StreamBinding>,
     requests: Vec<Pending>,
 }
 
@@ -211,10 +214,12 @@ enum Direct {
     Receive,
     Send,
     Lines,
+    Protocol,
+    ProtocolQuery,
 }
 
 impl Direct {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::SerialDiscovery,
         Self::Uart,
         Self::BleDiscovery,
@@ -225,6 +230,8 @@ impl Direct {
         Self::Receive,
         Self::Send,
         Self::Lines,
+        Self::Protocol,
+        Self::ProtocolQuery,
     ];
 
     const fn bit(self) -> u16 {
@@ -253,6 +260,10 @@ impl Direct {
             (Self::Send, true) => "Send on direct connections",
             (Self::Lines, false) => "控制主动连接的串口线路",
             (Self::Lines, true) => "Control direct serial lines",
+            (Self::Protocol, false) => "绑定与读取协议",
+            (Self::Protocol, true) => "Bind and read protocols",
+            (Self::ProtocolQuery, false) => "发送只读协议查询",
+            (Self::ProtocolQuery, true) => "Send read-only protocol queries",
         }
     }
 
@@ -309,6 +320,14 @@ struct TrustedClient {
 }
 
 impl TrustedClient {
+    fn invalidate_protocol(&mut self, data: bool) {
+        for d in &mut self.devices {
+            if let Some(protocol) = d.route.protocol.as_mut() {
+                protocol.invalidate(data);
+            }
+        }
+    }
+
     fn retire_direct_subscriptions(&mut self) {
         let mut retired = Vec::new();
         self.profiles.retain(|p| {
@@ -387,6 +406,7 @@ impl Resident {
         }
         let drop_owned = self.permissions.connections && !permissions.connections;
         let drop_subscriptions = self.permissions.receive && !permissions.receive;
+        let drop_query = self.permissions.send && !permissions.send;
         self.permissions = permissions;
         if drop_owned {
             for client in &mut self.clients {
@@ -399,6 +419,9 @@ impl Resident {
         for client in &mut self.clients {
             if drop_subscriptions {
                 client.retire_direct_subscriptions();
+            }
+            if drop_subscriptions || drop_query {
+                client.invalidate_protocol(drop_subscriptions);
             }
             client.reset_routes(permissions);
         }
@@ -460,6 +483,14 @@ impl Resident {
         }
         if matches!(direct, Direct::Receive | Direct::Send | Direct::Lines) {
             client.reset_routes(self.permissions);
+        }
+        if was_on
+            && matches!(
+                direct,
+                Direct::Protocol | Direct::ProtocolQuery | Direct::Receive | Direct::Send
+            )
+        {
+            client.invalidate_protocol(matches!(direct, Direct::Protocol | Direct::Receive));
         }
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
@@ -748,6 +779,7 @@ fn tools_for(permissions: Permissions, direct: u16) -> Value {
     });
     if permissions.connections {
         definitions.extend(direct_tools(direct));
+        definitions.extend(protocol::tools(permissions, direct));
     }
     Value::Array(definitions)
 }
@@ -1354,7 +1386,24 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         return execute_direct(app, client, group, method, args);
     }
     let resident = &mut app.preferences.mcp_resident;
-    if !resident.permissions.allows(method) {
+    let is_protocol = protocol::handles(method);
+    if is_protocol {
+        let direct = resident
+            .clients
+            .iter()
+            .find(|entry| entry.id == client)
+            .map_or(0, |entry| entry.direct);
+        if !protocol::allows(resident.permissions, direct, method) {
+            return failure("Protocol capability not enabled for this client");
+        }
+        if method == "protocol_catalog" {
+            return if args.as_object().is_some_and(|obj| obj.is_empty()) {
+                protocol::catalog(&app.service)
+            } else {
+                failure("Invalid protocol arguments")
+            };
+        }
+    } else if !resident.permissions.allows(method) {
         return failure("Tool not enabled in Janus");
     }
     let Some(args_object) = args.as_object_mut() else {
@@ -1376,6 +1425,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     let Some(client_state) = resident.clients.iter_mut().find(|c| c.id == client) else {
         return failure("Client has no local grants");
     };
+    let may_query = protocol::allows(resident.permissions, client_state.direct, "protocol_query");
     let usable = |state: &RouteState| {
         let Some(key) = state.binding else {
             return false;
@@ -1462,6 +1512,9 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     let state = &mut device.route;
     if !usable(state) {
         return failure("Select a live session in Janus");
+    }
+    if is_protocol {
+        return protocol::execute(state, &mut app.service, method, args_object, may_query);
     }
     execute_bound(state, &mut app.service, client, method, args)
 }
@@ -1573,6 +1626,7 @@ fn connection_call(
                     };
                     let mut route = RouteState::new(key, scope, effective);
                     route.owned = true;
+                    route.protocol_seed = service.stream_binding(key.session_id).ok();
                     owner.devices.push(DeviceGrant {
                         id,
                         label: p.target.label(),
