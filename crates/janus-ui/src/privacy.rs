@@ -7,8 +7,9 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Render, Role, StatefulInteractiveElement as _, Styled, Window,
+    ParentElement, Render, Role, ScrollHandle, StatefulInteractiveElement as _, Styled, Window,
     WindowControlArea, WindowOptions,
+    base::{Scrollbar, ScrollbarMode},
     component::{
         Disableable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -128,6 +129,7 @@ pub(crate) struct PrivacyGate {
     en: bool,
     failed: bool,
     reader: [Entity<TextViewState>; 2],
+    scroll: [ScrollHandle; 2],
     resume: Option<Resume>,
     active: Option<Entity<JanusApp>>,
 }
@@ -158,6 +160,7 @@ pub(crate) fn open(
                 cx.new(|cx| TextViewState::markdown(POLICY_ZH, cx)),
                 cx.new(|cx| TextViewState::markdown(POLICY_EN, cx)),
             ],
+            scroll: Default::default(),
             resume: Some(Box::new(resume)),
             active: None,
         })
@@ -245,27 +248,44 @@ fn locked_shell(tokens: Tokens) -> impl IntoElement {
         .child(div().h(px(shell::STATUS_HEIGHT)))
 }
 
-fn policy_reader(state: &Entity<TextViewState>, en: bool) -> impl IntoElement {
-    div()
+fn policy_reader(
+    state: &Entity<TextViewState>,
+    scroll: &ScrollHandle,
+    en: bool,
+) -> impl IntoElement {
+    let view = div()
         .id(if en {
             "privacy-policy-en"
         } else {
             "privacy-policy-zh"
         })
-        .flex_1()
+        .size_full()
         .min_h_0()
+        .pr(px(space::MD))
         .overflow_y_scroll()
+        .track_scroll(scroll)
         .child(
             TextView::new(state)
                 .markdown_extensions(MarkdownExtensions::default().raw_html(false))
                 // The whole policy is available offline. References stay visible
                 // as text, not interactions that could leave a pending modal.
                 .link(|_, _| None),
-        )
+        );
+
+    // A scrollbar is discoverable before the first scroll; the user may not
+    // have a wheel. Keep its hit area separate from the selectable text.
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .child(view)
+        .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always))
 }
 
 pub(crate) fn show_policy(en: bool, window: &mut Window, cx: &mut App) {
     let document = cx.new(|cx| TextViewState::markdown(if en { POLICY_EN } else { POLICY_ZH }, cx));
+    let scroll = ScrollHandle::new();
     window.open_dialog(cx, move |dialog, window, _| {
         let viewport = window.viewport_size();
         dialog
@@ -273,13 +293,14 @@ pub(crate) fn show_policy(en: bool, window: &mut Window, cx: &mut App) {
             .width(px(POLICY_PANEL_WIDTH).min(viewport.width - px(space::PAGE)))
             .content({
                 let document = document.clone();
+                let scroll = scroll.clone();
                 move |content, window, _| {
                     content.child(
                         div()
                             .h(window.viewport_size().height * 0.55)
                             .flex()
                             .flex_col()
-                            .child(policy_reader(&document, en)),
+                            .child(policy_reader(&document, &scroll, en)),
                     )
                 }
             })
@@ -349,7 +370,7 @@ impl Render for PrivacyGate {
                                             })),
                                     ),
                             )
-                            .child(policy_reader(&self.reader[usize::from(en)], en))
+                            .child(policy_reader(&self.reader[usize::from(en)], &self.scroll[usize::from(en)], en))
                             .when(self.failed, |this| {
                                 this.child(div().text_sm().text_color(rgb(tokens.danger)).child(tr(
                                     "无法保存同意记录。请检查配置目录的写入权限后重试。",
