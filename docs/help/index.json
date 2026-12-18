@@ -894,6 +894,13 @@
                 "zh-CN": "存储与日志",
                 "en": "Storage and logs"
               }
+            },
+            {
+              "id": "local-mcp",
+              "headings": {
+                "zh-CN": "本机 MCP",
+                "en": "Local MCP"
+              }
             }
           ],
           "screenshots": [
