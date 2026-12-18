@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import build
+import windows_msi
 
 
 class Packaging(unittest.TestCase):
@@ -57,6 +58,23 @@ class Packaging(unittest.TestCase):
                         source = build.ROOT / "crates/janus-tools/assets/automation" / name
                         self.assertEqual(files.read(f"Janus/scripts/lua/{name}"),
                                          source.read_bytes())
+
+    def test_windows_msi_candle_uses_repository_icon(self):
+        source = self.root / "msi payload"
+        build.stage_executables(source)
+        build.licenses(source)
+        build.stage_lua_examples(source)
+        with patch.object(windows_msi, "wix_tool", side_effect=lambda name: name), \
+                patch.object(windows_msi.subprocess, "run") as wix, \
+                patch.object(windows_msi, "verify_payload"):
+            windows_msi.build_msi(source, self.root / "janus.msi", "0.3.0", True)
+
+        candle = wix.call_args_list[0].args[0]
+        self.assertEqual(candle[0], "candle")
+        icons = [Path(arg.removeprefix("-dIcon=")) for arg in candle
+                 if isinstance(arg, str) and arg.startswith("-dIcon=")]
+        self.assertEqual(icons, [build.ICON / "app_icon.ico"])
+        self.assertTrue(icons[0].is_file())
 
     def test_windows_unsigned_exact_release_only(self):
         tag = dict(

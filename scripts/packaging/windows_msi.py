@@ -117,12 +117,14 @@ def build_msi(source: Path, installer: Path, version: str, with_lua: bool) -> No
         raise ValueError(f"Windows Installer version out of range: {numeric}")
     source, installer = source.resolve(), installer.resolve()
     paths = payload_files(source, with_lua)
+    icon = PACKAGING.parents[1] / "assets/icons/app_icon.ico"
+    if not icon.is_file():
+        raise ValueError(f"Missing Windows MSI icon: {icon}")
     with tempfile.TemporaryDirectory(dir=source.parent, prefix="janus-msi-") as work:
         work = Path(work)
         obj = work / "Janus.wixobj"
         payload = work / "payload.wxi"
         write_payload(payload, paths)
-        icon = PACKAGING.parent / "assets/icons/app_icon.ico"
         product = uuid5(MSI_NAMESPACE, f"product:{version}")
         subprocess.run([
             wix_tool("candle"), "-nologo", "-arch", "x64", "-wx",
