@@ -1198,6 +1198,14 @@ fn about_expander(
         )
 }
 
+fn privacy_policy_url(locale: &str) -> &'static str {
+    if locale == "en" {
+        "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.en.md"
+    } else {
+        "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.md"
+    }
+}
+
 #[inline(never)]
 pub(super) fn about(
     p: &Preferences,
@@ -1248,6 +1256,12 @@ pub(super) fn about(
                         .flex_wrap()
                         .gap(px(space::SM))
                         .child(license)
+                        .child(
+                            regular_button(Button::new("open-privacy-policy"))
+                                .outline()
+                                .label(w("隐私说明", "Privacy policy"))
+                                .on_click(move |_, _, cx| cx.open_url(privacy_policy_url(locale))),
+                        )
                         .child(
                             regular_button(Button::new("copy-version"))
                                 .outline()
@@ -1461,8 +1475,26 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
 
 #[cfg(test)]
 mod about_row_tests {
-    use super::{IconId, Tokens, about_expander, field};
+    use super::{IconId, Tokens, about_expander, field, privacy_policy_url};
     use gpui_kit::{Styled, div};
+
+    #[test]
+    fn privacy_policy_links_to_the_public_repository_in_the_current_language() {
+        assert_eq!(
+            privacy_policy_url("zh-CN"),
+            "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.md"
+        );
+        assert_eq!(
+            privacy_policy_url("en"),
+            "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.en.md"
+        );
+        assert_eq!(privacy_policy_url("unknown"), privacy_policy_url("zh-CN"));
+        assert!(include_str!("../../../../../docs/store/privacy.md").starts_with("# Janus "));
+        assert!(
+            include_str!("../../../../../docs/store/privacy.en.md")
+                .starts_with("# Janus Privacy Policy")
+        );
+    }
 
     #[test]
     fn expander_uses_the_same_content_inset_as_a_field() {
