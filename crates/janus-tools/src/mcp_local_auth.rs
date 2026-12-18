@@ -1,21 +1,22 @@
-//! Process-local authorization for a native MCP listener.
+//! Local client authorization for a native MCP listener.
 //! Bind the listener to LOOPBACK and validate Host/Origin separately.
 use sha2::{Digest, Sha256};
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use subtle::ConstantTimeEq;
 
 pub const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub const MAX_CLIENTS: usize = 16;
+const TRUST_MILLIS: u64 = 15 * 24 * 60 * 60 * 1000;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn listen_address(port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(LOOPBACK, port)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClientId([u8; 16]);
 
 /// The caller may copy this credential into a native client's Authorization
@@ -33,6 +34,7 @@ struct Grant {
     digest: [u8; 32],
     deadline: Instant,
     state: State,
+    saved: Option<TrustRecord>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,7 @@ enum State {
     Issued,
     AwaitingApproval,
     Trusted,
+    Expired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +59,34 @@ pub enum IssueError {
     Limit,
     #[error("secure random generation unavailable")]
     Entropy,
+}
+
+/// Stores only a verifier, never the bearer. The record survives lease expiry.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustRecord {
+    id: ClientId,
+    digest: [u8; 32],
+    approved_unix_ms: u64,
+}
+
+impl TrustRecord {
+    pub fn id(&self) -> ClientId {
+        self.id
+    }
+
+    fn valid_at(&self, wall_ms: Option<u64>) -> bool {
+        wall_ms
+            .and_then(|ms| ms.checked_sub(self.approved_unix_ms))
+            .is_some_and(|elapsed| elapsed < TRUST_MILLIS)
+    }
+}
+
+fn unix_ms() -> Option<u64> {
+    let elapsed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?;
+    elapsed.as_millis().try_into().ok()
 }
 
 #[derive(Default)]
@@ -89,6 +120,7 @@ impl LocalAuth {
             digest: Sha256::digest(token.as_bytes()).into(),
             deadline,
             state: State::Issued,
+            saved: None,
         });
 
         Ok((id, ClientToken(token)))
@@ -97,6 +129,10 @@ impl LocalAuth {
     /// Authenticate a value from the Authorization header, never a query value.
     /// FirstUse asks the desktop to show a prompt; concurrent retries coalesce.
     pub fn authorize(&mut self, header: &str, now: Instant) -> Decision {
+        self.authorize_at(header, now, unix_ms())
+    }
+
+    fn authorize_at(&mut self, header: &str, now: Instant, wall_ms: Option<u64>) -> Decision {
         self.prune(now);
         let Some((scheme, token)) = header.split_once(' ') else {
             return Decision::Denied;
@@ -120,7 +156,23 @@ impl LocalAuth {
             return Decision::Denied;
         };
         let grant = &mut self.grants[index];
+        if grant.state == State::Trusted
+            && !grant
+                .saved
+                .as_ref()
+                .is_some_and(|record| record.valid_at(wall_ms))
+        {
+            grant.state = State::Expired;
+        }
         match grant.state {
+            State::Expired => {
+                let Some(deadline) = now.checked_add(APPROVAL_TIMEOUT) else {
+                    return Decision::Denied;
+                };
+                grant.deadline = deadline;
+                grant.state = State::AwaitingApproval;
+                Decision::FirstUse(grant.id)
+            }
             State::Issued => {
                 grant.state = State::AwaitingApproval;
                 Decision::FirstUse(grant.id)
@@ -130,31 +182,116 @@ impl LocalAuth {
         }
     }
 
-    /// Call only from the local UI for the exact prompt grant. Approval is
-    /// intentionally process-local; it lasts until revocation or shutdown.
+    pub fn from_records(records: Vec<TrustRecord>, now: Instant) -> Option<Self> {
+        if records.len() > MAX_CLIENTS
+            || records.iter().enumerate().any(|(i, r)| {
+                r.approved_unix_ms == 0
+                    || records[..i]
+                        .iter()
+                        .any(|other| other.id == r.id || other.digest == r.digest)
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            grants: records
+                .into_iter()
+                .map(|record| Grant {
+                    id: record.id,
+                    digest: record.digest,
+                    deadline: now,
+                    state: State::Trusted,
+                    saved: Some(record),
+                })
+                .collect(),
+        })
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &TrustRecord> {
+        self.grants.iter().filter_map(|g| g.saved.as_ref())
+    }
+
+    /// Build the record before committing trust, so the desktop can save first.
+    pub fn approval_record(
+        &self,
+        id: ClientId,
+        ticket: Instant,
+        now: Instant,
+    ) -> Option<TrustRecord> {
+        self.approval_record_at(id, ticket, now, unix_ms())
+    }
+
+    fn approval_record_at(
+        &self,
+        id: ClientId,
+        ticket: Instant,
+        now: Instant,
+        wall_ms: Option<u64>,
+    ) -> Option<TrustRecord> {
+        let grant = self.grants.iter().find(|g| {
+            g.id == id && g.state == State::AwaitingApproval && g.deadline == ticket && now < ticket
+        })?;
+        Some(TrustRecord {
+            id,
+            digest: grant.digest,
+            approved_unix_ms: wall_ms.filter(|ms| *ms > 0)?,
+        })
+    }
+
+    pub fn commit_approval(&mut self, record: TrustRecord) {
+        if let Some(grant) = self.grants.iter_mut().find(|g| {
+            g.id == record.id && g.digest == record.digest && g.state == State::AwaitingApproval
+        }) {
+            grant.state = State::Trusted;
+            grant.saved = Some(record);
+        }
+    }
+
     pub fn approve(&mut self, id: ClientId, now: Instant) -> bool {
-        self.prune(now);
-        let Some(grant) = self
-            .grants
-            .iter_mut()
-            .find(|g| g.id == id && g.state == State::AwaitingApproval)
+        let Some(record) = self
+            .approval_ticket(id, now)
+            .and_then(|ticket| self.approval_record(id, ticket, now))
         else {
             return false;
         };
-        grant.state = State::Trusted;
+        self.commit_approval(record);
         true
     }
 
     pub fn is_trusted(&self, id: ClientId) -> bool {
-        self.grants
-            .iter()
-            .any(|g| g.id == id && g.state == State::Trusted)
+        self.grants.iter().any(|g| {
+            g.id == id
+                && g.state == State::Trusted
+                && g.saved.as_ref().is_some_and(|r| r.valid_at(unix_ms()))
+        })
     }
 
     pub fn pending_approval(&self, id: ClientId, now: Instant) -> bool {
+        self.approval_ticket(id, now).is_some()
+    }
+
+    pub fn approval_ticket(&self, id: ClientId, now: Instant) -> Option<Instant> {
         self.grants
             .iter()
-            .any(|g| g.id == id && g.state == State::AwaitingApproval && now < g.deadline)
+            .find(|g| g.id == id && g.state == State::AwaitingApproval && now < g.deadline)
+            .map(|g| g.deadline)
+    }
+
+    /// Cancelling a renewal never deletes the saved identity.
+    pub fn cancel_prompt(&mut self, id: ClientId, ticket: Instant, reject_invite: bool) {
+        self.grants.retain_mut(|g| {
+            if g.id != id || g.state != State::AwaitingApproval || g.deadline != ticket {
+                return true;
+            }
+            g.state = if g.saved.is_some() {
+                State::Expired
+            } else if reject_invite {
+                return false;
+            } else {
+                State::Issued
+            };
+            true
+        });
     }
 
     pub fn revoke(&mut self, id: ClientId) -> bool {
@@ -164,8 +301,15 @@ impl LocalAuth {
     }
 
     fn prune(&mut self, now: Instant) {
-        self.grants
-            .retain(|grant| grant.state == State::Trusted || now < grant.deadline);
+        self.grants.retain_mut(|g| {
+            if g.saved.is_none() {
+                return now < g.deadline;
+            }
+            if g.state == State::AwaitingApproval && now >= g.deadline {
+                g.state = State::Expired;
+            }
+            true
+        });
     }
 }
 
@@ -191,6 +335,68 @@ mod tests {
         assert_eq!(
             auth.authorize(&format!("Bearer {}", other_secret.expose()), now),
             Decision::FirstUse(other)
+        );
+    }
+
+    #[test]
+    fn saved_client_renews_at_day_fifteen_without_rotating_token() {
+        let now = Instant::now();
+        let wall = 1_800_000_000_000;
+        let mut auth = LocalAuth::default();
+        let (id, token) = auth.issue(now).unwrap();
+        let header = format!("Bearer {}", token.expose());
+        assert_eq!(
+            auth.authorize_at(&header, now, Some(wall)),
+            Decision::FirstUse(id)
+        );
+        let ticket = auth.approval_ticket(id, now).unwrap();
+        assert_eq!(auth.records().count(), 0);
+        let record = auth
+            .approval_record_at(id, ticket, now, Some(wall))
+            .unwrap();
+        auth.commit_approval(record);
+        let saved = serde_json::to_string(&auth.records().collect::<Vec<_>>()).unwrap();
+        assert!(!saved.contains(token.expose()));
+        let mut auth = LocalAuth::from_records(serde_json::from_str(&saved).unwrap(), now).unwrap();
+        let expiry = wall + TRUST_MILLIS;
+        assert_eq!(
+            auth.authorize_at(&header, now, Some(expiry - 1)),
+            Decision::Trusted(id)
+        );
+        assert_eq!(
+            auth.authorize_at(&header, now, Some(expiry)),
+            Decision::FirstUse(id)
+        );
+        assert_eq!(
+            auth.authorize_at(&header, now, Some(expiry)),
+            Decision::AwaitingApproval
+        );
+        let ticket = auth.approval_ticket(id, now).unwrap();
+        auth.cancel_prompt(id, ticket, true);
+        assert_eq!(auth.records().count(), 1);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            auth.authorize_at(&header, later, Some(expiry + 1000)),
+            Decision::FirstUse(id)
+        );
+        assert!(
+            auth.approval_record_at(id, ticket, later, Some(expiry))
+                .is_none()
+        );
+        let fresh_ticket = auth.approval_ticket(id, later).unwrap();
+        let renewed = auth
+            .approval_record_at(id, fresh_ticket, later, Some(expiry + 1000))
+            .unwrap();
+        auth.commit_approval(renewed);
+        assert_eq!(
+            auth.authorize_at(&header, later, Some(expiry + TRUST_MILLIS + 999)),
+            Decision::Trusted(id)
+        );
+        assert!(auth.revoke(id));
+        let mut auth = LocalAuth::from_records(auth.records().cloned().collect(), later).unwrap();
+        assert_eq!(
+            auth.authorize_at(&header, later, Some(expiry + 1000)),
+            Decision::Denied
         );
     }
 

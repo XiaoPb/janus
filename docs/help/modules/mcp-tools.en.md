@@ -2,11 +2,11 @@
 
 ## Access and permission levels
 
-Start **Settings → MCP** in the running Janus desktop app. The listener is off by default; it uses Streamable HTTP at `http://127.0.0.1:37387/mcp`, not stdio. It rejects external and browser-origin traffic. Only the current process holds trust grants and credentials. The MCP client may send tool results to its model provider; grant only the data you intend to share.
+Start **Settings → MCP** in the running Janus desktop app. The listener is off on first use and restores its last on/off setting on restart; it uses Streamable HTTP at `http://127.0.0.1:37387/mcp`, not stdio. It rejects external and browser-origin traffic. Janus saves only token verifiers, trust dates and permission settings in the local user profile. It does not save live device sessions or MQTT credentials for MCP. The MCP client may send tool results to its model provider; grant only the data you intend to share.
 
 | Level | Capabilities |
 | --- | --- |
-| Trusted only (default on start) | Pair the client; no device tools are available. |
+| Trusted only (initial default) | Pair the client; no device tools are available. |
 | Read only | List granted devices, see status and read received data. |
 | Device debugging | Read-only capabilities plus send data and open or close locally approved connection profiles. |
 | Advanced | Device debugging capabilities plus reading UART modem inputs and changing UART DTR/RTS. |
@@ -19,9 +19,10 @@ An access level limits what clients may do. Enable capabilities separately for e
 The status card counts trusted clients. Copy instructions and Copy endpoint do not include tokens. Clicking Codex, Claude Code, or VS Code instead issues a fresh token for that configuration, puts it in the Authorization header, and copies the result to the local clipboard. There is no separate token-generation step. Each click makes a separate invitation without revoking trusted clients.
 
 1. Enable MCP, select an access level, and click the client button. Merge the result into the client's local personal configuration. Preserve unrelated servers and remove old authentication fields from the same Janus entry.
-2. Start or reload the client and approve first use in Janus within two minutes, then reconnect. If the invitation expires, copy a fresh configuration to replace it. Select the client and grant only the devices or connection profiles it needs.
+2. Start or reload the client and approve first use in Janus within two minutes, then reconnect. If the invitation expires, copy a fresh configuration to replace it. Select the client and enable only the capabilities it needs.
 3. The copied configuration contains a plaintext token. Do not paste it into chats, command lines, logs, shared settings, or repositories. The separate token button is for manual configuration; copied instructions remain token-free.
-4. Stop MCP or revoke tokens to end access. Trust does not survive a service restart. On Windows, minimizing to the tray preserves trusted sessions; restore the window before inviting a new client.
+4. A trusted token works across restarts. After 15 days from the last approval, the next request is blocked until you confirm renewal in Janus. Renewal keeps the same token and permissions for another 15 days; declining does not renew it. The client may need to retry or reconnect after approval.
+5. Switching MCP off pauses access without deleting trusted clients. Revoke this client token or Revoke all client tokens permanently removes access for the affected tokens. On Windows, minimizing to the tray keeps the listener running; restore the window to approve a first-time request or renewal. Restarting never reopens devices automatically.
 
 | Client | Merge the copied configuration into |
 | --- | --- |
@@ -102,7 +103,7 @@ Use an isolated local TCP echo server or explicitly approved virtual serial pair
 | Symptom | Action |
 | --- | --- |
 | Connection refused | Open Janus and start Local MCP. Check that the client uses the exact loopback URL above. |
-| Unauthorized on first use | Approve the new client in the visible Janus window and reconnect. If denied or expired, issue a fresh token. |
+| Unauthorized | Open the Janus window to approve first use or renewal, then retry. A never-approved invitation expires in two minutes and must be replaced; a previously trusted token can renew in place unless revoked. |
 | No tools or unknown tool | Check the current level/switches and refresh the tool list. |
 | Unauthorized or stale device/profile | Confirm the calling client's grants; list the current handles again and specify the correct one. |
 | Request not found or empty receive data | Poll promptly with the same client and handle; verify the actual route and whether data arrived after the grant. |

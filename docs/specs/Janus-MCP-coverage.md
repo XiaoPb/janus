@@ -1,10 +1,10 @@
 # Janus MCP coverage and delivery gates
 
-The unified resident server is loopback-only. First-use trust authenticates the client; it does not grant a device, a tool category, a file, or permission to perform a device-side mutation. Older Windows development-bridge tests show reusable capability, not resident-server coverage.
+The unified resident server is loopback-only. First-use trust authenticates the client; it does not grant a device, a tool category, a file, or permission to perform a device-side mutation. The local settings keep the enabled flag, token verifiers and capability grants across restarts. At 15 days since approval the same credential requires new local approval; revocation removes it instead. Device handles, sessions and MQTT secrets are not persisted. Older Windows development-bridge tests show reusable capability, not resident-server coverage.
 
 | Area | Resident surface | Missing work and acceptance |
 | --- | --- | --- |
-| Application and workspace | Separate MCP settings, client templates, revocation and explicit selection of a live route | Add app navigation and non-sensitive preference operations using typed app actions; verify tab liveness, window ownership, persisted settings and revocation. Do not expose credentials, raw configuration files or permission administration to MCP. |
+| Application and workspace | Separate MCP settings, client templates, revocation and explicit selection of a live route | Add app navigation and non-sensitive preference operations using typed app actions; verify tab liveness and window ownership. Do not expose credentials, raw configuration files or permission administration to MCP. |
 | Session management | Client-local handles; separately enabled direct serial/BLE/TCP/RFC 2217/MQTT opens; only the owner can close | Verify revocation, reconnect generations, per-client isolation, and absence of inherited grants. |
 | UART | Local port discovery, typed direct open, counters, bounded RX, TX and receipt, modem inputs, DTR/RTS | Serial reconfiguration, break and terminal actions are still separate. Check stale handles and RTS conflicts. |
 | TCP / RFC 2217 | Direct TCP client dial with numeric address policy, and RFC 2217 client data with an IP address | Remote serial configuration and listener administration remain separate. |

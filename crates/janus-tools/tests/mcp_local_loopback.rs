@@ -186,3 +186,95 @@ async fn first_use_approval_session_ownership_and_revocation_through_http() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn approved_token_survives_listener_restart_without_a_second_prompt() {
+    async fn serve(
+        auth: LocalAuth,
+    ) -> (
+        SocketAddr,
+        Arc<Mutex<LocalAuth>>,
+        Arc<AtomicUsize>,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = Listener::bind(0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let auth = Arc::new(Mutex::new(auth));
+        let gate = auth.clone();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let count = prompts.clone();
+        let (stop, stopped) = oneshot::channel();
+        let rpc = Mutex::new(LocalRpc::default());
+        let task = tokio::spawn(async move {
+            listener
+                .serve(
+                    move |secret| match gate
+                        .lock()
+                        .unwrap()
+                        .authorize(&format!("Bearer {secret}"), Instant::now())
+                    {
+                        Decision::Trusted(id) => Some(id),
+                        Decision::FirstUse(_) => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            None
+                        }
+                        _ => None,
+                    },
+                    move |id, call| {
+                        let reply = rpc.lock().unwrap().handle(
+                            id,
+                            call.session_id.as_deref(),
+                            call.body,
+                            Instant::now(),
+                            &json!([]),
+                            |_, _| unreachable!(),
+                        );
+                        std::future::ready(match reply.status {
+                            200 | 202 => Ok(Reply {
+                                body: reply.body,
+                                session_id: reply.session_id,
+                            }),
+                            other => Err(StatusCode::from_u16(other).unwrap()),
+                        })
+                    },
+                    stopped,
+                )
+                .await
+                .unwrap();
+        });
+        (address, auth, prompts, stop, task)
+    }
+
+    let mut auth = LocalAuth::default();
+    let (id, bearer) = auth.issue(Instant::now()).unwrap();
+    let init = || {
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"restart-fixture","version":"1"}
+        }})
+    };
+    let (endpoint, state, prompts, stop, task) = serve(auth).await;
+    assert_eq!(post(endpoint, &bearer, None, init()).await.status, 401);
+    assert_eq!(prompts.load(Ordering::SeqCst), 1);
+    assert!(state.lock().unwrap().approve(id, Instant::now()));
+    let first = post(endpoint, &bearer, None, init()).await;
+    assert_eq!(first.status, 200);
+    let serialized =
+        serde_json::to_vec(&state.lock().unwrap().records().collect::<Vec<_>>()).unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    let auth =
+        LocalAuth::from_records(serde_json::from_slice(&serialized).unwrap(), Instant::now())
+            .unwrap();
+    let (endpoint, state, prompts, stop, task) = serve(auth).await;
+    let second = post(endpoint, &bearer, None, init()).await;
+    assert_eq!(second.status, 200);
+    assert_ne!(first.session_id, second.session_id);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    assert!(state.lock().unwrap().revoke(id));
+    assert_eq!(post(endpoint, &bearer, None, init()).await.status, 401);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap();
+}

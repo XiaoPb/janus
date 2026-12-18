@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 
 mod connection;
 mod protocol;
+mod store;
 
 const PORT: u16 = 37387;
 const MAX_BYTES: usize = 2048;
@@ -104,7 +105,8 @@ enum Capability {
     SerialLines,
     Connections,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Permissions {
     receive: bool,
     send: bool,
@@ -375,6 +377,8 @@ pub(crate) struct Resident {
     next_client: usize,
     binding_cycle: Arc<AtomicU64>,
     trust_in_progress: bool,
+    store: Option<store::Store>,
+    storage_failed: bool,
 }
 impl Resident {
     #[cfg(windows)]
@@ -392,6 +396,57 @@ impl Resident {
             let _ = stop.send(());
         }
         *self = Self::default();
+    }
+
+    fn snapshot(&self, auth: &LocalAuth) -> store::Snapshot {
+        store::Snapshot {
+            enabled: true,
+            permissions: self.permissions,
+            clients: auth
+                .records()
+                .map(|record| store::Client {
+                    direct: self
+                        .clients
+                        .iter()
+                        .find(|c| c.id == record.id())
+                        .map_or(0, |c| c.direct),
+                    record: record.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn save_snapshot(&mut self, snapshot: &store::Snapshot) -> bool {
+        let saved = self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.write(snapshot).is_ok());
+        self.storage_failed = !saved;
+        saved
+    }
+
+    fn persist_edit(&mut self, edit: impl FnOnce(&mut store::Snapshot)) -> bool {
+        let Some(grants) = self.grants.clone() else {
+            return false;
+        };
+        let Ok(auth) = grants.lock() else {
+            return false;
+        };
+        let mut snapshot = self.snapshot(&auth);
+        edit(&mut snapshot);
+        self.save_snapshot(&snapshot)
+    }
+
+    fn suspend_client(&mut self, id: ClientId) {
+        self.rpc.revoke_client(id);
+        if let Some(client) = self.clients.iter_mut().find(|c| c.id == id) {
+            client.profiles.clear();
+            client.devices.clear();
+            client.scan = None;
+            client.inspect = None;
+            client.mqtt_login = None;
+        }
+        self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
 
     fn set_capability(&mut self, capability: Capability, enabled: bool) {
@@ -1809,9 +1864,10 @@ fn server(
                     let mut grants = grants.lock().ok()?;
                     match grants.authorize(&format!("Bearer {bearer}"), Instant::now()) {
                         Decision::FirstUse(id) => {
-                            if notify.try_send(Message::Trust(id)).is_err() {
-                                // Do not leave an invitation that can never be approved.
-                                grants.revoke(id);
+                            if notify.try_send(Message::Trust(id)).is_err()
+                                && let Some(ticket) = grants.approval_ticket(id, Instant::now())
+                            {
+                                grants.cancel_prompt(id, ticket, false);
                             }
                             None
                         }
@@ -1840,13 +1896,63 @@ fn server(
     });
 }
 
-fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<JanusApp>) {
+pub(crate) fn restore(
+    app: &mut JanusApp,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<JanusApp>,
+) {
+    if app.service.mode() != ServiceMode::Hardware {
+        return;
+    }
+    match crate::platform_paths::config_dir().map(|root| store::Snapshot::read(&root)) {
+        Some(Ok(saved)) if saved.enabled => start(app, window, cx, false),
+        Some(Err(_)) => app.preferences.mcp_resident.storage_failed = true,
+        _ => {}
+    }
+}
+
+fn start(
+    app: &mut JanusApp,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<JanusApp>,
+    manual: bool,
+) {
     if app.service.mode() != ServiceMode::Hardware || app.preferences.mcp_resident.grants.is_some()
     {
         return;
     }
+    let loaded = crate::platform_paths::config_dir().and_then(|root| store::Store::open(root).ok());
+    let state = &mut app.preferences.mcp_resident;
+    let Some((store, mut snapshot)) = loaded else {
+        state.storage_failed = true;
+        return;
+    };
+    if !manual && !snapshot.enabled {
+        return;
+    }
+    let Ok(auth) = snapshot.auth() else {
+        state.storage_failed = true;
+        return;
+    };
+    if manual && !snapshot.enabled {
+        snapshot.enabled = true;
+        if store.write(&snapshot).is_err() {
+            state.storage_failed = true;
+            return;
+        }
+    }
+    state.store = Some(store);
+    state.storage_failed = false;
+    state.permissions = snapshot.permissions;
+    for saved in snapshot.clients {
+        let id = saved.record.id();
+        state.admit_client(id);
+        if let Some(client) = state.clients.iter_mut().find(|c| c.id == id) {
+            client.direct = saved.direct;
+        }
+    }
     app.ensure_lua_connection_catalog(window, cx);
-    let grants = Grants::default();
+    let grants = Arc::new(Mutex::new(auth));
     let (tx, mut rx) = mpsc::channel(16);
     let (shutdown, cancelled) = oneshot::channel();
     let worker = grants.clone();
@@ -1885,22 +1991,20 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                             app.preferences.mcp_resident.failed = true;
                         }
                         Message::Trust(id) => {
+                            let Some((ticket, renewal)) = grants.lock().ok().and_then(|auth| {
+                                Some((auth.approval_ticket(id, Instant::now())?, auth.records().any(|record| record.id() == id)))
+                            }) else {
+                                return true;
+                            };
+                            let unavailable = app.preferences.mcp_resident.trust_in_progress;
                             #[cfg(windows)]
-                            if app.mcp_window.hidden() {
-                                if let Ok(mut auth) = grants.lock() {
-                                    auth.revoke(id);
-                                }
-                                return true;
+                            let unavailable = unavailable || app.mcp_window.hidden();
+                            if renewal {
+                                app.preferences.mcp_resident.suspend_client(id);
                             }
-                            if !grants
-                                .lock()
-                                .is_ok_and(|auth| auth.pending_approval(id, Instant::now()))
-                            {
-                                return true;
-                            }
-                            if app.preferences.mcp_resident.trust_in_progress {
+                            if unavailable {
                                 if let Ok(mut auth) = grants.lock() {
-                                    auth.revoke(id);
+                                    auth.cancel_prompt(id, ticket, false);
                                 }
                                 return true;
                             }
@@ -1911,15 +2015,16 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                 .update(cx, |_, window, cx| {
                                     window.prompt(
                                         crate::gpui::PromptLevel::Info,
-                                        if en {
-                                            "Trust this local MCP client?"
-                                        } else {
-                                            "信任此本机 MCP 客户端？"
+                                        match (renewal, en) {
+                                            (true, true) => "Renew trust for this MCP client?",
+                                            (true, false) => "续期此 MCP 客户端的信任？",
+                                            (false, true) => "Trust this local MCP client?",
+                                            (false, false) => "信任此本机 MCP 客户端？",
                                         },
                                         Some(if en {
-                                            "It can use the enabled capabilities on the device session you select."
+                                            "Trust is valid for 15 days. The client can use only the enabled capabilities."
                                         } else {
-                                            "它只能使用你为选定设备启用的能力。"
+                                            "信任有效期为 15 天，客户端只能使用已启用的能力。"
                                         }),
                                         &[
                                             if en { "Deny" } else { "拒绝" },
@@ -1935,15 +2040,7 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                 } else {
                                     false
                                 };
-                                let trusted = auth.lock().is_ok_and(|mut auth| {
-                                    if approved {
-                                        auth.approve(id, Instant::now())
-                                    } else {
-                                        auth.revoke(id);
-                                        false
-                                    }
-                                });
-                                let _ = this.update(cx, |app, cx| {
+                                 let _ = this.update(cx, |app, cx| {
                                     if app
                                         .preferences
                                         .mcp_resident
@@ -1953,8 +2050,25 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                     {
                                         let resident = &mut app.preferences.mcp_resident;
                                         resident.trust_in_progress = false;
-                                        if trusted {
-                                            resident.admit_client(id);
+                                        if let Ok(mut auth) = auth.lock() {
+                                            if approved {
+                                                if let Some(record) = auth.approval_record(id, ticket, Instant::now()) {
+                                                    let mut snapshot = resident.snapshot(&auth);
+                                                    if let Some(saved) = snapshot.clients.iter_mut().find(|c| c.record.id() == id) {
+                                                        saved.record = record.clone();
+                                                    } else {
+                                                        snapshot.clients.push(store::Client { record: record.clone(), direct: 0 });
+                                                    }
+                                                    if resident.save_snapshot(&snapshot) {
+                                                        resident.admit_client(id);
+                                                        auth.commit_approval(record);
+                                                    } else {
+                                                        auth.cancel_prompt(id, ticket, false);
+                                                    }
+                                                }
+                                            } else {
+                                                auth.cancel_prompt(id, ticket, true);
+                                            }
                                         }
                                         cx.notify();
                                     }
@@ -2067,9 +2181,12 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                             .accessibility_label(access)
                             .on_change(cx.listener(|app, enabled: &bool, window, cx| {
                                 if *enabled {
-                                    start(app, window, cx);
+                                    start(app, window, cx, true);
                                 } else {
-                                    app.preferences.mcp_resident.stop();
+                                    let state = &mut app.preferences.mcp_resident;
+                                    if state.persist_edit(|s| s.enabled = false) {
+                                        state.stop();
+                                    }
                                 }
                                 cx.notify();
                             })),
@@ -2092,13 +2209,34 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             let clients = format!(
                 "{}: {}",
                 w("已信任客户端", "Trusted clients"),
-                s.clients.len()
+                s.grants
+                    .as_ref()
+                    .and_then(|auth| auth.lock().ok())
+                    .map_or(0, |auth| {
+                        s.clients
+                            .iter()
+                            .filter(|client| auth.is_trusted(client.id))
+                            .count()
+                    })
             );
             status = status.child(clients);
         }
         root = root.child(card(
             None,
             row().child(status).child(crate::ui::badge(t, tone, label)),
+        ));
+    }
+    if s.storage_failed {
+        root = root.child(card(
+            None,
+            controls().child(crate::ui::badge(
+                t,
+                crate::ui::BadgeTone::Danger,
+                w(
+                    "无法读取或保存 MCP 授权",
+                    "Could not read or save MCP authorization",
+                ),
+            )),
         ));
     }
     if !s.enabled {
@@ -2178,9 +2316,15 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         .label(w("撤销所有客户端令牌", "Revoke all client tokens"))
         .on_click(cx.listener(|app, _, _, cx| {
             let state = &mut app.preferences.mcp_resident;
-            if let Some(auth) = &state.grants
-                && let Ok(mut auth) = auth.lock()
+            if let Some(grants) = state.grants.clone()
+                && let Ok(mut auth) = grants.lock()
             {
+                let mut snapshot = state.snapshot(&auth);
+                snapshot.clients.clear();
+                if !state.save_snapshot(&snapshot) {
+                    cx.notify();
+                    return;
+                }
                 *auth = LocalAuth::default();
                 state.rpc = LocalRpc::default();
                 state.clients.clear();
@@ -2205,7 +2349,9 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             .on_click(cx.listener(move |app, _, _, cx| {
                 let state = &mut app.preferences.mcp_resident;
                 if state.enabled {
-                    state.set_permissions(preset.permissions());
+                    if state.persist_edit(|s| s.permissions = preset.permissions()) {
+                        state.set_permissions(preset.permissions());
+                    }
                     cx.notify();
                 }
             })),
@@ -2245,7 +2391,9 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                     .on_change(cx.listener(move |app, enabled: &bool, _, cx| {
                         let state = &mut app.preferences.mcp_resident;
                         if state.enabled {
-                            state.set_capability(capability, *enabled);
+                            if state.persist_edit(|s| s.permissions.set(capability, *enabled)) {
+                                state.set_capability(capability, *enabled);
+                            }
                             cx.notify();
                         }
                     })),
@@ -2286,6 +2434,29 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     let Some(owner) = s.editing else {
         return root;
     };
+    root = root.child(
+        controls().child(
+            regular_button(Button::new("resident-mcp-revoke-client").outline())
+                .label(w("撤销此客户端令牌", "Revoke this client token"))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let state = &mut app.preferences.mcp_resident;
+                    if state.editing == Some(owner)
+                        && let Some(grants) = state.grants.clone()
+                        && let Ok(mut auth) = grants.lock()
+                    {
+                        let mut snapshot = state.snapshot(&auth);
+                        snapshot.clients.retain(|c| c.record.id() != owner);
+                        if state.save_snapshot(&snapshot) {
+                            auth.revoke(owner);
+                            state.suspend_client(owner);
+                            state.clients.retain(|c| c.id != owner);
+                            state.editing = state.clients.first().map(|c| c.id);
+                        }
+                    }
+                    cx.notify();
+                })),
+        ),
+    );
     if s.permissions.connections {
         let direct = s
             .clients
@@ -2301,9 +2472,19 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         .accessibility_label(label)
                         .checked(direct & capability.bit() != 0)
                         .on_change(cx.listener(move |app, _: &bool, _, cx| {
-                            app.preferences
-                                .mcp_resident
-                                .toggle_direct(owner, capability);
+                            let state = &mut app.preferences.mcp_resident;
+                            if state.editing == Some(owner)
+                                && state.permissions.connections
+                                && state.persist_edit(|s| {
+                                    if let Some(client) =
+                                        s.clients.iter_mut().find(|c| c.record.id() == owner)
+                                    {
+                                        client.direct ^= capability.bit();
+                                    }
+                                })
+                            {
+                                state.toggle_direct(owner, capability);
+                            }
                             cx.notify();
                         })),
                 ),

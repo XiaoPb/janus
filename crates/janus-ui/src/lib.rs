@@ -1670,6 +1670,9 @@ pub fn run() {
                         app.preferences.stage_scene("settings-about");
                         app.goto(Route::Settings);
                     }
+                    if !fixture_driver && !smoke && !live_smoke && !protocol_tearoff {
+                        mcp_resident::restore(&mut app, window, cx);
+                    }
                     app
                 })
             });
