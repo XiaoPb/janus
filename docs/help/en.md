@@ -32,6 +32,7 @@ The guides describe the current 0.2-series implementation. Earlier builds withou
 ## Protocols and charts
 
 - [Device protocols and recording](modules/protocols.en.md)
+- [Protocol test cases](modules/protocol-tests.en.md)
 - [Charts and CSV](modules/plot.en.md)
 
 ## Automation

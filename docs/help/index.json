@@ -370,10 +370,17 @@
               }
             },
             {
-              "id": "mixed-log-tests",
+              "id": "mixed-log",
               "headings": {
-                "zh-CN": "混合日志验收矩阵",
-                "en": "Mixed-log test matrix"
+                "zh-CN": "混合日志的正文与字段名",
+                "en": "Mixed-log payloads and field names"
+              }
+            },
+            {
+              "id": "typical-inputs",
+              "headings": {
+                "zh-CN": "各协议典型输入",
+                "en": "Typical inputs by protocol"
               }
             }
           ],
@@ -383,6 +390,45 @@
               "alt": {
                 "zh-CN": "设备协议与记录界面",
                 "en": "Device protocols and recording screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "protocol-tests.guide",
+          "titles": {
+            "zh-CN": "协议测试用例",
+            "en": "Protocol test cases"
+          },
+          "zh-CN": "help/modules/protocol-tests.md",
+          "en": "help/modules/protocol-tests.en.md",
+          "anchors": [
+            {
+              "id": "scope",
+              "headings": {
+                "zh-CN": "范围与阅读方式",
+                "en": "Scope and how to read this page"
+              }
+            },
+            {
+              "id": "mixed-log-tests",
+              "headings": {
+                "zh-CN": "混合日志验证样本",
+                "en": "Mixed-log fixtures"
+              }
+            },
+            {
+              "id": "boundary-cases",
+              "headings": {
+                "zh-CN": "其他输入与边界用例",
+                "en": "Other inputs and boundary cases"
+              }
+            },
+            {
+              "id": "test-index",
+              "headings": {
+                "zh-CN": "协议测试用例完整索引",
+                "en": "Complete protocol test case index"
               }
             }
           ]

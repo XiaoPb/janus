@@ -32,6 +32,7 @@
 ## 协议与绘图
 
 - [设备协议与记录](modules/protocols.md)
+- [协议测试用例](modules/protocol-tests.md)
 - [绘图与 CSV](modules/plot.md)
 
 ## 自动化

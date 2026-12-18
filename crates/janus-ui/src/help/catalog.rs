@@ -32,6 +32,8 @@ fn source(path: &str) -> Option<&'static str> {
         "help/modules/ota.md",
         "help/modules/plot.en.md",
         "help/modules/plot.md",
+        "help/modules/protocol-tests.en.md",
+        "help/modules/protocol-tests.md",
         "help/modules/protocols.en.md",
         "help/modules/protocols.md",
         "help/modules/rfc2217.en.md",
@@ -532,9 +534,15 @@ mod tests {
     #[test]
     fn bilingual_help_catalog_registers_compile_time_sources() {
         let c = catalog().unwrap();
-        assert_eq!(c.pages().count(), 17);
+        assert_eq!(c.pages().count(), 18);
         for p in c.pages().filter(|p| p.id != "home") {
-            assert!(!p.screenshots.is_empty(), "{}", p.id);
+            // A data-only reference should not duplicate the guide screenshot.
+            assert_eq!(
+                p.screenshots.is_empty(),
+                p.id == "protocol-tests.guide",
+                "{}",
+                p.id
+            );
             for shot in &p.screenshots {
                 let asset = shot.asset().unwrap();
                 let image =
@@ -634,6 +642,28 @@ mod tests {
                     page.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn protocol_guide_and_test_reference_cross_link_in_each_language() {
+        let book = catalog().unwrap();
+        let guide = book.page("protocols.guide").unwrap();
+        let tests = book.page("protocol-tests.guide").unwrap();
+        for (en, suffix) in [(false, ".md"), (true, ".en.md")] {
+            let forward = format!("protocol-tests{suffix}");
+            let back = format!("protocols{suffix}#typical-inputs");
+            assert!(guide.text(en).contains(&format!("]({forward})")));
+            assert!(tests.text(en).contains(&format!("]({back})")));
+            assert_eq!(
+                book.link(guide, en, &forward),
+                Some((Destination::page(&tests.id), en))
+            );
+            let target = Destination {
+                page: guide.id.clone(),
+                anchor: Some("typical-inputs".into()),
+            };
+            assert_eq!(book.link(tests, en, &back), Some((target, en)));
         }
     }
 
