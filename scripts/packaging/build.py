@@ -101,6 +101,7 @@ def licenses(dst):
         put(PACKAGING / "Lua-LICENSE", dst / "Lua-LICENSE")
     put(ROOT / "LICENSE", dst / "LICENSE")
     put(ICON / "tabler/LICENSE", dst / "Tabler-LICENSE")
+    put(ICON / "lucide/LICENSE", dst / "Lucide-LICENSE")
 
 
 def unsigned_windows_tag_allowed():

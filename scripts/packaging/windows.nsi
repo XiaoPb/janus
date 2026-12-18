@@ -43,6 +43,7 @@ Section
 !endif
   File "${SOURCE}\LICENSE"
   File "${SOURCE}\Tabler-LICENSE"
+  File "${SOURCE}\Lucide-LICENSE"
   SetOutPath "$INSTDIR\scripts\lua"
   SetOverwrite off
   !insertmacro LuaExamples InstallLuaSource
@@ -63,6 +64,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Lua-LICENSE"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Tabler-LICENSE"
+  Delete "$INSTDIR\Lucide-LICENSE"
   ; Preserve all Lua sources because this directory may be the user workspace.
   Delete "$INSTDIR\Uninstall.exe"
   DeleteRegKey HKCU "${KEY}"

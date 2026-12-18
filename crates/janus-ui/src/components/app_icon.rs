@@ -97,7 +97,8 @@ icon_map! {
     World => "outline/world.svg",
     Zoom => "outline/zoom-in.svg",
     Connection => "outline/plug.svg",
-    Robot => "outline/robot.svg",
+    // Lucide bot 0.468.0; the license ships with the application.
+    Robot => "../lucide/bot.svg",
     Latest => "outline/arrow-bar-to-down.svg",
     Receive => "outline/arrow-down-right.svg",
     WrapText => "outline/text-wrap.svg",
@@ -161,8 +162,12 @@ mod tests {
         ))
         .unwrap();
         let icons = manifest["icons"].as_array().unwrap();
-        assert_eq!(icons.len(), IconId::ALL.len());
-        for (row, &id) in icons.iter().zip(IconId::ALL) {
+        let tabler_ids = IconId::ALL
+            .iter()
+            .copied()
+            .filter(|id| *id != IconId::Robot);
+        assert_eq!(icons.len(), tabler_ids.clone().count());
+        for (row, id) in icons.iter().zip(tabler_ids) {
             assert_eq!(row["key"], id.key());
             assert_eq!(id.key().parse::<IconId>(), Ok(id));
             let path = row["upstreamPath"]
@@ -174,6 +179,18 @@ mod tests {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/tabler");
             assert_eq!(id.bytes(), std::fs::read(root.join(path)).unwrap());
         }
+        let lucide_root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/lucide");
+        assert_eq!(
+            IconId::Robot.bytes(),
+            std::fs::read(lucide_root.join("bot.svg")).unwrap()
+        );
+        assert_eq!("Robot".parse::<IconId>(), Ok(IconId::Robot));
+        assert!(
+            std::fs::read_to_string(lucide_root.join("LICENSE"))
+                .unwrap()
+                .starts_with("ISC License")
+        );
         assert!("home".parse::<IconId>().is_err());
         assert!(TABLER_LICENSE.starts_with("MIT License"));
         assert!(TABLER_NOTICE.contains("Paweł Kuna"));
