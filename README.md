@@ -66,3 +66,13 @@ MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 
 - [贡献指南](CONTRIBUTING.md) · [反馈问题](https://github.com/XiaoPb/janus/issues)
 
 Janus 使用 [Apache-2.0](LICENSE) 许可证；第三方组件遵循各自的许可证。
+
+---
+
+## 💜 支持这个项目
+
+Janus 以 Apache-2.0 开源，当前版本免费使用，无需订阅或激活码。**赞助完全自愿，不解锁任何功能。**
+
+如果 Janus 帮你省了调试时间，可以在[爱发电](https://afdian.com/a/xiaopb)请作者喝杯咖啡。赞助将用于真机测试设备与配件、跨平台构建与签名，以及日常维护。
+
+不赞助也没关系。提交带复现步骤的 [Issue](https://github.com/XiaoPb/janus/issues)、分享真实的使用反馈，或把 Janus 推荐给需要的人，都是实实在在的帮助。

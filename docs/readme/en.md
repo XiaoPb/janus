@@ -66,3 +66,13 @@ Local MCP is off by default. When enabled, it listens only on the loopback inter
 - [Contributing](../../CONTRIBUTING.md) · [Report an issue](https://github.com/XiaoPb/janus/issues)
 
 Janus is licensed under [Apache-2.0](../../LICENSE). Third-party components use their respective licenses.
+
+---
+
+## 💜 Support this project
+
+Janus is open source under Apache-2.0. The current version is free to use, with no subscription or activation code. **Sponsorship is optional and does not unlock features.**
+
+If Janus has saved you time debugging, you can [buy the author a coffee on Afdian](https://afdian.com/a/xiaopb). Contributions help cover test hardware and accessories, cross-platform builds and signing, and ongoing maintenance.
+
+You can also help by [filing an issue](https://github.com/XiaoPb/janus/issues) with steps to reproduce it, sharing feedback from real use, or recommending Janus to someone who would find it useful.
