@@ -11,6 +11,6 @@
 | 会话、记录与绘图 | [janus-services](crates/janus-services/src) | AppService、事件、CSV、波形处理和自动化桥接 |
 | 工具引擎 | [janus-tools](crates/janus-tools/src)、[Lua](crates/janus-automation-lua/src) | 回环、升级、自动化与可选脚本执行 |
 | 页面与交互 | [janus-ui](crates/janus-ui/src)、[页面地图](docs/screens/README.md) | GPUI Kit、窗口、样式、页面状态 |
-| 发布 | [桌面流程](.github/workflows/desktop.yml)、[打包](packaging/README.md) | 原生依赖、产物与验收按平台区分 |
+| 发布 | [桌面流程](.github/workflows/desktop.yml)、[打包](scripts/packaging/README.md) | 原生依赖、产物与验收按平台区分 |
 
 跨模块说明写在 [docs](docs/README.md)。模块许可证和资源声明随原件维护；[开发边界](AGENTS.md) 保留在根目录。

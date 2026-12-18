@@ -27,7 +27,7 @@ cargo run -p janus-ui --locked
 
 Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a device, open a local file containing CSV data in the Plot workspace. The native picker defaults to CSV and offers TXT and All files filters.
 
-[Releases](https://github.com/XiaoPb/janus/releases) · [Build and packaging guide](../../packaging/README.md)
+[Releases](https://github.com/XiaoPb/janus/releases) · [Build and packaging guide](../../scripts/packaging/README.md)
 
 Windows x64: ZIP / EXE / MSI. macOS Apple Silicon: ZIP / PKG / DMG. Ubuntu 24.04 x64: tar.gz / DEB / AppImage (starting with v0.2.0).
 

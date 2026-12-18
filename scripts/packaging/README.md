@@ -81,7 +81,7 @@ workflow exposed through `JANUS_APPIMAGETOOL` and `JANUS_APPIMAGE_RUNTIME`.
 From the repository root:
 
     cargo build --locked --release -p janus-ui --bin janus-ui
-    python packaging/build.py
+    python scripts/packaging/build.py
 
 Outputs: target/packages. Only public executables, bundle metadata, icons, licenses
 and the explicit set of Lua source examples are packaged, never the entire build directory. Portable means unpack and
@@ -104,14 +104,14 @@ For local packaging, build the UI as above, then run:
 
     cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
 
-Set `JANUS_WITH_LUA=true` for `python packaging/build.py`. The packager rejects
+Set `JANUS_WITH_LUA=true` for `python scripts/packaging/build.py`. The packager rejects
 missing or empty binaries. It stages the worker beside the UI: Janus/ in the
 portable Windows and Linux archives, the Windows install directory, /usr/bin
 in the DEB, and Janus.app/Contents/MacOS in the macOS ZIP and PKG. The worker
 receives the same Windows signing policy as the UI; macOS signs the helper
 before signing the bundle. Extract portable builds into a fresh directory so
 a previously extracted worker cannot persist. Packaging does not run scripts
-or grant a device capability. Test staging with `python packaging/test_build.py`.
+or grant a device capability. Test staging with `python scripts/packaging/test_build.py`.
 
 ### Curated Lua source examples
 
@@ -152,7 +152,7 @@ stores and does not remove SmartScreen warnings.
 
 To locally exercise signed packaging, set `JANUS_WINDOWS_SIGNING=development`
 and `JANUS_WINDOWS_SIGNING_THUMBPRINT` to the development certificate thumbprint
-before running `python packaging/build.py`. The portable ZIP contains the signed
+before running `python scripts/packaging/build.py`. The portable ZIP contains the signed
 EXE; the NSIS setup EXE is signed after assembly. Development signatures are not
 for distribution. With no signing mode configured, the packager adds no
 signatures.

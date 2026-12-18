@@ -8,7 +8,7 @@
 pwsh -NoProfile -File scripts/check-format.ps1
 python -B tests/check_tabler_icons.py
 python -B -m unittest discover -s tests -p 'test_*.py'
-python -B -m unittest discover -s packaging -p 'test_*.py'
+python -B -m unittest discover -s scripts/packaging -p 'test_*.py'
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 git diff --check

@@ -221,7 +221,7 @@ def main(root):
         or not (attempt.isascii() and attempt.isdigit() and run_id.isascii() and run_id.isdigit())
     ):
         raise ValueError("Invalid GitHub release identity")
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(__file__).resolve().parents[2]
     version = tomllib.loads((repo / "Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
     if tag != f"v{version}":
         raise ValueError("Tag and package versions differ")

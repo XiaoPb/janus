@@ -16,7 +16,7 @@ try {
     if ($buildLua) {
         cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
         if ($LASTEXITCODE -ne 0) { throw "Lua Worker build failed: $LASTEXITCODE" }
-        & "$root/packaging/sign-windows.ps1" -Path $worker -Thumbprint $Thumbprint -Development
+        & "$PSScriptRoot/packaging/sign-windows.ps1" -Path $worker -Thumbprint $Thumbprint -Development
     }
-    & "$root/packaging/sign-windows.ps1" -Path $exe -Thumbprint $Thumbprint -Development
+    & "$PSScriptRoot/packaging/sign-windows.ps1" -Path $exe -Thumbprint $Thumbprint -Development
 } finally { Pop-Location }

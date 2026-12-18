@@ -12,7 +12,7 @@
 | 解析与绘图 | [八种通用格式](guides/protocol-usage.md) · [实时波形和 TXT](guides/realtime-waveforms.md) |
 | 自动化 | [命令、序列与回复](guides/39-automation-user-guide.md) · [Lua 脚本规则与 API](guides/38-lua-automation-guide.md) |
 | 开发和验证 | [开发](guides/development.md) · [测试](guides/testing.md) · [仓库规则](../AGENTS.md) |
-| 设计与发布 | [规格与计划](specs/README.md) · [升级及验收](upgrade/README.md) · [打包](../packaging/README.md) |
+| 设计与发布 | [规格与计划](specs/README.md) · [升级及验收](upgrade/README.md) · [打包](../scripts/packaging/README.md) |
 | 查旧文件 | [路径迁移对照](upgrade/migration-map.md) |
 
 ## 架构

@@ -12,7 +12,8 @@ import tomllib
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+PACKAGING = Path(__file__).resolve().parent
+ROOT = PACKAGING.parents[1]
 OUT = ROOT / "target/packages"
 ICON = ROOT / "assets/icons"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
@@ -97,7 +98,7 @@ def expect_zip_files(archive, expected):
 
 def licenses(dst):
     if with_lua():
-        put(ROOT / "packaging/Lua-LICENSE", dst / "Lua-LICENSE")
+        put(PACKAGING / "Lua-LICENSE", dst / "Lua-LICENSE")
     put(ROOT / "LICENSE", dst / "LICENSE")
     put(ICON / "tabler/LICENSE", dst / "Tabler-LICENSE")
 
@@ -127,7 +128,7 @@ def windows_signing():
     thumbprint = os.getenv("JANUS_WINDOWS_SIGNING_THUMBPRINT", "")
     if not re.fullmatch(r"[0-9a-fA-F]{40}", thumbprint):
         raise ValueError("Set JANUS_WINDOWS_SIGNING_THUMBPRINT to a certificate in CurrentUser/My")
-    cmd = ["pwsh", "-NoProfile", "-File", ROOT / "packaging/sign-windows.ps1"]
+    cmd = ["pwsh", "-NoProfile", "-File", PACKAGING / "sign-windows.ps1"]
     options = ["-Thumbprint", thumbprint]
     if mode == "development":
         options.append("-Development")
@@ -151,7 +152,7 @@ def windows(tmp):
     installer = OUT / f"{STEM}-setup.exe"
     subprocess.run(["makensis", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
                     *(["/DWITH_LUA"] if with_lua() else []), f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
-                    f"/DICONFILE={ICON / 'app_icon.ico'}", ROOT / "packaging/windows.nsi"], check=True)
+                    f"/DICONFILE={ICON / 'app_icon.ico'}", PACKAGING / "windows.nsi"], check=True)
     if sign:
         sign(installer)
     artifacts = [archive, installer]

@@ -106,7 +106,7 @@ class Packaging(unittest.TestCase):
                                  [folder / binary.name, folder / "janus-automation-lua"])
 
     def test_nsis_contains_only_explicit_repo_examples(self):
-        installer = (build.ROOT / "packaging/windows.nsi").read_text(encoding="utf8")
+        installer = (build.PACKAGING / "windows.nsi").read_text(encoding="utf8")
         self.assertEqual(re.findall(r'!insertmacro \$\{Action\} "([^"]+\.lua)"', installer),
                          list(build.LUA_EXAMPLES))
         self.assertRegex(installer, (

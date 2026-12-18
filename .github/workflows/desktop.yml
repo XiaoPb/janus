@@ -47,7 +47,7 @@ jobs:
         run: cargo test --workspace --all-features --locked
       - name: Verify release publisher offline
         if: runner.os == 'Linux'
-        run: python3 packaging/test_publish_release.py
+        run: python3 scripts/packaging/test_publish_release.py
 
   release_preflight:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -71,7 +71,7 @@ jobs:
           import re
           import sys
           from pathlib import Path
-          sys.path.insert(0, "packaging")
+          sys.path.insert(0, "scripts/packaging")
           from build import VERSION as version, unsigned_windows_tag_allowed
           if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", version):
               raise SystemExit("Unsupported workspace release version")
@@ -142,8 +142,8 @@ jobs:
       - name: Build optional Lua worker
         if: env.JANUS_WITH_LUA == 'true'
         run: cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
-      - run: python packaging/test_build.py
-      - run: python packaging/build.py
+      - run: python scripts/packaging/test_build.py
+      - run: python scripts/packaging/build.py
         env:
           JANUS_WINDOWS_SIGNING: unsigned
           JANUS_APPROVED_UNSIGNED_WINDOWS: ${{ needs.release_preflight.outputs.unsigned_windows }}
@@ -201,13 +201,13 @@ jobs:
           if (Test-Path target/packages) { throw 'Signing job requires a clean package output directory.' }
       - run: rustup show
       - run: cargo build --locked --release -p janus-ui --bin janus-ui
-      - run: python packaging/test_build.py
+      - run: python scripts/packaging/test_build.py
       - name: Produce trusted signed Windows packages
         env:
           JANUS_WINDOWS_SIGNING: release
           JANUS_WINDOWS_SIGNING_THUMBPRINT: ${{ vars.JANUS_WINDOWS_SIGNING_THUMBPRINT }}
           JANUS_WINDOWS_TIMESTAMP_URL: ${{ vars.JANUS_WINDOWS_TIMESTAMP_URL }}
-        run: python packaging/build.py
+        run: python scripts/packaging/build.py
       - uses: actions/upload-artifact@v4
         with:
           name: janus-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
@@ -252,4 +252,4 @@ jobs:
             exit 1
           fi
           git merge-base --is-ancestor "$checked_out" refs/remotes/origin/master
-          JANUS_RELEASE_COMMIT="$checked_out" python3 packaging/publish_release.py target/release-assets
+          JANUS_RELEASE_COMMIT="$checked_out" python3 scripts/packaging/publish_release.py target/release-assets
