@@ -20,7 +20,9 @@ use parking_lot::Mutex;
 use serialport::{SerialPort, SerialPortType};
 use thiserror::Error;
 
-use crate::{DataPacket, Transport, TransportError, TransportEvent};
+use crate::{
+    DataPacket, SerialLineControl, SerialLineStatus, Transport, TransportError, TransportEvent,
+};
 use crate::{
     driver,
     session::{Boundary, Capabilities, Route, Session},
@@ -522,6 +524,40 @@ impl Transport for SerialTransport {
         }
         self.config = next;
         Ok(())
+    }
+
+    fn set_serial_line(&mut self, control: SerialLineControl) -> Result<(), TransportError> {
+        self.require_adopted()?;
+        let mut guard = self.write_port.lock();
+        let port = guard.as_mut().ok_or(TransportError::NotOpen)?.port.as_mut();
+        let io = |e: serialport::Error| SerialError::Io(e.to_string());
+        match control {
+            SerialLineControl::Dtr(level) => port.write_data_terminal_ready(level),
+            SerialLineControl::Rts(level) => {
+                if port.flow_control().map_err(io)? == serialport::FlowControl::Hardware {
+                    return Err(TransportError::InvalidConfiguration(
+                        "RTS is managed by hardware flow control".into(),
+                    ));
+                }
+                port.write_request_to_send(level)
+            }
+            SerialLineControl::Break(true) => port.set_break(),
+            SerialLineControl::Break(false) => port.clear_break(),
+        }
+        .map_err(|e| io(e).into())
+    }
+
+    fn serial_line_status(&mut self) -> Result<SerialLineStatus, TransportError> {
+        self.require_adopted()?;
+        let mut guard = self.write_port.lock();
+        let port = guard.as_mut().ok_or(TransportError::NotOpen)?.port.as_mut();
+        let io = |e: serialport::Error| SerialError::Io(e.to_string());
+        Ok(SerialLineStatus {
+            cts: port.read_clear_to_send().map_err(io)?,
+            dsr: port.read_data_set_ready().map_err(io)?,
+            dcd: port.read_carrier_detect().map_err(io)?,
+            ri: port.read_ring_indicator().map_err(io)?,
+        })
     }
 
     fn open(&mut self) -> Result<(), TransportError> {
@@ -1104,6 +1140,58 @@ mod tests {
         assert_eq!(first.try_recv(), Ok(packet.clone()));
         assert_eq!(second.try_recv(), Ok(packet));
         assert_eq!(subscribers.inner.lock().len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an explicitly confirmed COM9:COM10 virtual pair"]
+    fn virtual_pair_line_control() {
+        assert_eq!(
+            std::env::var("JANUS_TEST_PAIR").as_deref(),
+            Ok("COM9:COM10")
+        );
+        let [mut a, mut b] = ["COM9", "COM10"].map(|port| {
+            SerialTransport::new(SerialConfig {
+                port_name: port.into(),
+                ..Default::default()
+            })
+        });
+        use crate::SerialLineControl::{Break, Dtr, Rts};
+        assert_eq!(a.serial_line_status(), Err(TransportError::NotOpen));
+        assert_eq!(a.set_serial_line(Dtr(true)), Err(TransportError::NotOpen));
+        a.open().unwrap();
+        b.open().unwrap();
+        for (rts, dtr) in [(false, false), (true, false), (false, true), (false, false)] {
+            a.set_serial_line(Rts(rts)).unwrap();
+            a.set_serial_line(Dtr(dtr)).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                let status = b.serial_line_status().unwrap();
+                if (status.cts, status.dsr, status.dcd) == (rts, dtr, dtr) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "unexpected peer status: {status:?}"
+                );
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let rx = b.subscribe();
+        a.set_serial_line(Break(true)).unwrap();
+        a.set_serial_line(Break(false)).unwrap();
+        a.send(b"line-control\n").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"line-control\n") {
+            let packet = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            seen.extend(packet.payload);
+        }
+        a.close().unwrap();
+        b.close().unwrap();
+        assert_eq!(a.serial_line_status(), Err(TransportError::NotOpen));
     }
 
     #[cfg(windows)]

@@ -68,6 +68,24 @@ pub enum TransportEvent {
     Error(TransportError),
 }
 
+/// Manual UART output line changes. Opening a device never issues these commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialLineControl {
+    Dtr(bool),
+    Rts(bool),
+    /// Assert or clear the break signal, not a byte in the TX stream.
+    Break(bool),
+}
+
+/// UART modem input line levels, as reported by the underlying device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SerialLineStatus {
+    pub cts: bool,
+    pub dsr: bool,
+    pub dcd: bool,
+    pub ri: bool,
+}
+
 /// Byte oriented transport abstraction.
 ///
 /// Implementations decode nothing: received bytes are handed to subscribers as
@@ -81,6 +99,14 @@ pub trait Transport {
         &mut self,
         _params: janus_core::ConnectParams,
     ) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported)
+    }
+
+    fn set_serial_line(&mut self, _control: SerialLineControl) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported)
+    }
+
+    fn serial_line_status(&mut self) -> Result<SerialLineStatus, TransportError> {
         Err(TransportError::Unsupported)
     }
 
