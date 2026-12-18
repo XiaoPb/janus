@@ -57,6 +57,7 @@ pub use janus_transports::session::{
     Boundary, Capabilities, Control, Event as TransportEvent, Packet, RequestId, Route,
     SendRequest, Session as TransportSession, State as TransportState, Transport,
 };
+pub use janus_transports::{SerialLineControl, SerialLineStatus};
 pub use plot_pipeline::{PlotChannel, PlotPipeline, PlotSample};
 pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};
 

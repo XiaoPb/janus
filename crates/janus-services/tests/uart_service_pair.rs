@@ -306,3 +306,79 @@ fn print_timing(label: &str, mut values: Vec<f64>) {
         values.last().unwrap()
     );
 }
+
+/// Tests the ordered, session-keyed control path, not the direct UART driver.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires JANUS_TEST_PAIR=COM9:COM10 and exclusive access"]
+fn uart_session_line_control() {
+    use janus_services::{Control, SerialLineControl, TransportEvent};
+    assert_eq!(
+        std::env::var("JANUS_TEST_PAIR").as_deref(),
+        Ok("COM9:COM10")
+    );
+    let mut app = AppService::with_mode(ServiceMode::Hardware);
+    let rx = app.subscribe(EventFilter::all());
+    let [a, b] = ["COM9", "COM10"].map(|port| {
+        let id = app
+            .connect(ConnectParams {
+                port_name: port.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        app.session_key(id).unwrap()
+    });
+    let run = |app: &mut AppService, key, cmd| {
+        let request = app.execute(key, cmd).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut read = None;
+        loop {
+            app.pump();
+            for message in rx.try_iter() {
+                if let AppEvent::Transport { session, event, .. } = message
+                    && session == key
+                {
+                    match event {
+                        TransportEvent::SerialLinesRead { request_id, status }
+                            if request_id == request =>
+                        {
+                            assert!(read.replace(status).is_none());
+                        }
+                        TransportEvent::CommandCompleted { request_id, result }
+                            if request_id == request =>
+                        {
+                            result.unwrap();
+                            return read;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "no matching line-control result");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    for level in [false, true, false] {
+        assert!(
+            run(
+                &mut app,
+                a,
+                Control::SetSerialLine(SerialLineControl::Dtr(level))
+            )
+            .is_none()
+        );
+        assert!(
+            run(
+                &mut app,
+                a,
+                Control::SetSerialLine(SerialLineControl::Rts(level))
+            )
+            .is_none()
+        );
+        let status = run(&mut app, b, Control::ReadSerialLines).expect("status before completion");
+        assert_eq!((status.cts, status.dsr, status.dcd), (level, level, level));
+    }
+    app.disconnect(a.session_id).unwrap();
+    assert!(app.execute(a, Control::ReadSerialLines).is_err());
+    app.disconnect(b.session_id).unwrap();
+}

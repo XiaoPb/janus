@@ -306,6 +306,7 @@ pub struct SerialTransport {
     event_sender: Option<mpsc::Sender<TransportEvent>>,
     event_receiver: Mutex<Option<mpsc::Receiver<TransportEvent>>>,
     write_port: Arc<Mutex<Option<SerialHandle>>>,
+    break_asserted: bool,
     #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
     open_source: OpenSource,
     stop: Arc<AtomicBool>,
@@ -337,6 +338,7 @@ impl SerialTransport {
             event_sender: Some(event_sender),
             event_receiver: Mutex::new(Some(event_receiver)),
             write_port: Arc::new(Mutex::new(None)),
+            break_asserted: false,
             #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
             open_source: OpenSource::Ordinary,
             stop: Arc::new(AtomicBool::new(false)),
@@ -544,7 +546,11 @@ impl Transport for SerialTransport {
             SerialLineControl::Break(true) => port.set_break(),
             SerialLineControl::Break(false) => port.clear_break(),
         }
-        .map_err(|e| io(e).into())
+        .map_err(io)?;
+        if let SerialLineControl::Break(level) = control {
+            self.break_asserted = level;
+        }
+        Ok(())
     }
 
     fn serial_line_status(&mut self) -> Result<SerialLineStatus, TransportError> {
@@ -759,8 +765,15 @@ impl Transport for SerialTransport {
 }
 
 impl SerialTransport {
-    fn release_port(&self) -> Option<SerialHandle> {
-        self.write_port.lock().take()
+    fn release_port(&mut self) -> Option<SerialHandle> {
+        let mut handle = self.write_port.lock().take();
+        if std::mem::take(&mut self.break_asserted)
+            && let Some(handle) = handle.as_mut()
+        {
+            // Always release the handle, even when the device has disappeared.
+            let _ = handle.port.clear_break();
+        }
+        handle
     }
 }
 
@@ -795,6 +808,7 @@ impl From<SerialTransport> for Session {
                 driver::run(&mut transport, commands, notice_rx, out, Route::Default)
             },
         )
+        .with_serial_lines()
     }
 }
 

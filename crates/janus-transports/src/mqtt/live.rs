@@ -490,7 +490,9 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
             Command::Subscribe(id, ..)
             | Command::Mqtt5Subscribe(id, ..)
             | Command::Unsubscribe(id, ..)
-            | Command::ConfigureSerial(id, _) => out.completed(id, Err(failure)),
+            | Command::ConfigureSerial(id, _)
+            | Command::SetSerialLine(id, _)
+            | Command::ReadSerialLines(id) => out.completed(id, Err(failure)),
             Command::Close => return Ok(()),
         }
     }
@@ -1150,9 +1152,11 @@ async fn exchange(
                     result?;
                     outbound = Instant::now();
                 }
-                Ok(Command::ConfigureSerial(id, _)) => {
-                    out.completed(id, Err(TransportError::Unsupported))
-                }
+                Ok(
+                    Command::ConfigureSerial(id, _)
+                    | Command::SetSerialLine(id, _)
+                    | Command::ReadSerialLines(id),
+                ) => out.completed(id, Err(TransportError::Unsupported)),
                 #[cfg(feature = "ble-native")]
                 Ok(Command::GattWrite(id, request, _)) => {
                     out.sent(id, request, Err(TransportError::Unsupported))

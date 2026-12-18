@@ -96,6 +96,12 @@ pub(crate) fn run_with<T: Transport + Send>(
                     break Err(e);
                 }
             }
+            Selected::Command(Ok(Command::SetSerialLine(id, control))) => {
+                out.completed(id, transport.set_serial_line(control));
+            }
+            Selected::Command(Ok(Command::ReadSerialLines(id))) => {
+                out.serial_lines_read(id, transport.serial_line_status());
+            }
             Selected::Command(Ok(Command::ConfigureSerial(id, params))) => {
                 let result = transport.configure_serial(params);
                 out.completed(id, result.clone());

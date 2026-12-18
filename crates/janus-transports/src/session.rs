@@ -84,6 +84,11 @@ pub enum Event {
         request_id: RequestId,
         error: TransportError,
     },
+    /// Modem input levels for an explicit UART request, before its completion.
+    SerialLinesRead {
+        request_id: RequestId,
+        status: crate::SerialLineStatus,
+    },
     /// Broker grant from a validated SUBACK, before its terminal completion.
     MqttSubscriptionGranted {
         request_id: RequestId,
@@ -112,6 +117,8 @@ pub enum Control {
     MqttPublish(SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(String),
     ConfigureSerial(janus_core::ConnectParams),
+    SetSerialLine(crate::SerialLineControl),
+    ReadSerialLines,
     /// Exact GATT path and mode. Success is normal TX completion; it is never
     /// proof of a device's application-level response.
     #[cfg(feature = "ble-native")]
@@ -134,6 +141,8 @@ pub(crate) enum Command {
     MqttPublish(RequestId, SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(RequestId, crate::mqtt::MqttTopicFilter),
     ConfigureSerial(RequestId, janus_core::ConnectParams),
+    SetSerialLine(RequestId, crate::SerialLineControl),
+    ReadSerialLines(RequestId),
     #[cfg(feature = "ble-native")]
     GattWrite(RequestId, SendRequest, crate::ble::WriteMode),
     Close,
@@ -291,6 +300,23 @@ impl Output {
         }
     }
 
+    pub(crate) fn serial_lines_read(&self, id: RequestId, result: Result<crate::SerialLineStatus>) {
+        let status = match result {
+            Ok(status) => status,
+            Err(error) => return self.completed(id, Err(error)),
+        };
+        if self.progress.lock().pending.remove(&id).is_some() {
+            self.emit(Event::SerialLinesRead {
+                request_id: id,
+                status,
+            });
+            self.emit(Event::CommandCompleted {
+                request_id: id,
+                result: Ok(()),
+            });
+        }
+    }
+
     pub(crate) fn mqtt_subscription_granted(&self, id: RequestId, qos: crate::mqtt::MqttQos) {
         if self.progress.lock().pending.remove(&id).is_some() {
             // Both events are delivered on the same ordered Session stream.
@@ -351,6 +377,7 @@ pub struct Session {
     pub(crate) gatt: Option<crate::ble::SharedCatalog>,
     capabilities: Capabilities,
     mqtt5: bool,
+    serial_lines: bool,
     driver: Arc<Mutex<Driver>>,
     output: Output,
     events: Option<Receiver<Event>>,
@@ -440,6 +467,11 @@ impl Session {
         false
     }
 
+    pub(crate) fn with_serial_lines(mut self) -> Self {
+        self.serial_lines = true;
+        self
+    }
+
     pub(crate) fn with_mqtt5(mut self, enabled: bool) -> Self {
         self.mqtt5 = enabled;
         self
@@ -461,6 +493,7 @@ impl Session {
             gatt: None,
             capabilities,
             mqtt5: false,
+            serial_lines: false,
             driver: Arc::new(Mutex::new(Box::new(driver))),
             events: Some(rx),
             commands: None,
@@ -612,6 +645,12 @@ impl Transport for Session {
                 self.submit(Operation::Control, |id| {
                     Command::ConfigureSerial(id, params)
                 })
+            }
+            Control::SetSerialLine(control) if self.serial_lines => {
+                self.submit(Operation::Control, |id| Command::SetSerialLine(id, control))
+            }
+            Control::ReadSerialLines if self.serial_lines => {
+                self.submit(Operation::Control, Command::ReadSerialLines)
             }
             Control::Subscribe(topic) if self.capabilities.topics => self.execute(
                 Control::MqttSubscribe(topic, crate::mqtt::MqttQos::AtMostOnce),
