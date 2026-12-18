@@ -1,5 +1,8 @@
 use crate::{JanusApp, Language, ServiceMode, ui::design::space, ui::regular_button};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{
+    button::{Button, ButtonVariants},
+    switch::Switch,
+};
 use gpui_kit::{ClipboardItem, Context, Div, ParentElement, Styled, div, px};
 use hyper::StatusCode;
 use janus_services::{
@@ -80,8 +83,49 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Capability {
+    Receive,
+    Send,
+    SerialLines,
+}
+#[derive(Clone, Copy, Default)]
+struct Permissions {
+    receive: bool,
+    send: bool,
+    serial_lines: bool,
+}
+impl Permissions {
+    fn allows(self, tool: &str) -> bool {
+        match tool {
+            "uart_status" | "uart_read" | "tcp_status" | "tcp_read" | "ble_status" | "ble_read"
+            | "mqtt_status" | "mqtt_read" => self.receive,
+            "uart_send" | "tcp_send" | "tcp_poll" | "ble_send" | "ble_poll" | "mqtt_send"
+            | "mqtt_poll" => self.send,
+            "uart_get_lines" | "uart_set_line" => self.serial_lines,
+            "uart_poll" => self.send || self.serial_lines,
+            _ => false,
+        }
+    }
+    fn get(self, capability: Capability) -> bool {
+        match capability {
+            Capability::Receive => self.receive,
+            Capability::Send => self.send,
+            Capability::SerialLines => self.serial_lines,
+        }
+    }
+    fn set(&mut self, capability: Capability, enabled: bool) {
+        match capability {
+            Capability::Receive => self.receive = enabled,
+            Capability::Send => self.send = enabled,
+            Capability::SerialLines => self.serial_lines = enabled,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Resident {
+    permissions: Permissions,
     grants: Option<Grants>,
     shutdown: Option<oneshot::Sender<()>>,
     rpc: LocalRpc,
@@ -104,6 +148,18 @@ impl Resident {
         *self = Self::default();
     }
 
+    fn set_capability(&mut self, capability: Capability, enabled: bool) {
+        if self.permissions.get(capability) == enabled {
+            return;
+        }
+        self.permissions.set(capability, enabled);
+        self.recent.clear();
+        self.requests.clear();
+        self.bound_at = self.binding.map(|_| Instant::now());
+        // Discard RPCs admitted on the listener before this local decision.
+        self.binding_cycle.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn bind(&mut self, key: SessionKey, port: String, scope: Scope) {
         if self.binding != Some(key) || self.scope != scope {
             self.recent.clear();
@@ -122,7 +178,8 @@ impl Resident {
         {
             match event {
                 TransportEvent::Data { packet, .. }
-                    if packet.direction == janus_core::Direction::Rx
+                    if self.permissions.receive
+                        && packet.direction == janus_core::Direction::Rx
                         && self.scope.receive(packet)
                         && self.bound_at.is_some_and(|at| packet.timestamp >= at) =>
                 {
@@ -180,7 +237,7 @@ impl Resident {
     }
 }
 
-fn tools() -> Value {
+fn tools(permissions: Permissions) -> Value {
     let object = || json!({"type":"object","additionalProperties":false});
     let mut definitions = json!([
         {"name":"uart_status","description":"Read counters for the locally selected live UART session.", "inputSchema":object()},
@@ -209,6 +266,11 @@ fn tools() -> Value {
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}}),
         ]);
     }
+    definitions.retain(|tool| {
+        tool["name"]
+            .as_str()
+            .is_some_and(|name| permissions.allows(name))
+    });
     Value::Array(definitions)
 }
 fn failure(message: &'static str) -> Value {
@@ -285,6 +347,9 @@ fn execute_bound(
     method: &str,
     args: Value,
 ) -> Value {
+    if !state.permissions.allows(method) {
+        return failure("Tool not enabled in Janus");
+    }
     let Some(args) = args.as_object() else {
         return failure("Invalid arguments");
     };
@@ -522,9 +587,9 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                             "信任此本机 MCP 客户端？"
                                         },
                                         Some(if en {
-                                            "It can operate the device session you select in Janus."
+                                            "It can use the enabled capabilities on the device session you select."
                                         } else {
-                                            "它可以操作你在 Janus 中选定的设备会话。"
+                                            "它只能使用你为选定设备启用的能力。"
                                         }),
                                         &[
                                             if en { "Deny" } else { "拒绝" },
@@ -585,7 +650,7 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                 call.session_id.as_deref(),
                                 call.body,
                                 Instant::now(),
-                                &tools(),
+                                &tools(app.preferences.mcp_resident.permissions),
                                 |name, args| execute(app, id, name, args),
                             );
                             app.preferences.mcp_resident.rpc = rpc;
@@ -684,6 +749,41 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 cx.notify();
             })),
     );
+    let mut capabilities = div().flex().flex_wrap().gap(px(space::SM));
+    for (i, capability, label) in [
+        (
+            0_usize,
+            Capability::Receive,
+            w("接收与状态", "Receive and status"),
+        ),
+        (1, Capability::Send, w("发送数据", "Send data")),
+        (
+            2,
+            Capability::SerialLines,
+            w("串口线路控制", "Serial line control"),
+        ),
+    ] {
+        capabilities = capabilities.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(label)
+                .child(
+                    Switch::new(("resident-mcp-capability", i))
+                        .accessibility_label(label)
+                        .checked(s.permissions.get(capability))
+                        .on_change(cx.listener(move |app, enabled: &bool, _, cx| {
+                            let state = &mut app.preferences.mcp_resident;
+                            if state.enabled {
+                                state.set_capability(capability, *enabled);
+                                cx.notify();
+                            }
+                        })),
+                ),
+        );
+    }
+    root = root.child(capabilities);
     let mut ports = div().flex().flex_wrap().gap(px(space::SM));
     for port in context.connected_ports {
         let port = port.clone();
@@ -848,9 +948,65 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn permitted() -> Resident {
+        let mut r = Resident::default();
+        for c in [
+            Capability::Receive,
+            Capability::Send,
+            Capability::SerialLines,
+        ] {
+            r.set_capability(c, true);
+        }
+        r
+    }
+    #[test]
+    fn resident_catalog_is_closed_until_locally_enabled() {
+        assert!(tools(Permissions::default()).as_array().unwrap().is_empty());
+        let mut r = Resident::default();
+        let epoch = r.binding_cycle.load(Ordering::Acquire);
+        r.set_capability(Capability::Receive, true);
+        let catalog = tools(r.permissions);
+        assert!(
+            catalog
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "tcp_read")
+        );
+        assert!(
+            !catalog
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "tcp_send")
+        );
+        r.recent.push_back(5);
+        r.set_capability(Capability::Receive, false);
+        assert!(r.recent.is_empty());
+        assert_eq!(epoch + 2, r.binding_cycle.load(Ordering::Acquire));
+        r.set_capability(Capability::SerialLines, true);
+        assert!(r.permissions.allows("uart_poll"));
+        assert!(!r.permissions.allows("tcp_poll"));
+        let client = LocalAuth::default().issue(Instant::now()).unwrap().0;
+        let mut service = janus_services::AppService::with_mode(ServiceMode::Hardware);
+        assert_eq!(
+            execute_bound(
+                &mut r,
+                &mut service,
+                client,
+                "tcp_send",
+                json!({"hex":"01"})
+            )["content"][0]["text"],
+            "Tool not enabled in Janus"
+        );
+        r.stop();
+        assert!(tools(r.permissions).as_array().unwrap().is_empty());
+    }
+
     #[test]
     fn uart_capture_is_bounded_and_follows_exact_session_epoch() {
-        let mut resident = Resident::default();
+        let mut resident = permitted();
         let a = SessionKey {
             session_id: 90,
             epoch: 1,
@@ -919,7 +1075,7 @@ mod tests {
                 .unwrap();
             service.session_key(id).unwrap()
         });
-        let mut state = Resident::default();
+        let mut state = permitted();
         state.bind(a, "COM9".into(), Scope::Uart);
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
@@ -1037,7 +1193,7 @@ mod tests {
             )
         };
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut state = Resident::default();
+        let mut state = permitted();
         state.bind(key, "local test".into(), Scope::Tcp);
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
@@ -1170,7 +1326,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let mut state = Resident::default();
+        let mut state = permitted();
         state.bind(key, "RFC fixture".to_owned(), Scope::Tcp);
         let (client, _) = LocalAuth::default().issue(Instant::now()).unwrap();
         let decode = |value: Value| {
@@ -1245,7 +1401,7 @@ mod tests {
             service: 1,
             characteristic: 3,
         };
-        let mut resident = Resident::default();
+        let mut resident = permitted();
         let ble = Scope::Ble {
             rx,
             tx,
