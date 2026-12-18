@@ -1170,6 +1170,8 @@ fn about_expander(
 ) -> Button {
     regular_button(Button::new(id))
         .ghost()
+        // Match field() rows instead of inheriting the button content inset.
+        .px_0()
         .w_full()
         .min_h(px(
             metrics::FIELD_CONTENT + 2. * t.density.padding(metrics::FIELD_PAD)
@@ -1454,6 +1456,36 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         .child(palette(p, en, t, cx))
         .child(material_field(p, t, en, cx))
         .child(artwork::panel(p, en, t, cx))
+}
+
+#[cfg(test)]
+mod about_row_tests {
+    use super::{IconId, Tokens, about_expander, field};
+    use gpui_kit::{Styled, div};
+
+    #[test]
+    fn expander_uses_the_same_content_inset_as_a_field() {
+        let mut zero_inset = div().px_0();
+        let expected = zero_inset.style();
+        for t in [Tokens::LIGHT, Tokens::DARK] {
+            let mut action = field(&t, IconId::Info, "Help", "", div());
+            for expanded in [false, true] {
+                let mut expander = about_expander(t, "test", IconId::Info, "Help", expanded);
+                let expander_style = expander.style();
+                let action_style = action.style();
+                // Field has no component default padding; a Button requires an override.
+                assert_eq!(
+                    expander_style.padding.left,
+                    action_style.padding.left.or(expected.padding.left)
+                );
+                assert_eq!(
+                    expander_style.padding.right,
+                    action_style.padding.right.or(expected.padding.right)
+                );
+                assert_eq!(expander_style.min_size.height, action_style.min_size.height);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
