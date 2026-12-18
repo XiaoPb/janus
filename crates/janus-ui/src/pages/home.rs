@@ -51,7 +51,11 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         WELCOME_PAD
     };
     let word = |zh: &'static str, eg: &'static str| if en { eg } else { zh };
-    let paths = app.plot_workspace.recent_paths();
+    let paths = if app.is_mock() {
+        app.plot_workspace.recent_paths()
+    } else {
+        app.input.recent_files.clone()
+    };
     let no_recents = paths.is_empty() && app.input.recent.is_empty();
     let heading = "Janus";
     let section = |title: &'static str| {
@@ -275,14 +279,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {
-        let tabs = if !app.is_mock() && route == Route::Uart {
-            app.live_configs
-                .iter()
-                .map(|(&id, p)| (id, p.port_name.clone()))
-                .collect()
-        } else {
-            app.devices_ui.tabs(route.key(), app.language)
-        };
+        let tabs = app.tabs_for_route(route, app.language).items;
         for (id, label) in tabs {
             sessions = sessions.child(crate::components::title_bar::action(
                 format!("resume-{}-{id}", route.key()),
@@ -292,9 +289,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 false,
                 t,
                 cx.listener(move |this, _, _, cx| {
-                    this.goto(route);
-                    this.select_tab(Some(id));
-                    cx.notify();
+                    this.focus_search_tab(route, id, None, cx);
                 }),
             ));
             count += 1;
@@ -359,8 +354,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     };
     let grid = Grid::new(area - 2. * space::MD, Columns::Twelve);
     let split = grid.fits(&[(7, 330.), (5, SIDE_MIN)]);
-    let mut recent = section(word("最近使用", "Recent in this session"))
-        .w(px(grid.span(if split { 7 } else { 12 })));
+    let mut recent =
+        section(word("最近使用", "Recently used")).w(px(grid.span(if split { 7 } else { 12 })));
     if no_recents && (app.is_mock() || count == 0) {
         recent = recent.child(
             div()
@@ -412,9 +407,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             detail,
         );
         let prefill = move |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
-            this.goto(route);
-            this.devices_ui.prefill(route.key(), &target);
-            cx.notify();
+            this.open_recent_session(route, &target, cx);
         };
         let key_prefill = prefill.clone();
         recent = recent.child(

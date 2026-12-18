@@ -225,6 +225,52 @@ impl JanusApp {
             _ => Tabs::default(),
         }
     }
+    pub(super) fn remember_selected_session(&mut self) {
+        let route = self.route;
+        if !route.is_device() {
+            return;
+        }
+        // Do not rebuild device labels or write history on every data redraw.
+        let selected = if route == Route::Uart && !self.is_mock() {
+            self.live_tab
+        } else {
+            self.devices_ui.active_tab(route.key())
+        };
+        let Some(id) = selected.filter(|id| !self.input.is_latest_session(route, *id)) else {
+            return;
+        };
+        // Use the actual tab selection, not a pinned connection entry.
+        let tabs = self.tabs_for_route(route, Language::English);
+        if let Some((id, label)) = tabs.items.into_iter().find(|(tab, _)| *tab == id) {
+            self.input.remember_session(route, &label, id);
+        }
+    }
+
+    pub(super) fn open_recent_session(
+        &mut self,
+        route: Route,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.tabs_for_route(route, Language::English);
+        if let Some(id) = self.input.recent_session(route, label)
+            && tabs
+                .items
+                .iter()
+                .any(|(tab, name)| *tab == id && name == label)
+        {
+            self.focus_search_tab(route, id, None, cx);
+        } else {
+            self.goto(route);
+            if self.is_mock() {
+                self.devices_ui.prefill(route.key(), label);
+            } else {
+                self.select_tab(None);
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
         if self.route == Route::Uart && self.devices_ui.active_terminal_id("uart") != id {
             self.retire_primary_uart_ime();

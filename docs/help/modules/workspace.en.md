@@ -8,7 +8,7 @@
 
 ## Things to know
 
-Recent items are navigation shortcuts for this run, not evidence that a device is connected. They do not automatically reconnect. To free a port, stop a hardware action, or finish a recording, explicitly stop or disconnect it in the session instead of only changing pages.
+Recently used device and CSV shortcuts are saved locally across restarts. A device shortcut focuses its open tab or takes you to the module if the connection has closed; it never reconnects. A CSV opens only when you select its shortcut. To free a port, stop a hardware action, or finish a recording, explicitly stop or disconnect it in the session instead of only changing pages.
 
 ## Search, switch, and detach
 

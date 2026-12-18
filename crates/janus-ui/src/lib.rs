@@ -1208,10 +1208,13 @@ impl Render for JanusApp {
         if self.is_mock() && self.route.is_device() {
             self.devices_ui
                 .sync_log(self.route.key(), &self.preferences, window, cx);
-            let tabs = self.tabs();
-            if let Some((_, name)) = tabs.items.iter().find(|(id, _)| Some(*id) == tabs.selected) {
-                self.input.remember(self.route, name);
-            }
+        }
+        if self.route.is_device() {
+            self.remember_selected_session();
+        }
+        if !self.is_mock() && matches!(self.route, Route::Home | Route::Plot) {
+            self.input
+                .update_recent_files(self.plot_workspace.recent_paths());
         }
         #[cfg(windows)]
         if theme::material::native_enabled() {
@@ -1671,6 +1674,9 @@ pub fn run() {
                         app.goto(Route::Settings);
                     }
                     if !fixture_driver && !smoke && !live_smoke && !protocol_tearoff {
+                        if !app.is_mock() {
+                            app.input.load_history(platform_paths::config_dir());
+                        }
                         mcp_resident::restore(&mut app, window, cx);
                     }
                     app
