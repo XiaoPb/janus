@@ -56,6 +56,7 @@ pub(crate) struct Resident {
     failed: bool,
     binding: Option<SessionKey>,
     bound_port: Option<String>,
+    bound_at: Option<Instant>,
     binding_cycle: Arc<AtomicU64>,
     trust_in_progress: bool,
     recent: VecDeque<u8>,
@@ -73,6 +74,7 @@ impl Resident {
         if self.binding != Some(key) {
             self.recent.clear();
             self.requests.clear();
+            self.bound_at = Some(Instant::now());
             self.binding_cycle.fetch_add(1, Ordering::AcqRel);
         }
         self.binding = Some(key);
@@ -86,7 +88,8 @@ impl Resident {
             match event {
                 TransportEvent::Data { packet, .. }
                     if packet.direction == janus_core::Direction::Rx
-                        && packet.route == janus_services::Route::Default =>
+                        && packet.route == janus_services::Route::Default
+                        && self.bound_at.is_some_and(|at| packet.timestamp >= at) =>
                 {
                     let data = &packet.payload[packet.payload.len().saturating_sub(MAX_BYTES)..];
                     let excess = (self.recent.len() + data.len()).saturating_sub(MAX_BYTES);
@@ -96,6 +99,7 @@ impl Resident {
                 TransportEvent::Closing | TransportEvent::Closed { .. } => {
                     self.binding = None;
                     self.bound_port = None;
+                    self.bound_at = None;
                     self.binding_cycle.fetch_add(1, Ordering::AcqRel);
                     self.recent.clear();
                     self.requests.clear();
@@ -187,20 +191,32 @@ fn track(
     }
 }
 fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> Value {
-    let Some(args) = args.as_object() else {
-        return failure("Invalid arguments");
-    };
     let state = &mut app.preferences.mcp_resident;
     let Some(key) = state.binding else {
         return failure("Select a UART session in Janus");
     };
-    if app.service.mode() != ServiceMode::Hardware
-        || !app.live_configs.contains_key(&key.session_id)
-    {
+    if !app.live_configs.contains_key(&key.session_id) {
         return failure("Select a live UART session in Janus");
     }
-    let Some(view) = app
-        .service
+    execute_uart(state, &mut app.service, client, method, args)
+}
+fn execute_uart(
+    state: &mut Resident,
+    service: &mut janus_services::AppService,
+    client: ClientId,
+    method: &str,
+    args: Value,
+) -> Value {
+    let Some(args) = args.as_object() else {
+        return failure("Invalid arguments");
+    };
+    let Some(key) = state.binding else {
+        return failure("Select a UART session in Janus");
+    };
+    if service.mode() != ServiceMode::Hardware {
+        return failure("Select a live UART session in Janus");
+    }
+    let Some(view) = service
         .live_session(key)
         .filter(|s| s.state == TransportState::Open)
     else {
@@ -217,7 +233,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> V
         "uart_get_lines" if args.is_empty() => track(
             state,
             client,
-            app.service.execute(key, Control::ReadSerialLines),
+            service.execute(key, Control::ReadSerialLines),
             now,
         ),
         "uart_poll" if args.len() == 1 => {
@@ -250,7 +266,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> V
             track(
                 state,
                 client,
-                app.service.send_request(key, SendRequest::bytes(bytes)),
+                service.send_request(key, SendRequest::bytes(bytes)),
                 now,
             )
         }
@@ -266,7 +282,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> V
             track(
                 state,
                 client,
-                app.service.execute(key, Control::SetSerialLine(control)),
+                service.execute(key, Control::SetSerialLine(control)),
                 now,
             )
         }
@@ -660,6 +676,102 @@ mod tests {
             resident.binding_cycle.load(Ordering::Acquire),
             previous_cycle
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "exclusive virtual JANUS_TEST_PAIR COM9:COM10 required"]
+    fn resident_dispatch_com9_com10() {
+        assert_eq!(
+            std::env::var("JANUS_TEST_PAIR").as_deref(),
+            Ok("COM9:COM10")
+        );
+        let mut service = janus_services::AppService::with_mode(ServiceMode::Hardware);
+        let events = service.subscribe(janus_services::EventFilter::all());
+        let [a, b] = ["COM9", "COM10"].map(|port| {
+            let id = service
+                .connect(janus_services::ConnectParams {
+                    port_name: port.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            service.session_key(id).unwrap()
+        });
+        let mut state = Resident::default();
+        state.bind(a, "COM9".into());
+        let mut grants = LocalAuth::default();
+        let (principal, _) = grants.issue(Instant::now()).unwrap();
+        let (other, _) = grants.issue(Instant::now()).unwrap();
+        let decode = |response: Value| {
+            assert_ne!(response["isError"], true, "{response}");
+            serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let submitted = decode(execute_uart(
+            &mut state,
+            &mut service,
+            principal,
+            "uart_send",
+            json!({"hex":"50494e470a"}),
+        ));
+        let request = submitted["queued"].as_u64().unwrap();
+        assert_eq!(
+            execute_uart(
+                &mut state,
+                &mut service,
+                other,
+                "uart_poll",
+                json!({"id":request})
+            )["isError"],
+            true
+        );
+        service
+            .send_request(b, SendRequest::bytes(b"PONG\n".to_vec()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut peer_rx = Vec::new();
+        loop {
+            service.pump();
+            for event in events.try_iter() {
+                state.observe(&event);
+                if let AppEvent::Transport {
+                    session,
+                    event: TransportEvent::Data { packet, .. },
+                    ..
+                } = event
+                    && session == b
+                    && packet.direction == janus_core::Direction::Rx
+                {
+                    peer_rx.extend_from_slice(&packet.payload);
+                }
+            }
+            let value = decode(execute_uart(
+                &mut state,
+                &mut service,
+                principal,
+                "uart_poll",
+                json!({"id":request}),
+            ));
+            if value["status"] == "completed"
+                && peer_rx == b"PING\n"
+                && state.recent.make_contiguous() == b"PONG\n"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "UART response timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            decode(execute_uart(
+                &mut state,
+                &mut service,
+                principal,
+                "uart_read",
+                json!({})
+            ))["hex"],
+            "504f4e470a"
+        );
+        service.disconnect(a.session_id).unwrap();
+        service.disconnect(b.session_id).unwrap();
     }
 
     #[test]
