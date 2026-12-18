@@ -27,6 +27,7 @@ pub(super) struct Port {
     commands: channel::Sender<Work>,
     #[cfg(windows)]
     read_reserved: Arc<AtomicBool>,
+    notify_reserved: Arc<AtomicBool>,
     requests: channel::UnboundedSender<Request>,
     busy: AtomicBool,
     retired: AtomicBool,
@@ -180,7 +181,170 @@ impl Drop for Read {
     }
 }
 
+/// Owns one private secondary notification stream; dropping it cancels setup
+/// or unsubscribes an active stream without altering the primary RX path.
+pub struct PendingGattNotifications {
+    port: std::sync::Weak<Port>,
+    ready: Option<flume::Receiver<Result<()>>>,
+    packets: flume::Receiver<Result<Vec<u8>>>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl PendingGattNotifications {
+    pub fn try_ready(&mut self) -> Result<bool> {
+        if self
+            .port
+            .upgrade()
+            .is_none_or(|port| port.retired.load(Ordering::Acquire))
+        {
+            return Err(Error::NotOpen);
+        }
+        let Some(ready) = self.ready.as_ref() else {
+            return Ok(true);
+        };
+        match ready.try_recv() {
+            Ok(value) => {
+                value?;
+                self.ready = None;
+                Ok(true)
+            }
+            Err(flume::TryRecvError::Empty) => Ok(false),
+            Err(flume::TryRecvError::Disconnected) => Err(Error::NotOpen),
+        }
+    }
+
+    pub fn try_next(&mut self) -> Result<Option<Vec<u8>>> {
+        if !self.try_ready()? {
+            return Ok(None);
+        }
+        match self.packets.try_recv() {
+            Ok(value) => value.map(Some),
+            Err(flume::TryRecvError::Empty) => Ok(None),
+            Err(flume::TryRecvError::Disconnected) => Err(Error::NotOpen),
+        }
+    }
+}
+
+impl Drop for PendingGattNotifications {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+pub(super) struct Notify {
+    pub(super) path: Path,
+    pub(super) deadline: Instant,
+    pub(super) stop: oneshot::Receiver<()>,
+    pub(super) ready: flume::Sender<Result<()>>,
+    pub(super) packets: flume::Sender<Result<Vec<u8>>>,
+    reserved: Arc<AtomicBool>,
+}
+impl Drop for Notify {
+    fn drop(&mut self) {
+        self.reserved.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Capability for one explicitly approved secondary path on this exact worker.
+/// No open, discovery, path changes, or permission expansion on use.
+pub struct GattNotifyPermit {
+    port: std::sync::Weak<Port>,
+    path: Path,
+}
+impl GattNotifyPermit {
+    pub fn path(&self) -> Path {
+        self.path
+    }
+    pub fn begin(&self, deadline: Instant) -> Result<PendingGattNotifications> {
+        let port = self.port.upgrade().ok_or(Error::NotOpen)?;
+        notify_start(port, self.path, deadline)
+    }
+}
+
+fn notify_start(
+    port: Arc<Port>,
+    path: Path,
+    deadline: Instant,
+) -> Result<PendingGattNotifications> {
+    let now = Instant::now();
+    if deadline <= now || deadline.saturating_duration_since(now) > LIMIT {
+        return Err(Error::InvalidConfiguration(
+            "invalid BLE notification deadline".into(),
+        ));
+    }
+    if port.retired.load(Ordering::Acquire) {
+        return Err(Error::NotOpen);
+    }
+    port.notify_reserved
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| Error::Operation("GATT notifications busy".into()))?;
+    let (ready_tx, ready) = flume::bounded(1);
+    // The extra slot is reserved for the terminal overflow error.
+    let (send, packets) = flume::bounded(65);
+    let (stop, cancel) = oneshot::channel();
+    let work = Notify {
+        path,
+        deadline,
+        stop: cancel,
+        ready: ready_tx,
+        packets: send,
+        reserved: port.notify_reserved.clone(),
+    };
+    if port.busy.load(Ordering::SeqCst) {
+        return Err(Error::Operation("GATT busy".into()));
+    }
+    port.commands
+        .try_send(Work::Notify(work))
+        .map_err(|e| match e {
+            channel::error::TrySendError::Full(_) => Error::QueueFull,
+            _ => Error::NotOpen,
+        })?;
+    Ok(PendingGattNotifications {
+        port: Arc::downgrade(&port),
+        ready: Some(ready),
+        packets,
+        stop: Some(stop),
+    })
+}
+
 impl Session {
+    /// Discovered secondary notification paths for explicitly primary-only sessions.
+    pub fn ble_secondary_notify_paths(&self) -> Vec<Path> {
+        self.gatt
+            .as_ref()
+            .map(|catalog| catalog.lock().secondary_notify.clone())
+            .unwrap_or_default()
+    }
+
+    /// L2 must authorize the exact path and session epoch before admission.
+    /// A single bounded private secondary stream is supported; this does
+    /// not grant access to notifications on the primary or other UUIDs.
+    pub fn begin_gatt_notifications(
+        &self,
+        path: Path,
+        deadline: Instant,
+    ) -> Result<PendingGattNotifications> {
+        self.authorize_gatt_notifications(path)?.begin(deadline)
+    }
+
+    pub fn authorize_gatt_notifications(&self, path: Path) -> Result<GattNotifyPermit> {
+        if crate::session::Transport::state(self) != crate::session::State::Open {
+            return Err(Error::NotOpen);
+        }
+        let port = {
+            let catalog = self.gatt.as_ref().ok_or(Error::Unsupported)?.lock();
+            if !catalog.secondary_notify.contains(&path) {
+                return Err(Error::Unsupported);
+            }
+            catalog.port.clone().ok_or(Error::NotOpen)?
+        };
+        Ok(GattNotifyPermit {
+            port: Arc::downgrade(&port),
+            path,
+        })
+    }
     /// Only unambiguous characteristics whose Windows backend advertises read.
     #[cfg(windows)]
     pub fn ble_readable_paths(&self) -> Vec<Path> {
@@ -266,6 +430,10 @@ impl Session {
         port.busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| Error::Operation("GATT busy".into()))?;
+        if port.notify_reserved.load(Ordering::SeqCst) {
+            port.busy.store(false, Ordering::Release);
+            return Err(Error::Operation("GATT notifications busy".into()));
+        }
         #[cfg(windows)]
         if port.read_reserved.load(Ordering::SeqCst) {
             port.busy.store(false, Ordering::Release);
@@ -382,6 +550,7 @@ pub(super) async fn run<B: BleBackend>(
         #[cfg(windows)]
         read_reserved: Arc::new(AtomicBool::new(false)),
         requests,
+        notify_reserved: Arc::new(AtomicBool::new(false)),
         busy: AtomicBool::new(false),
         retired: AtomicBool::new(false),
         expected: AtomicBool::new(false),
@@ -488,6 +657,7 @@ mod tests {
             #[cfg(windows)]
             read_reserved: Arc::new(AtomicBool::new(false)),
             requests,
+            notify_reserved: Arc::new(AtomicBool::new(false)),
             busy: AtomicBool::new(true),
             retired: AtomicBool::new(false),
             expected: AtomicBool::new(false),

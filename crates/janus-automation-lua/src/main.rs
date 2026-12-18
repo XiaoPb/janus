@@ -333,7 +333,8 @@ fn execute(source: &str, opt: Options, seq: Rc<Cell<u64>>) -> Result<Report> {
                 match op.as_str() {
                     "next_message" | "next_notification" | "mqtt_publish" | "serial_configure"
                     | "serial_dtr" | "serial_rts" | "serial_line_status" | "ble_services"
-                    | "ble_write" | "ble_read" | "mqtt_subscribe" | "mqtt_unsubscribe" => {
+                    | "ble_write" | "ble_read" | "ble_notify_start" | "ble_notify_next"
+                    | "ble_notify_stop" | "mqtt_subscribe" | "mqtt_unsubscribe" => {
                         Request::Transport(id, op, body)
                     }
                     _ => Request::Protocol(id, op, body),

@@ -542,6 +542,30 @@ impl LuaConnections {
         app.grant_lua_ble_read(key, path, host)
     }
 
+    /// Grant one operator-selected secondary notification path, on a BLE
+    /// session opened by this exact Lua run, never on a borrowed connection.
+    #[cfg(feature = "ble-native")]
+    pub fn authorize_ble_notification(
+        &self,
+        app: &AppService,
+        alias: &str,
+        path: crate::ble::Path,
+    ) -> Outcome<crate::ble::GattNotifyPermit> {
+        self.check_service(app)?;
+        if !self.run.active() {
+            return Err(EXPIRED);
+        }
+        let grant = self.grants.get(alias).ok_or(INVALID)?;
+        let State::Live(key) = grant.state else {
+            return Err(UNAVAILABLE);
+        };
+        Self::check_live(app, &self.run, key)?;
+        if grant.transport != TransportType::BleNative {
+            return Err("permission_denied");
+        }
+        app.lua_notification_permit(key, path)
+    }
+
     /// Freeze the exact approved RX topic onto this run's own worker bridge.
     pub fn authorize_mqtt_control(
         &self,

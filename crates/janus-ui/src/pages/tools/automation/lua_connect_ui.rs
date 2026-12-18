@@ -360,6 +360,7 @@ pub(super) fn start(
     grants: Vec<Grant>,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
+    secondary_ble: Option<(String, janus_services::ble::Path)>,
     cx: &mut Ctx<'_>,
 ) -> Result<Option<HostLink>, String> {
     if grants.is_empty() {
@@ -742,6 +743,17 @@ pub(super) fn start(
                                         path,
                                         &host,
                                     );
+                                }
+                                if grant.read
+                                    && let Some((approved_alias, path)) = &secondary_ble
+                                    && approved_alias == &alias
+                                    && let Ok(permit) = connections.authorize_ble_notification(
+                                        &app.service,
+                                        &alias,
+                                        *path,
+                                    )
+                                {
+                                    host.install_ble_notify_permit(permit);
                                 }
                                 if grant.read
                                     && let Candidate::Mqtt(_, _, topic) = &grant.candidate

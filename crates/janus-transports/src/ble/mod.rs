@@ -19,10 +19,10 @@ use tokio::{
 mod lease;
 mod native;
 pub use bluest::DeviceId as NativeDeviceId;
-pub use lease::GattLease;
 #[cfg(windows)]
 pub use lease::PendingGattRead;
 use lease::Port;
+pub use lease::{GattLease, GattNotifyPermit, PendingGattNotifications};
 pub use native::NativeBle;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -94,6 +94,7 @@ pub(crate) struct Catalog {
     readable: Vec<Path>,
     port: Option<std::sync::Arc<Port>>,
     pub unavailable: Vec<Path>,
+    secondary_notify: Vec<Path>,
 }
 pub(crate) type SharedCatalog = std::sync::Arc<parking_lot::Mutex<Catalog>>;
 impl Catalog {
@@ -253,6 +254,7 @@ impl Drop for Write {
 }
 enum Work {
     Write(Write),
+    Notify(lease::Notify),
     #[cfg(windows)]
     Read(lease::Read),
 }
@@ -260,6 +262,7 @@ impl Work {
     fn into_write(self) -> Write {
         match self {
             Self::Write(write) => write,
+            Self::Notify(_) => unreachable!("failed enqueue was a write"),
             #[cfg(windows)]
             Self::Read(_) => unreachable!("failed enqueue was a write"),
         }
@@ -327,6 +330,14 @@ async fn serve<C: Gatt, I>(
         } else if group.iter().any(|c| c.notify) {
             catalog.unavailable.push(group[0].path);
         }
+    }
+    if out.primary_only && !reopened {
+        catalog.secondary_notify = catalog
+            .channels
+            .iter()
+            .filter(|c| c.notify && c.path != cfg.rx)
+            .map(|c| c.path)
+            .collect();
     }
     // All subscriptions share a single opening budget. A failed optional
     // subscription remains visible as unavailable, never as active.
@@ -398,10 +409,105 @@ async fn serve<C: Gatt, I>(
         .map_err(|_| Error::NotOpen)?;
     // Preserve a single write future across all incoming notifications.
     // Dropping this future cancels the pending acknowledgement exactly once.
+    let (notify_tx, mut notify_rx) = channel::channel(1);
+    let mut secondary = futures_util::stream::FuturesUnordered::new();
     let writer = async {
         while let Some(work) = commands.recv().await {
             let mut req = match work {
                 Work::Write(write) => write,
+                Work::Notify(mut notify) => {
+                    if reopened
+                        || port.leased()
+                        || !out.catalog.lock().secondary_notify.contains(&notify.path)
+                    {
+                        let _ = notify.ready.try_send(Err(Error::Unsupported));
+                        continue;
+                    }
+                    if Instant::now() >= notify.deadline {
+                        let _ = notify
+                            .ready
+                            .try_send(Err(Error::Operation("BLE notification timeout".into())));
+                        continue;
+                    }
+                    if !matches!(
+                        notify.stop.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ) {
+                        continue;
+                    }
+                    let timeout = || Error::Operation("BLE notification timeout".into());
+                    let native_limit = tokio::time::Instant::now() + LIMIT;
+                    let setup = conn.subscribe(notify.path);
+                    tokio::pin!(setup);
+                    let sub = tokio::select! {
+                        biased;
+                        _ = &mut notify.stop => None,
+                        _ = tokio::time::sleep_until(notify.deadline.into()) => {
+                            let _ = notify.ready.try_send(Err(timeout()));
+                            None
+                        }
+                        result = &mut setup => Some(result),
+                    };
+                    let stream = match sub {
+                        Some(Ok(stream)) if Instant::now() < notify.deadline => stream,
+                        Some(Ok(_)) => {
+                            let _ = notify.ready.try_send(Err(timeout()));
+                            continue;
+                        }
+                        Some(Err(err)) => {
+                            let _ = notify.ready.try_send(Err(err));
+                            continue;
+                        }
+                        None => {
+                            // If the native operation was submitted, let it finish
+                            // so its stream guard can revoke the CCCD subscription.
+                            if tokio::time::timeout_at(native_limit, &mut setup)
+                                .await
+                                .is_err()
+                            {
+                                return Err(Error::Operation(
+                                    "BLE notification setup did not settle; reconnect the device"
+                                        .into(),
+                                ));
+                            }
+                            continue;
+                        }
+                    };
+                    // The subscription is established in the ordered writer.
+                    // Poll its independent RX stream in the actor, not in the writer.
+                    let task = async move {
+                        if notify.ready.try_send(Ok(())).is_err() {
+                            return;
+                        }
+                        tokio::pin!(stream);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut notify.stop => break,
+                                item = stream.next() => match item {
+                                    Some(Ok(_)) if notify.packets.len() >= 64 => {
+                                        let _ = notify.packets.try_send(Err(Error::Operation("BLE notification queue overflow".into())));
+                                        break;
+                                    }
+                                    Some(Ok(bytes)) if bytes.len() <= 512 => {
+                                        if notify.packets.try_send(Ok(bytes)).is_err() { break; }
+                                    }
+                                    Some(Ok(_)) => {
+                                        let _ = notify.packets.try_send(Err(Error::Operation("BLE notification exceeds 512 bytes".into())));
+                                        break;
+                                    }
+                                    Some(Err(err)) => { let _ = notify.packets.try_send(Err(err)); break; }
+                                    None => break,
+                                }
+                            }
+                        }
+                    };
+                    // Reservation guarantees at most one queued/active stream.
+                    if notify_tx.try_send(task).is_err() {
+                        return Err(Error::QueueFull);
+                    }
+                    continue;
+                }
                 #[cfg(windows)]
                 Work::Read(mut read) => {
                     let exact = discovered.iter().filter(|c| c.path == read.path).count() == 1
@@ -516,6 +622,8 @@ async fn serve<C: Gatt, I>(
             biased;
 
             result = &mut writer => return result,
+            Some(task) = notify_rx.recv() => secondary.push(task),
+            _ = secondary.next(), if !secondary.is_empty() => {},
             packet = rx.next() => {
                 let (path,item)=packet.ok_or_else(||Error::Operation("BLE disconnected".into()))?;
                 match item {

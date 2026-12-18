@@ -749,6 +749,25 @@ impl Host for Live {
                 return Ok(ble_read_reply(&value));
             }
         }
+        if matches!(
+            op,
+            "ble_notify_start" | "ble_notify_next" | "ble_notify_stop"
+        ) {
+            if !id.starts_with("provisioned-") {
+                return Err("permission_denied".into());
+            }
+            let (path, timeout) = parse_ble_read(&params)?;
+            let value = self
+                .authorized_host(id, true, false)?
+                .secondary_ble_notification(op, path, timeout)?;
+            return Ok(if op == "ble_notify_next" {
+                value
+                    .as_deref()
+                    .map_or(serde_json::Value::Null, ble_read_reply)
+            } else {
+                serde_json::Value::Bool(true)
+            });
+        }
         if op == "ble_write" {
             let path = params
                 .get("path")
@@ -981,7 +1000,6 @@ fn ble_catalog(service: &AppService, key: SessionKey) -> serde_json::Value {
     )
 }
 
-#[cfg(any(windows, test))]
 fn ble_read_reply(value: &[u8]) -> serde_json::Value {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut hex = String::with_capacity(value.len() * 2);
@@ -992,7 +1010,6 @@ fn ble_read_reply(value: &[u8]) -> serde_json::Value {
     serde_json::json!({ "value_hex": hex })
 }
 
-#[cfg(any(windows, test))]
 fn parse_ble_read(
     params: &serde_json::Value,
 ) -> Result<(janus_services::ble::Path, u64), &'static str> {
@@ -1122,6 +1139,21 @@ enum Action {
     Preview,
     Live,
 }
+fn approved_secondary_ble(options: &Options) -> Option<(String, janus_services::ble::Path)> {
+    let p = &options.params;
+    let alias = p.get("ble_notify_alias")?.as_str()?.trim();
+    if !alias.starts_with("ble:") {
+        return None;
+    }
+    let (path, _) = parse_ble_read(&serde_json::json!({
+        "path": {"service_uuid":p.get("ble_notify_service_uuid")?.as_str()?.trim(),
+                 "characteristic_uuid":p.get("ble_notify_characteristic_uuid")?.as_str()?.trim()},
+        "opts": {}
+    }))
+    .ok()?;
+    Some((alias.to_owned(), path))
+}
+
 fn parse_parameters(text: &str, options: &mut Options) -> Result<(), ()> {
     use serde_json::Value;
     if text.len() > 16384 {
@@ -1392,6 +1424,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 opening,
                 cancel.clone(),
                 Instant::now() + Duration::from_millis(options.timeout_ms),
+                approved_secondary_ble(&options),
                 cx,
             )
         } else {
@@ -2070,6 +2103,39 @@ fn opening_devices(
 #[cfg(test)]
 mod tests {
     use super::{Options, parse_parameters};
+
+    #[test]
+    fn secondary_notification_permission_requires_a_typed_alias_and_exact_uuid_pair() {
+        use super::{Options, approved_secondary_ble, parse_parameters};
+        let mut valid = Options::default();
+        parse_parameters(
+            concat!(
+                "ble_notify_alias=ble:fixture\n",
+                "ble_notify_service_uuid=0000180f-0000-1000-8000-00805f9b34fb\n",
+                "ble_notify_characteristic_uuid=00002a1900001000800000805f9b34fb"
+            ),
+            &mut valid,
+        )
+        .unwrap();
+        let (alias, path) = approved_secondary_ble(&valid).unwrap();
+        assert_eq!(alias, "ble:fixture");
+        assert_ne!(path.service, 0);
+        assert_ne!(path.characteristic, 0);
+        valid.params.insert(
+            "ble_notify_alias".to_owned(),
+            serde_json::json!("tcp:fixture"),
+        );
+        assert!(approved_secondary_ble(&valid).is_none());
+        valid.params.insert(
+            "ble_notify_alias".to_owned(),
+            serde_json::json!("ble:fixture"),
+        );
+        valid.params.insert(
+            "ble_notify_service_uuid".to_owned(),
+            serde_json::json!("180f"),
+        );
+        assert!(approved_secondary_ble(&valid).is_none());
+    }
 
     #[test]
     fn ble_read_reply_preserves_binary_and_empty_values() {

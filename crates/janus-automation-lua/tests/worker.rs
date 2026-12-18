@@ -1174,6 +1174,7 @@ fn active_ble_read_requires_owned_rx_and_preserves_binary_bytes() {
     struct BleReadHost {
         authorized: usize,
         denied_routes: usize,
+        notify_ops: Vec<String>,
         closed: Vec<String>,
     }
     impl Host for BleReadHost {
@@ -1205,6 +1206,20 @@ fn active_ble_read_requires_owned_rx_and_preserves_binary_bytes() {
             params: serde_json::Value,
         ) -> Result<serde_json::Value, String> {
             use serde_json::json;
+            if op.starts_with("ble_notify_") {
+                assert_eq!(id, "ble:owned");
+                assert_eq!(params["path"]["service_uuid"], SERVICE);
+                if params["path"]["characteristic_uuid"] != RX {
+                    return Err("permission_denied".into());
+                }
+                self.notify_ops.push(op.into());
+                return Ok(match op {
+                    "ble_notify_start" | "ble_notify_stop" => json!(true),
+                    "ble_notify_next" if params["opts"]["timeout_ms"] == 100 => json!(null),
+                    "ble_notify_next" => json!({"value_hex":"00FF00"}),
+                    _ => panic!("unexpected notify operation"),
+                });
+            }
             assert_eq!(op, "ble_read");
             assert_eq!(params["path"]["service_uuid"], SERVICE);
             if id == "ble:unsupported" {
@@ -1270,6 +1285,21 @@ assert(denied_route=="permission_denied")
 local unsupported=assert(janus.ble.connect("ble:unsupported"))
 local _, platform=unsupported:read_char(path)
 assert(platform=="unsupported")
+local _, denied=janus.device.current():subscribe_notifications(path)
+assert(denied=="permission_denied")
+local _, denied=no_read:subscribe_notifications(path)
+assert(denied=="permission_denied")
+local _, denied=ble:subscribe_notifications({
+    service_uuid=path.service_uuid, characteristic_uuid="00002a1a00001000800000805f9b34fb"
+})
+assert(denied=="permission_denied")
+local _, invalid=ble:subscribe_notifications(path,{timeout_ms=15001})
+assert(invalid=="invalid_argument")
+assert(ble:subscribe_notifications(path))
+assert(ble:next_secondary_notification(path)==string.char(0,255,0))
+local idle, why=ble:next_secondary_notification(path,{timeout_ms=100})
+assert(idle==nil and why==nil)
+assert(ble:unsubscribe_notifications(path))
 assert(ble:close())
 local _,closed=ble:read_char(path)
 assert(closed=="closed")
@@ -1280,6 +1310,15 @@ assert(closed=="closed")
     )
     .unwrap();
     assert_eq!(host.authorized, 3);
+    assert_eq!(
+        host.notify_ops,
+        [
+            "ble_notify_start",
+            "ble_notify_next",
+            "ble_notify_next",
+            "ble_notify_stop"
+        ]
+    );
     assert_eq!(host.denied_routes, 1);
     assert_eq!(host.closed, ["ble:owned", "ble:unsupported", "ble:no_read"]);
 }

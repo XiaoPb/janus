@@ -51,6 +51,10 @@ pub struct ExternalHost {
     ble_read_path: Arc<std::sync::OnceLock<crate::ble::Path>>,
     #[cfg(feature = "ble-native")]
     ble_tx_capabilities: Option<(bool, bool)>,
+    #[cfg(feature = "ble-native")]
+    ble_notify_permit: Option<crate::ble::GattNotifyPermit>,
+    #[cfg(feature = "ble-native")]
+    ble_notify: Option<crate::ble::PendingGattNotifications>,
 }
 pub(super) struct Bridge {
     pub(super) protocol: Option<Invocation>,
@@ -315,6 +319,80 @@ impl ExternalHost {
         }
     }
 
+    #[cfg(feature = "ble-native")]
+    pub fn install_ble_notify_permit(&mut self, permit: crate::ble::GattNotifyPermit) {
+        self.ble_notify_permit = Some(permit);
+    }
+
+    /// Invoked by the script worker, never from the UI thread.
+    #[cfg(feature = "ble-native")]
+    pub fn secondary_ble_notification(
+        &mut self,
+        op: &str,
+        path: crate::ble::Path,
+        timeout_ms: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let permit = self
+            .ble_notify_permit
+            .as_ref()
+            .filter(|p| p.path() == path)
+            .ok_or("permission_denied")?;
+        if !(1..=15_000).contains(&timeout_ms) {
+            return Err("invalid_timeout".into());
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = self
+            .deadline
+            .get()
+            .map_or(deadline, |script| deadline.min(*script));
+        if op == "ble_notify_stop" {
+            self.ble_notify = None;
+            return Ok(None);
+        }
+        if op == "ble_notify_start" {
+            if self.ble_notify.is_some() {
+                return Err("busy".into());
+            }
+            let mut stream = permit.begin(deadline).map_err(|_| "notify_unavailable")?;
+            loop {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("timeout".into());
+                }
+                if stream.try_ready().map_err(|_| "notify_unavailable")? {
+                    self.ble_notify = Some(stream);
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if op != "ble_notify_next" {
+            return Err("unsupported".into());
+        }
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let stream = self.ble_notify.as_mut().ok_or("not_subscribed")?;
+            match stream.try_next() {
+                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(error) => {
+                    self.ble_notify = None;
+                    return Err(error.to_string());
+                }
+            }
+        }
+    }
+
     /// Read one complete BLE notification on this run's granted RX route.
     pub fn next_notification(&mut self, timeout_ms: u64) -> Result<Option<Packet>, String> {
         self.read_packet(PacketKind::BleNotification, timeout_ms)
@@ -388,6 +466,10 @@ impl Bridge {
                 ble_read_path,
                 #[cfg(feature = "ble-native")]
                 ble_tx_capabilities: None,
+                #[cfg(feature = "ble-native")]
+                ble_notify_permit: None,
+                #[cfg(feature = "ble-native")]
+                ble_notify: None,
             },
         )
     }

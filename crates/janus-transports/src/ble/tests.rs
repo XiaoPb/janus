@@ -831,3 +831,73 @@ fn abandoned_timed_out_and_closed_reads_never_supply_other_results() {
     );
     assert!(events.try_recv().is_err());
 }
+
+#[test]
+fn secondary_private_notifications_preserve_primary_and_revoke_on_drop() {
+    use crate::session::{Event, Transport as _};
+    let fake = Fake {
+        multi: true,
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake.clone(), config()).primary_only());
+    let events = session.take_events().unwrap();
+    let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    assert!(
+        matches!(next(), Event::Data { packet, .. } if Path::from_route(&packet.route)==Some(RX))
+    );
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    assert!(matches!(
+        session.begin_gatt_notifications(RX, deadline()),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        session.begin_gatt_notifications(TX, deadline()),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        session.begin_gatt_notifications(EXTRA, Instant::now()),
+        Err(Error::InvalidConfiguration(_))
+    ));
+    let mut ticket = session.begin_gatt_notifications(EXTRA, deadline()).unwrap();
+    assert!(session.lease_gatt().is_err());
+    assert!(session.begin_gatt_notifications(EXTRA, deadline()).is_err());
+    let until = deadline();
+    loop {
+        if let Some(packet) = ticket.try_next().unwrap() {
+            assert_eq!(packet, [0, 255]);
+            break;
+        }
+        assert!(Instant::now() < until, "missing private notification");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(events.try_recv().is_err(), "secondary notification leaked");
+    drop(ticket);
+    let until = deadline();
+    loop {
+        if fake.calls.lock().unwrap().contains(&"release") {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "secondary subscription not released"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut failed = session.begin_gatt_notifications(FAIL, deadline()).unwrap();
+    let until = deadline();
+    loop {
+        match failed.try_ready() {
+            Err(Error::Unsupported) => break,
+            Ok(false) => {}
+            other => panic!("unexpected notification setup result: {other:?}"),
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    session.close().unwrap();
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+}

@@ -438,6 +438,45 @@ fn read_ble_char(
     Ok(Response::Value(result))
 }
 
+fn secondary_notify(
+    host: &mut dyn Host,
+    id: &str,
+    op: &str,
+    mut params: Value,
+    deadline: Instant,
+) -> Result<Response, String> {
+    let timeout = ble_read_timeout(&params)?;
+    if timeout > 15_000 {
+        return Err("invalid_timeout".into());
+    }
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if left == 0 {
+        return Err("timeout".into());
+    }
+    params["opts"]["timeout_ms"] = Value::from(left.min(timeout));
+    let reply = host.transport(id, op, params)?;
+    let valid = if op == "ble_notify_next" {
+        reply.is_null()
+            || reply
+                .as_object()
+                .filter(|obj| obj.len() == 1)
+                .and_then(|obj| obj.get("value_hex"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    s.len() <= 1024
+                        && s.len().is_multiple_of(2)
+                        && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+    } else {
+        reply == Value::Bool(true)
+    };
+    valid
+        .then_some(Response::Value(reply))
+        .ok_or_else(|| "invalid_response".into())
+}
+
 fn check_deadline_and_stop(deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
     // A blocking bridge may set the stop flag to wake itself at the deadline.
     // Classify that wake as a timeout, not as an explicit user stop.
@@ -690,7 +729,10 @@ fn run_inner(
                         Some(d.read)
                     }
                     ("ble_write", "ble") => Some(d.write),
-                    ("ble_read", "ble") => Some(d.read && owned.devices.contains(&id)),
+                    (
+                        "ble_read" | "ble_notify_start" | "ble_notify_next" | "ble_notify_stop",
+                        "ble",
+                    ) => Some(d.read && owned.devices.contains(&id)),
                     ("mqtt_publish", "mqtt") => Some(d.write),
                     ("mqtt_subscribe" | "mqtt_unsubscribe", "mqtt") => {
                         Some(d.read && owned.devices.contains(&id))
@@ -707,6 +749,14 @@ fn run_inner(
                     None => Err("unsupported".into()),
                     Some(false) => Err("permission_denied".into()),
                     Some(true) if op == "ble_read" => read_ble_char(host, &id, params, deadline),
+                    Some(true)
+                        if matches!(
+                            op.as_str(),
+                            "ble_notify_start" | "ble_notify_stop" | "ble_notify_next"
+                        ) =>
+                    {
+                        secondary_notify(host, &id, &op, params, deadline)
+                    }
                     Some(true) if op == "serial_configure" => {
                         if !valid_serial_config(&params) {
                             Err("invalid_argument".into())

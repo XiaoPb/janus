@@ -5,6 +5,21 @@ use crate::{
 };
 
 impl AppService {
+    pub(super) fn lua_notification_permit(
+        &self,
+        key: crate::SessionKey,
+        path: crate::ble::Path,
+    ) -> Result<crate::ble::GattNotifyPermit, &'static str> {
+        if !matches!(self.connections.get(&key.session_id), Some(Connection::Hardware { stream,.. })
+            if stream.history.transactions.check_external().is_ok())
+        {
+            return Err("permission_denied");
+        }
+        let s = self.devices.ble_session(key).ok_or("permission_denied")?;
+        s.authorize_gatt_notifications(path)
+            .map_err(|_| "unsupported")
+    }
+
     #[cfg(windows)]
     pub(crate) fn lua_ble_read_ready(
         &self,
