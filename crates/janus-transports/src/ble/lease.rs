@@ -35,6 +35,11 @@ pub(super) struct Port {
     state: Mutex<State>,
 }
 impl Port {
+    #[cfg(all(test, windows))]
+    pub(super) fn has_pending_read(&self) -> bool {
+        self.read_reserved.load(Ordering::Acquire)
+    }
+
     pub(super) fn leased(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }

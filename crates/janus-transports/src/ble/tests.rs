@@ -776,10 +776,16 @@ fn abandoned_timed_out_and_closed_reads_never_supply_other_results() {
     session.open().unwrap();
     assert_eq!(next(), Event::Opening);
     assert_eq!(next(), Event::Opened);
+    let port = session.gatt.as_ref().unwrap().lock().port.clone().unwrap();
 
     for explicit_timeout in [false, true] {
         let id = session.send(SendRequest::bytes([1, 2])).unwrap();
-        write_started.recv_timeout(wait).unwrap();
+        if let Err(wait_error) = write_started.recv_timeout(wait) {
+            panic!(
+                "write {id:?} did not reach the adapter: {wait_error}; session event: {:?}",
+                events.try_recv()
+            );
+        }
         let deadline = if explicit_timeout {
             Instant::now() + Duration::from_millis(30)
         } else {
@@ -791,8 +797,28 @@ fn abandoned_timed_out_and_closed_reads_never_supply_other_results() {
         }
         drop(queued);
         assert!(session.begin_gatt_read(RX, good_deadline()).is_err());
+        if !explicit_timeout {
+            // Hold the first native write so the abandoned read occupies the
+            // only queued slot. A session request ID does not imply admission
+            // to the native queue: the real driver reports QueueFull.
+            let competed = session.send(SendRequest::bytes([1, 2])).unwrap();
+            let rejected = next();
+            assert!(
+                matches!(&rejected, Event::SendFailed { request_id, error: Error::QueueFull }
+                         if *request_id == competed),
+                "expected a per-request queue rejection, got {rejected:?}"
+            );
+            assert!(write_started.try_recv().is_err());
+        }
         write.release.notify_one();
         assert!(matches!(next(),Event::Data{request_id:Some(req),..} if req==id));
+        // TX completion can precede cleanup of the queued read. Do not submit
+        // the next write until the worker has retired that read.
+        let until = good_deadline();
+        while port.has_pending_read() {
+            assert!(Instant::now() < until, "abandoned GATT read did not retire");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     let mut expired = spin_read(&session, Instant::now() + Duration::from_millis(120));
