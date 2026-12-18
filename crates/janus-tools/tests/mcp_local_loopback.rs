@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::oneshot,
 };
@@ -33,32 +33,102 @@ async fn post(
     payload: Value,
 ) -> HttpResponse {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let mut conn = TcpStream::connect(address).await.unwrap();
+        let mut conn = BufReader::new(TcpStream::connect(address).await.unwrap());
         let body = payload.to_string();
         let session_header = session
             .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
             .unwrap_or_default();
         let headers = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nMcp-Protocol-Version: {VERSION}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\n{session_header}Content-Length: {}\r\n\r\n",
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nMcp-Protocol-Version: {VERSION}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n{session_header}Content-Length: {}\r\n\r\n",
             bearer.expose(),
             body.len()
         );
-        conn.write_all(headers.as_bytes()).await.unwrap();
-        conn.write_all(body.as_bytes()).await.unwrap();
-        let mut raw = String::new();
-        conn.read_to_string(&mut raw).await.unwrap();
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-        HttpResponse {
-            status: head.split_whitespace().nth(1).unwrap().parse().unwrap(),
-            session_id: head.lines().find_map(|line| {
+        conn.get_mut().write_all(headers.as_bytes()).await.unwrap();
+
+        // Authentication may reject the request before reading the body. Wait
+        // for 100 Continue, otherwise the server can close with unread bytes.
+        let (mut status, mut head) = read_head(&mut conn).await;
+        if status == 100 {
+            conn.get_mut().write_all(body.as_bytes()).await.unwrap();
+            (status, head) = read_head(&mut conn).await;
+        }
+        assert!(status >= 200, "expected a final HTTP response");
+        let header = |name: &str| {
+            head.iter().find_map(|line| {
                 let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case("mcp-session-id").then(|| value.trim().to_owned())
-            }),
-            body: if body.is_empty() { Value::Null } else { serde_json::from_str(body).unwrap() },
+                key.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
+        };
+        assert!(header("transfer-encoding").is_none(), "fixture expects fixed-length HTTP bodies");
+        let length = header("content-length")
+            .expect("fixture response should have Content-Length")
+            .parse::<usize>()
+            .unwrap();
+        assert!(length <= 64 * 1024, "unexpected fixture response size");
+        let mut raw = vec![0; length];
+        conn.read_exact(&mut raw).await.unwrap();
+        HttpResponse {
+            status,
+            session_id: header("mcp-session-id").map(str::to_owned),
+            body: if raw.is_empty() { Value::Null } else { serde_json::from_slice(&raw).unwrap() },
         }
     })
     .await
     .expect("loopback response before deadline")
+}
+
+async fn read_head(conn: &mut BufReader<TcpStream>) -> (u16, Vec<String>) {
+    let mut status_line = String::new();
+    assert_ne!(conn.read_line(&mut status_line).await.unwrap(), 0);
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut fields = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            conn.read_line(&mut line).await.unwrap(),
+            0,
+            "incomplete HTTP response"
+        );
+        if line == "\r\n" {
+            return (status, fields);
+        }
+        assert!(fields.len() < 32, "unexpected fixture response headers");
+        fields.push(line);
+    }
+}
+
+#[tokio::test]
+async fn fixture_finishes_on_framed_401_without_waiting_for_tcp_close() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_, bearer) = LocalAuth::default().issue(Instant::now()).unwrap();
+    let (finished, keep_open) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            assert!(headers.len() < 8192);
+            headers.push(socket.read_u8().await.unwrap());
+        }
+        socket
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        // A complete HTTP response need not coincide with TCP EOF.
+        let _ = keep_open.await;
+    });
+    let response = post(address, &bearer, None, json!({"method": "initialize"})).await;
+    assert_eq!(response.status, 401);
+    assert_eq!(response.body, Value::Null);
+    finished.send(()).unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]

@@ -349,7 +349,10 @@ fn tcp_listener_routes_two_peers_and_releases_the_port() {
 
 #[test]
 fn tcp_listener_rejects_excess_connections_without_reassigning_peers() {
-    use std::{io::Read, net::TcpStream};
+    use std::{
+        io::{ErrorKind, Read},
+        net::TcpStream,
+    };
     let mut app = AppService::new();
     let listener = app
         .start_tcp_listener("127.0.0.1:0".parse().unwrap())
@@ -357,19 +360,54 @@ fn tcp_listener_rejects_excess_connections_without_reassigning_peers() {
     let existing: Vec<_> = (0..8)
         .map(|_| TcpStream::connect(listener.endpoint).unwrap())
         .collect();
-    let peers = app.poll_tcp_listener(listener.id).unwrap();
-    assert_eq!(peers.len(), existing.len());
+
+    // A completed client connect does not make the listener's first
+    // nonblocking poll observe that socket on every platform.
+    let mut peers = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while peers.len() < existing.len() {
+        peers.extend(app.poll_tcp_listener(listener.id).unwrap());
+        assert!(peers.len() <= existing.len(), "accepted unexpected peers");
+        if peers.len() == existing.len() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "accepted only {} of {} peers",
+            peers.len(),
+            existing.len()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for stream in &existing {
+        let endpoint = stream.local_addr().unwrap();
+        assert_eq!(
+            peers
+                .iter()
+                .filter(|peer| peer.endpoint == endpoint)
+                .count(),
+            1
+        );
+    }
+
     let mut excess = TcpStream::connect(listener.endpoint).unwrap();
-    excess
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    assert!(app.poll_tcp_listener(listener.id).unwrap().is_empty());
-    assert_eq!(app.tcp_listener_status(listener.id).unwrap().peers, peers);
+    excess.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut byte = [0];
-    match excess.read(&mut byte) {
-        Ok(0) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
-        other => panic!("excess socket should close immediately, got {other:?}"),
+    loop {
+        assert!(app.poll_tcp_listener(listener.id).unwrap().is_empty());
+        assert_eq!(app.tcp_listener_status(listener.id).unwrap().peers, peers);
+        match excess.read(&mut byte) {
+            Ok(0) => break,
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => break,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            other => panic!("excess socket should close without sending data, got {other:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "excess socket did not close while polling the listener"
+        );
+        std::thread::sleep(Duration::from_millis(2));
     }
     app.stop_tcp_listener(listener.id).unwrap();
 }
