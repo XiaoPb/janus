@@ -187,9 +187,9 @@ fn tools() -> Value {
         {"name":"uart_read","description":"Read up to 2048 bytes received after local UART selection, as hex.", "inputSchema":object()},
         {"name":"uart_send","description":"Submit hex bytes to the locally selected live UART session. A request ID is not a device acknowledgment.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["hex"],"properties":{"hex":{"type":"string","minLength":2,"maxLength":4096}}}},
-        {"name":"tcp_status","description":"Read counters for the locally selected TCP client session.", "inputSchema":object()},
-        {"name":"tcp_read","description":"Read up to 2048 bytes received after local TCP client selection, as hex.", "inputSchema":object()},
-        {"name":"tcp_send","description":"Submit hex bytes to the locally selected TCP client session.",
+        {"name":"tcp_status","description":"Read counters for the locally selected TCP stream.", "inputSchema":object()},
+        {"name":"tcp_read","description":"Read up to 2048 bytes received after local TCP stream selection, as hex.", "inputSchema":object()},
+        {"name":"tcp_send","description":"Submit hex bytes to the locally selected TCP stream.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["hex"],"properties":{"hex":{"type":"string","minLength":2,"maxLength":4096}}}},
         {"name":"tcp_poll","description":"Read completion of the caller's queued TCP operation.", "inputSchema":{
             "type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}},
@@ -259,7 +259,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> V
         Scope::Uart => app.live_configs.contains_key(&key.session_id),
         Scope::Tcp => app
             .devices_ui
-            .mcp_tcp_clients()
+            .mcp_tcp_sessions()
             .iter()
             .any(|(candidate, _)| *candidate == key),
         Scope::Ble { rx, tx, mode } => app
@@ -727,7 +727,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         );
     }
     let mut tcp = div().flex().flex_wrap().gap(px(space::SM));
-    for (key, label) in context.devices_ui.mcp_tcp_clients() {
+    for (key, label) in context.devices_ui.mcp_tcp_sessions() {
         let selected = matches!(s.scope, Scope::Tcp) && s.binding == Some(key);
         tcp = tcp.child(
             regular_button({
@@ -739,7 +739,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 if app.preferences.mcp_resident.enabled
                     && app
                         .devices_ui
-                        .mcp_tcp_clients()
+                        .mcp_tcp_sessions()
                         .iter()
                         .any(|(candidate, _)| *candidate == key)
                     && app
@@ -837,7 +837,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     }
     root.child(w("授权串口", "Authorized UART"))
         .child(ports)
-        .child(w("授权 TCP 客户端", "Authorized TCP client"))
+        .child(w("授权 TCP 连接", "Authorized TCP connections"))
         .child(tcp)
         .child(w("授权 BLE 特征", "Authorized BLE characteristics"))
         .child(addressed)
@@ -998,15 +998,45 @@ mod tests {
 
     #[test]
     fn resident_dispatch_tcp_localhost() {
+        tcp_localhost_roundtrip(false);
+    }
+
+    #[test]
+    fn resident_dispatch_accepted_peer_isolates_other_client() {
+        tcp_localhost_roundtrip(true);
+    }
+
+    fn tcp_localhost_roundtrip(accepted: bool) {
         use std::io::{Read, Write};
-        use std::net::{Ipv4Addr, TcpListener};
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
         let mut service = janus_services::AppService::with_mode(ServiceMode::Hardware);
         let events = service.subscribe(janus_services::EventFilter::all());
-        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
-        let mut peer = listener.accept().unwrap().0;
+        let (key, mut peer, mut other, listener_id) = if accepted {
+            let listener = service
+                .start_tcp_listener((Ipv4Addr::LOCALHOST, 0).into())
+                .unwrap();
+            let peer = TcpStream::connect(listener.endpoint).unwrap();
+            let other = TcpStream::connect(listener.endpoint).unwrap();
+            let accepted = service.poll_tcp_listener(listener.id).unwrap();
+            let remote = peer.local_addr().unwrap();
+            let key = accepted
+                .iter()
+                .find(|p| p.endpoint == remote)
+                .unwrap()
+                .session;
+            assert_eq!(accepted.len(), 2);
+            (key, peer, Some(other), Some(listener.id))
+        } else {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+            (
+                service.session_key(id).unwrap(),
+                listener.accept().unwrap().0,
+                None,
+                None,
+            )
+        };
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let key = service.session_key(id).unwrap();
         let mut state = Resident::default();
         state.bind(key, "local test".into(), Scope::Tcp);
         let mut grants = LocalAuth::default();
@@ -1037,6 +1067,16 @@ mod tests {
         let mut data = [0u8; 2];
         peer.read_exact(&mut data).unwrap();
         assert_eq!(data, [0xab, 1]);
+        if let Some(other) = &mut other {
+            other
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            assert!(matches!(
+                other.read(&mut data).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            other.write_all(b"ungranted").unwrap();
+        }
         peer.write_all(&[0xca, 0xfe]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1068,7 +1108,125 @@ mod tests {
             ))["hex"],
             "cafe"
         );
-        service.disconnect(id).unwrap();
+        if let Some(listener_id) = listener_id {
+            service.stop_tcp_listener(listener_id).unwrap();
+        } else {
+            service.disconnect(key.session_id).unwrap();
+        }
+        assert_eq!(
+            execute_bound(&mut state, &mut service, principal, "tcp_read", json!({}))["isError"],
+            true
+        );
+    }
+
+    #[test]
+    fn resident_dispatch_rfc2217_client_echoes_binary_over_loopback() {
+        use janus_services::{AppService, ConnectParams, EventFilter, NetworkTarget};
+        use janus_transports::rfc2217::{Command, Rfc2217Server, SerialEndpoint};
+        use std::io::{self, Read, Write};
+        use std::net::Ipv4Addr;
+
+        #[derive(Default)]
+        struct Echo(VecDeque<u8>);
+        impl Read for Echo {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.0.read(output)
+            }
+        }
+        impl Write for Echo {
+            fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+                self.0.extend(input);
+                Ok(input.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl SerialEndpoint for Echo {
+            fn command(&mut self, request: Command) -> io::Result<Option<Command>> {
+                Ok(Some(request))
+            }
+        }
+        let server = Rfc2217Server::start_with((Ipv4Addr::LOCALHOST, 0).into(), || {
+            Ok(Box::new(Echo::default()))
+        })
+        .unwrap();
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        let events = app.subscribe(EventFilter::all());
+        let key = app
+            .attach_network(
+                NetworkTarget::Rfc2217 {
+                    host: Ipv4Addr::LOCALHOST.to_string(),
+                    port: server.local_addr().port(),
+                    serial: ConnectParams {
+                        port_name: "MCP-RFC-ECHO".to_owned(),
+                        ..Default::default()
+                    },
+                }
+                .open()
+                .unwrap(),
+            )
+            .unwrap();
+        let mut state = Resident::default();
+        state.bind(key, "RFC fixture".to_owned(), Scope::Tcp);
+        let (client, _) = LocalAuth::default().issue(Instant::now()).unwrap();
+        let decode = |value: Value| {
+            assert_ne!(value["isError"], true, "{value}");
+            serde_json::from_str::<Value>(value["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let id = decode(execute_bound(
+            &mut state,
+            &mut app,
+            client,
+            "tcp_send",
+            json!({"hex":"12ff34"}),
+        ))["queued"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            execute_bound(
+                &mut state,
+                &mut app,
+                client,
+                "uart_set_line",
+                json!({"line":"dtr","level":true})
+            )["isError"],
+            true
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.pump();
+            for e in events.try_iter() {
+                state.observe(&e);
+            }
+            let done = decode(execute_bound(
+                &mut state,
+                &mut app,
+                client,
+                "tcp_poll",
+                json!({"id":id}),
+            ))["status"]
+                == "completed";
+            let received = decode(execute_bound(
+                &mut state,
+                &mut app,
+                client,
+                "tcp_read",
+                json!({}),
+            ));
+            if done && received["hex"] == "12ff34" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "RFC 2217 receive timed out: {received}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.disconnect(key.session_id).unwrap();
     }
 
     #[test]

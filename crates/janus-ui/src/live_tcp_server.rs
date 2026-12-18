@@ -329,6 +329,22 @@ fn retire_unopened_peer(ui: &mut DeviceWorkspace, key: SessionKey) {
 }
 
 impl Network {
+    pub(in crate::pages::connect::workspace) fn mcp_tcp_peer(
+        &self,
+        key: SessionKey,
+    ) -> Option<(SocketAddr, SocketAddr)> {
+        self.tcp_server
+            .rows
+            .values()
+            .filter(|row| !row.stopped && !row.failed)
+            .find_map(|row| {
+                row.peers
+                    .iter()
+                    .find(|(peer, _)| *peer == key)
+                    .map(|(_, endpoint)| (row.endpoint, *endpoint))
+            })
+    }
+
     pub(in crate::pages::connect::workspace) fn tcp_listener_selection(
         &self,
         tab: u64,
@@ -1849,6 +1865,14 @@ fn inline_tcp_selection_routes_real_loopback_both_ways_and_rejects_stale_targets
         tcp_server: server,
         ..Network::default()
     });
+    let candidates = ui.mcp_tcp_sessions();
+    assert_eq!(candidates.len(), 2);
+    for (key, stream) in [(a_key, &a), (b_key, &b)] {
+        assert!(candidates.contains(&(
+            key,
+            format!("TCP {address} / {}", stream.local_addr().unwrap())
+        )));
+    }
     let select = |ui: &mut DeviceWorkspace, service: &AppService, key| {
         let mut tcp = std::mem::take(&mut ui.network.as_mut().unwrap().tcp_server);
         let applied = tcp.pick_peer(id, key, service, ui);
@@ -1970,5 +1994,7 @@ fn inline_tcp_selection_routes_real_loopback_both_ways_and_rejects_stale_targets
             .is_some_and(|s| s.state == janus_services::TransportState::Open)
     );
     assert!(!select(&mut ui, &service, a_key));
+    assert!(!ui.mcp_tcp_sessions().iter().any(|(key, _)| *key == a_key));
+    assert!(ui.mcp_tcp_sessions().iter().any(|(key, _)| *key == b_key));
     service.stop_tcp_listener(id).unwrap();
 }

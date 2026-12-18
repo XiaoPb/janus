@@ -567,8 +567,6 @@ impl DeviceWorkspace {
         Some(tab)
     }
 
-    /// Snapshot only explicitly opened, live TCP client tabs. The service
-    /// must still validate the returned generation before an MCP operation.
     pub(crate) fn mcp_mqtt_candidates(
         &self,
         service: &janus_services::AppService,
@@ -580,7 +578,9 @@ impl DeviceWorkspace {
             .collect()
     }
 
-    pub(crate) fn mcp_tcp_clients(&self) -> Vec<(janus_services::SessionKey, String)> {
+    /// Snapshot real TCP streams. A listener tab is not itself a stream.
+    /// The service validates the exact session generation again on dispatch.
+    pub(crate) fn mcp_tcp_sessions(&self) -> Vec<(janus_services::SessionKey, String)> {
         self.mock
             .sessions
             .values()
@@ -588,15 +588,24 @@ impl DeviceWorkspace {
                 s.kind == "tcp"
                     && s.hardware
                     && s.online
-                    && !s.hidden_tcp_peer
                     && !s.listener()
                     && s.listener_name.is_none()
             })
             .filter_map(|s| {
-                let link = s.network.as_ref().filter(|link| !link.rfc2217)?;
+                let link = s.network.as_ref()?;
                 let key = link.session_key();
-                (key.session_id == s.id && key.epoch == s.epoch)
-                    .then(|| (key, tcp_tab_label(s, Language::English)))
+                if key.session_id != s.id || key.epoch != s.epoch {
+                    return None;
+                }
+                let label = if s.hidden_tcp_peer {
+                    let (server, peer) = self.network.as_ref()?.mcp_tcp_peer(key)?;
+                    format!("TCP {server} / {peer}")
+                } else if link.rfc2217 {
+                    format!("RFC 2217 {}", tcp_tab_label(s, Language::English))
+                } else {
+                    tcp_tab_label(s, Language::English)
+                };
+                Some((key, label))
             })
             .collect()
     }
@@ -1527,7 +1536,7 @@ fn tcp_tab_label(s: &Session, language: Language) -> String {
 }
 
 #[test]
-fn mcp_tcp_candidates_exclude_non_client_and_stale_sessions() {
+fn mcp_tcp_candidates_accept_rfc_and_exclude_listeners_or_stale_sessions() {
     let mut ui = DeviceWorkspace::default();
     for id in 1..=7 {
         let mut session = Session::new(id, if id == 7 { "uart" } else { "tcp" }, 0);
@@ -1548,14 +1557,23 @@ fn mcp_tcp_candidates_exclude_non_client_and_stale_sessions() {
         ui.mock.sessions.insert(id, session);
     }
     assert_eq!(
-        ui.mcp_tcp_clients(),
-        vec![(
-            janus_services::SessionKey {
-                session_id: 1,
-                epoch: 12
-            },
-            "Client 127.0.0.1:9000".to_owned(),
-        )]
+        ui.mcp_tcp_sessions(),
+        vec![
+            (
+                janus_services::SessionKey {
+                    session_id: 1,
+                    epoch: 12
+                },
+                "Client 127.0.0.1:9000".to_owned(),
+            ),
+            (
+                janus_services::SessionKey {
+                    session_id: 5,
+                    epoch: 12
+                },
+                "RFC 2217 Client 127.0.0.1:9000".to_owned(),
+            )
+        ]
     );
 }
 

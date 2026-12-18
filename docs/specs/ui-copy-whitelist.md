@@ -48,6 +48,8 @@
 - 动态数据仅限输入的文件名、步骤判定及合成通道数值（`通道序号: 原始值`）。
 
 
+- 设置 → MCP：授权 TCP 连接 / Authorized TCP connections；对端按连接显示真实地址。
+
 ## 本地 MCP 开发预览（Windows，默认关闭）
 
 - 本地 MCP（开发预览） / Local MCP (Development Preview)；波形 / Waveform；开始配对 / Start Pairing；配对中 / Pairing；不共享统计 / No Statistics；冻结视口统计 / Frozen Viewport Statistics。
