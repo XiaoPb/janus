@@ -48,24 +48,28 @@ fn parse(bytes: &[u8]) -> Result<Value, CodecError> {
     serde_json::from_str(line).map_err(|_| CodecError::InvalidField)
 }
 
+pub(crate) fn decode_body(body: &[u8], pointer: &str, channel: &str) -> DecodeEvent {
+    let doc = match parse(body) {
+        Ok(value) => value,
+        Err(err) => return DecodeEvent::Diagnostic(err),
+    };
+    let Some(field) = doc.pointer(pointer) else {
+        return DecodeEvent::Diagnostic(CodecError::InvalidField);
+    };
+    match field.as_f64().filter(|v| v.is_finite()) {
+        Some(value) => DecodeEvent::Sample {
+            channel: channel.to_owned(),
+            value,
+        },
+        None => DecodeEvent::Diagnostic(CodecError::InvalidNumber),
+    }
+}
+
 impl Codec for JsonLines {
     fn feed(&mut self, bytes: &[u8]) -> Vec<DecodeEvent> {
-        self.lines.feed_lines(bytes, |body| {
-            let doc = match parse(body) {
-                Ok(value) => value,
-                Err(err) => return DecodeEvent::Diagnostic(err),
-            };
-            let Some(field) = doc.pointer(&self.pointer) else {
-                return DecodeEvent::Diagnostic(CodecError::InvalidField);
-            };
-            match field.as_f64().filter(|v| v.is_finite()) {
-                Some(value) => DecodeEvent::Sample {
-                    channel: self.channel.clone(),
-                    value,
-                },
-                None => DecodeEvent::Diagnostic(CodecError::InvalidNumber),
-            }
-        })
+        let (pointer, channel) = (&self.pointer, &self.channel);
+        self.lines
+            .feed_lines(bytes, |body| decode_body(body, pointer, channel))
     }
 
     fn finish(&mut self) -> Option<DecodeEvent> {

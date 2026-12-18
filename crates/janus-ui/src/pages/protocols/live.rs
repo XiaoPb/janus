@@ -5,9 +5,13 @@ use crate::{Route, pages::choice::select};
 use janus_services::{
     CommandPreview, ProtocolCommand, ProtocolConfig, ProtocolDescriptor, ProtocolSnapshot,
     StreamBinding, TransportState,
-    line_rules::{LineKind, LineRule, LineSource},
+    line_rules::{
+        DelimitedFormat, LineKind, LineRule, LineSource, PayloadSelector, TextPayloadBase,
+    },
     simple_schema::{self, Rule},
 };
+
+use advanced::{Options, Prefix};
 
 const FIELD_MIN_WIDTH: f32 = 182.;
 const FIELD_MAX_WIDTH: f32 = 292.;
@@ -37,7 +41,13 @@ fn bind_simple(
     id: &str,
     pattern: &str,
     mapping: &str,
+    options: &Options,
 ) -> Result<StreamBinding, String> {
+    if advanced::supported(id) && (options.named || options.prefix != Prefix::None) {
+        return service
+            .bind_protocol_config(b, config_with_options(id, pattern, mapping, options)?)
+            .map_err(|err| err.to_string());
+    }
     let rule = simple_schema::parse(id, pattern, mapping).map_err(|err| err.to_string())?;
     match rule {
         Rule::Json { pointer, channel } => service.bind_protocol(
@@ -97,16 +107,28 @@ impl Notice {
     }
 }
 
+#[cfg(test)]
 fn preview_line(
     id: &str,
     pattern: &str,
     mapping: &str,
     sample: &str,
 ) -> Result<ProtocolSnapshot, Notice> {
+    preview_with_options(id, pattern, mapping, sample, &Options::default())
+}
+
+fn preview_with_options(
+    id: &str,
+    pattern: &str,
+    mapping: &str,
+    sample: &str,
+    options: &Options,
+) -> Result<ProtocolSnapshot, Notice> {
     if sample.is_empty() || sample.len() > MAX_PREVIEW_TEXT {
         return Err(Notice::SampleSize);
     }
-    let config = || config(id, pattern, mapping).map_err(|_| Notice::InvalidRule);
+    let config =
+        || config_with_options(id, pattern, mapping, options).map_err(|_| Notice::InvalidRule);
     if matches!(id, "justfloat" | "wave-binary") {
         let bytes = decode_hex(sample).map_err(|_| Notice::HexBytes)?;
         return janus_services::preview_protocol(config()?, &bytes).map_err(|_| Notice::Decode);
@@ -119,7 +141,7 @@ fn preview_line(
     if bytes.last() != Some(&b'\n') {
         bytes.push(b'\n');
     }
-    if id == "json-lines" {
+    if id == "json-lines" && options.prefix == Prefix::None {
         let Rule::Json { pointer, channel } =
             simple_schema::parse(id, pattern, mapping).map_err(|_| Notice::InvalidRule)?
         else {
@@ -131,6 +153,32 @@ fn preview_line(
     }
 }
 fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, String> {
+    config_with_options(id, pattern, mapping, &Options::default())
+}
+
+fn config_with_options(
+    id: &str,
+    pattern: &str,
+    mapping: &str,
+    options: &Options,
+) -> Result<ProtocolConfig, String> {
+    if advanced::supported(id) && (options.named || options.prefix != Prefix::None) {
+        let selector = options.selector();
+        let rule = if id == "line-delimited" {
+            simple_schema::parse_log_delimited(selector, pattern, mapping, options.named)
+        } else {
+            simple_schema::parse_text_payload(id, selector, pattern, mapping)
+        }
+        .map_err(|err| err.to_string())?;
+        let Rule::Line(line) = rule else {
+            return Err("Invalid payload configuration".into());
+        };
+        return Ok(ProtocolConfig {
+            id: id.into(),
+            version: 1,
+            line: Some(line),
+        });
+    }
     let line = if matches!(
         id,
         "line-delimited" | "line-regex" | "wave-regex" | "wave-binary"
@@ -153,6 +201,8 @@ fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, Stri
     })
 }
 
+#[path = "advanced.rs"]
+mod advanced;
 #[path = "declaration.rs"]
 mod declaration;
 #[cfg(debug_assertions)]
@@ -166,6 +216,8 @@ mod workspace;
 #[path = "sidebar.rs"]
 mod sidebar;
 pub(crate) use sidebar::{applied_protocol_name, protocol_sidebar, waveform_action};
+
+type AppliedDraft = (StreamBinding, String, String, Options);
 
 pub(super) struct Editor {
     sidebars: std::collections::HashMap<u64, sidebar::Draft>,
@@ -181,6 +233,9 @@ pub(super) struct Editor {
     id: &'static str,
     pattern: Entity<InputState>,
     mapping: Entity<InputState>,
+    prefix: Prefix,
+    named: bool,
+    parameter: Entity<InputState>,
     sample: Entity<InputState>,
     command: Entity<InputState>,
     params: Entity<InputState>,
@@ -189,7 +244,7 @@ pub(super) struct Editor {
     feedback: Option<String>,
     result: Option<Result<Vec<String>, Notice>>,
     message: Option<Notice>,
-    applied: std::collections::HashMap<u64, (StreamBinding, String, String)>,
+    applied: std::collections::HashMap<u64, AppliedDraft>,
 }
 impl Editor {
     pub(super) fn new(w: &mut Window, cx: &mut Context<JanusApp>) -> Self {
@@ -218,6 +273,9 @@ impl Editor {
             id: "plain-text",
             pattern: input(""),
             mapping: input(""),
+            prefix: Prefix::None,
+            named: false,
+            parameter: input(""),
             sample: input(""),
             command: input(""),
             params: input(""),
@@ -236,11 +294,19 @@ impl Editor {
         self.result = None;
         self.message = None;
     }
+    fn options(&self, cx: &Context<JanusApp>) -> Options {
+        Options {
+            named: self.named,
+            prefix: self.prefix,
+            parameter: self.parameter.read(cx).value().to_string(),
+        }
+    }
     fn draft(&self, cx: &Context<JanusApp>) -> Result<ProtocolConfig, String> {
-        config(
+        config_with_options(
             self.id,
             &self.pattern.read(cx).value(),
             &self.mapping.read(cx).value(),
+            &self.options(cx),
         )
     }
     fn choose(&mut self, id: &'static str, w: &mut Window, cx: &mut Context<JanusApp>) {
@@ -249,17 +315,22 @@ impl Editor {
         self.id = id;
         self.invalidate();
         let (mut pattern, mut mapping) = defaults(id);
+        let mut options = Options::default();
         if let Some(b) = self.target
             && id == b.protocol.id
-            && let Some((old, p, m)) = self.applied.get(&b.device_id)
+            && let Some((old, p, m, opts)) = self.applied.get(&b.device_id)
             && *old == b
         {
             pattern = p.clone();
             mapping = m.clone();
+            options = opts.clone();
         }
+        self.named = options.named;
+        self.prefix = options.prefix;
         for (field, value) in [
             (&self.pattern, pattern),
             (&self.mapping, mapping),
+            (&self.parameter, options.parameter),
             (&self.command, String::new()),
             (&self.params, String::new()),
             (&self.sample, String::new()),
@@ -277,11 +348,12 @@ impl Editor {
             let draft = self.draft(cx).map_err(|_| Notice::InvalidRule)?;
             janus_services::preview_protocol(draft, &data).map_err(|_| Notice::Decode)?
         } else {
-            preview_line(
+            preview_with_options(
                 self.id,
                 &self.pattern.read(cx).value(),
                 &self.mapping.read(cx).value(),
                 &input,
+                &self.options(cx),
             )?
         };
         Ok(preview_lines(&snap, lang))
@@ -361,6 +433,7 @@ impl JanusApp {
             id: e.id,
             pattern: e.pattern.read(cx).value().to_string(),
             mapping: e.mapping.read(cx).value().to_string(),
+            options: e.options(cx),
             paths: e.ble_paths(&self.service, b),
             declaration: e.declaration.as_ref(),
         };
@@ -376,7 +449,7 @@ impl JanusApp {
         &mut self,
         next: StreamBinding,
         reset: bool,
-        sidebar: Option<(String, String)>,
+        sidebar: Option<(String, String, Options)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -397,13 +470,15 @@ impl JanusApp {
             e.feedback = Some(wf(self.language, "已应用", "Applied").to_owned());
         }
         let from_sidebar = sidebar.is_some();
-        let (pattern, mapping) = sidebar.unwrap_or_else(|| {
+        let (pattern, mapping, options) = sidebar.unwrap_or_else(|| {
             (
                 e.pattern.read(cx).value().to_string(),
                 e.mapping.read(cx).value().to_string(),
+                e.options(cx),
             )
         });
-        e.applied.insert(next.device_id, (next, pattern, mapping));
+        e.applied
+            .insert(next.device_id, (next, pattern, mapping, options));
         if from_sidebar && e.target == Some(next) {
             e.gatt = None;
             e.choose(next.protocol.id, window, cx);
@@ -425,6 +500,7 @@ struct BindingRequest<'a> {
     id: &'static str,
     pattern: String,
     mapping: String,
+    options: Options,
     paths: Option<[janus_services::ble::Path; 2]>,
     declaration: Option<&'a declaration::Draft>,
 }
@@ -438,11 +514,11 @@ impl BindingRequest<'_> {
         let cfg = if reset {
             config("plain-text", "", "")
         } else {
-            config(self.id, &self.pattern, &self.mapping)
+            config_with_options(self.id, &self.pattern, &self.mapping, &self.options)
         };
         if !reset && b.transport == janus_services::TransportType::BleNative {
             let paths = self.paths.ok_or_else(|| "Missing BLE route".to_string())?;
-            if self.id == "json-lines" {
+            if self.id == "json-lines" && self.options.prefix == Prefix::None {
                 let Rule::Json { pointer, channel } =
                     simple_schema::parse(self.id, &self.pattern, &self.mapping)
                         .map_err(|err| err.to_string())?
@@ -472,7 +548,14 @@ impl BindingRequest<'_> {
                     .map_err(|err| err.to_string())
             }
         } else if !reset && simple_schema::builtin(self.id).is_some() {
-            bind_simple(service, b, self.id, &self.pattern, &self.mapping)
+            bind_simple(
+                service,
+                b,
+                self.id,
+                &self.pattern,
+                &self.mapping,
+                &self.options,
+            )
         } else {
             cfg.and_then(|cfg| {
                 if !reset && let Some(d) = self.declaration {
@@ -692,8 +775,31 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         card = card.child(routes);
     }
     if let Some(form) = simple_schema::builtin(e.id) {
-        card = card.child(workspace::simple::fields(
-            form, &e.pattern, &e.mapping, lang, t,
+        let protocol = e.id;
+        card = card.child(advanced::controls(
+            workspace::simple::fields(form, &e.pattern, &e.mapping, e.named, lang, t),
+            e.id,
+            "live",
+            e.named,
+            e.prefix,
+            &e.parameter,
+            lang,
+            t,
+            cx,
+            move |app, named| {
+                let e = &mut app.protocol_panel.live;
+                if e.id == protocol {
+                    e.named = named;
+                    e.invalidate();
+                }
+            },
+            move |app, prefix| {
+                let e = &mut app.protocol_panel.live;
+                if e.id == protocol {
+                    e.prefix = prefix;
+                    e.invalidate();
+                }
+            },
         ));
     }
     let mut actions = row().flex_wrap();

@@ -2,7 +2,7 @@
 //! finish and discard it at EOF, a transport gap, or a configuration change.
 //! Only explicitly selected structured protocols project binary records into numeric fields.
 use crate::{
-    Codec, CodecError, PLAIN_TEXT_V1, ProtocolDescriptor, TextCodec,
+    Codec, CodecError, DecodeEvent, PLAIN_TEXT_V1, ProtocolDescriptor, TextCodec,
     json_lines::{JSON_LINES_V1, JsonLines},
     rpc::RpcDecoder,
 };
@@ -20,7 +20,10 @@ pub struct NumericMapping<'a> {
     pub channel: &'a str,
 }
 
-use crate::line_rules::{LINE_DELIMITED_V1, LINE_REGEX_V1, LineDecoder, LineEvent, LineRule};
+use crate::line_rules::{
+    LINE_DELIMITED_V1, LINE_REGEX_V1, LineDecoder, LineEvent, LineRule, TextPayloadBase,
+    payload::{Selector, is_placeholder},
+};
 use crate::{gh_rpc, gh3220, rpc::RpcFrame};
 
 pub const GH_UPROTOCOL_V1: ProtocolDescriptor = ProtocolDescriptor {
@@ -101,9 +104,70 @@ pub fn preview_command(
     }
 }
 
+pub struct TextPayloadDecoder {
+    framer: TextCodec,
+    selector: Selector,
+    json: Option<(String, String)>,
+    numeric_order: Vec<String>,
+}
+
+impl TextPayloadDecoder {
+    fn feed_into(&mut self, bytes: &[u8], mut emit: impl FnMut(StructuredEvent)) {
+        use StructuredEvent::*;
+        for event in self
+            .framer
+            .feed_lines(bytes, |raw| match std::str::from_utf8(raw) {
+                Ok(line) => DecodeEvent::Text(line.to_owned()),
+                Err(_) => DecodeEvent::Diagnostic(CodecError::InvalidUtf8),
+            })
+        {
+            let raw = match event {
+                DecodeEvent::Text(raw) if raw.is_empty() => continue,
+                DecodeEvent::Text(raw) => raw,
+                DecodeEvent::Diagnostic(err) => {
+                    emit(Diagnostic(err));
+                    continue;
+                }
+                DecodeEvent::Sample { .. } => unreachable!(),
+            };
+            let Some(body) = self.selector.select(&raw) else {
+                emit(Unmatched);
+                continue;
+            };
+            let decoded = if let Some((pointer, channel)) = &self.json {
+                crate::json_lines::decode_body(body.as_bytes(), pointer, channel)
+            } else {
+                match crate::decode_plain_line(body.as_bytes()) {
+                    DecodeEvent::Diagnostic(CodecError::InvalidNumber)
+                        if body
+                            .split_once('=')
+                            .is_some_and(|(_, value)| is_placeholder(value)) =>
+                    {
+                        emit(Line {
+                            fields: vec![],
+                            text: vec![],
+                        });
+                        continue;
+                    }
+                    decoded => decoded,
+                }
+            };
+            emit(match decoded {
+                DecodeEvent::Sample { channel, value } => Line {
+                    fields: vec![(channel, value)],
+                    text: vec![],
+                },
+                DecodeEvent::Text(_) => Unmatched,
+                DecodeEvent::Diagnostic(err) => Diagnostic(err),
+            });
+        }
+    }
+}
+
 pub enum StructuredDecoder {
     Wave(crate::waveform::Decoder),
     Lines(LineDecoder),
+    TextPayload(TextPayloadDecoder),
     UProtocol(gh3220::Decoder),
     GhRpc(gh_rpc::GhRpcDecoder),
 }
@@ -113,6 +177,7 @@ impl StructuredDecoder {
         match self {
             Self::Lines(d) => d.numeric_source_order(),
             Self::Wave(d) => d.numeric_source_order(),
+            Self::TextPayload(d) => &d.numeric_order,
             _ => &[],
         }
     }
@@ -134,10 +199,12 @@ impl StructuredDecoder {
         for chunk in bytes.chunks(chunk_size) {
             match self {
                 Self::Wave(d) => d.feed_into(chunk, &mut emit),
+                Self::TextPayload(d) => d.feed_into(chunk, &mut emit),
                 Self::Lines(d) => {
                     for row in d.feed_rows(chunk) {
                         let mut fields = Vec::new();
                         let mut text = Vec::new();
+                        let mut missing_sample = false;
                         for event in row {
                             match event {
                                 LineEvent::Number { channel, value } => {
@@ -146,9 +213,10 @@ impl StructuredDecoder {
                                 LineEvent::Text { channel, value } => text.push((channel, value)),
                                 LineEvent::Diagnostic(err) => emit(Diagnostic(err)),
                                 LineEvent::Unmatched => emit(Unmatched),
+                                LineEvent::MissingSample => missing_sample = true,
                             }
                         }
-                        if !fields.is_empty() || !text.is_empty() {
+                        if missing_sample || !fields.is_empty() || !text.is_empty() {
                             emit(Line { fields, text });
                         }
                     }
@@ -225,6 +293,7 @@ impl StructuredDecoder {
     pub fn finish(&mut self) -> Option<StructuredEvent> {
         let err = match self {
             Self::Wave(d) => d.finish()?,
+            Self::TextPayload(d) => d.framer.finish().map(|_| CodecError::IncompleteFrame)?,
             Self::Lines(d) => match d.finish()? {
                 LineEvent::Diagnostic(err) => err,
                 _ => CodecError::IncompleteFrame,
@@ -288,6 +357,35 @@ impl SessionRegistry {
                 if descriptor == crate::waveform::BINARY =>
             {
                 Self::wave(id, &layout, &sync)
+            }
+            Some(rule @ LineRule::TextPayload { .. }) if rule.descriptor() == descriptor => {
+                let LineRule::TextPayload { selector, base } = rule else {
+                    unreachable!()
+                };
+                let decoder = match base {
+                    TextPayloadBase::WaveText => {
+                        StructuredDecoder::Wave(crate::waveform::Decoder::with_selector(selector)?)
+                    }
+                    other => {
+                        let json = match other {
+                            TextPayloadBase::Plain => None,
+                            TextPayloadBase::Json { pointer, channel } => {
+                                JsonLines::new(&pointer, &channel)?;
+                                Some((pointer, channel))
+                            }
+                            TextPayloadBase::WaveText => unreachable!(),
+                        };
+                        let numeric_order =
+                            json.iter().map(|(_, channel)| channel.clone()).collect();
+                        StructuredDecoder::TextPayload(TextPayloadDecoder {
+                            framer: TextCodec::default(),
+                            selector: Selector::new(selector)?,
+                            json,
+                            numeric_order,
+                        })
+                    }
+                };
+                Ok(Session::Structured(Box::new(decoder)))
             }
             Some(rule) if rule.descriptor() == descriptor => Ok(Session::Structured(Box::new(
                 StructuredDecoder::Lines(LineDecoder::new(rule)?),
@@ -661,3 +759,6 @@ mod structured_tests {
         assert!(preview_command("gh-uprotocol", 2, Command::VersionQuery).is_err());
     }
 }
+
+#[cfg(test)]
+mod mixed_log_tests;

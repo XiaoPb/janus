@@ -2,7 +2,10 @@
 use crate::{
     CodecError::{self, InvalidField, UnknownProtocol},
     json_lines::JsonLines,
-    line_rules::{LineDecoder, LineField, LineKind, LineRule, LineSource},
+    line_rules::{
+        DelimitedFormat, LineDecoder, LineField, LineKind, LineRule, LineSource, NamedField,
+        PayloadSelector, TextPayloadBase,
+    },
     session::SessionRegistry,
 };
 use serde::Deserialize;
@@ -174,6 +177,83 @@ pub fn parse(id: &str, pattern: &str, mapping: &str) -> Result<Rule, CodecError>
         }
     };
     LineDecoder::new(line.clone())?;
+    Ok(Rule::Line(line))
+}
+
+/// Additional opt-in editor choices for delimited logs. Legacy draft syntax
+/// and form identity remain unchanged.
+pub fn parse_log_delimited(
+    selector: PayloadSelector,
+    delimiter: &str,
+    mapping: &str,
+    named: bool,
+) -> Result<Rule, CodecError> {
+    let format = if named {
+        if mapping.len() > 4096 || mapping.contains(['\r', '\n', '\0']) {
+            return Err(InvalidField);
+        }
+        let fields = mapping
+            .split(',')
+            .map(|item| {
+                let mut parts = item.split(':').map(str::trim);
+                let key = parts.next().ok_or(InvalidField)?.into();
+                let alias = parts.next().ok_or(InvalidField)?.into();
+                let (count, kind) = match parts.next() {
+                    None => (1, LineKind::Number),
+                    Some("text") => (1, LineKind::Text),
+                    Some("number") => (1, LineKind::Number),
+                    Some(count) => {
+                        let count = count.parse().map_err(|_| InvalidField)?;
+                        let kind = match parts.next() {
+                            None | Some("number") => LineKind::Number,
+                            Some("text") => LineKind::Text,
+                            _ => return Err(InvalidField),
+                        };
+                        (count, kind)
+                    }
+                };
+                if parts.next().is_some() {
+                    return Err(InvalidField);
+                }
+                Ok(NamedField {
+                    key,
+                    alias,
+                    count,
+                    kind,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        DelimitedFormat::Named { fields }
+    } else {
+        let Rule::Line(LineRule::Delimited { delimiter, fields }) =
+            parse("line-delimited", delimiter, mapping)?
+        else {
+            return Err(InvalidField);
+        };
+        DelimitedFormat::Columns { delimiter, fields }
+    };
+    let line = LineRule::LogDelimited { selector, format };
+    LineDecoder::new(line.clone())?;
+    Ok(Rule::Line(line))
+}
+
+/// Add payload selection to a text-like codec without changing its grammar.
+pub fn parse_text_payload(
+    id: &str,
+    selector: PayloadSelector,
+    pattern: &str,
+    mapping: &str,
+) -> Result<Rule, CodecError> {
+    let base = match (id, parse(id, pattern, mapping)?) {
+        ("plain-text", Rule::Plain) => TextPayloadBase::Plain,
+        ("wave-text", Rule::Plain) => TextPayloadBase::WaveText,
+        ("json-lines", Rule::Json { pointer, channel }) => {
+            TextPayloadBase::Json { pointer, channel }
+        }
+        _ => return Err(InvalidField),
+    };
+    let line = LineRule::TextPayload { selector, base };
+    SessionRegistry::open_config(id, 1, Some(line.clone()))?;
     Ok(Rule::Line(line))
 }
 

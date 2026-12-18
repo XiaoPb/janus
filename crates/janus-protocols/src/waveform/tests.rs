@@ -15,12 +15,13 @@ fn decode(id: &str, p: &str, m: &str, bytes: &[u8]) -> Vec<Row> {
 #[test]
 fn text_styles_reject_mixed_or_diagnostic_lines() {
     let rows=decode("wave-text","","",b"12:30\r\nx==5\nboot ok\n1,2,3\npid:1; 2\t3\rADC=0x3FF temp = -0b101\r\nx : 2 , y : 5\ry:3\nx:1,x:2\nx:1,2,b:3\n1,y:5\n1,,3\nNaN\ninf\n");
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     assert_eq!(rows[0], rows[1]);
     assert_eq!(rows[1][2], ("CH3".into(), 3.));
     assert_eq!(rows[2], [("ADC".into(), 1023.), ("temp".into(), -5.)]);
     assert_eq!(rows[3], [("x".into(), 2.), ("y".into(), 5.)]);
     assert_eq!(rows[4], [("y".into(), 3.)]);
+    assert_eq!(rows[5], [("CH1".into(), 1.), ("CH3".into(), 3.)]);
     let mut long = vec![b'1'; 8192];
     long.extend(b"\r2\n");
     assert_eq!(decode("wave-text", "", "", &long).len(), 1);

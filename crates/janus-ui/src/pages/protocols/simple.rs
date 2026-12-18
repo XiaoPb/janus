@@ -3,13 +3,16 @@ use super::*;
 pub(super) struct Draft {
     pattern: Entity<InputState>,
     mapping: Entity<InputState>,
+    prefix: Prefix,
+    named: bool,
+    parameter: Entity<InputState>,
     sample: Entity<InputState>,
     result: Option<Result<Vec<String>, Notice>>,
     field: Option<(String, String)>,
 }
 pub(super) fn initialize(
     tab: &mut Tab,
-    applied: Option<(StreamBinding, String, String)>,
+    applied: Option<AppliedDraft>,
     win: &mut Window,
     cx: &mut Context<JanusApp>,
 ) {
@@ -18,10 +21,13 @@ pub(super) fn initialize(
         return;
     }
     let id = tab.id;
-    let (p, m) = applied
-        .filter(|(old, _, _)| *old == b)
-        .map(|(_, p, m)| (p, m))
-        .unwrap_or_else(|| defaults(b.protocol.id));
+    let (p, m, options) = applied
+        .filter(|(old, _, _, _)| *old == b)
+        .map(|(_, p, m, options)| (p, m, options))
+        .unwrap_or_else(|| {
+            let (p, m) = defaults(b.protocol.id);
+            (p, m, Options::default())
+        });
     let mut input = |value: String| {
         let state = cx.new(|cx| InputState::new(win, cx).default_value(value));
         cx.subscribe(&state, move |app, _, ev: &InputEvent, cx| {
@@ -44,6 +50,9 @@ pub(super) fn initialize(
     tab.simple = Some(Draft {
         pattern: input(p),
         mapping: input(m),
+        prefix: options.prefix,
+        named: options.named,
+        parameter: input(options.parameter),
         sample: input(String::new()),
         result: None,
         field: None,
@@ -64,12 +73,18 @@ pub(in crate::pages::protocols::live) fn fields(
     form: &'static simple_schema::Form,
     pattern: &Entity<InputState>,
     mapping: &Entity<InputState>,
+    named: bool,
     lang: Language,
     t: Tokens,
 ) -> Div {
     let mut controls = row().flex_wrap();
     for field in &form.fields {
-        let label = if lang == Language::English {
+        if named && field.id == "pattern" {
+            continue;
+        }
+        let label = if named && field.id == "mapping" {
+            wf(lang, "字段映射", "Field mapping")
+        } else if lang == Language::English {
             field.label_en.as_str()
         } else {
             field.label.as_str()
@@ -81,7 +96,16 @@ pub(in crate::pages::protocols::live) fn fields(
         };
         controls = controls.child(labeled(label, regular_input(state).aria_label(label), t));
     }
-    stack().child(controls)
+    controls
+}
+impl Draft {
+    fn options(&self, cx: &Context<JanusApp>) -> Options {
+        Options {
+            named: self.named,
+            prefix: self.prefix,
+            parameter: self.parameter.read(cx).value().to_string(),
+        }
+    }
 }
 fn apply(
     app: &mut JanusApp,
@@ -100,7 +124,16 @@ fn apply(
     let Some(d) = draft(app, id, b) else { return };
     let p = d.pattern.read(cx).value().to_string();
     let m = d.mapping.read(cx).value().to_string();
-    match bind_simple(&mut app.service, b, b.protocol.id, &p, &m) {
+    let options = d.options(cx);
+    let request = BindingRequest {
+        id: b.protocol.id,
+        pattern: p.clone(),
+        mapping: m.clone(),
+        options: options.clone(),
+        paths: app.service.protocol_ble_paths(b),
+        declaration: None,
+    };
+    match request.bind(&mut app.service, b, false) {
         Err(_) => {
             if let Some(d) = draft(app, id, b) {
                 d.result = Some(Err(Notice::Apply));
@@ -108,7 +141,7 @@ fn apply(
         }
         Ok(next) => {
             let e = &mut app.protocol_panel.live;
-            e.applied.insert(b.device_id, (next, p, m));
+            e.applied.insert(b.device_id, (next, p, m, options));
             if e.target == Some(b) {
                 e.target = Some(next);
                 e.invalidate();
@@ -148,7 +181,29 @@ pub(super) fn render(
         } else {
             form.title.as_str()
         }))
-        .child(fields(form, &d.pattern, &d.mapping, lang, t));
+        .child(advanced::controls(
+            fields(form, &d.pattern, &d.mapping, d.named, lang, t),
+            b.protocol.id,
+            "session",
+            d.named,
+            d.prefix,
+            &d.parameter,
+            lang,
+            t,
+            cx,
+            move |app, named| {
+                if let Some(d) = draft(app, id, b) {
+                    d.named = named;
+                    d.result = None;
+                }
+            },
+            move |app, prefix| {
+                if let Some(d) = draft(app, id, b) {
+                    d.prefix = prefix;
+                    d.result = None;
+                }
+            },
+        ));
     let sample = if matches!(b.protocol.id, "justfloat" | "wave-binary") {
         "HEX"
     } else {
@@ -169,11 +224,12 @@ pub(super) fn render(
                     move |app, _, _, cx| {
                         if let Some(d) = draft(app, id, b) {
                             d.result = Some(
-                                preview_line(
+                                preview_with_options(
                                     b.protocol.id,
                                     &d.pattern.read(cx).value(),
                                     &d.mapping.read(cx).value(),
                                     &d.sample.read(cx).value(),
+                                    &d.options(cx),
                                 )
                                 .map(|s| preview_lines(&s, lang)),
                             );
@@ -182,7 +238,7 @@ pub(super) fn render(
                     },
                 )),
         );
-    if !form.fields.is_empty() {
+    if !form.fields.is_empty() || advanced::supported(b.protocol.id) {
         let busy = app
             .service
             .protocol_csv_status(b)

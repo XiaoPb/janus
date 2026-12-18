@@ -3,26 +3,75 @@ use super::*;
 use gpui_kit::AppContext;
 use janus_services::TransportType;
 
-fn storage_path() -> Option<std::path::PathBuf> {
-    crate::platform_paths::config_dir().map(|dir| dir.join("protocol-profiles-v1.json"))
+fn storage_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    crate::platform_paths::config_dir().map(|dir| {
+        (
+            dir.join("protocol-profiles-v2.json"),
+            dir.join("protocol-profiles-v1.json"),
+        )
+    })
 }
 
-fn editor_values(config: &ProtocolConfig) -> Option<(String, String)> {
+fn editor_values(config: &ProtocolConfig) -> Option<(String, String, Options)> {
+    let mut options = Options::default();
+    let from_selector = |selector: &PayloadSelector| match selector {
+        PayloadSelector::Whole => (Prefix::None, String::new()),
+        PayloadSelector::AfterLiteral(marker) => (Prefix::Literal, marker.clone()),
+        PayloadSelector::RegexCapture(pattern) => (Prefix::Regex, pattern.clone()),
+    };
+    let delimiter_text = |delimiter: &str| {
+        if delimiter == "\t" {
+            r"\t".into()
+        } else {
+            delimiter.to_owned()
+        }
+    };
+
     let Some(line) = config.line.as_ref() else {
-        return Some(defaults(&config.id));
+        let (pattern, mapping) = defaults(&config.id);
+        return Some((pattern, mapping, options));
     };
     let (pattern, fields) = match line {
-        LineRule::WaveRegex { pattern } => return Some((pattern.clone(), String::new())),
-        LineRule::WaveBinary { layout, sync } => return Some((layout.clone(), sync.clone())),
-        LineRule::Delimited { delimiter, fields } => (
-            if delimiter == "\t" {
-                r"\t".into()
-            } else {
-                delimiter.clone()
-            },
-            fields,
-        ),
+        LineRule::WaveRegex { pattern } => return Some((pattern.clone(), String::new(), options)),
+        LineRule::WaveBinary { layout, sync } => {
+            return Some((layout.clone(), sync.clone(), options));
+        }
+        LineRule::Delimited { delimiter, fields } => (delimiter_text(delimiter), fields),
         LineRule::Regex { pattern, fields } => (pattern.clone(), fields),
+        LineRule::LogDelimited { selector, format } => {
+            (options.prefix, options.parameter) = from_selector(selector);
+            match format {
+                DelimitedFormat::Columns { delimiter, fields } => {
+                    (delimiter_text(delimiter), fields)
+                }
+                DelimitedFormat::Named { fields } => {
+                    options.named = true;
+                    let mapping = fields
+                        .iter()
+                        .map(|f| {
+                            let kind = if f.kind == LineKind::Text {
+                                ":text"
+                            } else {
+                                ""
+                            };
+                            format!("{}:{}:{}{kind}", f.key, f.alias, f.count)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    return checked_values(config, String::new(), mapping, options);
+                }
+            }
+        }
+        LineRule::TextPayload { selector, base } => {
+            (options.prefix, options.parameter) = from_selector(selector);
+            let (pattern, mapping) = match base {
+                TextPayloadBase::Plain | TextPayloadBase::WaveText => {
+                    (String::new(), String::new())
+                }
+                TextPayloadBase::Json { pointer, channel } => (pointer.clone(), channel.clone()),
+            };
+            return checked_values(config, pattern, mapping, options);
+        }
     };
     let mut items = vec![];
     for field in fields {
@@ -39,8 +88,17 @@ fn editor_values(config: &ProtocolConfig) -> Option<(String, String)> {
         items.push(format!("{src}:{}{kind}", field.alias));
     }
     let mapping = items.join(",");
-    let check = super::config(&config.id, &pattern, &mapping).ok()?;
-    (check.line == config.line).then_some((pattern, mapping))
+    checked_values(config, pattern, mapping, options)
+}
+
+fn checked_values(
+    config: &ProtocolConfig,
+    pattern: String,
+    mapping: String,
+    options: Options,
+) -> Option<(String, String, Options)> {
+    let check = config_with_options(&config.id, &pattern, &mapping, &options).ok()?;
+    (check.line == config.line).then_some((pattern, mapping, options))
 }
 
 impl JanusApp {
@@ -65,7 +123,7 @@ impl JanusApp {
             TransportType::Serial => "uart",
             _ => return,
         };
-        let Some(path) = storage_path() else {
+        let Some((path, legacy)) = storage_paths() else {
             e.feedback = Some(wf(lang, "未找到设置目录", "Settings directory unavailable").into());
             cx.notify();
             return;
@@ -79,12 +137,16 @@ impl JanusApp {
             let result = cx
                 .background_spawn(async move {
                     if save {
-                        janus_services::save_protocol_profile(&path, route, route, &draft?)
-                            .map_err(|e| e.to_string())?;
+                        janus_services::save_protocol_profile_with_legacy(
+                            &path, &legacy, route, route, &draft?,
+                        )
+                        .map_err(|e| e.to_string())?;
                         Ok(None)
                     } else {
-                        let (saved, config) = janus_services::load_protocol_profile(&path, route)
-                            .map_err(|e| e.to_string())?;
+                        let (saved, config) = janus_services::load_protocol_profile_with_legacy(
+                            &path, &legacy, route,
+                        )
+                        .map_err(|e| e.to_string())?;
                         if saved != route {
                             return Err(wf(lang, "传输类型不匹配", "Transport mismatch").to_owned());
                         }
@@ -108,9 +170,13 @@ impl JanusApp {
                         if let Some(desc) = catalog
                             .iter()
                             .find(|d| d.id == cfg.id && d.version == cfg.version)
-                            && let Some((pattern, mapping)) = editor_values(&cfg)
+                            && let Some((pattern, mapping, options)) = editor_values(&cfg)
                         {
                             e.choose(desc.id, w, cx);
+                            e.named = options.named;
+                            e.prefix = options.prefix;
+                            e.parameter
+                                .update(cx, |i, cx| i.set_value(options.parameter, w, cx));
                             e.pattern.update(cx, |i, cx| i.set_value(pattern, w, cx));
                             e.mapping.update(cx, |i, cx| i.set_value(mapping, w, cx));
                             wf(lang, "已读入草稿，未应用", "Draft loaded, not applied").to_owned()
@@ -138,8 +204,51 @@ mod tests {
             let cfg = config(id, pattern, mapping).unwrap();
             assert_eq!(
                 editor_values(&cfg).unwrap(),
-                (pattern.into(), mapping.into())
+                (pattern.into(), mapping.into(), Options::default())
             );
+        }
+    }
+
+    #[test]
+    fn mixed_log_editor_round_trips_mode_prefix_and_mapping() {
+        for (id, pattern, mapping, options) in [
+            (
+                "line-delimited",
+                r"\t",
+                "2:sample,1:tag:text",
+                Options {
+                    prefix: Prefix::Literal,
+                    parameter: "] ".into(),
+                    ..Options::default()
+                },
+            ),
+            (
+                "line-delimited",
+                "",
+                "raw:ADC:2,tag:source:text",
+                Options {
+                    named: true,
+                    prefix: Prefix::Regex,
+                    parameter: r"(?P<payload>raw=.*)".into(),
+                },
+            ),
+            (
+                "json-lines",
+                "/measurement",
+                "data",
+                Options {
+                    prefix: Prefix::Literal,
+                    parameter: "JSON ".into(),
+                    ..Options::default()
+                },
+            ),
+        ] {
+            let expected = config_with_options(id, pattern, mapping, &options).unwrap();
+            let (p, m, restored) = editor_values(&expected).unwrap();
+            assert_eq!(restored, options);
+            assert_eq!(p, pattern);
+            let actual = config_with_options(id, &p, &m, &restored).unwrap();
+            assert_eq!(actual.line, expected.line);
         }
     }
 }

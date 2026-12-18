@@ -1,5 +1,12 @@
 //! Explicit receive-only plot formats. One decoder and channel catalog per binding.
-use crate::{CodecError, ProtocolDescriptor, session::StructuredEvent};
+use crate::{
+    CodecError, ProtocolDescriptor,
+    line_rules::{
+        PayloadSelector,
+        payload::{Selector, is_placeholder},
+    },
+    session::StructuredEvent,
+};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 mod binary;
@@ -38,6 +45,7 @@ pub struct Decoder {
     overflow: bool,
     names: HashSet<String>,
     numeric_order: Vec<String>,
+    selector: Selector,
 }
 impl Decoder {
     pub fn new(id: &str, pattern: &str, mapping: &str) -> Result<Self, CodecError> {
@@ -77,11 +85,17 @@ impl Decoder {
         };
         Ok(Self {
             numeric_order,
+            selector: Selector::Whole,
             format,
             pending: vec![],
             overflow: false,
             names: HashSet::new(),
         })
+    }
+    pub(crate) fn with_selector(selector: PayloadSelector) -> Result<Self, CodecError> {
+        let mut decoder = Self::new("wave-text", "", "")?;
+        decoder.selector = Selector::new(selector)?;
+        Ok(decoder)
     }
     pub fn numeric_source_order(&self) -> &[String] {
         &self.numeric_order
@@ -107,6 +121,7 @@ impl Decoder {
         use StructuredEvent::*;
         for &b in bytes {
             let buf = &mut self.pending;
+            let allow_empty = matches!(self.format, Format::Text(_));
             let row = match &mut self.format {
                 Format::Text(regex) => {
                     if !matches!(b, b'\r' | b'\n') {
@@ -125,15 +140,21 @@ impl Decoder {
                     if buf.is_empty() {
                         continue;
                     }
-                    let row = std::str::from_utf8(buf).ok().and_then(|s| match regex {
-                        Some(re) => captures(re, s),
-                        None => text(s.trim_start_matches('\u{feff}')),
-                    });
+                    let row = std::str::from_utf8(buf)
+                        .ok()
+                        .and_then(|s| self.selector.select(s.trim_start_matches('\u{feff}')))
+                        .and_then(|s| match regex {
+                            Some(re) => captures(re, s).map(|row| (row, false)),
+                            None => text(s, !matches!(self.selector, Selector::Whole)),
+                        });
                     buf.clear();
-                    let Some(row) = row else {
+                    let Some((row, positional)) = row else {
                         emit(Unmatched);
                         continue;
                     };
+                    if positional && self.numeric_order.is_empty() {
+                        self.numeric_order = (0..LIMIT).map(channel).collect();
+                    }
                     row
                 }
                 Format::Float { synced } => {
@@ -190,7 +211,7 @@ impl Decoder {
                     row
                 }
             };
-            if row.is_empty()
+            if (!allow_empty && row.is_empty())
                 || row.iter().any(|(_, v)| !v.is_finite())
                 || row.iter().map(|(k, _)| k).collect::<HashSet<_>>().len() != row.len()
                 || self.names.len() + row.iter().filter(|(k, _)| !self.names.contains(k)).count()
@@ -224,11 +245,20 @@ fn number(s: &str) -> Option<f64> {
     let mag = u64::from_str_radix(&raw[2..], radix).ok()? as f64;
     Some(if s.starts_with('-') { -mag } else { mag })
 }
-fn text(mut s: &str) -> Option<Row> {
+fn sparse_number(raw: &str) -> Option<Option<f64>> {
+    match number(raw) {
+        Some(n) => Some(Some(n)),
+        None if is_placeholder(raw) => Some(None),
+        None => None,
+    }
+}
+
+fn text(mut s: &str, explicitly_selected: bool) -> Option<(Row, bool)> {
     let space = [' ', '\t'];
     let mut row = vec![];
     let mut labeled = 0;
     let mut prefix = false;
+    let mut separated = false;
     s = s.trim_matches(space);
     while !s.is_empty() {
         if row.len() == LIMIT {
@@ -236,9 +266,6 @@ fn text(mut s: &str) -> Option<Row> {
         }
         let end = s.find([' ', '\t', ',', ';', ':', '=']).unwrap_or(s.len());
         let first = &s[..end];
-        if first.is_empty() {
-            return None;
-        }
         let rest = s[end..].trim_start_matches(space);
         let (name, val) = if let Some(rest) = rest.strip_prefix([':', '=']) {
             if first.len() > 128
@@ -254,47 +281,76 @@ fn text(mut s: &str) -> Option<Row> {
             s = &rest[n..];
             labeled += 1;
             prefix = row.is_empty();
-            (first.to_owned(), number(&rest[..n])?)
+            (first.to_owned(), sparse_number(&rest[..n])?)
         } else {
             s = &s[end..];
-            (channel(row.len()), number(first)?)
+            let value = sparse_number(first)?;
+            (channel(row.len()), value)
         };
         row.push((name, val));
         s = s.trim_start_matches(space);
         if let Some(rest) = s.strip_prefix([',', ';']) {
             s = rest.trim_start_matches(space);
-            if s.is_empty() {
-                return None;
-            }
+            separated = true;
+        } else if first.is_empty() {
+            return None;
         }
     }
-    if labeled != 0 && labeled != row.len() {
+    let positional = labeled != row.len();
+    if labeled != 0 && positional {
         if labeled != 1 || !prefix {
             return None;
         }
         row[0].0 = channel(0);
     }
-    Some(row)
+    if row.is_empty()
+        || (labeled == 0
+            && !separated
+            && !explicitly_selected
+            && row.first().is_some_and(|(_, value)| value.is_none()))
+        || row
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<HashSet<_>>()
+            .len()
+            != row.len()
+    {
+        return None;
+    }
+    Some((
+        row.into_iter()
+            .filter_map(|(k, value)| Some((k, value?)))
+            .collect(),
+        positional,
+    ))
 }
+
 fn captures(re: &Regex, s: &str) -> Option<Row> {
     let mut row = vec![];
     if re.captures_len() == 1 {
-        for m in re.find_iter(s) {
-            if row.len() == LIMIT {
+        let mut matched = false;
+        for (i, m) in re.find_iter(s).filter(|m| !m.is_empty()).enumerate() {
+            if i == LIMIT {
                 return None;
             }
-            row.push((channel(row.len()), number(m.as_str())?))
-        }
-    } else {
-        let caps = re.captures(s)?;
-        for (i, name) in re.capture_names().skip(1).enumerate() {
-            if let Some(m) = caps.get(i + 1) {
-                row.push((
-                    name.map_or_else(|| channel(i), str::to_owned),
-                    number(m.as_str())?,
-                ))
+            matched = true;
+            if let Some(val) = sparse_number(m.as_str())? {
+                row.push((channel(i), val));
             }
         }
+        matched.then_some(row)
+    } else {
+        let caps = re.captures(s)?;
+        if caps.get(0)?.is_empty() {
+            return None;
+        }
+        for (i, name) in re.capture_names().skip(1).enumerate() {
+            if let Some(m) = caps.get(i + 1)
+                && let Some(val) = sparse_number(m.as_str())?
+            {
+                row.push((name.map_or_else(|| channel(i), str::to_owned), val))
+            }
+        }
+        Some(row)
     }
-    (!row.is_empty()).then_some(row)
 }

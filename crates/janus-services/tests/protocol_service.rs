@@ -1,6 +1,8 @@
 use janus_services::{
     AppService, ProtocolCommand, ProtocolConfig,
-    line_rules::{LineField, LineKind, LineRule, LineSource},
+    line_rules::{
+        DelimitedFormat, LineField, LineKind, LineRule, LineSource, NamedField, PayloadSelector,
+    },
     preview_protocol,
 };
 use std::{
@@ -145,4 +147,191 @@ fn named_regex_keeps_the_same_row_and_rejects_invalid_configuration() {
     assert_eq!(snapshot.records[0].fields, [("temperature".into(), -10.5)]);
     assert_eq!(snapshot.records[1].fields, [("temperature".into(), 4.)]);
     assert!(preview_protocol(config("^("), b"").is_err());
+}
+
+#[test]
+fn numeric_placeholders_keep_the_whole_sample_cursor_without_zero_filling() {
+    let config = || ProtocolConfig {
+        id: "line-delimited".into(),
+        version: 1,
+        line: Some(LineRule::comma(vec![
+            LineField {
+                source: LineSource::Column(0),
+                alias: "left".into(),
+                kind: LineKind::Number,
+            },
+            LineField {
+                source: LineSource::Column(1),
+                alias: "right".into(),
+                kind: LineKind::Number,
+            },
+        ])),
+    };
+    let snap = preview_protocol(config(), b"31,ld\r\nNA,LD\r\n0,1e-3\r\n").unwrap();
+    assert_eq!((snap.cursor, snap.records.len(), snap.errors), (3, 3, 0));
+    assert_eq!(snap.records[0].fields, [("left".into(), 31.)]);
+    assert!(snap.records[1].fields.is_empty());
+    assert_eq!(snap.records[1].seq, 2);
+    assert_eq!(
+        snap.records[2].fields,
+        [("left".into(), 0.), ("right".into(), 0.001)]
+    );
+}
+
+#[test]
+fn prefixed_delimited_preview_retains_columns_and_does_not_guess_from_info() {
+    let route = |selector: PayloadSelector, fields: Vec<LineField>| ProtocolConfig {
+        id: "line-delimited".into(),
+        version: 1,
+        line: Some(LineRule::LogDelimited {
+            selector,
+            format: DelimitedFormat::Columns {
+                delimiter: ",".into(),
+                fields,
+            },
+        }),
+    };
+    let one = route(
+        PayloadSelector::RegexCapture(
+            r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\]\s*(?<payload>[+-]?\d+,.*)$".into(),
+        ),
+        vec![LineField {
+            source: LineSource::Column(1),
+            alias: "device_time".into(),
+            kind: LineKind::Text,
+        }],
+    );
+    let result = preview_protocol(one,
+        b"INFO throttled 1,2,3\n2026-01-02 11:07:51.313] 31,2002/3/2 23:0:15,-166,54,477,0,0,0,0,9110632,ld,8760262,9356759,9364497,9947187,31\r\n").unwrap();
+    assert_eq!((result.cursor, result.errors, result.unmatched), (1, 0, 1));
+    let r = &result.records[0];
+    assert_eq!(r.text, [("device_time".into(), "2002/3/2 23:0:15".into())]);
+    assert!(r.fields.contains(&("ch0".into(), 31.)));
+    assert!(r.fields.contains(&("ch2".into(), -166.)));
+    assert!(!r.fields.iter().any(|(k, _)| k == "ch10"));
+    assert!(r.fields.contains(&("ch11".into(), 8760262.)));
+
+    let two = route(PayloadSelector::AfterLiteral("[GH][D][HRV]".into()), vec![]);
+    let result = preview_protocol(
+        two,
+        b"00> [00:00:43.490,339] <dbg> driver: sensor: [GH][D][HRV] 440, 338, 0, 0, 25, 2\n",
+    )
+    .unwrap();
+    assert_eq!(
+        result.records[0]
+            .fields
+            .iter()
+            .map(|(_, v)| *v)
+            .collect::<Vec<_>>(),
+        [440., 338., 0., 0., 25., 2.]
+    );
+}
+
+#[test]
+fn named_vectors_live_tcp_preserve_holes_and_csv_records_only_values() {
+    let field = |name: &str, count: usize| NamedField {
+        key: name.into(),
+        alias: name.into(),
+        count,
+        kind: LineKind::Number,
+    };
+    let config = ProtocolConfig {
+        id: "line-delimited".into(),
+        version: 1,
+        line: Some(LineRule::LogDelimited {
+            selector: PayloadSelector::AfterLiteral("DATA ".into()),
+            format: DelimitedFormat::Named {
+                fields: vec![
+                    field("hrv_fi", 1),
+                    field("gs", 3),
+                    field("GF", 2),
+                    field("raw", 2),
+                ],
+            },
+        }),
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut app = AppService::new();
+    let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let b = app
+        .bind_protocol_config(app.stream_binding(id).unwrap(), config)
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "janus-mixed-log-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    app.start_simple_protocol_csv(b, &root, "Harness").unwrap();
+    peer.write_all(b"noise,1,2,3\nDATA hrv_fi=302,gs=0,ld,2,CF:0,3,GF=l")
+        .unwrap();
+    peer.write_all(b"d,ld,raw:101,102,\r\nDATA hrv_fi=ld,gs=ld,ld,ld,GF=ld,ld,raw:ld,ld\nDATA hrv_fi=303,gs=1,2,3,GF=8,ld,raw:104,105\n").unwrap();
+    let start = Instant::now();
+    while app.protocol_summary(b).unwrap().records < 3 {
+        assert!(start.elapsed() < Duration::from_secs(4));
+        app.pump();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let snap = app.protocol_snapshot(b, 0).unwrap();
+    assert_eq!(
+        (snap.cursor, snap.records.len(), snap.errors, snap.unmatched),
+        (3, 3, 0, 1)
+    );
+    assert!(
+        !snap.records[0]
+            .fields
+            .iter()
+            .any(|(k, _)| k.starts_with("CF") || k.starts_with("GF"))
+    );
+    assert!(snap.records[0].fields.contains(&("raw_ch0".into(), 101.)));
+    assert!(snap.records[1].fields.is_empty());
+    assert!(snap.records[2].fields.contains(&("GF_ch0".into(), 8.)));
+    assert!(!snap.records[2].fields.iter().any(|(k, _)| k == "GF_ch1"));
+    let mut table = janus_services::WaveTable {
+        names: snap.fields.clone(),
+        ..Default::default()
+    };
+    for row in snap.records {
+        table.push(row.seq, row.fields);
+    }
+    let gi = table.names.iter().position(|k| k == "GF_ch0").unwrap();
+    let ri = table.names.iter().position(|k| k == "raw_ch0").unwrap();
+    assert_eq!(
+        table
+            .rows
+            .iter()
+            .map(|r| (r.0, r.1[gi], r.1[ri]))
+            .collect::<Vec<_>>(),
+        [
+            (1, None, Some(101.)),
+            (2, None, None),
+            (3, Some(8.), Some(104.))
+        ]
+    );
+    app.stop_protocol_csv(b).unwrap();
+    let start = Instant::now();
+    let status = loop {
+        let status = app.protocol_csv_status(b).unwrap();
+        if status.finished {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(status.files.len(), 1);
+    assert_eq!(status.error, None);
+    let csv = std::fs::read_to_string(&status.files[0]).unwrap();
+    assert!(csv.lines().any(|line| line.contains(",GF_ch0,8,")));
+    assert!(
+        !csv.lines().any(|line| line.contains(",GF_ch1,")
+            || line.contains(",ld,")
+            || line.contains(",CF,"))
+    );
+    assert_eq!(csv.lines().count(), 1 + 5 + 7);
+    app.disconnect(id).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

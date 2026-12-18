@@ -78,12 +78,14 @@ fn malformed_fields_do_not_shift_or_drop_siblings() {
         x(),
     ]))
     .unwrap();
-    for bad in ["", "NaN", "Inf", "-inf", "1e999", "not-a-number"] {
+    for bad in ["NaN", "Inf", "-inf", "1e999", "not-a-number"] {
         assert_eq!(
             decoder.feed(format!("1,{bad}\n").as_bytes()),
             [Diagnostic(CodecError::InvalidNumber), num(1.)]
         );
     }
+    assert_eq!(decoder.feed(b"1,\n"), [num(1.)]);
+    assert_eq!(decoder.feed(b"1,ld\n"), [num(1.)]);
     assert_eq!(
         decoder.feed(b"1\n"),
         [Diagnostic(CodecError::InvalidField), num(1.)]

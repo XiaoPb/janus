@@ -1,7 +1,10 @@
 //! Explicit, inert protocol drafts. Never serialize a live binding, command or sample.
 use crate::{
     Error, ProtocolConfig,
-    line_rules::{LineField, LineKind, LineRule, LineSource},
+    line_rules::{
+        DelimitedFormat, LineField, LineKind, LineRule, LineSource, NamedField, PayloadSelector,
+        TextPayloadBase,
+    },
 };
 use janus_protocols::session::SessionRegistry;
 use serde::{Deserialize, Serialize};
@@ -49,6 +52,101 @@ enum Rule {
         pattern: String,
         fields: Vec<Field>,
     },
+    LogDelimited {
+        #[serde(with = "StoredSelector")]
+        selector: PayloadSelector,
+        format: StoredFormat,
+    },
+    TextPayload {
+        #[serde(with = "StoredSelector")]
+        selector: PayloadSelector,
+        #[serde(with = "StoredBase")]
+        base: TextPayloadBase,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PayloadSelector", rename_all = "camelCase")]
+enum StoredSelector {
+    Whole,
+    AfterLiteral(String),
+    RegexCapture(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "TextPayloadBase",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+enum StoredBase {
+    Plain,
+    WaveText,
+    Json { pointer: String, channel: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "mode", deny_unknown_fields)]
+enum StoredFormat {
+    Columns {
+        delimiter: String,
+        fields: Vec<Field>,
+    },
+    Named {
+        fields: Vec<StoredNamedField>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredNamedField {
+    key: String,
+    alias: String,
+    count: usize,
+    #[serde(with = "Kind")]
+    kind: LineKind,
+}
+
+impl StoredFormat {
+    fn from_rule(format: &DelimitedFormat) -> Self {
+        match format {
+            DelimitedFormat::Columns { delimiter, fields } => Self::Columns {
+                delimiter: delimiter.clone(),
+                fields: encode(fields),
+            },
+            DelimitedFormat::Named { fields } => Self::Named {
+                fields: fields
+                    .iter()
+                    .map(|f| StoredNamedField {
+                        key: f.key.clone(),
+                        alias: f.alias.clone(),
+                        count: f.count,
+                        kind: f.kind,
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    fn to_rule(&self) -> DelimitedFormat {
+        match self {
+            Self::Columns { delimiter, fields } => DelimitedFormat::Columns {
+                delimiter: delimiter.clone(),
+                fields: decode(fields),
+            },
+            Self::Named { fields } => DelimitedFormat::Named {
+                fields: fields
+                    .iter()
+                    .map(|f| NamedField {
+                        key: f.key.clone(),
+                        alias: f.alias.clone(),
+                        count: f.count,
+                        kind: f.kind,
+                    })
+                    .collect(),
+            },
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "LineSource", rename_all = "camelCase")]
@@ -110,6 +208,14 @@ impl Draft {
                 pattern: pattern.clone(),
                 fields: decode(fields),
             },
+            Rule::LogDelimited { selector, format } => LineRule::LogDelimited {
+                selector: selector.clone(),
+                format: format.to_rule(),
+            },
+            Rule::TextPayload { selector, base } => LineRule::TextPayload {
+                selector: selector.clone(),
+                base: base.clone(),
+            },
         });
         ProtocolConfig {
             id: self.id.clone(),
@@ -133,7 +239,7 @@ fn label(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
 }
 fn validate(data: &Profiles) -> Result<(), Error> {
-    if data.schema_version != 1 || data.profiles.len() > MAX_PROFILES {
+    if !matches!(data.schema_version, 1 | 2) || data.profiles.len() > MAX_PROFILES {
         return Err(invalid());
     }
     let mut names = HashSet::new();
@@ -190,7 +296,30 @@ pub fn list_protocol_profiles(path: &Path) -> Result<Vec<(String, String)>, Erro
 }
 /// Returns a draft only; the caller must explicitly re-select and apply a live binding.
 pub fn load_protocol_profile(path: &Path, name: &str) -> Result<(String, ProtocolConfig), Error> {
-    let p = read(path)?
+    load_profile(read(path)?, name)
+}
+
+/// Read the new catalog when present; do not mask a corrupt new catalog.
+/// Rollback to an older application can still use the untouched v1 file.
+pub fn load_protocol_profile_with_legacy(
+    path: &Path,
+    legacy: &Path,
+    name: &str,
+) -> Result<(String, ProtocolConfig), Error> {
+    load_profile(read_preferred(path, Some(legacy))?, name)
+}
+
+fn read_preferred(path: &Path, legacy: Option<&Path>) -> Result<Profiles, Error> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && legacy.is_some() => {
+            read(legacy.expect("legacy path checked"))
+        }
+        _ => read(path),
+    }
+}
+
+fn load_profile(data: Profiles, name: &str) -> Result<(String, ProtocolConfig), Error> {
+    let p = data
         .profiles
         .into_iter()
         .find(|p| p.name == name)
@@ -203,6 +332,31 @@ pub fn load_protocol_profile(path: &Path, name: &str) -> Result<(String, Protoco
 /// is uart, serial, ble or tcp with an optional slash and user-defined label.
 pub fn save_protocol_profile(
     path: &Path,
+    name: &str,
+    route: &str,
+    config: &ProtocolConfig,
+) -> Result<(), Error> {
+    save_profile(path, None, name, route, config)
+}
+
+/// First save copies the validated legacy catalog into the new transaction.
+/// Neither opening the list nor saving to the new file changes the old file.
+pub fn save_protocol_profile_with_legacy(
+    path: &Path,
+    legacy: &Path,
+    name: &str,
+    route: &str,
+    config: &ProtocolConfig,
+) -> Result<(), Error> {
+    if path == legacy {
+        return Err(invalid());
+    }
+    save_profile(path, Some(legacy), name, route, config)
+}
+
+fn save_profile(
+    path: &Path,
+    legacy: Option<&Path>,
     name: &str,
     route: &str,
     config: &ProtocolConfig,
@@ -226,6 +380,14 @@ pub fn save_protocol_profile(
             pattern: pattern.clone(),
             fields: encode(fields),
         },
+        LineRule::LogDelimited { selector, format } => Rule::LogDelimited {
+            selector: selector.clone(),
+            format: StoredFormat::from_rule(format),
+        },
+        LineRule::TextPayload { selector, base } => Rule::TextPayload {
+            selector: selector.clone(),
+            base: base.clone(),
+        },
     });
     let draft = Draft {
         name: name.into(),
@@ -242,7 +404,10 @@ pub fn save_protocol_profile(
     temp.push(".janus-writing");
     let mut file = File::create_new(&temp).map_err(io_err)?;
     let result = (|| {
-        let mut data = read(path)?;
+        let mut data = read_preferred(path, legacy)?;
+        if legacy.is_some() {
+            data.schema_version = 2;
+        }
         data.profiles.retain(|p| p.name != name);
         data.profiles.push(draft);
         validate(&data)?;
@@ -389,12 +554,109 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_named_and_json_profiles_round_trip_without_changing_existing_profiles() {
+        let path = scratch("log-drafts");
+        save_protocol_profile(&path, "old", "ble", &gh()).unwrap();
+        let cases = [
+            (
+                "fields",
+                ProtocolConfig {
+                    id: "line-delimited".into(),
+                    version: 1,
+                    line: Some(LineRule::LogDelimited {
+                        selector: PayloadSelector::AfterLiteral("LOG ".into()),
+                        format: DelimitedFormat::Named {
+                            fields: vec![NamedField {
+                                key: "GF".into(),
+                                alias: "gain".into(),
+                                count: 2,
+                                kind: LineKind::Number,
+                            }],
+                        },
+                    }),
+                },
+                b"LOG GF:ld,3\n".as_slice(),
+                vec![("gain_ch1".into(), 3.)],
+            ),
+            (
+                "json",
+                ProtocolConfig {
+                    id: "json-lines".into(),
+                    version: 1,
+                    line: Some(LineRule::TextPayload {
+                        selector: PayloadSelector::RegexCapture("^DEBUG (?<payload>.+)$".into()),
+                        base: TextPayloadBase::Json {
+                            pointer: "/x".into(),
+                            channel: "x".into(),
+                        },
+                    }),
+                },
+                b"not selected\nDEBUG {\x22x\x22:12}\n".as_slice(),
+                vec![("x".into(), 12.)],
+            ),
+        ];
+        for (name, config, input, points) in cases {
+            save_protocol_profile(&path, name, "tcp", &config).unwrap();
+            let (_, restored) = load_protocol_profile(&path, name).unwrap();
+            assert_eq!(restored.line, config.line);
+            let snap = crate::preview_protocol(restored, input).unwrap();
+            assert_eq!(snap.records.len(), 1);
+            assert_eq!(snap.records[0].fields, points);
+            assert_eq!(snap.errors, 0);
+        }
+        assert_eq!(load_protocol_profile(&path, "old").unwrap().1.line, None);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn new_catalog_copies_legacy_on_first_save_and_never_overwrites_it() {
+        let old = scratch("log-v1");
+        let new = scratch("log-v2");
+        save_protocol_profile(&old, "old", "ble", &gh()).unwrap();
+        let original = fs::read(&old).unwrap();
+        assert_eq!(
+            load_protocol_profile_with_legacy(&new, &old, "old")
+                .unwrap()
+                .1
+                .id,
+            "gh-uprotocol"
+        );
+        assert!(!new.exists());
+        let cfg = ProtocolConfig {
+            id: "line-delimited".into(),
+            version: 1,
+            line: Some(LineRule::LogDelimited {
+                selector: PayloadSelector::AfterLiteral("DATA ".into()),
+                format: DelimitedFormat::Columns {
+                    delimiter: ",".into(),
+                    fields: vec![],
+                },
+            }),
+        };
+        save_protocol_profile_with_legacy(&new, &old, "log", "tcp", &cfg).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), original);
+        assert_eq!(list_protocol_profiles(&new).unwrap().len(), 2);
+        assert_eq!(load_protocol_profile(&new, "log").unwrap().1.line, cfg.line);
+        assert!(
+            fs::read_to_string(&new)
+                .unwrap()
+                .contains("\"schemaVersion\": 2")
+        );
+        fs::write(&new, "{bad json}").unwrap();
+        assert!(load_protocol_profile_with_legacy(&new, &old, "old").is_err());
+        assert!(save_protocol_profile_with_legacy(&new, &old, "log", "tcp", &cfg).is_err());
+        assert_eq!(fs::read_to_string(&new).unwrap(), "{bad json}");
+        fs::remove_file(old).unwrap();
+        fs::remove_file(new).unwrap();
+    }
+
+    #[test]
     fn corrupt_unknown_duplicate_or_busy_files_are_not_overwritten() {
         let path = scratch("invalid");
         let draft = r#"{"name":"x","route":"ble","id":"gh-uprotocol","version":1}"#;
         for bad in [
             "{".into(),
-            r#"{"schemaVersion":2,"profiles":[]}"#.into(),
+            r#"{"schemaVersion":3,"profiles":[]}"#.into(),
             r#"{"schemaVersion":1,"profiles":[],"autoSend":true}"#.into(),
             format!(r#"{{"schemaVersion":1,"profiles":[{draft},{draft}]}}"#),
             " ".repeat(MAX_BYTES + 1),

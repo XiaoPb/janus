@@ -98,6 +98,9 @@ pub(super) struct Draft {
     id: &'static str,
     pattern: Entity<InputState>,
     mapping: Entity<InputState>,
+    prefix: Prefix,
+    named: bool,
+    parameter: Entity<InputState>,
     paths: Option<[janus_services::ble::Path; 2]>,
 }
 
@@ -120,11 +123,17 @@ fn choose(
         return;
     }
     let e = &mut app.protocol_panel.live;
-    let (pattern, mapping) = e
+    let (pattern, mapping, options) = e
         .applied
         .get(&b.device_id)
-        .filter(|(old, _, _)| *old == b && id == b.protocol.id)
-        .map_or_else(|| defaults(id), |(_, p, m)| (p.clone(), m.clone()));
+        .filter(|(old, _, _, _)| *old == b && id == b.protocol.id)
+        .map_or_else(
+            || {
+                let (p, m) = defaults(id);
+                (p, m, Options::default())
+            },
+            |(_, p, m, opts)| (p.clone(), m.clone(), opts.clone()),
+        );
     let paths = e
         .sidebars
         .get(&b.device_id)
@@ -157,6 +166,9 @@ fn choose(
             id,
             pattern: input(pattern),
             mapping: input(mapping),
+            prefix: options.prefix,
+            named: options.named,
+            parameter: input(options.parameter),
             paths,
         },
     );
@@ -205,11 +217,19 @@ pub(super) fn change_route(
     }
 }
 impl Draft {
+    fn options(&self, cx: &Context<JanusApp>) -> Options {
+        Options {
+            named: self.named,
+            prefix: self.prefix,
+            parameter: self.parameter.read(cx).value().to_string(),
+        }
+    }
     fn request(&self, cx: &Context<JanusApp>) -> BindingRequest<'static> {
         BindingRequest {
             id: self.id,
             pattern: self.pattern.read(cx).value().to_string(),
             mapping: self.mapping.read(cx).value().to_string(),
+            options: self.options(cx),
             paths: self.paths,
             declaration: None,
         }
@@ -223,10 +243,11 @@ fn unchanged(app: &JanusApp, b: StreamBinding, d: &Draft, cx: &Context<JanusApp>
             .live
             .applied
             .get(&b.device_id)
-            .is_some_and(|(old, pattern, mapping)| {
+            .is_some_and(|(old, pattern, mapping, options)| {
                 *old == b
                     && d.pattern.read(cx).value().as_ref() == pattern.as_str()
                     && d.mapping.read(cx).value().as_ref() == mapping.as_str()
+                    && &d.options(cx) == options
             })
 }
 
@@ -268,7 +289,7 @@ fn apply(app: &mut JanusApp, b: StreamBinding, window: &mut Window, cx: &mut Con
             app.finish_protocol_binding(
                 next,
                 false,
-                Some((request.pattern, request.mapping)),
+                Some((request.pattern, request.mapping, request.options)),
                 window,
                 cx,
             );
@@ -333,12 +354,40 @@ pub(crate) fn protocol_sidebar(
     if let Some(d) = draft
         && let Some(form) = simple_schema::builtin(d.id)
     {
-        card = card.child(workspace::simple::fields(
-            form,
-            &d.pattern,
-            &d.mapping,
+        card = card.child(advanced::controls(
+            workspace::simple::fields(form, &d.pattern, &d.mapping, d.named, app.language, t),
+            d.id,
+            "sidebar",
+            d.named,
+            d.prefix,
+            &d.parameter,
             app.language,
             t,
+            cx,
+            move |app, named| {
+                if let Some(d) = app
+                    .protocol_panel
+                    .live
+                    .sidebars
+                    .get_mut(&b.device_id)
+                    .filter(|d| d.binding == b)
+                {
+                    d.named = named;
+                    d.failed = false;
+                }
+            },
+            move |app, prefix| {
+                if let Some(d) = app
+                    .protocol_panel
+                    .live
+                    .sidebars
+                    .get_mut(&b.device_id)
+                    .filter(|d| d.binding == b)
+                {
+                    d.prefix = prefix;
+                    d.failed = false;
+                }
+            },
         ));
     }
     let capture = app.service.protocol_csv_status(b);
@@ -457,6 +506,34 @@ mod tests {
             assert!(waveform_supported(id), "{id}");
         }
     }
+
+    #[test]
+    fn sidebar_mixed_log_requests_validate_payload_rules_before_rebind() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut service = janus_services::AppService::new();
+        let device_id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        let original = service.stream_binding(device_id).unwrap();
+        let mut request = BindingRequest {
+            id: "line-delimited",
+            pattern: String::new(),
+            mapping: "gs:gs:3,raw:raw:2".into(),
+            options: Options {
+                named: true,
+                prefix: Prefix::Regex,
+                parameter: "(gs=.*)".into(),
+            },
+            paths: None,
+            declaration: None,
+        };
+        assert!(request.bind(&mut service, original, false).is_err());
+        assert_eq!(service.stream_binding(device_id).unwrap(), original);
+        request.options.parameter = "(?P<payload>gs=.*)".into();
+        let next = request.bind(&mut service, original, false).unwrap();
+        assert_eq!(next.protocol.id, "line-delimited");
+        assert_ne!(next.generation, original.generation);
+        assert!(request.bind(&mut service, original, false).is_err());
+    }
     #[test]
     fn sidebar_binding_is_scoped_and_rejects_stale_or_invalid_requests() {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -468,6 +545,7 @@ mod tests {
             id: "line-delimited",
             pattern: ",".into(),
             mapping: "0:bad".into(),
+            options: Options::default(),
             paths: None,
             declaration: None,
         };

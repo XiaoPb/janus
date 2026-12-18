@@ -5,6 +5,7 @@
 | 页面/区域 | 可见文案（含等义英文） |
 | --- | --- |
 | 窗口外框 | Janus 产品名；主页、串口、BLE、TCP、MQTT、设备协议、绘图、工具箱、设置；已打开的设备、文件和功能的 Tab 名；搜索操作、当前语言和外观模式。图标可用非可见无障碍名称。 |
+| 日志解析 | 分隔格式 / Delimited format、按列 / By column、按字段名 / By field name、字段映射 / Field mapping、前缀处理 / Log prefix、整行 / Whole line、标记之后 / After marker、正则捕获 / Regex capture、前缀标记 / Prefix marker、载荷正则 / Payload pattern |
 | 主页 | 已要求的入口名称、设备与文件列表内容；不放介绍语、版本信息或空列表文案。 |
 | 设备连接 | 连接串口、连接配置 / Connection configuration、已连接设备 / Connected devices、扫描与连接、新建连接、连接、断开、扫描、刷新；端口、波特率、数据位、停止位、校验、流控、设备名、地址、主机、端口、TLS、CA、Client ID、用户名、密码、Notify、Write 及 UUID 等实际参数名和选项；已发现的真实设备名称及地址。 连接记录 / Connection history、监听记录 / Listener history、连接记录不可用 / Connection history unavailable；记录选择器显示实际主机、端口、协议及客户端 ID。 |
 | RFC 2217 服务端 | RFC 2217 服务端 / RFC 2217 Server、监听地址、端口、串口、波特率、数据位、校验位、停止位、刷新、开始/停止监听及对应英文；串口真实名称、厂商；复用 RFC 2217 信任网络提示。仅状态栏：实际监听地址和端口、选中串口、实际远端地址、监听中、协商中、已连接、已停止、桥接错误、扫描失败 / Scan failed、串口不可用 / Port unavailable、RFC 2217 参数无效、RFC 2217 服务端启动失败及对应英文。 |

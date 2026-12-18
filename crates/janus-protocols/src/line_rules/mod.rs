@@ -7,6 +7,11 @@ use crate::{
 use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 
+mod named;
+pub(crate) mod payload;
+use named::Named;
+use payload::{Selector, is_placeholder};
+
 const MAX_NAME_BYTES: usize = 128;
 const MAX_SCHEMA_BYTES: usize = 8192;
 const MAX_EVENTS: usize = 4096;
@@ -46,13 +51,60 @@ pub enum LineRule {
         pattern: String,
         fields: Vec<LineField>,
     },
+    LogDelimited {
+        selector: PayloadSelector,
+        format: DelimitedFormat,
+    },
+    TextPayload {
+        selector: PayloadSelector,
+        base: TextPayloadBase,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadSelector {
+    Whole,
+    AfterLiteral(String),
+    /// Regex with a named capture called "payload".
+    RegexCapture(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelimitedFormat {
+    Columns {
+        delimiter: String,
+        fields: Vec<LineField>,
+    },
+    Named {
+        fields: Vec<NamedField>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedField {
+    pub key: String,
+    pub alias: String,
+    pub count: usize,
+    pub kind: LineKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextPayloadBase {
+    Plain,
+    WaveText,
+    Json { pointer: String, channel: String },
 }
 impl LineRule {
     pub fn descriptor(&self) -> ProtocolDescriptor {
         match self {
             Self::WaveRegex { .. } => crate::waveform::REGEX,
             Self::WaveBinary { .. } => crate::waveform::BINARY,
-            Self::Delimited { .. } => LINE_DELIMITED_V1,
+            Self::Delimited { .. } | Self::LogDelimited { .. } => LINE_DELIMITED_V1,
+            Self::TextPayload { base, .. } => match base {
+                TextPayloadBase::Plain => crate::PLAIN_TEXT_V1,
+                TextPayloadBase::WaveText => crate::waveform::TEXT,
+                TextPayloadBase::Json { .. } => crate::json_lines::JSON_LINES_V1,
+            },
             Self::Regex { .. } => LINE_REGEX_V1,
         }
     }
@@ -84,15 +136,24 @@ pub enum LineKind {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum LineEvent {
-    Number { channel: String, value: f64 },
-    Text { channel: String, value: String },
+    Number {
+        channel: String,
+        value: f64,
+    },
+    Text {
+        channel: String,
+        value: String,
+    },
     Unmatched,
+    /// A recognized sample with no scalar values; never an unmatched info line.
+    MissingSample,
     Diagnostic(CodecError),
 }
 
 enum Extractor {
     Literal(String),
     Pattern(Regex),
+    Named(Named),
 }
 struct Mapping {
     index: usize,
@@ -102,6 +163,7 @@ struct Mapping {
 pub struct LineDecoder {
     framer: TextCodec,
     extractor: Extractor,
+    selector: Selector,
     mappings: Vec<Mapping>,
     automatic: Vec<Option<String>>,
     numeric_order: Vec<String>,
@@ -110,11 +172,36 @@ impl LineDecoder {
     /// Compile and validate the complete rule before replacing a live binding.
     pub fn new(rule: LineRule) -> Result<Self, CodecError> {
         let invalid = CodecError::InvalidField;
+        let (rule, selector) = match rule {
+            LineRule::LogDelimited { selector, format } => {
+                let selector = Selector::new(selector)?;
+                match format {
+                    DelimitedFormat::Columns { delimiter, fields } => {
+                        (LineRule::Delimited { delimiter, fields }, selector)
+                    }
+                    DelimitedFormat::Named { fields } => {
+                        let named = Named::new(fields)?;
+                        return Ok(Self {
+                            framer: TextCodec::default(),
+                            selector,
+                            mappings: vec![],
+                            automatic: vec![],
+                            numeric_order: named.numeric_order(),
+                            extractor: Extractor::Named(named),
+                        });
+                    }
+                }
+            }
+            rule => (rule, Selector::Whole),
+        };
         let (extractor, fields) = match rule {
-            LineRule::WaveRegex { .. } | LineRule::WaveBinary { .. } => return Err(invalid),
+            LineRule::WaveRegex { .. }
+            | LineRule::WaveBinary { .. }
+            | LineRule::TextPayload { .. }
+            | LineRule::LogDelimited { .. } => return Err(invalid),
             LineRule::Delimited { delimiter, fields } => {
                 if !(1..=16).contains(&delimiter.len())
-                    || delimiter.contains(['\r', '\n'])
+                    || delimiter.contains(['\r', '\n', '\0'])
                     || fields.len() > MAX_COLUMNS
                 {
                     return Err(invalid);
@@ -139,6 +226,7 @@ impl LineDecoder {
         let mut schema_bytes = match &extractor {
             Extractor::Literal(s) => s.len(),
             Extractor::Pattern(r) => r.as_str().len(),
+            Extractor::Named(_) => unreachable!(),
         };
         let mut aliases = HashSet::new();
         let mut mappings = Vec::with_capacity(fields.len());
@@ -212,6 +300,7 @@ impl LineDecoder {
             numeric_order: numbered.into_iter().map(|(_, name)| name).collect(),
             automatic,
             framer: TextCodec::default(),
+            selector,
             extractor,
             mappings,
         })
@@ -279,11 +368,42 @@ impl LineDecoder {
     }
 
     fn extract(&self, line: &str, out: &mut Vec<LineEvent>, budget: &mut Budget) -> bool {
+        let Some(line) = self.selector.select(line) else {
+            out.push(LineEvent::Unmatched);
+            return true;
+        };
+        if let Extractor::Named(named) = &self.extractor {
+            match named.decode(line) {
+                Ok(Some(events)) => {
+                    let cost = events
+                        .iter()
+                        .map(|event| match event {
+                            LineEvent::Number { channel, .. } => channel.len(),
+                            LineEvent::Text { channel, value } => channel.len() + value.len(),
+                            _ => 0,
+                        })
+                        .sum::<usize>();
+                    if cost > budget.bytes || events.len() > budget.events {
+                        return false;
+                    }
+                    budget.bytes -= cost;
+                    if events.is_empty() {
+                        out.push(LineEvent::MissingSample);
+                    } else {
+                        out.extend(events);
+                    }
+                }
+                Ok(None) => out.push(LineEvent::Unmatched),
+                Err(err) => out.push(LineEvent::Diagnostic(err)),
+            }
+            return true;
+        }
         if self.mappings.len() > budget.events {
             return false;
         }
         let mut values = Vec::with_capacity(self.mappings.len());
         let mut automatic = Vec::new();
+        let positional_missing;
         match &self.extractor {
             Extractor::Literal(delim) => {
                 let columns: Vec<_> = line.split(delim).take(MAX_COLUMNS + 1).collect();
@@ -291,6 +411,11 @@ impl LineDecoder {
                     out.push(LineEvent::Diagnostic(CodecError::InvalidField));
                     return true;
                 }
+                // Without a map, a bare info word is not evidence of a sample.
+                // A delimited row consisting of placeholders is a missing sample.
+                positional_missing = (columns.len() > 1
+                    || !matches!(self.selector, Selector::Whole))
+                    && columns.iter().all(|raw| is_placeholder(raw));
                 for mapping in &self.mappings {
                     values.push(columns.get(mapping.index).copied());
                 }
@@ -306,6 +431,7 @@ impl LineDecoder {
                 }
             }
             Extractor::Pattern(re) => {
+                positional_missing = false;
                 let Some(captures) = re.captures(line) else {
                     out.push(LineEvent::Unmatched);
                     return true;
@@ -314,6 +440,7 @@ impl LineDecoder {
                     values.push(captures.get(mapping.index).map(|m| m.as_str()));
                 }
             }
+            Extractor::Named(_) => unreachable!(),
         }
         if self.mappings.len() + automatic.len() > budget.events {
             return false;
@@ -338,7 +465,16 @@ impl LineDecoder {
             }
             budget.bytes -= cost;
         }
-        out.extend(self.mappings.iter().zip(values).map(|(m, v)| m.convert(v)));
+        let has_mappings = !self.mappings.is_empty();
+        out.extend(self.mappings.iter().zip(values).filter_map(|(m, v)| {
+            // A physically absent mapped delimited column is still a schema
+            // mismatch. An empty/placeholder cell or optional regex group is sparse.
+            if v.is_none() && matches!(self.extractor, Extractor::Literal(_)) {
+                Some(LineEvent::Diagnostic(CodecError::InvalidField))
+            } else {
+                m.convert(v)
+            }
+        }));
         out.extend(
             automatic
                 .into_iter()
@@ -347,6 +483,9 @@ impl LineDecoder {
                     value,
                 }),
         );
+        if out.is_empty() && (has_mappings || positional_missing) {
+            out.push(LineEvent::MissingSample);
+        }
         true
     }
 }
@@ -355,11 +494,15 @@ struct Budget {
     bytes: usize,
 }
 impl Mapping {
-    fn convert(&self, raw: Option<&str>) -> LineEvent {
+    fn convert(&self, raw: Option<&str>) -> Option<LineEvent> {
         let Some(raw) = raw else {
-            return LineEvent::Diagnostic(CodecError::InvalidField);
+            return if self.kind == LineKind::Number {
+                None
+            } else {
+                Some(LineEvent::Diagnostic(CodecError::InvalidField))
+            };
         };
-        match self.kind {
+        Some(match self.kind {
             LineKind::Text => LineEvent::Text {
                 channel: self.alias.clone(),
                 value: raw.into(),
@@ -369,9 +512,10 @@ impl Mapping {
                     channel: self.alias.clone(),
                     value,
                 },
+                _ if is_placeholder(raw) => return None,
                 _ => LineEvent::Diagnostic(CodecError::InvalidNumber),
             },
-        }
+        })
     }
 }
 

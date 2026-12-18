@@ -2,7 +2,7 @@
 //! JANUS_TEST_PAIR=COM9:COM10 cargo test -p janus-services --test simple_uart -- --ignored --exact simple_pair
 use janus_services::{
     AppEvent, AppService, ConnectParams, Direction, EventFilter, ProtocolCommand, ProtocolConfig,
-    line_rules::{LineField, LineKind, LineRule, LineSource},
+    line_rules::{DelimitedFormat, LineField, LineKind, LineRule, LineSource, PayloadSelector},
     list_protocol_profiles, load_protocol_profile, preview_protocol, save_protocol_profile,
 };
 use std::{
@@ -403,4 +403,82 @@ fn simple_ui_peer() {
         std::thread::sleep(Duration::from_millis(5));
     }
     service.disconnect(peer).unwrap();
+}
+
+/// Run on the known virtual pair only, never a physical device.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires exclusive JANUS_TEST_PAIR=COM9:COM10, run alone"]
+fn mixed_log_pair() {
+    assert_eq!(
+        std::env::var("JANUS_TEST_PAIR").as_deref(),
+        Ok("COM9:COM10")
+    );
+    let dir = folder();
+    let mut app = AppService::new();
+    app.settings_mut()
+        .set_data_path(dir.to_str().unwrap().to_owned());
+    let params = |name: &str| ConnectParams {
+        port_name: name.into(),
+        ..Default::default()
+    };
+    let tx = app.connect(params("COM10")).unwrap();
+    let rx = app.connect(params("COM9")).unwrap();
+    let events = app.subscribe(EventFilter::all());
+    let cfg = ProtocolConfig {
+        id: "line-delimited".into(),
+        version: 1,
+        line: Some(LineRule::LogDelimited {
+            selector: PayloadSelector::AfterLiteral("DATA ".into()),
+            format: DelimitedFormat::Columns {
+                delimiter: ",".into(),
+                fields: vec![
+                    field(LineSource::Column(0), "left"),
+                    field(LineSource::Column(1), "right"),
+                ],
+            },
+        }),
+    };
+    let binding = app
+        .bind_protocol_config(app.stream_binding(rx).unwrap(), cfg)
+        .unwrap();
+    start(&mut app, binding);
+    let mut original = Vec::new();
+    for piece in [
+        b"INFO 900,1\nDATA 31,l".as_slice(),
+        b"d\r\nDATA NA,ld\nDATA 0,1e-3\n",
+    ] {
+        app.send(tx, piece).unwrap();
+        original.extend_from_slice(piece);
+    }
+    let mut received = Vec::new();
+    wait(&mut app, |app| {
+        for event in events.try_iter() {
+            if let AppEvent::FrameReceived { device_id, frame } = event
+                && device_id == rx
+                && frame.direction == Direction::Rx
+            {
+                received.extend_from_slice(&frame.raw);
+            }
+        }
+        received.len() >= original.len() && app.protocol_summary(binding).unwrap().records >= 3
+    });
+    assert_eq!(received, original);
+    let snap = app.protocol_snapshot(binding, 0).unwrap();
+    assert_eq!((snap.cursor, snap.errors, snap.unmatched), (3, 0, 1));
+    assert_eq!(snap.records[0].fields, [("left".into(), 31.)]);
+    assert!(snap.records[1].fields.is_empty());
+    assert_eq!(
+        snap.records[2].fields,
+        [("left".into(), 0.), ("right".into(), 0.001)]
+    );
+    verify(
+        &mut app,
+        binding,
+        "Delimited",
+        &["left,31,", "left,0,", "right,0.001,"],
+    );
+    app.disconnect(rx).unwrap();
+    app.disconnect(tx).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
