@@ -600,7 +600,14 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         method,
         "connection_profiles" | "connection_open" | "connection_poll" | "connection_close"
     ) {
-        return connection_call(resident, &mut app.service, client, method, args_object);
+        return connection_call(
+            resident,
+            &mut app.service,
+            client,
+            method,
+            args_object,
+            |target| target.reserve(&mut app.devices_ui),
+        );
     }
     let Some(client_state) = resident.clients.iter_mut().find(|c| c.id == client) else {
         return failure("Client has no local grants");
@@ -617,7 +624,24 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
             return false;
         }
         if state.owned {
-            return resident_lease_is_live(&client_state.profiles, key);
+            if !resident_lease_is_live(&client_state.profiles, key) {
+                return false;
+            }
+            if let Scope::Ble { rx, tx, mode } = &state.scope {
+                let channels = app.service.ble_channels(key);
+                return channels.iter().any(|c| c.path == *rx && c.notify)
+                    && channels.iter().any(|c| {
+                        c.path == *tx
+                            && match mode {
+                                janus_services::ble::WriteMode::WithResponse => c.write,
+                                janus_services::ble::WriteMode::WithoutResponse => {
+                                    c.write_without_response
+                                }
+                            }
+                    })
+                    && !app.service.ble_unavailable_notifications(key).contains(rx);
+            }
+            return true;
         }
         match &state.scope {
             Scope::Uart => app.live_configs.contains_key(&key.session_id),
@@ -686,6 +710,7 @@ fn connection_call(
     client: ClientId,
     method: &str,
     args: &serde_json::Map<String, Value>,
+    reserve: impl FnOnce(&connection::Target) -> Result<Option<Arc<()>>, &'static str>,
 ) -> Value {
     if !resident.permissions.connections || service.mode() != ServiceMode::Hardware {
         return failure("Connection management is disabled");
@@ -708,7 +733,7 @@ fn connection_call(
                 },
                 None => ("available", None),
             };
-            json!({"profile":p.id,"name":p.target.label(),"transport":p.target.scope().domain(),"status":status,"device":device})
+            json!({"profile":p.id,"name":p.target.label(),"transport":p.target.domain(),"status":status,"device":device})
         }).collect();
         return output(json!({"profiles":profiles}));
     }
@@ -734,7 +759,10 @@ fn connection_call(
             if open >= connection::MAX_OPEN || owner.devices.len() >= MAX_DEVICE_GRANTS_PER_CLIENT {
                 return failure("Connection limit reached");
             }
-            match connection::Job::start(service, &p.target) {
+            let Ok(guard) = reserve(&p.target) else {
+                return failure("Approved device is unavailable or busy");
+            };
+            match connection::Job::start_guarded(service, &p.target, guard) {
                 Ok(job) => {
                     p.job = Some(job);
                     output(json!({"status":"connecting"}))
@@ -759,8 +787,12 @@ fn connection_call(
                         p.job = None;
                         return failure("Device limit reached");
                     };
+                    let Ok(scope) = job.scope(service, &p.target, key) else {
+                        p.job = None;
+                        return failure("Unable to resolve approved connection routes");
+                    };
                     resident.next_device = id;
-                    let mut route = RouteState::new(key, p.target.scope(), resident.permissions);
+                    let mut route = RouteState::new(key, scope, resident.permissions);
                     route.owned = true;
                     owner.devices.push(DeviceGrant {
                         id,
@@ -1393,27 +1425,41 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             .find(|c| c.id == owner)
             .map(|c| c.profiles.as_slice())
             .unwrap_or(&[]);
-        let candidates = context
-            .available_ports
-            .iter()
-            .map(|port| {
-                connection::Target::Uart(janus_services::ConnectParams {
-                    port_name: port.port_name.clone(),
-                    ..context.serial_params.clone()
+        let candidates =
+            context
+                .available_ports
+                .iter()
+                .map(|port| {
+                    connection::Target::Uart(janus_services::ConnectParams {
+                        port_name: port.port_name.clone(),
+                        ..context.serial_params.clone()
+                    })
                 })
-            })
-            .chain(
-                context
-                    .devices_ui
-                    .lua_tcp_profiles()
-                    .map(|(host, port)| connection::Target::Tcp(host.to_owned(), port)),
-            )
-            .chain(
-                context
-                    .devices_ui
-                    .mcp_tcp_draft(cx)
-                    .map(|(host, port)| connection::Target::Tcp(host, port)),
-            );
+                .chain(
+                    context
+                        .devices_ui
+                        .lua_tcp_profiles()
+                        .map(|(host, port)| connection::Target::Tcp(host.to_owned(), port)),
+                )
+                .chain(
+                    context
+                        .devices_ui
+                        .mcp_tcp_draft(cx)
+                        .map(|(host, port)| connection::Target::Tcp(host, port)),
+                )
+                .chain(
+                    context
+                        .devices_ui
+                        .mcp_rfc_draft(cx)
+                        .map(|(host, port, serial)| {
+                            connection::Target::Rfc2217(host, port, serial)
+                        }),
+                )
+                .chain(context.devices_ui.lua_ble_profiles(cx).into_iter().map(
+                    |(peer, rx, tx)| {
+                        connection::Target::Ble(peer, rx.trim().to_owned(), tx.trim().to_owned())
+                    },
+                ));
         let mut profiles = div().flex().flex_wrap().gap(px(space::SM));
         let mut rendered = Vec::new();
         for target in existing.iter().map(|p| p.target.clone()).chain(candidates) {
@@ -1620,6 +1666,15 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn connection_call(
+        resident: &mut Resident,
+        service: &mut janus_services::AppService,
+        client: ClientId,
+        method: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> Value {
+        super::connection_call(resident, service, client, method, args, |_| Ok(None))
+    }
 
     fn permitted() -> Permissions {
         let mut r = Resident::default();
@@ -2310,7 +2365,7 @@ mod tests {
 
     #[test]
     fn resident_dispatch_rfc2217_client_echoes_binary_over_loopback() {
-        use janus_services::{AppService, ConnectParams, EventFilter, NetworkTarget};
+        use janus_services::{AppService, ConnectParams, EventFilter};
         use janus_transports::rfc2217::{Command, Rfc2217Server, SerialEndpoint};
         use std::io::{self, Read, Write};
         use std::net::Ipv4Addr;
@@ -2345,28 +2400,58 @@ mod tests {
         .unwrap();
         let mut app = AppService::with_mode(ServiceMode::Hardware);
         let events = app.subscribe(EventFilter::all());
-        let key = app
-            .attach_network(
-                NetworkTarget::Rfc2217 {
-                    host: Ipv4Addr::LOCALHOST.to_string(),
-                    port: server.local_addr().port(),
-                    serial: ConnectParams {
-                        port_name: "MCP-RFC-ECHO".to_owned(),
-                        ..Default::default()
-                    },
-                }
-                .open()
-                .unwrap(),
-            )
-            .unwrap();
-        let mut state = RouteState::new(key, Scope::Tcp, permitted());
         let (client, _) = LocalAuth::default().issue(Instant::now()).unwrap();
+        let mut resident = Resident::default();
+        resident.set_permissions(Level::Advanced.permissions());
+        resident.admit_client(client);
+        resident.toggle_profile(
+            client,
+            connection::Target::Rfc2217(
+                Ipv4Addr::LOCALHOST.to_string(),
+                server.local_addr().port(),
+                ConnectParams {
+                    port_name: "MCP-RFC-ECHO".to_owned(),
+                    ..Default::default()
+                },
+            ),
+        );
+        let args = json!({"profile":resident.clients[0].profiles[0].id})
+            .as_object()
+            .unwrap()
+            .clone();
         let decode = |value: Value| {
             assert_ne!(value["isError"], true, "{value}");
             serde_json::from_str::<Value>(value["content"][0]["text"].as_str().unwrap()).unwrap()
         };
+        assert_eq!(
+            decode(connection_call(
+                &mut resident,
+                &mut app,
+                client,
+                "connection_open",
+                &args
+            ))["status"],
+            "connecting"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let result = decode(connection_call(
+                &mut resident,
+                &mut app,
+                client,
+                "connection_poll",
+                &args,
+            ));
+            if result["status"] == "connected" {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let state = &mut resident.clients[0].devices[0].route;
+        assert!(state.owned);
         let id = decode(execute_bound(
-            &mut state,
+            state,
             &mut app,
             client,
             "tcp_send",
@@ -2376,7 +2461,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             execute_bound(
-                &mut state,
+                state,
                 &mut app,
                 client,
                 "uart_set_line",
@@ -2391,7 +2476,7 @@ mod tests {
                 state.observe(&e);
             }
             let done = decode(execute_bound(
-                &mut state,
+                state,
                 &mut app,
                 client,
                 "tcp_poll",
@@ -2399,7 +2484,7 @@ mod tests {
             ))["status"]
                 == "completed";
             let received = decode(execute_bound(
-                &mut state,
+                state,
                 &mut app,
                 client,
                 "tcp_read",
@@ -2414,7 +2499,17 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        app.disconnect(key.session_id).unwrap();
+        assert_eq!(
+            decode(connection_call(
+                &mut resident,
+                &mut app,
+                client,
+                "connection_close",
+                &args
+            ))["status"],
+            "disconnected"
+        );
+        assert!(resident.clients[0].devices.is_empty());
     }
 
     #[test]

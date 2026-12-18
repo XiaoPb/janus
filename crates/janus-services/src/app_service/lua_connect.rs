@@ -61,7 +61,7 @@ impl LuaProfile {
                 janus_transports::TcpTransport::new(*addr).map_err(|_| INVALID)?;
                 (TransportType::Tcp, addr.port())
             }
-            TcpHost { host, port } => {
+            TcpHost { host, port } | Rfc2217 { host, port, .. } => {
                 janus_transports::TcpTransport::with_host(host, *port).map_err(|_| INVALID)?;
                 (TransportType::Tcp, *port)
             }

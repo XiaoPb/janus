@@ -715,6 +715,18 @@ impl Link {
 }
 
 impl DeviceWorkspace {
+    pub(crate) fn mcp_rfc_draft(
+        &self,
+        cx: &Cx<'_>,
+    ) -> Option<(String, u16, janus_services::ConnectParams)> {
+        let draft = self.network.as_ref()?.rfc_client.as_ref()?.profile(cx);
+        if let NetworkTarget::Rfc2217 { host, port, serial } = rfc2217::target(&draft).ok()? {
+            Some((host, port, serial))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn mcp_tcp_draft(&self, cx: &Cx<'_>) -> Option<(String, u16)> {
         let draft = self.editors.get(&("tcp", 0))?.snapshot(cx);
         let host = draft.host.trim().to_owned();
