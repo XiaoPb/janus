@@ -65,6 +65,11 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `protocol_commands` | Protocol query | `{device, generation}` | Read-only commands supported by this binding. |
 | `protocol_query` | Protocol query | `{device, generation, command, kind?, address?, count?}` | Submit a typed read-only query; returns a request ID. |
 | `protocol_poll` | Protocol query | `{device, generation, request}` | Read only the submitting client's matching reply or status. |
+| `automation_start_timer` | Run device automation | `{device, hex, every_ms, count, immediate?}` | Periodic send: 10–60000 ms, 1–100 sends, under 10 minutes total. |
+| `automation_run_sequence` | Run device automation | `{device, steps}` | Up to 32 steps: `{kind:"send",hex}`, `{kind:"wait",ms}`, or `{kind:"expect",mode,pattern,timeout_ms}`. |
+| `automation_start_reply` | Run device automation | `{device, rules, duration_ms}` | Match authorized RX only. Up to eight `{mode,pattern,hex,limit,cooldown_ms?,delay_ms?}` rules, up to 10 minutes. |
+| `automation_status` | Run device automation | `{device, run}` | Read your run status and write/match counters on the original device. |
+| `automation_stop` | Run device automation | `{device, run}` | Stop this run; already admitted transport writes may settle. |
 | `devices_list` | Any device capability | `{}` | `devices` array of the caller’s live grants: `device`, `name`, `transport`, `status`, `owned`. |
 | `connection_profiles` | Manage connections | `{}` | `profiles` array: `profile`, `name`, `transport`, `status` (`available`, `connecting`, `connected`), `device` (number or null). |
 | `connection_open` | Manage connections | `{profile}` | `status: "connecting"` (or the already connected handle). |

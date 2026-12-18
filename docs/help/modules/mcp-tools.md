@@ -65,6 +65,11 @@
 | `protocol_commands` | 只读协议查询 | `{device, generation}` | 当前绑定支持的只读命令。 |
 | `protocol_query` | 只读协议查询 | `{device, generation, command, kind?, address?, count?}` | 提交类型化只读查询，返回请求编号。 |
 | `protocol_poll` | 只读协议查询 | `{device, generation, request}` | 只读取该客户端请求的匹配应答或状态。 |
+| `automation_start_timer` | 运行设备自动化 | `{device, hex, every_ms, count, immediate?}` | 定时发送，10–60000 ms，1–100 次，总时长须小于 10 分钟。 |
+| `automation_run_sequence` | 运行设备自动化 | `{device, steps}` | 最多 32 步：`{kind:"send",hex}`、`{kind:"wait",ms}` 或 `{kind:"expect",mode,pattern,timeout_ms}`。 |
+| `automation_start_reply` | 运行设备自动化 | `{device, rules, duration_ms}` | 只匹配授权 RX；最多 8 条 `{mode,pattern,hex,limit,cooldown_ms?,delay_ms?}`，最长 10 分钟。 |
+| `automation_status` | 运行设备自动化 | `{device, run}` | 查询原设备上本客户端的运行状态、已写和匹配计数。 |
+| `automation_stop` | 运行设备自动化 | `{device, run}` | 停止该运行；已经交给传输层的写入仍可能完成。 |
 | `devices_list` | 任一设备能力 | `{}` | `devices`：当前客户端的在线授权列表，含 `device`、`name`、`transport`、`status`、`owned`。 |
 | `connection_profiles` | 管理连接 | `{}` | `profiles`：含 `profile`、`name`、`transport`、`status`（`available`、`connecting`、`connected`）、`device`（编号或 null）。 |
 | `connection_open` | 管理连接 | `{profile}` | 返回 `status: "connecting"`，或已连接的设备编号。 |

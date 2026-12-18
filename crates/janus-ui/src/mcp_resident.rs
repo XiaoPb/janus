@@ -27,6 +27,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+mod automation;
 mod connection;
 mod protocol;
 mod store;
@@ -196,6 +197,7 @@ struct RouteState {
     protocol: Option<protocol::Access>,
     mqtt_protocol: Option<protocol::MqttDecoder>,
     mqtt_generation: u64,
+    run: Option<automation::Run>,
     protocol_seed: Option<janus_services::StreamBinding>,
     requests: Vec<Pending>,
 }
@@ -220,10 +222,11 @@ enum Direct {
     Lines,
     Protocol,
     ProtocolQuery,
+    Automation,
 }
 
 impl Direct {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::SerialDiscovery,
         Self::Uart,
         Self::BleDiscovery,
@@ -236,6 +239,7 @@ impl Direct {
         Self::Lines,
         Self::Protocol,
         Self::ProtocolQuery,
+        Self::Automation,
     ];
 
     const fn bit(self) -> u16 {
@@ -268,6 +272,8 @@ impl Direct {
             (Self::Protocol, true) => "Bind and read protocols",
             (Self::ProtocolQuery, false) => "发送只读协议查询",
             (Self::ProtocolQuery, true) => "Send read-only protocol queries",
+            (Self::Automation, false) => "运行设备自动化",
+            (Self::Automation, true) => "Run device automation",
         }
     }
 
@@ -541,6 +547,11 @@ impl Resident {
         if was_on && direct == Direct::Receive {
             client.retire_direct_subscriptions();
         }
+        if was_on && direct == Direct::Automation {
+            for device in &mut client.devices {
+                device.route.run = None;
+            }
+        }
         if matches!(direct, Direct::Receive | Direct::Send | Direct::Lines) {
             client.reset_routes(self.permissions);
         }
@@ -707,6 +718,7 @@ impl RouteState {
     }
 
     fn reset_buffers(&mut self, permissions: Permissions) {
+        self.run = None;
         self.permissions = permissions;
         self.recent.clear();
         self.requests.clear();
@@ -744,6 +756,7 @@ impl RouteState {
                     self.binding = None;
                     self.bound_at = None;
                     self.mqtt_protocol = None;
+                    self.run = None;
                     self.recent.clear();
                     self.requests.clear();
                 }
@@ -844,6 +857,7 @@ fn tools_for(permissions: Permissions, direct: u16) -> Value {
     if permissions.connections {
         definitions.extend(direct_tools(direct));
         definitions.extend(protocol::tools(permissions, direct));
+        definitions.extend(automation::tools(permissions, direct));
     }
     Value::Array(definitions)
 }
@@ -1451,6 +1465,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     }
     let resident = &mut app.preferences.mcp_resident;
     let is_protocol = protocol::handles(method);
+    let is_automation = automation::handles(method);
     if is_protocol {
         let direct = resident
             .clients
@@ -1466,6 +1481,16 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
             } else {
                 failure("Invalid protocol arguments")
             };
+        }
+    } else if is_automation {
+        let direct = resident
+            .clients
+            .iter()
+            .find(|entry| entry.id == client)
+            .map_or(0, |entry| entry.direct);
+        if !automation::allows(resident.permissions, direct, method) || args.get("device").is_none()
+        {
+            return failure("Automation capability or explicit device not supplied");
         }
     } else if !resident.permissions.allows(method) {
         return failure("Tool not enabled in Janus");
@@ -1579,6 +1604,9 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     }
     if is_protocol {
         return protocol::execute(state, &mut app.service, method, args_object, may_query);
+    }
+    if is_automation {
+        return automation::execute(state, &mut app.service, method, args_object);
     }
     execute_bound(state, &mut app.service, client, method, args)
 }

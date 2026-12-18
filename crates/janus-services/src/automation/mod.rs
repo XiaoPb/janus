@@ -96,6 +96,9 @@ struct Run {
     due: Instant,
     paused: Option<Instant>,
     owner: Option<Weak<()>>,
+    resident_deadline: Option<Instant>,
+    #[cfg(feature = "ble-native")]
+    resident_gatt_mode: Option<crate::ble::WriteMode>,
     sequence: Option<u64>,
     watermark: Instant,
     inbox: VecDeque<Vec<u8>>,
@@ -280,10 +283,14 @@ impl Run {
         if !self.is_timer() || !self.snap.active() {
             return None;
         }
-        self.snap
-            .pending
-            .map(|(_, deadline)| deadline)
-            .or_else(|| (self.snap.state == Running).then_some(self.due))
+        self.snap.pending.map(|(_, deadline)| deadline).or_else(|| {
+            match (self.snap.state, self.resident_deadline) {
+                (Running, Some(deadline)) => Some(self.due.min(deadline)),
+                (Running, None) => Some(self.due),
+                (Paused, deadline) => deadline,
+                _ => None,
+            }
+        })
     }
 
     fn finish(&mut self, state: AutomationState) {
@@ -340,7 +347,11 @@ impl Run {
         Ok(())
     }
     fn poll(&mut self, now: Instant) -> Result<bool, String> {
-        if self.owner_gone() {
+        if self.owner_gone()
+            || self
+                .resident_deadline
+                .is_some_and(|deadline| now >= deadline)
+        {
             self.snap.state = Stopping
         }
         if let Some((_, deadline)) = self.snap.pending {
@@ -504,6 +515,9 @@ impl AppService {
                 due: now,
                 paused: None,
                 owner: None,
+                resident_deadline: None,
+                #[cfg(feature = "ble-native")]
+                resident_gatt_mode: None,
                 sequence: None,
                 watermark: now,
                 inbox: Default::default(),
@@ -560,6 +574,26 @@ impl AppService {
         run.owner = Some(Arc::downgrade(&owner));
         Some(owner)
     }
+    /// A resident client may keep only a bounded lease on one exact run.
+    /// Dropping the returned owner prevents future writes even without a stop RPC.
+    pub fn automation_resident_owner(
+        &mut self,
+        key: SessionKey,
+        id: RunId,
+        deadline: Instant,
+        #[cfg(feature = "ble-native")] gatt_mode: Option<crate::ble::WriteMode>,
+    ) -> Option<Arc<()>> {
+        let owner = self.automation_quick_owner(key, id)?;
+        let run = self.automation.runs.get_mut(&key)?;
+        run.resident_deadline = Some(deadline);
+        #[cfg(feature = "ble-native")]
+        {
+            run.resident_gatt_mode = gatt_mode;
+        }
+        self.automation.timer_changed();
+        Some(owner)
+    }
+
     pub fn automation_sequence(
         &mut self,
         key: SessionKey,
@@ -939,6 +973,14 @@ impl AppService {
                                 Some(external::ExplicitWrite::Gatt(mode)) => {
                                     self.execute(*key, crate::Control::GattWrite(request, mode))
                                 }
+                                #[cfg(feature = "ble-native")]
+                                None if r.resident_gatt_mode.is_some() => self.execute(
+                                    *key,
+                                    crate::Control::GattWrite(
+                                        request,
+                                        r.resident_gatt_mode.unwrap(),
+                                    ),
+                                ),
                                 None => self.send_request(*key, request),
                             }
                             .map_err(|e| e.to_string())
@@ -1092,6 +1134,9 @@ mod periodic_tests {
             due: start + every,
             paused: None,
             owner: None,
+            resident_deadline: None,
+            #[cfg(feature = "ble-native")]
+            resident_gatt_mode: None,
             sequence: None,
             watermark: start,
             inbox: VecDeque::new(),
