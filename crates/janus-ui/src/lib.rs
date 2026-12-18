@@ -973,6 +973,7 @@ impl JanusApp {
     fn drain_events(&mut self) -> EventRefresh {
         let hardware = !self.is_mock();
         let mut samples = false;
+        self.preferences.mcp_resident.expire_pending_connections();
         let mut changed = hardware
             && (self.poll_tcp_listener_tabs() | self.poll_captures() | self.poll_mqtt_recovery());
         let log_failed = runtime_log::failed();

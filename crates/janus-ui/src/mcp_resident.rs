@@ -26,6 +26,8 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+mod connection;
+
 const PORT: u16 = 37387;
 const MAX_BYTES: usize = 2048;
 const MAX_REQUESTS: usize = 32;
@@ -98,17 +100,22 @@ enum Capability {
     Receive,
     Send,
     SerialLines,
+    Connections,
 }
 #[derive(Clone, Copy, Default)]
 struct Permissions {
     receive: bool,
     send: bool,
     serial_lines: bool,
+    connections: bool,
 }
 impl Permissions {
     fn allows(self, tool: &str) -> bool {
         match tool {
-            "devices_list" => self.receive || self.send || self.serial_lines,
+            "devices_list" => self.receive || self.send || self.serial_lines || self.connections,
+            "connection_profiles" | "connection_open" | "connection_poll" | "connection_close" => {
+                self.connections
+            }
             "uart_status" | "uart_read" | "tcp_status" | "tcp_read" | "ble_status" | "ble_read"
             | "mqtt_status" | "mqtt_read" => self.receive,
             "uart_send" | "tcp_send" | "tcp_poll" | "ble_send" | "ble_poll" | "mqtt_send"
@@ -123,6 +130,7 @@ impl Permissions {
             Capability::Receive => self.receive,
             Capability::Send => self.send,
             Capability::SerialLines => self.serial_lines,
+            Capability::Connections => self.connections,
         }
     }
     fn set(&mut self, capability: Capability, enabled: bool) {
@@ -130,6 +138,7 @@ impl Permissions {
             Capability::Receive => self.receive = enabled,
             Capability::Send => self.send = enabled,
             Capability::SerialLines => self.serial_lines = enabled,
+            Capability::Connections => self.connections = enabled,
         }
     }
 }
@@ -140,6 +149,7 @@ struct RouteState {
     binding: Option<SessionKey>,
     scope: Scope,
     bound_at: Option<Instant>,
+    owned: bool,
     recent: VecDeque<u8>,
     requests: Vec<Pending>,
 }
@@ -154,6 +164,7 @@ struct TrustedClient {
     id: ClientId,
     number: usize,
     devices: Vec<DeviceGrant>,
+    profiles: Vec<connection::Profile>,
 }
 
 #[derive(Default)]
@@ -167,6 +178,7 @@ pub(crate) struct Resident {
     clients: Vec<TrustedClient>,
     editing: Option<ClientId>,
     next_device: u32,
+    next_profile: u32,
     next_client: usize,
     binding_cycle: Arc<AtomicU64>,
     trust_in_progress: bool,
@@ -184,6 +196,12 @@ impl Resident {
             return;
         }
         self.permissions.set(capability, enabled);
+        if matches!(capability, Capability::Connections) && !enabled {
+            for client in &mut self.clients {
+                client.profiles.clear();
+                client.devices.retain(|device| !device.route.owned);
+            }
+        }
         for state in self
             .clients
             .iter_mut()
@@ -203,6 +221,7 @@ impl Resident {
             id,
             number: self.next_client,
             devices: Vec::new(),
+            profiles: Vec::new(),
         });
         if self.editing.is_none() {
             self.editing = Some(id);
@@ -251,6 +270,42 @@ impl Resident {
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
 
+    fn toggle_profile(&mut self, owner: ClientId, target: connection::Target) {
+        if self.editing != Some(owner) || !self.permissions.connections || !target.valid() {
+            return;
+        }
+        let Some(client) = self.clients.iter_mut().find(|c| c.id == owner) else {
+            return;
+        };
+        if let Some(i) = client.profiles.iter().position(|p| p.target == target) {
+            if let Some((id, _)) = client.profiles.remove(i).job.and_then(|job| job.handle) {
+                client.devices.retain(|device| device.id != id);
+            }
+        } else {
+            if client.profiles.len() >= MAX_DEVICE_GRANTS_PER_CLIENT {
+                return;
+            }
+            let Some(id) = self.next_profile.checked_add(1) else {
+                return;
+            };
+            self.next_profile = id;
+            client.profiles.push(connection::Profile {
+                id,
+                target,
+                job: None,
+            });
+        }
+        self.binding_cycle.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn expire_pending_connections(&mut self) {
+        for p in self.clients.iter_mut().flat_map(|c| &mut c.profiles) {
+            if p.job.as_ref().is_some_and(connection::Job::expired) {
+                p.job = None;
+            }
+        }
+    }
+
     pub(crate) fn observe(&mut self, event: &AppEvent) {
         let AppEvent::Transport {
             session,
@@ -269,6 +324,16 @@ impl Resident {
                 let before = client.devices.len();
                 client.devices.retain(|d| d.route.binding != Some(*session));
                 removed |= client.devices.len() != before;
+                for profile in &mut client.profiles {
+                    if profile
+                        .job
+                        .as_ref()
+                        .and_then(|job| job.handle)
+                        .is_some_and(|(_, key)| key == *session)
+                    {
+                        profile.job = None;
+                    }
+                }
             }
             if removed {
                 self.binding_cycle.fetch_add(1, Ordering::AcqRel);
@@ -395,6 +460,23 @@ fn tools(permissions: Permissions) -> Value {
         tool["inputSchema"]["properties"]["device"] = json!({"type":"integer","minimum":1,"description":"Granted device handle from devices_list."});
     }
     definitions.push(json!({"name":"devices_list","description":"List this client's authorized live device routes and their handles.","inputSchema":object()}));
+    definitions.push(json!({"name":"connection_profiles","description":"List the connection profiles locally approved for this client, even while disconnected.","inputSchema":object()}));
+    for (name, description) in [
+        (
+            "connection_open",
+            "Start connecting using one previously approved profile.",
+        ),
+        (
+            "connection_poll",
+            "Poll the approved profile. On success returns the new device handle.",
+        ),
+        (
+            "connection_close",
+            "Cancel a pending open or close only the connection created by this client.",
+        ),
+    ] {
+        definitions.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"required":["profile"],"properties":{"profile":{"type":"integer","minimum":1}}}}));
+    }
     definitions.retain(|tool| {
         tool["name"]
             .as_str()
@@ -459,6 +541,12 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     let Some(args_object) = args.as_object_mut() else {
         return failure("Invalid arguments");
     };
+    if matches!(
+        method,
+        "connection_profiles" | "connection_open" | "connection_poll" | "connection_close"
+    ) {
+        return connection_call(resident, &mut app.service, client, method, args_object);
+    }
     let Some(client_state) = resident.clients.iter_mut().find(|c| c.id == client) else {
         return failure("Client has no local grants");
     };
@@ -472,6 +560,9 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
             .is_some_and(|v| v.state == TransportState::Open)
         {
             return false;
+        }
+        if state.owned {
+            return resident_lease_is_live(&client_state.profiles, key);
         }
         match &state.scope {
             Scope::Uart => app.live_configs.contains_key(&key.session_id),
@@ -500,7 +591,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
             .devices
             .iter()
             .filter(|d| usable(&d.route))
-            .map(|d| json!({"device":d.id,"name":d.label,"transport":d.route.scope.domain()}))
+            .map(|d| json!({"device":d.id,"name":d.label,"transport":d.route.scope.domain(),"status":"connected","owned":d.route.owned}))
             .collect();
         return output(json!({"devices":devices}));
     }
@@ -524,6 +615,130 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     }
     execute_bound(state, &mut app.service, client, method, args)
 }
+fn resident_lease_is_live(profiles: &[connection::Profile], key: SessionKey) -> bool {
+    profiles.iter().any(|profile| {
+        profile
+            .job
+            .as_ref()
+            .and_then(|job| job.handle)
+            .is_some_and(|(_, candidate)| candidate == key)
+    })
+}
+
+fn connection_call(
+    resident: &mut Resident,
+    service: &mut janus_services::AppService,
+    client: ClientId,
+    method: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Value {
+    if !resident.permissions.connections || service.mode() != ServiceMode::Hardware {
+        return failure("Connection management is disabled");
+    }
+    let open = resident
+        .clients
+        .iter()
+        .flat_map(|c| &c.profiles)
+        .filter(|p| p.job.is_some())
+        .count();
+    let Some(owner) = resident.clients.iter_mut().find(|c| c.id == client) else {
+        return failure("Client has no local grants");
+    };
+    if method == "connection_profiles" && args.is_empty() {
+        let profiles: Vec<_> = owner.profiles.iter().map(|p| {
+            let (status, device) = match p.job.as_ref() {
+                Some(job) => match job.handle {
+                    Some((id, _)) => ("connected", Some(id)),
+                    None => ("connecting", None),
+                },
+                None => ("available", None),
+            };
+            json!({"profile":p.id,"name":p.target.label(),"transport":p.target.scope().domain(),"status":status,"device":device})
+        }).collect();
+        return output(json!({"profiles":profiles}));
+    }
+    let requested = args
+        .get("profile")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let Some(p) = owner
+        .profiles
+        .iter_mut()
+        .find(|p| Some(p.id) == requested && args.len() == 1)
+    else {
+        return failure("Specify an authorized profile from connection_profiles");
+    };
+    match method {
+        "connection_open" => {
+            if let Some(job) = &p.job {
+                return match job.handle {
+                    Some((id, _)) => output(json!({"status":"connected","device":id})),
+                    None => output(json!({"status":"connecting"})),
+                };
+            }
+            if open >= connection::MAX_OPEN || owner.devices.len() >= MAX_DEVICE_GRANTS_PER_CLIENT {
+                return failure("Connection limit reached");
+            }
+            match connection::Job::start(service, &p.target) {
+                Ok(job) => {
+                    p.job = Some(job);
+                    output(json!({"status":"connecting"}))
+                }
+                Err(_) => failure("Unable to open approved connection"),
+            }
+        }
+        "connection_poll" => {
+            let Some(job) = &mut p.job else {
+                return failure("Connection not pending");
+            };
+            match job.poll(service) {
+                Ok(Some(key)) => {
+                    if let Some((id, _)) = job.handle {
+                        return output(json!({"status":"connected","device":id}));
+                    }
+                    let Some(id) = resident
+                        .next_device
+                        .checked_add(1)
+                        .filter(|_| owner.devices.len() < MAX_DEVICE_GRANTS_PER_CLIENT)
+                    else {
+                        p.job = None;
+                        return failure("Device limit reached");
+                    };
+                    resident.next_device = id;
+                    let mut route = RouteState::new(key, p.target.scope(), resident.permissions);
+                    route.owned = true;
+                    owner.devices.push(DeviceGrant {
+                        id,
+                        label: p.target.label(),
+                        route,
+                    });
+                    job.handle = Some((id, key));
+                    output(json!({"status":"connected","device":id}))
+                }
+                Ok(None) => output(json!({"status":"connecting"})),
+                Err(_) => {
+                    if let Some((id, _)) = p.job.take().and_then(|job| job.handle) {
+                        owner.devices.retain(|d| d.id != id);
+                    }
+                    failure("Unable to open or maintain approved connection")
+                }
+            }
+        }
+        "connection_close" => {
+            if let Some(job) = &mut p.job
+                && job.close(service).is_err()
+            {
+                return failure("Connection close failed");
+            }
+            if let Some((id, _)) = p.job.take().and_then(|j| j.handle) {
+                owner.devices.retain(|device| device.id != id);
+            }
+            output(json!({"status":"disconnected"}))
+        }
+        _ => failure("Invalid arguments"),
+    }
+}
+
 fn execute_bound(
     state: &mut RouteState,
     service: &mut janus_services::AppService,
@@ -943,6 +1158,11 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             Capability::Receive,
             w("接收与状态", "Receive and status"),
         ),
+        (
+            3,
+            Capability::Connections,
+            w("管理连接", "Manage connections"),
+        ),
         (1, Capability::Send, w("发送数据", "Send data")),
         (
             2,
@@ -995,6 +1215,63 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     let Some(owner) = s.editing else {
         return root;
     };
+    if s.permissions.connections {
+        let existing = s
+            .clients
+            .iter()
+            .find(|c| c.id == owner)
+            .map(|c| c.profiles.as_slice())
+            .unwrap_or(&[]);
+        let candidates = context
+            .available_ports
+            .iter()
+            .map(|port| {
+                connection::Target::Uart(janus_services::ConnectParams {
+                    port_name: port.port_name.clone(),
+                    ..context.serial_params.clone()
+                })
+            })
+            .chain(
+                context
+                    .devices_ui
+                    .lua_tcp_profiles()
+                    .map(|(host, port)| connection::Target::Tcp(host.to_owned(), port)),
+            )
+            .chain(
+                context
+                    .devices_ui
+                    .mcp_tcp_draft(cx)
+                    .map(|(host, port)| connection::Target::Tcp(host, port)),
+            );
+        let mut profiles = div().flex().flex_wrap().gap(px(space::SM));
+        let mut rendered = Vec::new();
+        for target in existing.iter().map(|p| p.target.clone()).chain(candidates) {
+            if rendered.contains(&target) || !target.valid() {
+                continue;
+            }
+            let button = Button::new(("resident-mcp-profile", rendered.len()));
+            rendered.push(target.clone());
+            let selected = existing.iter().any(|p| p.target == target);
+            profiles = profiles.child(
+                regular_button(if selected {
+                    button.primary()
+                } else {
+                    button.outline()
+                })
+                .label(target.label())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let mcp = &mut app.preferences.mcp_resident;
+                    if mcp.enabled {
+                        mcp.toggle_profile(owner, target.clone());
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        root = root
+            .child(w("允许打开的连接", "Approved connection profiles"))
+            .child(profiles);
+    }
     let mut ports = div().flex().flex_wrap().gap(px(space::SM));
     for port in context.connected_ports {
         let port = port.clone();
@@ -1241,6 +1518,209 @@ mod tests {
         );
         r.stop();
         assert!(tools(r.permissions).as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn connection_tools_keep_two_live_profiles_and_reject_another_clients_profile() {
+        use std::net::TcpListener;
+        let listeners = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let mut auth = LocalAuth::default();
+        let a = auth.issue(Instant::now()).unwrap().0;
+        let b = auth.issue(Instant::now()).unwrap().0;
+        let mut r = Resident::default();
+        r.set_capability(Capability::Connections, true);
+        r.admit_client(a);
+        r.admit_client(b);
+        for listener in &listeners {
+            r.toggle_profile(
+                a,
+                connection::Target::Tcp("127.0.0.1".into(), listener.local_addr().unwrap().port()),
+            );
+        }
+        let mut app = janus_services::AppService::with_mode(ServiceMode::Hardware);
+        let arg = |profile| json!({"profile":profile}).as_object().unwrap().clone();
+        let decode = |response: Value| {
+            assert_ne!(response["isError"], true, "{response}");
+            serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let ids = [r.clients[0].profiles[0].id, r.clients[0].profiles[1].id];
+        assert_eq!(
+            connection_call(&mut r, &mut app, b, "connection_open", &arg(ids[0]))["isError"],
+            true
+        );
+        for id in ids {
+            assert_eq!(
+                decode(connection_call(
+                    &mut r,
+                    &mut app,
+                    a,
+                    "connection_open",
+                    &arg(id)
+                ))["status"],
+                "connecting"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let devices = ids.map(|id| {
+            loop {
+                let result = decode(connection_call(
+                    &mut r,
+                    &mut app,
+                    a,
+                    "connection_poll",
+                    &arg(id),
+                ));
+                if let Some(device) = result["device"].as_u64() {
+                    break device;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let _peers = listeners.map(|listener| listener.accept().unwrap().0);
+        assert_ne!(devices[0], devices[1]);
+        assert_eq!(r.clients[0].devices.len(), 2);
+        assert!(r.clients[1].devices.is_empty());
+        assert_eq!(
+            decode(connection_call(
+                &mut r,
+                &mut app,
+                a,
+                "connection_close",
+                &arg(ids[0])
+            ))["status"],
+            "disconnected"
+        );
+        assert_eq!(r.clients[0].devices.len(), 1);
+        assert_eq!(u64::from(r.clients[0].devices[0].id), devices[1]);
+        assert_eq!(
+            decode(connection_call(
+                &mut r,
+                &mut app,
+                a,
+                "connection_poll",
+                &arg(ids[1])
+            ))["device"],
+            devices[1]
+        );
+        assert_eq!(
+            decode(connection_call(
+                &mut r,
+                &mut app,
+                a,
+                "connection_close",
+                &arg(ids[1])
+            ))["status"],
+            "disconnected"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "exclusive virtual JANUS_TEST_PAIR COM9:COM10 required"]
+    fn active_serial_profile_connects_and_sends_over_virtual_pair() {
+        assert_eq!(
+            std::env::var("JANUS_TEST_PAIR").as_deref(),
+            Ok("COM9:COM10")
+        );
+        let mut app = janus_services::AppService::with_mode(ServiceMode::Hardware);
+        let events = app.subscribe(janus_services::EventFilter::all());
+        let peer = app
+            .connect(janus_services::ConnectParams {
+                port_name: "COM10".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let owner = LocalAuth::default().issue(Instant::now()).unwrap().0;
+        let mut resident = Resident::default();
+        for cap in [Capability::Connections, Capability::Send] {
+            resident.set_capability(cap, true);
+        }
+        resident.admit_client(owner);
+        resident.toggle_profile(
+            owner,
+            connection::Target::Uart(janus_services::ConnectParams {
+                port_name: "COM9".into(),
+                ..Default::default()
+            }),
+        );
+        let args = json!({"profile":resident.clients[0].profiles[0].id})
+            .as_object()
+            .unwrap()
+            .clone();
+        let decode = |v: Value| {
+            assert_ne!(v["isError"], true, "{v}");
+            serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            decode(connection_call(
+                &mut resident,
+                &mut app,
+                owner,
+                "connection_open",
+                &args
+            ))["status"],
+            "connecting"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let result = decode(connection_call(
+                &mut resident,
+                &mut app,
+                owner,
+                "connection_poll",
+                &args,
+            ));
+            if result["status"] == "connected" {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let route = &mut resident.clients[0].devices[0].route;
+        assert!(route.owned);
+        assert!(
+            decode(execute_bound(
+                route,
+                &mut app,
+                owner,
+                "uart_send",
+                json!({"hex":"4d43500a"})
+            ))["queued"]
+                .is_u64()
+        );
+        let mut actual = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while actual.len() < 4 {
+            app.pump();
+            for event in events.try_iter() {
+                if let AppEvent::Transport {
+                    session,
+                    event: TransportEvent::Data { packet, .. },
+                    ..
+                } = event
+                    && session.session_id == peer
+                    && packet.direction == janus_core::Direction::Rx
+                {
+                    actual.extend_from_slice(&packet.payload);
+                }
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(actual, b"MCP\n");
+        assert_eq!(
+            decode(connection_call(
+                &mut resident,
+                &mut app,
+                owner,
+                "connection_close",
+                &args
+            ))["status"],
+            "disconnected"
+        );
+        assert!(app.is_connected(peer));
+        app.disconnect(peer).unwrap();
     }
 
     #[test]

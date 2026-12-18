@@ -715,6 +715,13 @@ impl Link {
 }
 
 impl DeviceWorkspace {
+    pub(crate) fn mcp_tcp_draft(&self, cx: &Cx<'_>) -> Option<(String, u16)> {
+        let draft = self.editors.get(&("tcp", 0))?.snapshot(cx);
+        let host = draft.host.trim().to_owned();
+        let port = draft.port.trim().parse().ok()?;
+        Some((host, port))
+    }
+
     /// Cached history only: rendering a Lua grant never reads disk or dials a host.
     pub(crate) fn lua_tcp_profiles(&self) -> impl Iterator<Item = (&str, u16)> {
         self.network

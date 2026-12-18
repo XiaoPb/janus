@@ -48,7 +48,7 @@
 - 动态数据仅限输入的文件名、步骤判定及合成通道数值（`通道序号: 原始值`）。
 
 
-- 设置 → MCP：授权 TCP 连接 / Authorized TCP connections；接收与状态 / Receive and status、发送数据 / Send data、串口线路控制 / Serial line control；客户端 / Client（加编号）；对端按连接显示真实地址。
+- 设置 → MCP：授权 TCP 连接 / Authorized TCP connections；接收与状态 / Receive and status、发送数据 / Send data、串口线路控制 / Serial line control；管理连接 / Manage connections、允许打开的连接 / Approved connection profiles；客户端 / Client（加编号）；对端按连接显示真实地址。
 
 ## 本地 MCP 开发预览（Windows，默认关闭）
 
