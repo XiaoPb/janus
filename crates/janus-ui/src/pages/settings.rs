@@ -124,6 +124,7 @@ pub struct Preferences {
     transfer: Option<&'static str>,
     license: bool,
     sharing: sharing::Preview,
+    pub(crate) mcp_resident: crate::mcp_resident::Resident,
     #[cfg(all(windows, feature = "mcp-local-dev"))]
     pub(crate) mcp_local: crate::mcp_desktop::Desktop,
 }
@@ -1388,6 +1389,11 @@ pub fn render(
                     w("预选录制格式", "Recording formats"),
                 ))
                 .child(visual::rows(t, body))
+                .children((!context.mock()).then(|| {
+                    visual::group(t)
+                        .py(px(space::MD))
+                        .child(crate::mcp_resident::panel(context, cx))
+                }))
                 .children(context.mock().then(|| {
                     visual::group(t)
                         .py(px(space::MD))

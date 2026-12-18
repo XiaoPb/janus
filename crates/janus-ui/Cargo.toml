@@ -18,6 +18,7 @@ frame-timing = ["gpui-kit/profiler"]
 regex = "1"
 janus-automation-lua = { path = "../janus-automation-lua" }
 janus-core.workspace = true
+janus-tools = { path = "../janus-tools" }
 janus-services = { workspace = true, features = ["ble-native"] }
 gpui-kit.workspace = true
 vte = { version = "=0.15.0", default-features = false }
@@ -34,7 +35,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "native-tokio"] }
 http-body-util = "0.1"
-tokio = { version = "1", features = ["rt", "time", "net"] }
+tokio = { version = "1", features = ["rt", "time", "net", "sync"] }
 serde_json.workspace = true
 serde.workspace = true
 anyhow.workspace = true

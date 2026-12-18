@@ -40,3 +40,11 @@ Janus uses a single writable storage root. Use each derived folder's **Open** ac
 Changing the root does not move existing files. Active recordings keep the path they started with. Apply the new setting, then start a new recording to use the new location. Application diagnostics are separate from raw device captures and don't record original traffic payloads. If needed, raise the level to reproduce a problem, retain the relevant excerpt, then restore your normal level. Review personal paths, device information, and credentials before sharing.
 
 ![Settings and storage screen](../images/settings.jpg)
+
+## Local MCP
+
+In **Settings → Storage**, start Local MCP, open a UART session, and explicitly choose it under **Authorized UART**. The service is off by default and listens only on `127.0.0.1:37387` at `/mcp`; it does not accept external or browser traffic. Use **Generate and copy client token**, then select Codex, Claude Code, or VS Code to copy that client's configuration. Codex and Claude Code read the client environment variable `JANUS_MCP_TOKEN`; VS Code asks for a password-style input. The templates contain no secret. Do not save the token in shared files or logs.
+
+The first connection prompts for trust in Janus. Before approval, requests are rejected; reconnect the client after approving once. Use **Revoke all client tokens** to stop access. Trust lasts for the current service run only. Stopping the service or exiting Janus removes trust. After reconnecting a serial port, select the new session explicitly.
+
+The first tool set covers the authorized UART only: counters, the last 2,048 bytes received since authorization, sending HEX, reading CTS/DSR/DCD/RI, and changing DTR/RTS. Async operations return a request ID; use `uart_poll` to see that client's result. Transmit completion is not a device command acknowledgment. BLE, TCP, MQTT and OTA are not exposed by this MCP endpoint yet.

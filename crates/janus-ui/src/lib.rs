@@ -981,6 +981,7 @@ impl JanusApp {
             changed |= self.route == Route::Settings;
         }
         while let Ok(event) = self.events.try_recv() {
+            self.preferences.mcp_resident.observe(&event);
             match event {
                 AppEvent::Connected { device_id, .. } => {
                     runtime_log::emit(runtime_log::Event::SerialConnected);
@@ -1278,6 +1279,7 @@ impl Render for JanusApp {
         }
     }
 }
+mod mcp_resident;
 mod shell;
 
 fn theme_for_appearance(appearance: WindowAppearance) -> ThemeMode {
