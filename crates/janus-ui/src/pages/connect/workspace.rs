@@ -563,6 +563,29 @@ impl DeviceWorkspace {
         Some(tab)
     }
 
+    /// Snapshot only explicitly opened, live TCP client tabs. The service
+    /// must still validate the returned generation before an MCP operation.
+    pub(crate) fn mcp_tcp_clients(&self) -> Vec<(janus_services::SessionKey, String)> {
+        self.mock
+            .sessions
+            .values()
+            .filter(|s| {
+                s.kind == "tcp"
+                    && s.hardware
+                    && s.online
+                    && !s.hidden_tcp_peer
+                    && !s.listener()
+                    && s.listener_name.is_none()
+            })
+            .filter_map(|s| {
+                let link = s.network.as_ref().filter(|link| !link.rfc2217)?;
+                let key = link.session_key();
+                (key.session_id == s.id && key.epoch == s.epoch)
+                    .then(|| (key, tcp_tab_label(s, Language::English)))
+            })
+            .collect()
+    }
+
     pub(crate) fn accepted_tcp_peer(&self, id: u64) -> bool {
         self.mock
             .sessions
@@ -1486,6 +1509,39 @@ fn tcp_tab_label(s: &Session, language: Language) -> String {
         }
     }
     tr(s.listener() && language == Language::English, s.name()).to_owned()
+}
+
+#[test]
+fn mcp_tcp_candidates_exclude_non_client_and_stale_sessions() {
+    let mut ui = DeviceWorkspace::default();
+    for id in 1..=7 {
+        let mut session = Session::new(id, if id == 7 { "uart" } else { "tcp" }, 0);
+        session.epoch = 12;
+        session.hardware = true;
+        session.online = id != 2;
+        session.hidden_tcp_peer = id == 3;
+        if id == 4 {
+            session.listener_name = Some("127.0.0.1:9000".into());
+        }
+        let key = janus_services::SessionKey {
+            session_id: id,
+            epoch: if id == 6 { 11 } else { 12 },
+        };
+        let mut link = network::Link::new(key, "127.0.0.1:9000".into());
+        link.rfc2217 = id == 5;
+        session.network = Some(link);
+        ui.mock.sessions.insert(id, session);
+    }
+    assert_eq!(
+        ui.mcp_tcp_clients(),
+        vec![(
+            janus_services::SessionKey {
+                session_id: 1,
+                epoch: 12
+            },
+            "Client 127.0.0.1:9000".to_owned(),
+        )]
+    );
 }
 
 #[test]

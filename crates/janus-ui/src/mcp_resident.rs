@@ -55,6 +55,7 @@ pub(crate) struct Resident {
     enabled: bool,
     failed: bool,
     binding: Option<SessionKey>,
+    tcp: bool,
     bound_port: Option<String>,
     bound_at: Option<Instant>,
     binding_cycle: Arc<AtomicU64>,
@@ -70,14 +71,15 @@ impl Resident {
         *self = Self::default();
     }
 
-    fn bind(&mut self, key: SessionKey, port: String) {
-        if self.binding != Some(key) {
+    fn bind(&mut self, key: SessionKey, port: String, tcp: bool) {
+        if self.binding != Some(key) || self.tcp != tcp {
             self.recent.clear();
             self.requests.clear();
             self.bound_at = Some(Instant::now());
             self.binding_cycle.fetch_add(1, Ordering::AcqRel);
         }
         self.binding = Some(key);
+        self.tcp = tcp;
         self.bound_port = Some(port);
     }
 
@@ -144,6 +146,12 @@ fn tools() -> Value {
         {"name":"uart_read","description":"Read up to 2048 bytes received after local UART selection, as hex.", "inputSchema":object()},
         {"name":"uart_send","description":"Submit hex bytes to the locally selected live UART session. A request ID is not a device acknowledgment.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["hex"],"properties":{"hex":{"type":"string","minLength":2,"maxLength":4096}}}},
+        {"name":"tcp_status","description":"Read counters for the locally selected TCP client session.", "inputSchema":object()},
+        {"name":"tcp_read","description":"Read up to 2048 bytes received after local TCP client selection, as hex.", "inputSchema":object()},
+        {"name":"tcp_send","description":"Submit hex bytes to the locally selected TCP client session.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["hex"],"properties":{"hex":{"type":"string","minLength":2,"maxLength":4096}}}},
+        {"name":"tcp_poll","description":"Read completion of the caller's queued TCP operation.", "inputSchema":{
+            "type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}},
         {"name":"uart_get_lines","description":"Queue a modem input line read; poll the returned request ID.", "inputSchema":object()},
         {"name":"uart_poll","description":"Read completion for your own queued request.", "inputSchema":{
             "type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}},
@@ -187,20 +195,28 @@ fn track(
             });
             output(json!({"queued":id}))
         }
-        Err(_) => failure("UART request rejected"),
+        Err(_) => failure("Transport request rejected"),
     }
 }
 fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> Value {
     let state = &mut app.preferences.mcp_resident;
     let Some(key) = state.binding else {
-        return failure("Select a UART session in Janus");
+        return failure("Select a session in Janus");
     };
-    if !app.live_configs.contains_key(&key.session_id) {
-        return failure("Select a live UART session in Janus");
+    let eligible = if state.tcp {
+        app.devices_ui
+            .mcp_tcp_clients()
+            .iter()
+            .any(|(candidate, _)| *candidate == key)
+    } else {
+        app.live_configs.contains_key(&key.session_id)
+    };
+    if !eligible {
+        return failure("Select a live session in Janus");
     }
-    execute_uart(state, &mut app.service, client, method, args)
+    execute_bound(state, &mut app.service, client, method, args)
 }
-fn execute_uart(
+fn execute_bound(
     state: &mut Resident,
     service: &mut janus_services::AppService,
     client: ClientId,
@@ -211,23 +227,34 @@ fn execute_uart(
         return failure("Invalid arguments");
     };
     let Some(key) = state.binding else {
-        return failure("Select a UART session in Janus");
+        return failure("Select a session in Janus");
     };
     if service.mode() != ServiceMode::Hardware {
-        return failure("Select a live UART session in Janus");
+        return failure("Select a live session in Janus");
     }
     let Some(view) = service
         .live_session(key)
         .filter(|s| s.state == TransportState::Open)
     else {
-        return failure("UART session closed");
+        return failure("Device session closed");
+    };
+    let method = if state.tcp {
+        match method {
+            "tcp_status" => "uart_status",
+            "tcp_read" => "uart_read",
+            "tcp_send" => "uart_send",
+            "tcp_poll" => "uart_poll",
+            _ => return failure("Not authorized for the selected TCP client"),
+        }
+    } else {
+        method
     };
     let now = Instant::now();
     state.requests.retain(|p| now < p.until);
     if matches!(method, "uart_send" | "uart_set_line" | "uart_get_lines")
         && state.requests.len() >= MAX_REQUESTS
     {
-        return failure("UART request limit reached");
+        return failure("Request limit reached");
     }
     match method {
         "uart_get_lines" if args.is_empty() => track(
@@ -419,9 +446,9 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                             "信任此本机 MCP 客户端？"
                                         },
                                         Some(if en {
-                                            "It can operate the UART session you select in Janus."
+                                            "It can operate the device session you select in Janus."
                                         } else {
-                                            "它可以操作你在 Janus 中选定的串口会话。"
+                                            "它可以操作你在 Janus 中选定的设备会话。"
                                         }),
                                         &[
                                             if en { "Deny" } else { "拒绝" },
@@ -584,7 +611,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     let mut ports = div().flex().flex_wrap().gap(px(space::SM));
     for port in context.connected_ports {
         let port = port.clone();
-        let selected = s.bound_port.as_deref() == Some(port.as_str());
+        let selected = !s.tcp && s.bound_port.as_deref() == Some(port.as_str());
         ports = ports.child(
             regular_button({
                 let button = Button::new(format!("resident-mcp-port-{port}"));
@@ -614,13 +641,43 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                     })
                     .collect::<Vec<_>>();
                 if let [key] = candidates.as_slice() {
-                    app.preferences.mcp_resident.bind(*key, port.clone());
+                    app.preferences.mcp_resident.bind(*key, port.clone(), false);
                     cx.notify();
                 }
             })),
         );
     }
-    root.child(w("授权串口", "Authorized UART")).child(ports)
+    let mut tcp = div().flex().flex_wrap().gap(px(space::SM));
+    for (key, label) in context.devices_ui.mcp_tcp_clients() {
+        let selected = s.tcp && s.binding == Some(key);
+        tcp = tcp.child(
+            regular_button({
+                let b = Button::new(("resident-mcp-tcp", key.session_id));
+                if selected { b.primary() } else { b.outline() }
+            })
+            .label(label.clone())
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if app.preferences.mcp_resident.enabled
+                    && app
+                        .devices_ui
+                        .mcp_tcp_clients()
+                        .iter()
+                        .any(|(candidate, _)| *candidate == key)
+                    && app
+                        .service
+                        .live_session(key)
+                        .is_some_and(|session| session.state == TransportState::Open)
+                {
+                    app.preferences.mcp_resident.bind(key, label.clone(), true);
+                    cx.notify();
+                }
+            })),
+        );
+    }
+    root.child(w("授权串口", "Authorized UART"))
+        .child(ports)
+        .child(w("授权 TCP 客户端", "Authorized TCP client"))
+        .child(tcp)
 }
 
 #[cfg(test)]
@@ -634,7 +691,7 @@ mod tests {
             epoch: 1,
         };
         let b = SessionKey { epoch: 2, ..a };
-        resident.bind(a, "COM9".into());
+        resident.bind(a, "COM9".into(), false);
         let packet = |session, direction, route, data: Vec<u8>| AppEvent::Transport {
             session,
             sequence: 1,
@@ -698,7 +755,7 @@ mod tests {
             service.session_key(id).unwrap()
         });
         let mut state = Resident::default();
-        state.bind(a, "COM9".into());
+        state.bind(a, "COM9".into(), false);
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
         let (other, _) = grants.issue(Instant::now()).unwrap();
@@ -706,7 +763,7 @@ mod tests {
             assert_ne!(response["isError"], true, "{response}");
             serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap()
         };
-        let submitted = decode(execute_uart(
+        let submitted = decode(execute_bound(
             &mut state,
             &mut service,
             principal,
@@ -715,7 +772,7 @@ mod tests {
         ));
         let request = submitted["queued"].as_u64().unwrap();
         assert_eq!(
-            execute_uart(
+            execute_bound(
                 &mut state,
                 &mut service,
                 other,
@@ -744,7 +801,7 @@ mod tests {
                     peer_rx.extend_from_slice(&packet.payload);
                 }
             }
-            let value = decode(execute_uart(
+            let value = decode(execute_bound(
                 &mut state,
                 &mut service,
                 principal,
@@ -761,7 +818,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            decode(execute_uart(
+            decode(execute_bound(
                 &mut state,
                 &mut service,
                 principal,
@@ -772,6 +829,81 @@ mod tests {
         );
         service.disconnect(a.session_id).unwrap();
         service.disconnect(b.session_id).unwrap();
+    }
+
+    #[test]
+    fn resident_dispatch_tcp_localhost() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut service = janus_services::AppService::with_mode(ServiceMode::Hardware);
+        let events = service.subscribe(janus_services::EventFilter::all());
+        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let key = service.session_key(id).unwrap();
+        let mut state = Resident::default();
+        state.bind(key, "local test".into(), true);
+        let mut grants = LocalAuth::default();
+        let (principal, _) = grants.issue(Instant::now()).unwrap();
+        let decode = |response: Value| {
+            assert_ne!(response["isError"], true, "{response}");
+            serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            execute_bound(
+                &mut state,
+                &mut service,
+                principal,
+                "uart_set_line",
+                json!({"line":"dtr","level":true})
+            )["isError"],
+            true
+        );
+        let request = decode(execute_bound(
+            &mut state,
+            &mut service,
+            principal,
+            "tcp_send",
+            json!({"hex":"ab01"}),
+        ))["queued"]
+            .as_u64()
+            .unwrap();
+        let mut data = [0u8; 2];
+        peer.read_exact(&mut data).unwrap();
+        assert_eq!(data, [0xab, 1]);
+        peer.write_all(&[0xca, 0xfe]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            service.pump();
+            for event in events.try_iter() {
+                state.observe(&event);
+            }
+            let status = decode(execute_bound(
+                &mut state,
+                &mut service,
+                principal,
+                "tcp_poll",
+                json!({"id":request}),
+            ))["status"]
+                .clone();
+            if status == "completed" && state.recent.make_contiguous() == [0xca, 0xfe] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "TCP fixture timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            decode(execute_bound(
+                &mut state,
+                &mut service,
+                principal,
+                "tcp_read",
+                json!({})
+            ))["hex"],
+            "cafe"
+        );
+        service.disconnect(id).unwrap();
     }
 
     #[test]
