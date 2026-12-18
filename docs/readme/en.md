@@ -7,6 +7,7 @@
   <a href="../upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="Target platforms: Windows, macOS, Linux"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 license"></a>
   <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml"><img src="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml/badge.svg" alt="Desktop CI status"></a>
+  <a href="https://afdian.com/a/xiaopb"><img src="https://img.shields.io/badge/Afdian-Support%20Janus-946CE6" alt="Support Janus on Afdian"></a>
 </p>
 
 <p align="center"><a href="../../README.md">简体中文</a> · English</p>

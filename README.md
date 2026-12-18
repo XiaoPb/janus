@@ -7,6 +7,7 @@
   <a href="docs/upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="目标平台：Windows、macOS、Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 许可证"></a>
   <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml"><img src="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml/badge.svg" alt="桌面 CI 状态"></a>
+  <a href="https://afdian.com/a/xiaopb"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E6%94%AF%E6%8C%81%20Janus-946CE6" alt="在爱发电支持 Janus"></a>
 </p>
 
 <p align="center">简体中文 · <a href="docs/readme/en.md">English</a></p>
