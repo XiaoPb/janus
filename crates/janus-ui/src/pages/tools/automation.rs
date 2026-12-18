@@ -2,7 +2,7 @@
 use super::*;
 use crate::pages::choice::select;
 use crate::ui::grid::{Columns, Grid};
-use gpui_kit::component::{checkbox::Checkbox, input::NumberInput};
+use gpui_kit::component::{Sizable as _, Size, checkbox::Checkbox, input::NumberInput};
 use janus_services::automation_plans::{
     Command, DeviceBinding, DeviceIdentity, Library, Matcher, ReplyRule, Rule, Sequence, Step,
     TimerProfile, WorkspaceFile, WorkspaceMode, compile_sequence,
@@ -35,6 +35,9 @@ const MS: f32 = control::FORM * 4.;
 type Ctx<'a> = Context<'a, JanusApp>;
 fn col() -> Div {
     div().min_w_0().flex().flex_col().gap(px(space::SM))
+}
+fn timer_checkbox_row() -> Div {
+    col().justify_center().h(px(control::FORM))
 }
 fn line() -> Div {
     div()
@@ -2138,8 +2141,9 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             .justify_end()
             .child(action(ws, "preview", tr(en, "预览", "Preview"), cx));
     if ws.section == 0 {
-        let immediate = col().justify_end().h(px(control::FORM)).child(
+        let immediate = timer_checkbox_row().child(
             Checkbox::new("auto-immediate")
+                .with_size(Size::Large)
                 .label(tr(en, "立即发送", "Immediate"))
                 .checked(ws.immediate)
                 .on_change(cx.listener(move |app, v: &bool, _, cx| {
@@ -2585,6 +2589,15 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timer_checkbox_row_centers_against_form_input() {
+        use crate::gpui::{JustifyContent, Styled as _};
+        assert_eq!(
+            super::timer_checkbox_row().style().justify_content,
+            Some(JustifyContent::Center)
+        );
+    }
+
     #[test]
     fn stale_editor_controls_reject_previous_effective_root_even_with_same_owner() {
         use std::path::Path;
