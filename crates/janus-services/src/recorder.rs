@@ -69,6 +69,85 @@ fn ascii_payload(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(windows)]
+fn create_terminal_reservation<T>(
+    mut create: impl FnMut() -> io::Result<T>,
+    mut pause: impl FnMut(std::time::Duration),
+) -> io::Result<T> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    // On Windows the name can still be delete-pending just after the other
+    // writer releases it. Retry only exclusive lock creation, not payload I/O.
+    // A permanent denial is returned after the bounded backoff (31 ms total).
+    for delay_ms in [1, 2, 4, 8, 16] {
+        match create() {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                pause(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    create()
+}
+
+#[cfg(all(test, windows))]
+mod terminal_reservation_tests {
+    use super::create_terminal_reservation;
+    use std::{io, time::Duration};
+
+    #[test]
+    fn retries_windows_delete_pending_then_acquires_the_same_lock() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = create_terminal_reservation(
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(io::Error::from_raw_os_error(5))
+                } else {
+                    Ok("new exclusive handle")
+                }
+            },
+            |delay| delays.push(delay),
+        )
+        .unwrap();
+        assert_eq!(result, "new exclusive handle");
+        assert_eq!(attempts, 3);
+        assert_eq!(delays, [Duration::from_millis(1), Duration::from_millis(2)]);
+    }
+
+    #[test]
+    fn lock_retry_budget_keeps_persistent_access_denial_an_error() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let error = create_terminal_reservation(
+            || {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(5))
+            },
+            |delay| delays.push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(attempts, 6);
+        assert_eq!(delays.iter().sum::<Duration>(), Duration::from_millis(31));
+    }
+
+    #[test]
+    fn occupied_lock_is_returned_to_the_suffix_search_without_waiting() {
+        let mut attempts = 0;
+        let error = create_terminal_reservation(
+            || {
+                attempts += 1;
+                Err::<(), _>(io::ErrorKind::AlreadyExists.into())
+            },
+            |_| panic!("an occupied lock should not be retried"),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+}
+
 // Reserve the whole file family, including lazy sidecars, across Janus instances.
 fn open_terminal(
     requested: &Path,
@@ -86,7 +165,12 @@ fn open_terminal(
             requested.with_file_name(candidate)
         };
         let lock = terminal_file(&path, "recording-lock");
-        let reservation = match std::fs::File::create_new(&lock) {
+        #[cfg(windows)]
+        let create =
+            create_terminal_reservation(|| std::fs::File::create_new(&lock), thread::sleep);
+        #[cfg(not(windows))]
+        let create = std::fs::File::create_new(&lock);
+        let reservation = match create {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
