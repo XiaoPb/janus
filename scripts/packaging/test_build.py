@@ -78,7 +78,16 @@ class Packaging(unittest.TestCase):
         }):
             self.assertIsNone(build.windows_signing())
 
+        with patch.object(build, "VERSION", "0.3.0"), patch.dict(os.environ, {
+            **tag, "GITHUB_REF_NAME": "v0.3.0",
+        }):
+            self.assertIsNone(build.windows_signing())
+
         for version, changes in [
+            ("0.3.1", {"GITHUB_REF_NAME": "v0.3.1"}),
+            ("0.4.0", {"GITHUB_REF_NAME": "v0.4.0"}),
+            ("0.3.0", {"GITHUB_REF_NAME": "v0.3.0-rc.1"}),
+            ("0.3.0", {"GITHUB_REF_NAME": "v0.3.0", "JANUS_APPROVED_UNSIGNED_WINDOWS": "false"}),
             ("0.2.1", {"GITHUB_REF_NAME": "v0.2.1"}),
             ("0.2.0", {"GITHUB_REF_NAME": "v0.2.0-rc.1"}),
 

@@ -105,9 +105,9 @@ def licenses(dst):
 
 
 def unsigned_windows_tag_allowed():
-    """Only the two exact releases with explicit approval."""
+    """Only exact release tags with explicit approval."""
     return (
-        VERSION in {"0.1.0", "0.2.0"}
+        VERSION in {"0.1.0", "0.2.0", "0.3.0"}
         and os.getenv("GITHUB_EVENT_NAME") == "push"
         and os.getenv("GITHUB_REF_TYPE") == "tag"
         and os.getenv("GITHUB_REF_NAME") == f"v{VERSION}"

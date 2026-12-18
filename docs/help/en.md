@@ -15,7 +15,7 @@ Browse the guides by module. In Janus, use the title bar help icon or choose **S
 | Reuse a test sequence | [Automation](modules/automation.en.md) and the [Lua guide](../guides/lua/en/README.md) |
 | Update device firmware or review a production-test result | [Firmware updates](modules/ota.en.md) and [GH3220 offline rehearsal](modules/factory.en.md). A rehearsal is not a hardware pass. |
 
-The guides describe the current 0.2-series implementation. Earlier builds without the title-bar help icon still have the About page entry.
+The guides describe the current 0.3-series implementation. Earlier builds without the title-bar help icon still have the About page entry.
 
 ## Workspace
 

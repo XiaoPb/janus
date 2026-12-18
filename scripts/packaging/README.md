@@ -9,7 +9,7 @@ All three platform test jobs must pass before packaging starts.
 
 ### Publish a version tag
 
-The exact tags `v0.1.0` and `v0.2.0` have individually approved exceptions
+The exact tags `v0.1.0`, `v0.2.0`, and `v0.3.0` have individually approved exceptions
 for unsigned Windows packages on hosted Windows. This does not authorize
 unsigned release candidates or later tags. CI still requires tag ancestry,
 successful tests, and verified assets before publishing.
@@ -164,7 +164,7 @@ On that signing host set `JANUS_WINDOWS_SIGNING=release`,
 `JANUS_WINDOWS_SIGNING_THUMBPRINT`, and `JANUS_WINDOWS_TIMESTAMP_URL` to the
 HTTPS URL supplied by the timestamp authority. The packager aborts if the
 signer is missing, untrusted, self-signed, expired, or either executable lacks a
-verifiable timestamped signature. Signed files are hashed after signing. Except for the approved unsigned `v0.1.0` and `v0.2.0` tags, Windows
+verifiable timestamped signature. Signed files are hashed after signing. Except for the approved unsigned `v0.1.0`, `v0.2.0`, and `v0.3.0` tags, Windows
 version-tag builds enforce the same policy. No version-tag build can use development mode.
 The protected release signing host needs the real signing identity before a
 version tag is pushed; a thumbprint alone cannot provision a private key. The generated
