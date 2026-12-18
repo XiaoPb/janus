@@ -56,6 +56,8 @@
 | `ble_characteristics` | 连接 BLE | `{device}` | 当前自建 BLE 连接的特征。 |
 | `tcp_open` | 连接 TCP | `{host, port}` | 连接中的配置句柄。 |
 | `rfc2217_open` | 连接 TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | 连接中的 RFC 2217 客户端配置（用 tcp_* 收发）。 |
+| `mqtt_subscribe`、`mqtt_unsubscribe` | 连接 MQTT + 读取主动连接 | `{device}` | 开关 `mqtt_open` 声明的精确 RX 订阅；需要与代理交互时返回 `queued` 编号。 |
+| `mqtt_subscription_status` | 连接 MQTT + 读取主动连接 | `{device, id?}` | 本地 `active`、代理最近确认的 `broker_subscribed` 及 `granted_qos`；按编号查询 `pending`、`completed` 或 `failed`。 |
 | `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
 | `protocol_catalog` | 绑定与读取协议 | `{}` | 解析器 ID 与配置要求。 |
 | `protocol_bind` | 绑定与读取协议 | `{device, protocol, topic?, rule?}` | 绑定解析器，返回代次及初始游标。 |
@@ -93,6 +95,8 @@
 - `mqtt_open` 可用 `subscription: {"qos":1}` 为精确 `rx_topic` 设置 MQTT 3.1.1 或 5 的订阅 QoS。MQTT 5 另支持 `identifier`（1–268435455）、`no_local`、`retain_as_published`、`retain_handling`（`always`、`new_only`、`never`）、最多 16 个有序的 `user_properties`（`{"name":"key","value":"value"}`，每个字段最多 256 UTF-8 字节，可重名）。
 - MQTT 5 可用 `subscription: {"shared_group":"workers","qos":1}` 和 `rx_topic:"sensor/in"` 创建共享订阅。Janus 向代理订阅 `$share/workers/sensor/in`，收包、协议解析和自动化仍使用精确主题 `sensor/in`。不支持通配符；共享订阅不能开启 `no_local`。Janus 创建独立的非恢复连接；使用保存的配置也不会复用界面客户端 ID 或会话。
 - 客户端自己打开的连接上，`mqtt_send` 支持 `qos:0|1|2` 与 `retain:true|false`。默认仍为 QoS 0、不保留。QoS 0 的 `mqtt_poll` 仅表示本地发送完成，QoS 1/2 则等待 PUBACK/PUBCOMP，不代表订阅端已处理消息。保留消息可能在连接关闭后仍存于代理。
+
+- 不断开连接也可停收。对自己打开的设备调用 `mqtt_unsubscribe`，再用 `mqtt_subscription_status` 查询 `queued` 编号。Janus 立即清空接收缓存、解除协议绑定并停止依赖接收的自动化。代理拒绝时，本地保持停收，必须重试取消成功后才可恢复。`mqtt_subscribe` 只重新订阅原过滤器和参数，确认 SUBACK 后恢复接收，不恢复旧消息、解析器或自动化。更改主题或参数须新建连接。
 
 ### 协议绑定
 

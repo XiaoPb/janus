@@ -198,7 +198,7 @@ struct RouteState {
     protocol: Option<protocol::Access>,
     mqtt_protocol: Option<protocol::MqttDecoder>,
     mqtt_generation: u64,
-    mqtt_filter: Option<String>,
+    mqtt_receive: Option<mqtt::Receive>,
     run: Option<automation::Run>,
     protocol_seed: Option<janus_services::StreamBinding>,
     requests: Vec<Pending>,
@@ -727,15 +727,25 @@ impl RouteState {
         self.bound_at = self.binding.map(|_| Instant::now());
     }
 
+    fn mqtt_rx_active(&self) -> bool {
+        self.mqtt_receive
+            .as_ref()
+            .is_none_or(mqtt::Receive::allows_ingress)
+    }
+
     pub(crate) fn observe(&mut self, event: &AppEvent) {
         if let AppEvent::Transport { session, event, .. } = event
             && self.binding == Some(*session)
         {
+            if let Some(rx) = &mut self.mqtt_receive {
+                rx.observe(event);
+            }
             match event {
                 TransportEvent::Data { packet, .. }
                     if self.permissions.receive
                         && packet.direction == janus_core::Direction::Rx
                         && self.scope.receive(packet)
+                        && self.mqtt_rx_active()
                         && self.bound_at.is_some_and(|at| packet.timestamp >= at) =>
                 {
                     if let Some(decoder) = &mut self.mqtt_protocol {
@@ -758,6 +768,7 @@ impl RouteState {
                     self.binding = None;
                     self.bound_at = None;
                     self.mqtt_protocol = None;
+                    self.mqtt_receive = None;
                     self.run = None;
                     self.recent.clear();
                     self.requests.clear();
@@ -868,6 +879,7 @@ fn tools_for(permissions: Permissions, direct: u16) -> Value {
         definitions.extend(direct_tools(direct));
         definitions.extend(protocol::tools(permissions, direct));
         definitions.extend(automation::tools(permissions, direct));
+        definitions.extend(mqtt::tools(permissions, direct));
     }
     Value::Array(definitions)
 }
@@ -1476,6 +1488,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     let resident = &mut app.preferences.mcp_resident;
     let is_protocol = protocol::handles(method);
     let is_automation = automation::handles(method);
+    let is_mqtt_subscription = mqtt::handles(method);
     if is_protocol {
         let direct = resident
             .clients
@@ -1501,6 +1514,15 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         if !automation::allows(resident.permissions, direct, method) || args.get("device").is_none()
         {
             return failure("Automation capability or explicit device not supplied");
+        }
+    } else if is_mqtt_subscription {
+        let direct = resident
+            .clients
+            .iter()
+            .find(|entry| entry.id == client)
+            .map_or(0, |entry| entry.direct);
+        if !mqtt::allows(resident.permissions, direct) || args.get("device").is_none() {
+            return failure("MQTT subscription capability or explicit device not supplied");
         }
     } else if !resident.permissions.allows(method) {
         return failure("Tool not enabled in Janus");
@@ -1554,17 +1576,6 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
                     })
                     && !app.service.ble_unavailable_notifications(key).contains(rx);
             }
-            if let Scope::Mqtt { rx, .. } = &state.scope {
-                return rx.is_empty()
-                    || app
-                        .service
-                        .mqtt_snapshot_since(key, u64::MAX)
-                        .is_some_and(|snapshot| {
-                            snapshot
-                                .granted_qos
-                                .contains_key(state.mqtt_filter.as_deref().unwrap_or(rx))
-                        });
-            }
             return true;
         }
         match &state.scope {
@@ -1616,7 +1627,13 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     if !usable(state) {
         return failure("Select a live session in Janus");
     }
+    if is_mqtt_subscription {
+        return mqtt::change_subscription(state, &mut app.service, method, args_object);
+    }
     if is_protocol {
+        if !state.mqtt_rx_active() {
+            return failure("MQTT receive subscription is not active");
+        }
         return protocol::execute(state, &mut app.service, method, args_object, may_query);
     }
     if is_automation {
@@ -1732,7 +1749,7 @@ fn connection_call(
                     };
                     let mut route = RouteState::new(key, scope, effective);
                     route.owned = true;
-                    route.mqtt_filter = job.mqtt_filter();
+                    route.mqtt_receive = job.mqtt_receive(service, key);
                     route.protocol_seed = service.stream_binding(key.session_id).ok();
                     owner.devices.push(DeviceGrant {
                         id,
@@ -1839,6 +1856,9 @@ fn execute_bound(
             }
         }
         "read" if args.is_empty() => {
+            if !state.mqtt_rx_active() {
+                return failure("MQTT receive subscription is not active");
+            }
             let hex: String = state.recent.iter().map(|b| format!("{b:02x}")).collect();
             output(json!({"hex":hex}))
         }

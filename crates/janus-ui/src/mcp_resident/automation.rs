@@ -14,6 +14,20 @@ const MAX_LIFETIME: u64 = 600_000;
 pub(super) struct Run {
     id: u64,
     _lease: Arc<()>,
+    needs_rx: bool,
+}
+
+pub(super) fn stop_receive_run(
+    state: &mut RouteState,
+    service: &mut AppService,
+    key: SessionKey,
+    now: Instant,
+) {
+    if state.run.as_ref().is_some_and(|run| run.needs_rx)
+        && let Some(run) = state.run.take()
+    {
+        service.automation_stop(key, run.id, now);
+    }
 }
 
 pub(super) fn handles(method: &str) -> bool {
@@ -229,7 +243,8 @@ pub(super) fn execute(
         route: tx.clone(),
         ..SendRequest::bytes(bytes)
     };
-    let rx = rx.filter(|_| state.permissions.receive);
+    let rx = rx.filter(|_| state.permissions.receive && state.mqtt_rx_active());
+    let mut needs_rx = name == "automation_start_reply";
     let mut life = MAX_LIFETIME;
     let outcome = match name {
         "automation_start_timer" if only(args, &["hex", "every_ms", "count", "immediate"]) => {
@@ -264,7 +279,8 @@ pub(super) fn execute(
             let Some(steps) = steps(args) else {
                 return failure("Invalid automation steps");
             };
-            if steps.iter().any(|s| matches!(s, Step::Expect { .. })) && rx.is_none() {
+            needs_rx = steps.iter().any(|s| matches!(s, Step::Expect { .. }));
+            if needs_rx && rx.is_none() {
                 return failure("Expect requires an authorized receive route");
             }
             service.automation_sequence(
@@ -301,7 +317,11 @@ pub(super) fn execute(
         service.automation_stop(key, id, now);
         return failure("Could not reserve automation ownership");
     };
-    state.run = Some(Run { id, _lease: lease });
+    state.run = Some(Run {
+        id,
+        _lease: lease,
+        needs_rx,
+    });
     output(json!({"run":id,"status":"running"}))
 }
 

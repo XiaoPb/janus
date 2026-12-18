@@ -56,6 +56,8 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `ble_characteristics` | Connect BLE | `{device}` | Characteristics of an owned live BLE connection. |
 | `tcp_open` | Connect TCP | `{host, port}` | Pending profile. |
 | `rfc2217_open` | Connect TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | Pending RFC 2217 client profile (data tools use tcp_*). |
+| `mqtt_subscribe`, `mqtt_unsubscribe` | Connect MQTT + read direct connections | `{device}` | Enable or disable the exact RX subscription declared in `mqtt_open`; returns a `queued` request when a broker round trip is needed. |
+| `mqtt_subscription_status` | Connect MQTT + read direct connections | `{device, id?}` | Local `active`, last confirmed `broker_subscribed` and `granted_qos`; the queued ID reports `pending`, `completed` or `failed`. |
 | `mqtt_open` | Connect MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | Pending profile; specify a host and port or saved profile, not both. |
 | `protocol_catalog` | Bind and read protocols | `{}` | Decoder IDs and rule requirements. |
 | `protocol_bind` | Bind and read protocols | `{device, protocol, topic?, rule?}` | Bind a decoder and return its generation and initial cursor. |
@@ -94,6 +96,8 @@ Tool success is wrapped in MCP `content`; the text item contains JSON. A tool fa
 - MQTT 5 also supports `subscription: {"shared_group":"workers","qos":1}` with `rx_topic:"sensor/in"`. Janus sends `$share/workers/sensor/in` to the broker, but read, decoder and automation use the exact underlying topic `sensor/in`. Wildcards and `no_local:true` on a shared subscription are rejected. Janus always opens a fresh, non-resuming MQTT client; a saved profile does not reuse the UI client ID or session.
 - On a client-owned connection, `mqtt_send` accepts `qos:0|1|2` and `retain:true|false`. Defaults remain QoS 0 and non-retained. `mqtt_poll` reports local send completion for QoS 0 and waits for PUBACK/PUBCOMP for QoS 1/2. It does not confirm subscriber processing. Retained messages may outlive the Janus connection; use `retain:true` only when intended.
 
+- To pause receive without reconnecting, call `mqtt_unsubscribe` on the client-owned device, then poll `mqtt_subscription_status` with its `queued` ID. The local cache and protocol binding are cleared immediately, and any receive-dependent automation stops. If the broker refuses, receive stays off until unsubscribe is retried successfully. `mqtt_subscribe` then restores the same saved filter and options after positive SUBACK. It never restores the old decoder, messages or automation. Neither tool accepts a new topic or options; use a new connection to change them.
+
 ### Protocol bindings
 
 The protocol tools work on a UART, TCP/RFC 2217, BLE or MQTT connection opened by the caller. They do not take over a UI decoder or replay RX received before binding. A BLE binding keeps its negotiated RX/TX pair. Enable **Bind and read protocols** and the direct receive capability. Typed stream queries also require **Send read-only protocol queries** and the direct send capability.
@@ -107,7 +111,7 @@ For JSON Lines, set pointer (a JSON Pointer) and channel. For delimiter or regex
 - **UART:** grant one live stream or approve a local UART configuration. Changing DTR or RTS can affect hardware; only enable Advanced when necessary.
 - **TCP:** grant a client stream, one accepted server peer, or an RFC 2217 client data stream. An accepted peer does not grant its listener or other peers. Approved TCP and RFC 2217 client profiles can open without a prior connection. For RFC 2217, prepare the draft in Janus’s TCP/RFC 2217 page and approve it in MCP settings. Use `tcp_*` for data only; remote serial control and server administration are not exposed.
 - **BLE (Windows):** grant exact RX/TX characteristic paths for a live connection, or approve a profile from Janus’s discovery cache. First scan in Janus and explicitly select both RX and TX characteristic UUIDs. Approval freezes the native device identity and requested UUIDs. On open, Janus resolves the full service/characteristic paths and prefers write with response when supported, otherwise write without response. The receive tool returns only the latest complete packet on the granted RX path. MCP does not autonomously scan.
-- **MQTT:** borrowed routes keep their confirmed exact RX and configured exact TX, with QoS 0 and no retained publishing. Client-owned routes support the advanced options above. Changing the receive filter requires a new connection.
+- **MQTT:** borrowed routes keep their confirmed exact RX and configured exact TX, with QoS 0 and no retained publishing. Client-owned routes support the advanced options above. Subscribe/unsubscribe only toggles the original receive filter; changing it requires a new connection.
 - Each client can hold up to eight live handles. A pending open has a 15-second budget; an owned connection lease lasts at most 24 hours. Closing by profile cannot close sessions manually opened in Janus.
 - Protocol binding/decoding and protocol commands, MCP automation, plot access, factory and OTA are not in this catalog. The MCP endpoint exposes neither generic OS commands nor arbitrary files or device endpoints.
 

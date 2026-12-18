@@ -267,7 +267,9 @@ impl Job {
             return Err("Connection open timed out");
         }
         let ready = self.runner.poll(app, ALIAS)?;
-        if let (Some(key), Some(rx)) = (ready, self.mqtt_rx.as_ref()) {
+        if self.handle.is_none()
+            && let (Some(key), Some(rx)) = (ready, self.mqtt_rx.as_ref())
+        {
             if !self.mqtt_submitted {
                 app.execute(key, rx.control())
                     .map_err(|_| "MQTT subscription could not be submitted")?;
@@ -283,8 +285,11 @@ impl Job {
         Ok(ready)
     }
 
-    pub(super) fn mqtt_filter(&self) -> Option<String> {
-        self.mqtt_rx.as_ref().map(|s| s.filter.clone())
+    pub(super) fn mqtt_receive(&self, app: &AppService, key: SessionKey) -> Option<mqtt::Receive> {
+        let subscription = self.mqtt_rx.as_ref()?;
+        let snapshot = app.mqtt_snapshot_since(key, u64::MAX)?;
+        let qos = snapshot.granted_qos.get(&subscription.filter)?;
+        Some(mqtt::Receive::active(subscription.clone(), *qos))
     }
 
     pub(super) fn scope(
