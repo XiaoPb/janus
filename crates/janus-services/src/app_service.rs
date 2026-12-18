@@ -878,6 +878,17 @@ impl AppService {
         Ok(())
     }
 
+    /// Submit a local operator's control under the same session/transaction
+    /// guard as manual sends. Script-owned actions retain their own guard.
+    pub fn execute_manual(
+        &mut self,
+        key: crate::SessionKey,
+        control: crate::Control,
+    ) -> Result<crate::RequestId, Error> {
+        self.ensure_manual_send(key)?;
+        self.execute(key, control)
+    }
+
     pub fn execute(
         &mut self,
         key: crate::SessionKey,

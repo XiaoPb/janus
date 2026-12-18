@@ -357,7 +357,7 @@ fn execute_bound(
             };
             let result = match &state.scope {
                 Scope::Uart | Scope::Tcp => service.send_request(key, SendRequest::bytes(bytes)),
-                Scope::Ble { tx, mode, .. } => service.execute(
+                Scope::Ble { tx, mode, .. } => service.execute_manual(
                     key,
                     Control::GattWrite(
                         SendRequest {
@@ -385,7 +385,7 @@ fn execute_bound(
             track(
                 state,
                 client,
-                service.execute(key, Control::SetSerialLine(control)),
+                service.execute_manual(key, Control::SetSerialLine(control)),
                 now,
             )
         }
