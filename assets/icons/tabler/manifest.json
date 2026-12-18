@@ -349,6 +349,12 @@
       "sha256": "b6df03adcf16818c31c1a96f1006557634da1f5a2aa4846cdc6dbcba713e3c6b"
     },
     {
+      "key": "Robot",
+      "name": "robot",
+      "upstreamPath": "icons/outline/robot.svg",
+      "sha256": "c42ca8773a82b2bbcfc041fbfef2e207753c9f4e6ab2e5521c173c0497092458"
+    },
+    {
       "key": "Latest",
       "name": "arrow-bar-to-down",
       "upstreamPath": "icons/outline/arrow-bar-to-down.svg",

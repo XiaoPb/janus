@@ -97,6 +97,7 @@ icon_map! {
     World => "outline/world.svg",
     Zoom => "outline/zoom-in.svg",
     Connection => "outline/plug.svg",
+    Robot => "outline/robot.svg",
     Latest => "outline/arrow-bar-to-down.svg",
     Receive => "outline/arrow-down-right.svg",
     WrapText => "outline/text-wrap.svg",
