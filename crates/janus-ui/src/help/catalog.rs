@@ -19,8 +19,140 @@ fn source(path: &str) -> Option<&'static str> {
         "guides/lua/zh-CN/README.md",
         "guides/lua/zh-CN/api.md",
         "guides/lua/en/README.md",
-        "guides/lua/en/api.md"
+        "guides/lua/en/api.md",
+        "help/modules/automation.en.md",
+        "help/modules/automation.md",
+        "help/modules/ble.en.md",
+        "help/modules/ble.md",
+        "help/modules/factory.en.md",
+        "help/modules/factory.md",
+        "help/modules/mqtt.en.md",
+        "help/modules/mqtt.md",
+        "help/modules/ota.en.md",
+        "help/modules/ota.md",
+        "help/modules/plot.en.md",
+        "help/modules/plot.md",
+        "help/modules/protocols.en.md",
+        "help/modules/protocols.md",
+        "help/modules/rfc2217.en.md",
+        "help/modules/rfc2217.md",
+        "help/modules/settings.en.md",
+        "help/modules/settings.md",
+        "help/modules/tcp.en.md",
+        "help/modules/tcp.md",
+        "help/modules/tools.en.md",
+        "help/modules/tools.md",
+        "help/modules/uart.en.md",
+        "help/modules/uart.md",
+        "help/modules/updates.en.md",
+        "help/modules/updates.md",
+        "help/modules/workspace.en.md",
+        "help/modules/workspace.md",
     )
+}
+
+// Help screenshots are compiled in by ID; the Markdown renderer never loads an image URL.
+use gpui_kit::{Image, ImageFormat};
+use std::sync::Arc;
+
+pub(super) struct ImageAsset {
+    bytes: &'static [u8],
+    width: f32,
+    height: f32,
+    decoded: OnceLock<Arc<Image>>,
+}
+impl ImageAsset {
+    pub fn image(&self) -> Arc<Image> {
+        self.decoded
+            .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Jpeg, self.bytes.to_vec())))
+            .clone()
+    }
+
+    pub fn height_for_width(&self, width: f32) -> f32 {
+        width.min(self.width) * self.height / self.width
+    }
+}
+
+fn image_asset(id: &str) -> Option<&'static ImageAsset> {
+    macro_rules! embedded {
+        ($(($id:literal, $w:literal, $h:literal)),+ $(,)?) => {
+            match id {
+                $($id => {
+                    static ASSET: ImageAsset = ImageAsset {
+                        bytes: include_bytes!(concat!("../../../../docs/help/images/", $id, ".jpg")),
+                        width: $w,
+                        height: $h,
+                        decoded: OnceLock::new(),
+                    };
+                    Some(&ASSET)
+                },)+
+                _ => None,
+            }
+        };
+    }
+    embedded!(
+        ("automation", 1027., 721.),
+        ("ble", 1027., 721.),
+        ("factory", 1027., 721.),
+        ("lua", 1027., 721.),
+        ("mqtt", 1027., 721.),
+        ("ota-goodix", 1027., 721.),
+        ("ota", 1027., 721.),
+        ("plot", 1027., 721.),
+        ("protocols", 1027., 721.),
+        ("rfc2217", 1027., 721.),
+        ("settings", 1027., 721.),
+        ("tcp", 1027., 721.),
+        ("tools", 1027., 721.),
+        ("uart", 1027., 721.),
+        ("uart-vt100", 1027., 721.),
+        ("updates", 679., 293.),
+        ("workspace", 1027., 721.),
+    )
+}
+
+fn screenshot_prefix(doc_path: &str) -> Option<&'static str> {
+    if doc_path.starts_with("help/modules/") {
+        Some("../images/")
+    } else if doc_path.starts_with("guides/lua/") {
+        Some("../../../help/images/")
+    } else {
+        None
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Screenshot {
+    id: String,
+    pub alt: Words,
+}
+
+impl Screenshot {
+    pub fn asset(&self) -> Option<&'static ImageAsset> {
+        image_asset(&self.id)
+    }
+
+    fn markdown(&self, doc_path: &str, en: bool) -> Option<String> {
+        let prefix = screenshot_prefix(doc_path)?;
+        let alt = self.alt.get(en).trim();
+        if self.asset().is_none() || alt.is_empty() || alt.contains(['[', ']', '\n', '\r']) {
+            return None;
+        }
+        Some(format!("![{alt}]({prefix}{}.jpg)", self.id))
+    }
+}
+
+fn screenshots_match(page: &Page, path: &str, en: bool, md: &str) -> bool {
+    let expected = page
+        .screenshots
+        .iter()
+        .map(|shot| shot.markdown(path, en))
+        .collect::<Option<Vec<_>>>();
+    let Some(expected) = expected else {
+        return false;
+    };
+    let actual = md.lines().filter(|line| line.contains("!["));
+    expected.iter().map(String::as_str).eq(actual)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,12 +197,28 @@ pub(super) struct Page {
     paths: Words,
     #[serde(default)]
     pub anchors: Vec<Anchor>,
+    #[serde(default)]
+    pub screenshots: Vec<Screenshot>,
 }
 
 impl Page {
     pub fn text(&self, en: bool) -> &'static str {
         source(self.paths.get(en)).unwrap_or_default()
     }
+    pub fn reader_text(&self, en: bool) -> std::borrow::Cow<'static, str> {
+        let md = self.text(en);
+        if self.screenshots.is_empty() {
+            std::borrow::Cow::Borrowed(md)
+        } else {
+            std::borrow::Cow::Owned(
+                md.lines()
+                    .filter(|line| !line.starts_with("!["))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+    }
+
     pub fn heading(&self, id: &str, en: bool) -> Option<&str> {
         self.anchors
             .iter()
@@ -156,6 +304,10 @@ impl Catalog {
             {
                 return None;
             }
+            let mut image_ids = HashSet::new();
+            if p.screenshots.iter().any(|shot| !image_ids.insert(&shot.id)) {
+                return None;
+            }
             for en in [false, true] {
                 let path = p.paths.get(en);
                 let md = source(path)?;
@@ -163,8 +315,12 @@ impl Catalog {
                 {
                     return None;
                 }
-                // Network and external media are not a feature of the embedded help.
-                if md.contains("![") || md.contains("<img") || md.contains("<iframe") {
+                // Only explicit, bundled screenshots are eligible. No paths or URLs are loaded.
+                let lowercase = md.to_ascii_lowercase();
+                if lowercase.contains("<img")
+                    || lowercase.contains("<iframe")
+                    || !screenshots_match(p, path, en, md)
+                {
                     return None;
                 }
                 for anchor in &p.anchors {
@@ -327,6 +483,14 @@ mod tests {
     #[test]
     fn accepts_legacy_flat_and_recursive_catalogs_without_changing_page_keys() {
         let mut json: serde_json::Value = serde_json::from_str(INDEX).unwrap();
+        let automation = json["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["id"] == "automation")
+            .unwrap()
+            .clone();
+        json["modules"] = serde_json::json!([automation]);
         let module = json["modules"][0].as_object_mut().unwrap();
         let mut lua = module
             .remove("modules")
@@ -368,7 +532,31 @@ mod tests {
     #[test]
     fn bilingual_help_catalog_registers_compile_time_sources() {
         let c = catalog().unwrap();
-        assert_eq!(c.pages().count(), 3);
+        assert_eq!(c.pages().count(), 17);
+        for p in c.pages().filter(|p| p.id != "home") {
+            assert!(!p.screenshots.is_empty(), "{}", p.id);
+            for shot in &p.screenshots {
+                let asset = shot.asset().unwrap();
+                let image =
+                    image::load_from_memory_with_format(asset.bytes, image::ImageFormat::Jpeg)
+                        .unwrap();
+                assert_eq!(
+                    (image.width(), image.height()),
+                    (asset.width as u32, asset.height as u32)
+                );
+            }
+            for en in [false, true] {
+                assert!(!p.reader_text(en).contains("!["));
+                assert!(!p.reader_text(en).trim().is_empty());
+            }
+        }
+        for (query, page) in [
+            ("VT100", "uart.guide"),
+            ("RFC 2217", "rfc2217.guide"),
+            ("绘图与 CSV", "plot.guide"),
+        ] {
+            assert_eq!(c.results(query, false)[0].page, page);
+        }
         let reference = c.page("lua.api").unwrap();
         for en in [false, true] {
             assert!(reference.text(en).contains("dev:subscribe"));
@@ -386,8 +574,31 @@ mod tests {
             INDEX.replace("help/en.md", "help/not-bundled.md"),
             INDEX.replace("\"id\": \"lua.api\"", "\"id\": \"lua.guide\""),
             INDEX.replace("\"Protocols\"", "\"does-not-exist\""),
+            INDEX.replace("\"id\": \"ota-goodix\"", "\"id\": \"external-media\""),
+            INDEX.replace("\"id\": \"ota-goodix\"", "\"id\": \"ota\""),
         ] {
             assert!(Catalog::parse(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn both_home_pages_link_to_every_guide_in_the_current_language() {
+        let book = catalog().unwrap();
+        for en in [false, true] {
+            let links = book.home.text(en).lines().filter_map(|line| {
+                line.strip_prefix("- [")
+                    .and_then(|line| line.split_once("]("))
+                    .and_then(|(_, url)| url.strip_suffix(')'))
+            });
+            let actual: Vec<_> = links
+                .map(|url| book.link(&book.home, en, url).unwrap())
+                .collect();
+            let expected: Vec<_> = book
+                .pages()
+                .skip(1)
+                .map(|p| (Destination::page(&p.id), en))
+                .collect();
+            assert_eq!(actual, expected);
         }
     }
 

@@ -5,9 +5,10 @@ use std::collections::HashMap;
 
 use gpui_kit::{
     Anchor, AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window, WindowBounds, WindowOptions,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit,
+    ParentElement as _, Render, ScrollHandle, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, WeakEntity,
+    Window, WindowBounds, WindowOptions,
     component::{
         Disableable as _,
         button::{Button, ButtonVariants as _},
@@ -17,7 +18,7 @@ use gpui_kit::{
         text::{MarkdownExtensions, TextView, TextViewState},
         tree::{Tree, TreeEvent, TreeItem, TreeState},
     },
-    div,
+    div, img,
     prelude::FluentBuilder as _,
     px, rgb, size,
 };
@@ -336,10 +337,10 @@ impl HelpView {
             .as_ref()
             .and_then(|id| page.heading(id, self.en))
             .map(str::to_owned);
-        let text = page.text(self.en);
+        let text = page.reader_text(self.en);
         // Fresh entities keep late parses from previous pages/languages from scrolling this page.
         self.article_scroll = ScrollHandle::new();
-        self.body = cx.new(|cx| TextViewState::markdown(text, cx));
+        self.body = cx.new(|cx| TextViewState::markdown(&text, cx));
         self.body_watch = Some(cx.observe(&self.body, |this, _, cx| this.reveal(cx)));
         self.reveal(cx);
         cx.notify();
@@ -843,6 +844,29 @@ impl Render for HelpView {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
                     })
             });
+        let reader_columns = match layout {
+            HelpLayout::Three => 7,
+            HelpLayout::Two => 9,
+            HelpLayout::Reader => 12,
+        };
+        let picture_width = (grid.span(reader_columns) - 2. * space::MD).max(control::FORM);
+        let screenshots = page.screenshots.iter().filter_map(|shot| {
+            let asset = shot.asset()?;
+            Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::XS))
+                    .child(
+                        img(asset.image())
+                            .w_full()
+                            .h(px(asset.height_for_width(picture_width)))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(div().text_sm().child(shot.alt.get(en).to_owned())),
+            )
+        });
         let caption = self
             .owner
             .update(cx, |app, cx| {
@@ -888,7 +912,8 @@ impl Render for HelpView {
                                     .min_w_0()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.article_scroll)
-                                    .child(reader),
+                                    .child(reader)
+                                    .children(screenshots),
                             ),
                     )
                     .children(contents),
@@ -1059,8 +1084,12 @@ mod tests {
         let expanded = HashMap::from([("lua".to_owned(), false)]);
         let items = tree_items(book, true, &expanded);
         assert_eq!(items[0].id.as_ref(), "home");
-        assert_eq!(items[1].id.as_ref(), "automation");
-        let lua = &items[1].children[0];
+        let automation = items
+            .iter()
+            .find(|item| item.id.as_ref() == "automation")
+            .unwrap();
+        assert_eq!(automation.children[0].id.as_ref(), "automation.guide");
+        let lua = &automation.children[1];
         assert_eq!(lua.id.as_ref(), "lua");
         assert!(!lua.is_expanded());
         assert_eq!(

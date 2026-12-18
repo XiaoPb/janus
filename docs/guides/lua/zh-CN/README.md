@@ -97,3 +97,5 @@ Windows 安装版及便携版在应用目录的 `scripts/lua/`；macOS 在 `Janu
 ## 项目目录
 
 保存版本将源文件写入当前设置根目录下 scripts/lua/，旁边的 index.json 保存索引。切换根目录会换库，不迁移授权或启动任务。
+
+![Lua 编辑器与 API 文档入口](../../../help/images/lua.jpg)

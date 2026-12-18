@@ -66,3 +66,5 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 | `proto:close()` | Release the script's protocol reference. To end a script-owned BLE connection and its live binding, call `dev:close()` or let the run end. |
 
 The installed protocol-frame example shows how to inspect the current binding, wait for a frame, and report a bounded result. There are no `on_rx` or `on_stop` callbacks or direct plotting calls.
+
+![Lua editor and API reference entry point](../../../help/images/lua.jpg)

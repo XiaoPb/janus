@@ -50,6 +50,9 @@ UART also has a [VT100 screen](../screens/uart/README.md): a dark interactive vi
 
 ## Documentation and contributing
 
+- [Janus Wiki](../help/en.md) · [中文 Wiki](../help/README.md)
+
+
 - [User guide](../guides/user-guide.md) · [Protocols](../guides/protocol-usage.md) · [Live waveforms](../guides/realtime-waveforms.md)
 - [Automation](../guides/39-automation-user-guide.md) · [Lua scripting](../guides/38-lua-automation-guide.md) · [Firmware updates](../screens/ota/README.md)
 - [Documentation index](../README.md) · [Project structure](../../PROJECT_STRUCTURE.md) · [Architecture](../architecture/overview.md) · [Development](../guides/development.md) · [Testing](../guides/testing.md)

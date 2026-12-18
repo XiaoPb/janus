@@ -69,3 +69,5 @@ Lua needs a matching optional worker packaged beside the executable. The other a
 A run allows up to eight devices including the starting device, 256 KiB of source, 16 MiB of VM memory, 100 ms of continuous computation, and a 60-second default overall deadline (10 minutes maximum). The budget is also bounded by the number of IPC calls (10,000), single read/write size (64 KiB), reporting size (256 KiB), and IPC frame size (1 MiB). A long wait cannot extend the overall deadline.
 
 Bundled examples cover PING/PONG, parameters, binary data, five encodings, multi-device waits, protocol frames and TCP listeners. The live examples require `run_live:bool=true` and separate grants. Windows and Linux portable distributions put samples in `scripts/lua/` beside the executable; the macOS app bundles them in `Contents/Resources/scripts/lua/`, and Linux DEB in `/usr/share/janus/scripts/lua/`. The editable library is determined by your storage root.
+
+![Lua editor and API reference entry point](../../../help/images/lua.jpg)

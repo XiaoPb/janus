@@ -11,6 +11,315 @@
   },
   "modules": [
     {
+      "id": "workspace",
+      "titles": {
+        "zh-CN": "工作区",
+        "en": "Workspace"
+      },
+      "sections": [
+        {
+          "id": "workspace.guide",
+          "titles": {
+            "zh-CN": "工作区与快捷键",
+            "en": "Workspace and shortcuts"
+          },
+          "zh-CN": "help/modules/workspace.md",
+          "en": "help/modules/workspace.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "workspace",
+              "alt": {
+                "zh-CN": "工作区与快捷键界面",
+                "en": "Workspace and shortcuts screen"
+              }
+            }
+          ]
+        }
+      ],
+      "modules": []
+    },
+    {
+      "id": "connections",
+      "titles": {
+        "zh-CN": "设备连接",
+        "en": "Connections"
+      },
+      "sections": [
+        {
+          "id": "uart.guide",
+          "titles": {
+            "zh-CN": "串口与 VT100",
+            "en": "Serial and VT100"
+          },
+          "zh-CN": "help/modules/uart.md",
+          "en": "help/modules/uart.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "uart",
+              "alt": {
+                "zh-CN": "串口与 VT100界面",
+                "en": "Serial and VT100 screen"
+              }
+            },
+            {
+              "id": "uart-vt100",
+              "alt": {
+                "zh-CN": "COM9 虚拟串口的 VT100 终端",
+                "en": "VT100 terminal on the COM9 virtual port"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ble.guide",
+          "titles": {
+            "zh-CN": "蓝牙 BLE",
+            "en": "Bluetooth LE"
+          },
+          "zh-CN": "help/modules/ble.md",
+          "en": "help/modules/ble.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "ble",
+              "alt": {
+                "zh-CN": "蓝牙 BLE界面",
+                "en": "Bluetooth LE screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "tcp.guide",
+          "titles": {
+            "zh-CN": "TCP 客户端与服务端",
+            "en": "TCP client and server"
+          },
+          "zh-CN": "help/modules/tcp.md",
+          "en": "help/modules/tcp.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "tcp",
+              "alt": {
+                "zh-CN": "TCP 客户端与服务端界面",
+                "en": "TCP client and server screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "rfc2217.guide",
+          "titles": {
+            "zh-CN": "RFC 2217",
+            "en": "RFC 2217"
+          },
+          "zh-CN": "help/modules/rfc2217.md",
+          "en": "help/modules/rfc2217.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "rfc2217",
+              "alt": {
+                "zh-CN": "RFC 2217界面",
+                "en": "RFC 2217 screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "mqtt.guide",
+          "titles": {
+            "zh-CN": "MQTT 连接与消息",
+            "en": "MQTT connections and messages"
+          },
+          "zh-CN": "help/modules/mqtt.md",
+          "en": "help/modules/mqtt.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "mqtt",
+              "alt": {
+                "zh-CN": "MQTT 连接与消息界面",
+                "en": "MQTT connections and messages screen"
+              }
+            }
+          ]
+        }
+      ],
+      "modules": []
+    },
+    {
+      "id": "analysis",
+      "titles": {
+        "zh-CN": "协议与绘图",
+        "en": "Protocols and charts"
+      },
+      "sections": [
+        {
+          "id": "protocols.guide",
+          "titles": {
+            "zh-CN": "设备协议与记录",
+            "en": "Device protocols and recording"
+          },
+          "zh-CN": "help/modules/protocols.md",
+          "en": "help/modules/protocols.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "protocols",
+              "alt": {
+                "zh-CN": "设备协议与记录界面",
+                "en": "Device protocols and recording screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "plot.guide",
+          "titles": {
+            "zh-CN": "绘图与 CSV",
+            "en": "Charts and CSV"
+          },
+          "zh-CN": "help/modules/plot.md",
+          "en": "help/modules/plot.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "plot",
+              "alt": {
+                "zh-CN": "绘图与 CSV界面",
+                "en": "Charts and CSV screen"
+              }
+            }
+          ]
+        }
+      ],
+      "modules": []
+    },
+    {
       "id": "automation",
       "titles": {
         "zh-CN": "自动化",
@@ -75,6 +384,15 @@
                     "en": "Availability and limits"
                   }
                 }
+              ],
+              "screenshots": [
+                {
+                  "id": "lua",
+                  "alt": {
+                    "zh-CN": "Lua 编辑器与 API 文档入口",
+                    "en": "Lua editor and API reference entry point"
+                  }
+                }
               ]
             },
             {
@@ -121,11 +439,253 @@
                     "en": "Protocols"
                   }
                 }
+              ],
+              "screenshots": [
+                {
+                  "id": "lua",
+                  "alt": {
+                    "zh-CN": "Lua 编辑器与 API 文档入口",
+                    "en": "Lua editor and API reference entry point"
+                  }
+                }
               ]
             }
           ]
         }
+      ],
+      "sections": [
+        {
+          "id": "automation.guide",
+          "titles": {
+            "zh-CN": "定时、序列与回复",
+            "en": "Timers, sequences, and replies"
+          },
+          "zh-CN": "help/modules/automation.md",
+          "en": "help/modules/automation.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "automation",
+              "alt": {
+                "zh-CN": "定时、序列与回复界面",
+                "en": "Timers, sequences, and replies screen"
+              }
+            }
+          ]
+        }
       ]
+    },
+    {
+      "id": "toolbox",
+      "titles": {
+        "zh-CN": "工具与升级",
+        "en": "Tools and firmware"
+      },
+      "sections": [
+        {
+          "id": "tools.guide",
+          "titles": {
+            "zh-CN": "工具箱",
+            "en": "Toolbox"
+          },
+          "zh-CN": "help/modules/tools.md",
+          "en": "help/modules/tools.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "tools",
+              "alt": {
+                "zh-CN": "工具箱界面",
+                "en": "Toolbox screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ota.guide",
+          "titles": {
+            "zh-CN": "固件升级",
+            "en": "Firmware updates"
+          },
+          "zh-CN": "help/modules/ota.md",
+          "en": "help/modules/ota.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "ota",
+              "alt": {
+                "zh-CN": "SMP / MCUmgr 升级页面",
+                "en": "SMP / MCUmgr update screen"
+              }
+            },
+            {
+              "id": "ota-goodix",
+              "alt": {
+                "zh-CN": "Goodix 升级页面",
+                "en": "Goodix update screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "factory.guide",
+          "titles": {
+            "zh-CN": "GH3220 离线产测",
+            "en": "GH3220 offline production-test rehearsal"
+          },
+          "zh-CN": "help/modules/factory.md",
+          "en": "help/modules/factory.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "factory",
+              "alt": {
+                "zh-CN": "GH3220 离线产测界面",
+                "en": "GH3220 offline production-test rehearsal screen"
+              }
+            }
+          ]
+        }
+      ],
+      "modules": []
+    },
+    {
+      "id": "preferences",
+      "titles": {
+        "zh-CN": "设置与更新",
+        "en": "Settings and updates"
+      },
+      "sections": [
+        {
+          "id": "settings.guide",
+          "titles": {
+            "zh-CN": "设置与存储",
+            "en": "Settings and storage"
+          },
+          "zh-CN": "help/modules/settings.md",
+          "en": "help/modules/settings.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "settings",
+              "alt": {
+                "zh-CN": "设置与存储界面",
+                "en": "Settings and storage screen"
+              }
+            }
+          ]
+        },
+        {
+          "id": "updates.guide",
+          "titles": {
+            "zh-CN": "关于、更新与反馈",
+            "en": "About, updates, and feedback"
+          },
+          "zh-CN": "help/modules/updates.md",
+          "en": "help/modules/updates.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "updates",
+              "alt": {
+                "zh-CN": "关于、更新与反馈界面",
+                "en": "About, updates, and feedback screen"
+              }
+            }
+          ]
+        }
+      ],
+      "modules": []
     }
   ]
 }

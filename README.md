@@ -50,6 +50,9 @@ MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 
 
 ## 文档与贡献
 
+- [Janus Wiki（中文）](docs/help/README.md) · [English Wiki](docs/help/en.md)
+
+
 - [用户指南](docs/guides/user-guide.md) · [协议用法](docs/guides/protocol-usage.md) · [实时波形](docs/guides/realtime-waveforms.md)
 - [自动化](docs/guides/39-automation-user-guide.md) · [Lua 脚本](docs/guides/38-lua-automation-guide.md) · [固件升级](docs/screens/ota/README.md)
 - [文档索引](docs/README.md) · [项目结构](PROJECT_STRUCTURE.md) · [架构](docs/architecture/overview.md) · [开发](docs/guides/development.md) · [测试](docs/guides/testing.md)
