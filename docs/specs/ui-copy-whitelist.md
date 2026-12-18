@@ -50,6 +50,8 @@
 
 - 设置 → MCP：授权 TCP 连接 / Authorized TCP connections；接收与状态 / Receive and status、发送数据 / Send data、串口线路控制 / Serial line control；管理连接 / Manage connections、允许打开的连接 / Approved connection profiles；客户端 / Client（加编号）；对端按连接显示真实地址。
 
+- Windows MCP 托盘：关闭 Janus？ / Close Janus?；收起到系统托盘后，本机 MCP 仍保持运行。 / Keep Janus in the system tray to leave local MCP running.；取消 / Cancel、退出 Janus / Exit Janus、打开 Janus / Open Janus、收起到系统托盘 / Keep in system tray、Janus 本机 MCP / Janus Local MCP。注册失败：系统托盘不可用 / System tray unavailable；Janus 窗口仍打开，本机 MCP 未停止。 / Janus is still open; local MCP has not been stopped.
+
 ## 本地 MCP 开发预览（Windows，默认关闭）
 
 - 本地 MCP（开发预览） / Local MCP (Development Preview)；波形 / Waveform；开始配对 / Start Pairing；配对中 / Pairing；不共享统计 / No Statistics；冻结视口统计 / Frozen Viewport Statistics。

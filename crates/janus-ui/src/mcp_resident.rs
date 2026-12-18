@@ -184,7 +184,17 @@ pub(crate) struct Resident {
     trust_in_progress: bool,
 }
 impl Resident {
-    fn stop(&mut self) {
+    #[cfg(windows)]
+    pub(crate) fn running(&self) -> bool {
+        self.enabled && self.grants.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn waiting_for_trust(&self) -> bool {
+        self.trust_in_progress
+    }
+
+    pub(crate) fn stop(&mut self) {
         if let Some(stop) = self.shutdown.take() {
             let _ = stop.send(());
         }
@@ -956,6 +966,13 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                             app.preferences.mcp_resident.failed = true;
                         }
                         Message::Trust(id) => {
+                            #[cfg(windows)]
+                            if app.mcp_window.hidden() {
+                                if let Ok(mut auth) = grants.lock() {
+                                    auth.revoke(id);
+                                }
+                                return true;
+                            }
                             if !grants
                                 .lock()
                                 .is_ok_and(|auth| auth.pending_approval(id, Instant::now()))

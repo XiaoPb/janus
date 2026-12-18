@@ -183,6 +183,8 @@ pub struct JanusApp {
     rail: state::navigation::Rail,
     input: state::shell_input::ShellInput,
     preferences: pages::settings::Preferences,
+    #[cfg(windows)]
+    mcp_window: mcp_window::State,
     toolbox: pages::tools::Toolbox,
     devices_ui: pages::connect::DeviceWorkspace,
     protocol_panel: pages::protocols::ProtocolPanel,
@@ -495,6 +497,8 @@ impl JanusApp {
             rail: state::navigation::Rail::initial(preferences.applied().main_sidebar_expanded),
             input: state::shell_input::ShellInput::new(window, cx),
             preferences,
+            #[cfg(windows)]
+            mcp_window: mcp_window::State::default(),
             toolbox: pages::tools::Toolbox::with_automation_root(automation_root),
             devices_ui: Default::default(),
             protocol_panel: pages::protocols::ProtocolPanel::new(window, cx),
@@ -1281,6 +1285,10 @@ impl Render for JanusApp {
     }
 }
 mod mcp_resident;
+#[cfg(windows)]
+mod mcp_tray_windows;
+#[cfg(windows)]
+mod mcp_window;
 mod shell;
 
 fn theme_for_appearance(appearance: WindowAppearance) -> ThemeMode {
@@ -1667,6 +1675,11 @@ pub fn run() {
             });
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
+                #[cfg(windows)]
+                {
+                    let app = app.downgrade();
+                    let _ = cx.update(|cx| handle.update(cx, |_, window, cx| mcp_window::install(window, cx, app)));
+                }
                 #[cfg(windows)]
                 if theme::material::native_enabled() {
                     // WindowState::style paints the opaque kit background beneath Janus.
