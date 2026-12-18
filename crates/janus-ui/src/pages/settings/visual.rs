@@ -118,7 +118,7 @@ pub(super) fn rail(
     for (i, section) in SECTIONS.into_iter().enumerate() {
         let selected = section == state.section;
         let title = if section == About {
-            word(locale == "en", "关于与更新", "About & updates")
+            about_title(locale)
         } else {
             labels(locale, section.label_key())
         };
@@ -1198,6 +1198,14 @@ fn about_expander(
         )
 }
 
+pub(super) fn about_title(locale: &str) -> &'static str {
+    if crate::windows_delivery::current().github_checks() {
+        word(locale == "en", "关于与更新", "About & updates")
+    } else {
+        word(locale == "en", "关于", "About")
+    }
+}
+
 fn privacy_policy_url(locale: &str) -> &'static str {
     if locale == "en" {
         "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.en.md"
@@ -1290,21 +1298,24 @@ pub(super) fn about(
                 .child(note(&t, crate::components::app_icon::TABLER_LICENSE)),
         );
     }
-    let info = group(&t).child(
-        about_expander(
-            t,
-            "update-details",
-            IconId::Export,
-            w("更新", "Updates"),
-            p.update_info,
+    let github_updates = crate::windows_delivery::current().github_checks();
+    let info = group(&t).when(github_updates, |card| {
+        card.child(
+            about_expander(
+                t,
+                "update-details",
+                IconId::Export,
+                w("更新", "Updates"),
+                p.update_info,
+            )
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.preferences.update_info = !app.preferences.update_info;
+                cx.notify()
+            })),
         )
-        .on_click(cx.listener(|app, _, _, cx| {
-            app.preferences.update_info = !app.preferences.update_info;
-            cx.notify()
-        })),
-    );
-    let info = info.when(p.update_info, |card| {
-        card.child(disclosure_body(&t).child(updates::panel(p, &t, locale, cx)))
+        .when(p.update_info, |card| {
+            card.child(disclosure_body(&t).child(updates::panel(p, &t, locale, cx)))
+        })
     });
     let info = info.child(
         about_expander(
@@ -1381,7 +1392,11 @@ pub(super) fn about(
         card.child(disclosure_body(&t).child(feedback::panel(&t, locale, summary, p, cx)))
     });
     (
-        result.child(caption(w("更新与帮助", "Updates and help"))),
+        result.child(caption(if github_updates {
+            w("更新与帮助", "Updates and help")
+        } else {
+            w("帮助", "Help")
+        })),
         info,
     )
 }

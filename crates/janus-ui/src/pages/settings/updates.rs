@@ -35,6 +35,9 @@ impl State {
 }
 
 fn set_options(p: &mut Preferences, channel: Option<Channel>, auto: bool) {
+    if !crate::windows_delivery::current().github_checks() {
+        return;
+    }
     if !p.memory_only && p.restore_issue.is_some() {
         p.updates.save_failed = true;
         return;
@@ -67,13 +70,20 @@ fn set_options(p: &mut Preferences, channel: Option<Channel>, auto: bool) {
 }
 
 pub(crate) fn check_if_due(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
-    if app.preferences.applied().auto_check_updates && app.preferences.updates.due(Instant::now()) {
+    if crate::windows_delivery::current().github_checks()
+        && app.preferences.applied().auto_check_updates
+        && app.preferences.updates.due(Instant::now())
+    {
         start_check(app, cx);
     }
 }
 
 fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
-    if app.is_mock() || app.preferences.memory_only || app.preferences.updates.in_flight {
+    if !crate::windows_delivery::current().github_checks()
+        || app.is_mock()
+        || app.preferences.memory_only
+        || app.preferences.updates.in_flight
+    {
         return;
     }
     let channel = app

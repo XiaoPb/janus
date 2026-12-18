@@ -1630,6 +1630,9 @@ impl PlotWorkspace {
         .detach();
     }
     fn save(&mut self, task: Export, cx: &mut Cx<'_>) {
+        let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into())) else {
+            return;
+        };
         let tab = self.pane.active;
         let (name, ext) = match &task {
             Export::Csv(_) => ("selection.csv", "csv"),
@@ -1643,7 +1646,7 @@ impl PlotWorkspace {
         }
         doc.saving = true;
         doc.notice = Some("等待选择保存位置…".into());
-        let picker = cx.prompt_for_new_path(std::path::Path::new("."), Some(name));
+        let picker = cx.prompt_for_new_path(&dir, Some(name));
         cx.spawn(async move |this, cx| {
             let outcome = match picker.await {
                 Ok(Ok(Some(path))) => {

@@ -22,6 +22,7 @@ pub mod state;
 pub mod theme;
 pub mod title_bar;
 pub mod ui;
+mod windows_delivery;
 
 rust_i18n::i18n!("../../locales", fallback = "en");
 
@@ -965,9 +966,11 @@ impl JanusApp {
     }
 
     pub fn reset_data_path(&mut self) {
-        let settings = self.service.settings_mut();
-        settings.set_data_path(janus_services::SettingsStore::default_data_path());
-        settings.save();
+        if let Some(root) = platform_paths::default_recording_root() {
+            let settings = self.service.settings_mut();
+            settings.set_data_path(root.join("data").to_string_lossy().into_owned());
+            settings.save();
+        }
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {

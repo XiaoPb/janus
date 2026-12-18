@@ -56,12 +56,12 @@ fn save(app: &mut JanusApp, text: String, en: bool, cx: &mut Context<'_, JanusAp
     if app.preferences.feedback.saving {
         return;
     }
-    let dir = app
-        .preferences
-        .state
-        .applied
-        .storage_root()
-        .unwrap_or_else(|| ".".into());
+    let Some(dir) = crate::platform_paths::export_start_dir(
+        app.preferences.state.applied.storage_root(),
+        || Some(".".into()),
+    ) else {
+        return;
+    };
     let name = format!(
         "Janus-feedback-{}.txt",
         janus_core::time::local_now().strftime("%Y%m%d-%H%M%S")

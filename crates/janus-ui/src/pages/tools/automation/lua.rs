@@ -461,7 +461,10 @@ fn export_script(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     };
     let source = ws.lua.source.read(cx).value().to_string();
     let owner = ws.owner;
-    let picker = cx.prompt_for_new_path(std::path::Path::new("."), Some("script.lua"));
+    let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into())) else {
+        return;
+    };
+    let picker = cx.prompt_for_new_path(&dir, Some("script.lua"));
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(mut path))) = picker.await else {
             return;

@@ -147,14 +147,15 @@ fn save(
     if f.tools.export == State::Saving {
         return;
     }
-    let Some(exe) = std::env::current_exe().ok() else {
+    let Some(dir) = crate::platform_paths::export_start_dir(None, || {
+        Some(std::env::current_exe().ok()?.parent()?.to_owned())
+    }) else {
         f.tools.export = State::Failed;
         cx.notify();
         return;
     };
-    let Some(dir) = exe.parent() else { return };
     let filename = format!("{kind}-{id}.txt");
-    let picker = cx.prompt_for_new_path(dir, Some(&filename));
+    let picker = cx.prompt_for_new_path(&dir, Some(&filename));
     f.tools.export = State::Saving;
     cx.notify();
     cx.spawn(async move |this, cx| {

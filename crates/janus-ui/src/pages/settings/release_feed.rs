@@ -1,4 +1,5 @@
 //! Bounded, read-only release discovery. No credentials, redirects or executable downloads.
+use crate::windows_delivery::{self, Delivery};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
@@ -29,6 +30,7 @@ pub(crate) enum Check {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FeedError {
+    DisabledForDelivery,
     Network,
     Timeout,
     Http(u16),
@@ -45,6 +47,13 @@ impl std::error::Error for FeedError {}
 
 /// Blocking entry point; call on a background worker, not on the GPUI thread.
 pub(crate) fn check(channel: Channel) -> Result<Check, FeedError> {
+    check_for_delivery(windows_delivery::current(), channel)
+}
+
+fn check_for_delivery(delivery: Delivery, channel: Channel) -> Result<Check, FeedError> {
+    if !delivery.github_checks() {
+        return Err(FeedError::DisabledForDelivery);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -330,6 +339,16 @@ fn select_entries<A: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_or_unidentified_delivery_cannot_reach_the_release_feed() {
+        for delivery in [super::Delivery::Store, super::Delivery::Unknown] {
+            assert_eq!(
+                super::check_for_delivery(delivery, super::Channel::Stable),
+                Err(super::FeedError::DisabledForDelivery)
+            );
+        }
+    }
+
     use super::*;
     use serde_json::{Value, json};
 

@@ -14,7 +14,7 @@
 ## 哪些操作涉及第三方
 
 - **设备和连接端点**：在你选择连接、发送时，所选设备、TCP 对端或 MQTT Broker 会接收建立连接所需的信息及你发送的数据；你启动的自动化也可按其规则收发。所选服务器或其他参与方可能有自己的处理与留存规则。
-- **更新和网页**：自动检查默认关闭。手动检查或启用自动检查后，Janus 会向 GitHub Releases 查询版本。Janus 不在更新查询中附带调试负载、应用日志或 MQTT 凭据，也不要求 GitHub 登录。打开项目、发布页或隐私链接时，浏览器会向网站发出常规网页请求，网站可能获知 IP 等访问元数据。参见 [GitHub 隐私声明](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)。
+- **更新和网页**：支持 GitHub 检查的发行版本默认关闭自动检查；手动检查或启用自动检查后，Janus 会向 GitHub Releases 查询版本。Microsoft Store 发行版由商店管理更新，不发起这类查询。Janus 不在更新查询中附带调试负载、应用日志或 MQTT 凭据，也不要求 GitHub 登录。打开项目、发布页或隐私链接时，浏览器会向网站发出常规网页请求，网站可能获知 IP 等访问元数据。参见 [GitHub 隐私声明](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)。
 - **反馈**：诊断摘要在本机预览、复制或保存。打开 GitHub 反馈表单不会自动附带摘要或提交内容。只有你主动提交问题或发送邮件时，相关内容才交给 GitHub、邮件服务和收件人；公开 Issue 的内容可能被其他人查看。你主动发送的资料用于回复、复现和处理问题；提交前请删除凭据、设备标识、地址、主题、个人路径与敏感负载。
 - **Microsoft Store 发行**：网页登录、获取和安装应用等 Store 相关活动由 Microsoft 处理；参见 [Microsoft 隐私声明](https://privacy.microsoft.com/zh-cn/privacystatement)。
 

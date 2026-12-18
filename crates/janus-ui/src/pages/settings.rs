@@ -680,11 +680,7 @@ impl Preferences {
         let section = self.state.section;
         let en = locale == "en";
         let name = if section == About {
-            if en {
-                "About & updates"
-            } else {
-                "关于与更新"
-            }
+            visual::about_title(locale)
         } else {
             labels(locale, section.label_key())
         };
@@ -733,7 +729,7 @@ pub fn render(
             .text_size(gpui_kit::rems(22. / 14.))
             .font_weight(FontWeight::BOLD)
             .child(if section == About {
-                w("关于与更新", "About & updates")
+                visual::about_title(locale)
             } else {
                 l(section.label_key())
             }),

@@ -228,7 +228,10 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
         i.binding = None;
         i.enabled = false;
     });
-    let picker = cx.prompt_for_new_path(Path::new("."), Some("automation.json"));
+    let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into())) else {
+        return;
+    };
+    let picker = cx.prompt_for_new_path(&dir, Some("automation.json"));
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(mut path))) = picker.await else {
             return;

@@ -18,10 +18,22 @@
 - [ ] 新建独立 Store MSIX 暂存目录和 Manifest，使用实际 Partner Center Identity 与经过验收的最低 Windows 版本、架构。建议首批做 Windows x64；Arm64 等待对应构建和原生验证，不能把 x64 当原生 Arm 兼容证明。放入可执行文件、必要资源和再分发许可。按需验证 Lua Worker／资源路径在打包后仍能工作，不打包本机配置、录制、密钥或签名材料。
 - [ ] 版本使用四段数字、第四段 `0`。当项目主版本 ≥1 时可按 `X.Y.Z.0` 对齐；对于仍为 `0.x.y` 的项目版本，Microsoft 对 Windows 10/11 UWP 商店包明确要求首段非零；在实际 Win32 MSIX 上传规则确认前，为首包预留独立映射（建议 `1.0.0.0`），不要假定 `0.x.y.0` 已可提交。应用显示版本不因此改动。记录映射并按同一身份维持更新顺序，提交前由实际上传验证。
 - [ ] 评估桌面 Win32 的中完整性（非管理员）方式。若以 full trust 打包，按 Manifest 规则声明 `runFullTrust`，在提交说明解释正常用户权限下的串口、BLE、网络和可选本机 Worker；仅声明候选实现真实需要的能力。不要为方便增加宽泛文件权限或安装驱动。
-- [ ] 安装目录只读。Store/MSIX 默认把偏好、日志、录制和脚本写到经验证的用户可写位置；保留明确选择的存储目录，验证不能写时有提示，不重用便携版 EXE 旁默认写法。不在后台自行替换 Store 包的文件；Store 包更新走商店。核对链接按钮可用但不会启动外部升级路径。
+- [ ] 安装目录只读。能确认包族名的 Windows 包使用每用户的 `%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Janus`，配置、MCP 信任与默认工作区都与独立版分开。无有效包族名或绝对用户数据目录时不选默认写入目录，不退回 EXE 或当前工作目录旁。不自动迁移独立版或旧文件；各发行版保留各自明确保存的自选根目录。验证卸载、升级、首次运行及同机 Store／非打包共存的目录行为。
+- [ ] 按下方发行通道矩阵校验「关于与更新」可见操作及实际后台流量；不得只隐藏按钮却继续检查。隐私和支持链接在各通道仍可手动打开。Janus 的 GitHub 检查仅查询版本及打开对应发布页，不自行安装或替换程序。
 - [ ] 商店签名与本地分发区分：Store 在认证通过后重新签署 MSIX；不等于替 GitHub 独立 MSIX 或 MSI/EXE 签名。侧载测试使用独立、可信的测试签名及测试机器；不把本机开发证书当成商店发布者证书。
 
-依据：[MSIX 包要求与版本](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements) · [Manifest 手工配置](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-manual-conversion) · [能力声明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/app-capability-declarations) · [MSIX 容器与存储](https://learn.microsoft.com/en-us/windows/msix/msix-containerization-overview)。
+### Windows 发行通道与更新验收矩阵
+
+| 运行时分类 | 关于页与更新行为 | 默认写入目录 |
+| --- | --- | --- |
+| 系统明确返回无包身份（便携版、独立 EXE／MSI） | 现有 GitHub Releases 手动检查和发布页链接；用户启用时可自动检查 | 延用现有非打包默认值 |
+| 已打包，系统报告签名类型 `None` / `Developer` / `Enterprise` | 与非打包版相同；不直接下载安装，不改变 Windows 的侧载与签名验证 | 能确认包族名时使用该包的 LocalCache；否则无默认根目录 |
+| 已打包，系统报告签名类型 `Store` | 关于页不展示 GitHub 检查或自动检查设置；不访问 GitHub Releases；商店负责升级 | 能确认包族名时使用该包的 LocalCache；否则无默认根目录 |
+| 包身份／签名类型查询失败，或 `System`／未知签名类型 | 不推断为非打包发行，禁用 GitHub 更新操作与调度 | 能确认包族名时使用该包的 LocalCache；否则无默认根目录 |
+
+先判断 Windows 是否有包身份，再读取已打包应用的系统签名类型；不能用文件名、文件位置、PE 的 Authenticode 签名或环境变量替代。签名类型仅用于选择更新通道，不表示证书已被信任或允许安装。包类型、更新路径与实际页面可见性都要以真正安装的候选包复核；未运行 Store 认证包不可记为通过。
+
+依据：[包身份检测](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getcurrentpackagefullname) · [Package.Current](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package.current) · [PackageSignatureKind](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.packagesignaturekind) · [Store 托管更新](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/publish-update-to-your-app-on-store) · [MSIX 包要求与版本](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements) · [Manifest 手工配置](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-manual-conversion) · [能力声明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/app-capability-declarations) · [MSIX 容器与存储](https://learn.microsoft.com/en-us/windows/msix/msix-containerization-overview)。
 
 ## 3. 安装、数据和认证验收
 
