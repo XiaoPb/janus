@@ -152,6 +152,31 @@ fn negotiate(socket: &mut TcpStream) -> Decoder {
     }
     d
 }
+fn assert_peer_closed(socket: &mut TcpStream) {
+    let observed = socket.read(&mut [0; 1]);
+    assert!(
+        matches!(observed, Ok(0))
+            || matches!(observed, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset),
+        "expected EOF or connection reset, got {observed:?}"
+    );
+}
+
+fn wait_for_server_status(server: &Rfc2217Server, expected: ServerStatus) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let observed = server.status();
+        if observed == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "expected {expected:?}, got {observed:?}, last error: {:?}",
+            server.last_error()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn exclusive_lease_requires_negotiation_and_releases_on_disconnect() {
     let (mut server, opens, closes, commands) = echo_server();
@@ -159,18 +184,23 @@ fn exclusive_lease_requires_negotiation_and_releases_on_disconnect() {
     let mut rogue = bounded_socket(addr);
     let mut start = [0; 15];
     rogue.read_exact(&mut start).unwrap();
+    assert_eq!(server.status(), ServerStatus::Negotiating);
+    assert_eq!(opens.load(Ordering::SeqCst), 0);
+    // A competing socket is rejected even before the server opens serial.
+    assert_peer_closed(&mut bounded_socket(addr));
     assert_eq!(opens.load(Ordering::SeqCst), 0);
     rogue.write_all(b"not telnet").unwrap();
-    let _ = rogue.read(&mut [0; 1]);
+    assert_peer_closed(&mut rogue);
+    wait_for_server_status(&server, ServerStatus::Listening);
     assert_eq!(opens.load(Ordering::SeqCst), 0);
+
     let mut main = bounded_socket(addr);
     let mut d = negotiate(&mut main);
-    let mut other = bounded_socket(addr);
-    let observed = other.read(&mut [0; 1]);
-    assert!(
-        matches!(observed, Ok(0))
-            || matches!(observed,Err(ref e) if e.kind()==io::ErrorKind::ConnectionReset)
-    );
+    // Client negotiation completion does not synchronize the server's lease.
+    wait_for_server_status(&server, ServerStatus::Connected);
+    assert_eq!(server.peer_addr(), Some(main.local_addr().unwrap()));
+    assert_peer_closed(&mut bounded_socket(addr));
+    assert_eq!(server.peer_addr(), Some(main.local_addr().unwrap()));
     assert_eq!(opens.load(Ordering::SeqCst), 1);
     let mut bytes = Command::Parity(4).encode(Role::Client).unwrap();
     bytes.extend(encode_data(&[255, 0, 128, 255]));
@@ -193,20 +223,13 @@ fn exclusive_lease_requires_negotiation_and_releases_on_disconnect() {
     assert_eq!(reply, Some(Command::Parity(3)));
     assert_eq!(*commands.lock().unwrap(), [Command::Parity(4)]);
     drop(main);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while server.status() != ServerStatus::Listening {
-        assert!(std::time::Instant::now() < until);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_for_server_status(&server, ServerStatus::Listening);
     assert_eq!(closes.load(Ordering::SeqCst), 1);
     assert_eq!(server.peer_addr(), None);
     let mut next = bounded_socket(addr);
     negotiate(&mut next);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while server.status() != ServerStatus::Connected {
-        assert!(std::time::Instant::now() < until);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_for_server_status(&server, ServerStatus::Connected);
+    assert_eq!(server.peer_addr(), Some(next.local_addr().unwrap()));
     server.stop().unwrap();
     assert_eq!(opens.load(Ordering::SeqCst), 2);
     assert_eq!(closes.load(Ordering::SeqCst), 2);
