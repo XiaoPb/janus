@@ -368,6 +368,13 @@
                 "zh-CN": "注意事项",
                 "en": "Things to know"
               }
+            },
+            {
+              "id": "mixed-log-tests",
+              "headings": {
+                "zh-CN": "混合日志验收矩阵",
+                "en": "Mixed-log test matrix"
+              }
             }
           ],
           "screenshots": [
