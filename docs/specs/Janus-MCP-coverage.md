@@ -5,9 +5,9 @@ The unified resident server is loopback-only. First-use trust authenticates the 
 | Area | Resident surface | Missing work and acceptance |
 | --- | --- | --- |
 | Application and workspace | Separate MCP settings, client templates, revocation and explicit selection of a live route | Add app navigation and non-sensitive preference operations using typed app actions; verify tab liveness, window ownership, persisted settings and revocation. Do not expose credentials, raw configuration files or permission administration to MCP. |
-| Session management | Client-local handles; approved profiles and separately enabled direct serial/BLE/TCP/MQTT opens; only the owner can close | Verify revocation, reconnect generations, per-client isolation, and absence of inherited grants. |
+| Session management | Client-local handles; separately enabled direct serial/BLE/TCP/RFC 2217/MQTT opens; only the owner can close | Verify revocation, reconnect generations, per-client isolation, and absence of inherited grants. |
 | UART | Local port discovery, typed direct open, counters, bounded RX, TX and receipt, modem inputs, DTR/RTS | Serial reconfiguration, break and terminal actions are still separate. Check stale handles and RTS conflicts. |
-| TCP / RFC 2217 | Direct TCP client dial with numeric address policy, accepted peer routes, approved RFC 2217 client data | Remote serial configuration and listener administration remain separate. |
+| TCP / RFC 2217 | Direct TCP client dial with numeric address policy, and RFC 2217 client data with an IP address | Remote serial configuration and listener administration remain separate. |
 | BLE | Windows native scan, bounded GATT inspection, and owned connections with validated RX/TX characteristics | Verify duplicate characteristic UUIDs fail closed; device-specific tests need explicit scope. |
 | MQTT | Direct 3.1.1/5 TCP/WS, TLS/WSS from saved local profile, optional locally approved credentials, exact RX/TX, SUBACK before RX readiness, QoS 0 TX | Dynamic subscriptions, QoS 1/2, retained publish, MQTT 5 properties and session recovery remain separate. |
 | Protocols | Not exposed in the resident API | Start with exact-generation protocol status, then typed binding/configuration, decoded data, validated requests and replies. Check BLE RX/TX route match, epoch and absence of unrelated history. |

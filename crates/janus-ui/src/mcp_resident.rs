@@ -269,7 +269,7 @@ impl Direct {
             "uart_open" => Self::Uart,
             "ble_scan" | "ble_scan_results" => Self::BleDiscovery,
             "ble_open" | "ble_characteristics" | "ble_inspect" | "ble_inspect_result" => Self::Ble,
-            "tcp_open" => Self::Tcp,
+            "tcp_open" | "rfc2217_open" => Self::Tcp,
             "mqtt_open" => Self::Mqtt,
             _ => return None,
         })
@@ -491,18 +491,7 @@ impl Resident {
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn selected(&self, owner: ClientId, key: SessionKey, scope: &Scope) -> bool {
-        self.clients
-            .iter()
-            .find(|c| c.id == owner)
-            .is_some_and(|client| {
-                client
-                    .devices
-                    .iter()
-                    .any(|device| device.route.binding == Some(key) && &device.route.scope == scope)
-            })
-    }
-
+    #[cfg(test)]
     fn toggle_device(&mut self, owner: ClientId, key: SessionKey, label: String, scope: Scope) {
         if self.editing != Some(owner) {
             return;
@@ -533,6 +522,7 @@ impl Resident {
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
 
+    #[cfg(test)]
     fn toggle_profile(&mut self, owner: ClientId, target: connection::Target) {
         if self.editing != Some(owner) || !self.permissions.connections || !target.valid() {
             return;
@@ -788,6 +778,10 @@ fn direct_tools(mask: u16) -> Vec<Value> {
         tool("tcp_open", "Connect to one TCP endpoint by host or IP address.", &["host","port"], json!({
             "host":string(),"port":number(1,65_535)
         })),
+        tool("rfc2217_open", "Open an RFC 2217 client data stream at an IP address or localhost.", &["host","port"], json!({
+            "host":string(),"port":number(1,65_535),"baud_rate":number(1,4_000_000),
+            "data_bits":number(5,8),"parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2)
+        })),
         tool("mqtt_open", "Connect to one MQTT broker. Configure the exact topics used by this connection; TLS/WSS use a local saved profile.", &[], json!({
             "host":string(),"port":number(1,65_535),"profile_name":string(),
             "version":{"enum":["3.1.1","5"]},"ws_path":string(),"rx_topic":string(),"tx_topic":string(),"authenticated":{"type":"boolean"}
@@ -822,6 +816,29 @@ fn direct_string<'a>(
         None => default?,
     };
     (value.len() <= max && !value.chars().any(char::is_control)).then_some(value)
+}
+
+fn direct_serial(
+    args: &serde_json::Map<String, Value>,
+    port: &str,
+) -> Option<janus_services::ConnectParams> {
+    let baud_rate = direct_number(args, "baud_rate", Some(115200_u32))
+        .filter(|n| (1..=4_000_000).contains(n))?;
+    let data_bits = direct_number(args, "data_bits", Some(8_u8)).filter(|n| (5..=8).contains(n))?;
+    let stop_bits = direct_number(args, "stop_bits", Some(1_u8)).filter(|n| (1..=2).contains(n))?;
+    let parity = match direct_string(args, "parity", Some("none"), 4)? {
+        "none" => janus_services::Parity::None,
+        "even" => janus_services::Parity::Even,
+        "odd" => janus_services::Parity::Odd,
+        _ => return None,
+    };
+    Some(janus_services::ConnectParams {
+        port_name: port.to_owned(),
+        baud_rate,
+        data_bits,
+        parity,
+        stop_bits,
+    })
 }
 
 fn direct_topic(topic: &str) -> bool {
@@ -880,26 +897,8 @@ fn execute_direct(
             let Some(port) = direct_string(args, "port", None, 256) else {
                 return failure("Invalid serial port");
             };
-            let Some(baud_rate) = direct_number(args, "baud_rate", Some(115200_u32))
-                .filter(|n| (1..=4_000_000).contains(n))
-            else {
-                return failure("Invalid baud rate");
-            };
-            let Some(data_bits) =
-                direct_number(args, "data_bits", Some(8_u8)).filter(|n| (5..=8).contains(n))
-            else {
-                return failure("Invalid data bits");
-            };
-            let Some(stop_bits) =
-                direct_number(args, "stop_bits", Some(1_u8)).filter(|n| (1..=2).contains(n))
-            else {
-                return failure("Invalid stop bits");
-            };
-            let parity = match direct_string(args, "parity", Some("none"), 4) {
-                Some("none") => janus_services::Parity::None,
-                Some("even") => janus_services::Parity::Even,
-                Some("odd") => janus_services::Parity::Odd,
-                _ => return failure("Invalid parity"),
+            let Some(serial) = direct_serial(args, port) else {
+                return failure("Invalid serial parameters");
             };
             if !app
                 .service
@@ -908,13 +907,7 @@ fn execute_direct(
             {
                 return failure("Serial port not present in the local inventory");
             }
-            connection::Target::Uart(janus_services::ConnectParams {
-                port_name: port.to_owned(),
-                baud_rate,
-                data_bits,
-                parity,
-                stop_bits,
-            })
+            connection::Target::Uart(serial)
         }
         "ble_scan" if only(&["seconds"]) => {
             if owner
@@ -1033,7 +1026,7 @@ fn execute_direct(
             let Some(id) = resident.next_scan.checked_add(1) else {
                 return failure("Inspection ID exhausted");
             };
-            let Ok(reservation) = app.devices_ui.reserve_lua_ble(peer) else {
+            let Ok(reservation) = app.devices_ui.reserve_mcp_ble(peer) else {
                 return failure("BLE peripheral unavailable or busy");
             };
             let peer = peer.clone();
@@ -1129,6 +1122,30 @@ fn execute_direct(
                 return failure("Invalid TCP port");
             };
             connection::Target::DirectTcp(host, port, scope)
+        }
+        "rfc2217_open"
+            if only(&[
+                "host",
+                "port",
+                "baud_rate",
+                "data_bits",
+                "parity",
+                "stop_bits",
+            ]) =>
+        {
+            let Some((host, _)) = direct_string(args, "host", None, 64)
+                .and_then(|h| connection::direct_host(h, allow_public))
+                .filter(|(h, _)| h.parse::<std::net::IpAddr>().is_ok())
+            else {
+                return failure("Use a permitted RFC 2217 IP address or localhost");
+            };
+            let Some(port) = direct_number::<u16>(args, "port", None).filter(|p| *p != 0) else {
+                return failure("Invalid RFC 2217 port");
+            };
+            let Some(serial) = direct_serial(args, "RFC2217") else {
+                return failure("Invalid serial parameters");
+            };
+            connection::Target::Rfc2217(host, port, serial)
         }
         "mqtt_open"
             if only(&[
@@ -1265,7 +1282,7 @@ fn execute_direct(
     let Some(id) = resident.next_profile.checked_add(1) else {
         return failure("Connection ID exhausted");
     };
-    let Ok(guard) = target.reserve(&mut app.devices_ui) else {
+    let Ok(guard) = target.reserve_direct(&mut app.devices_ui) else {
         return failure("Device unavailable or busy");
     };
     let Ok(job) = connection::Job::start_guarded(&app.service, &target, guard) else {
@@ -1509,6 +1526,9 @@ fn connection_call(
                     Some((id, _)) => output(json!({"status":"connected","device":id})),
                     None => output(json!({"status":"connecting"})),
                 };
+            }
+            if p.direct.is_some() {
+                return failure("Start a new direct connection");
             }
             if open >= connection::MAX_OPEN || owner.devices.len() >= MAX_DEVICE_GRANTS_PER_CLIENT {
                 return failure("Connection limit reached");
@@ -1962,6 +1982,18 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             .gap(px(space::SM))
     };
     let controls = || div().flex().flex_wrap().items_center().gap(px(space::SM));
+    // Two fixed alignment rails: growing label column and a non-shrinking
+    // control column. Long translations can wrap without shifting the switch.
+    let permission_row = |label| {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(space::MD))
+            .py(px(space::XS))
+            .child(div().flex_1().min_w_0().child(label))
+    };
     let access = w("允许 AI 客户端访问", "Allow AI client access");
     let mut root =
         div().flex().flex_col().gap(px(space::SM)).child(card(
@@ -2132,7 +2164,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             w("自定义", "Custom"),
         ));
     }
-    let mut capabilities = div().flex().flex_wrap().gap(px(space::SM));
+    let mut capabilities = div().w_full().flex().flex_col();
     for (i, capability, label) in [
         (
             0_usize,
@@ -2152,23 +2184,18 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         ),
     ] {
         capabilities = capabilities.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(space::XS))
-                .child(label)
-                .child(
-                    Switch::new(("resident-mcp-capability", i))
-                        .accessibility_label(label)
-                        .checked(s.permissions.get(capability))
-                        .on_change(cx.listener(move |app, enabled: &bool, _, cx| {
-                            let state = &mut app.preferences.mcp_resident;
-                            if state.enabled {
-                                state.set_capability(capability, *enabled);
-                                cx.notify();
-                            }
-                        })),
-                ),
+            permission_row(label).child(
+                Switch::new(("resident-mcp-capability", i))
+                    .accessibility_label(label)
+                    .checked(s.permissions.get(capability))
+                    .on_change(cx.listener(move |app, enabled: &bool, _, cx| {
+                        let state = &mut app.preferences.mcp_resident;
+                        if state.enabled {
+                            state.set_capability(capability, *enabled);
+                            cx.notify();
+                        }
+                    })),
+            ),
         );
     }
     root = root.child(card(
@@ -2211,26 +2238,21 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             .iter()
             .find(|client| client.id == owner)
             .map_or(0, |c| c.direct);
-        let mut direct_controls = controls();
+        let mut direct_controls = div().w_full().flex().flex_col();
         for (i, capability) in Direct::ALL.into_iter().enumerate() {
             let label = capability.label(en);
             direct_controls = direct_controls.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::XS))
-                    .child(label)
-                    .child(
-                        Switch::new(("resident-mcp-direct", i))
-                            .accessibility_label(label)
-                            .checked(direct & capability.bit() != 0)
-                            .on_change(cx.listener(move |app, _: &bool, _, cx| {
-                                app.preferences
-                                    .mcp_resident
-                                    .toggle_direct(owner, capability);
-                                cx.notify();
-                            })),
-                    ),
+                permission_row(label).child(
+                    Switch::new(("resident-mcp-direct", i))
+                        .accessibility_label(label)
+                        .checked(direct & capability.bit() != 0)
+                        .on_change(cx.listener(move |app, _: &bool, _, cx| {
+                            app.preferences
+                                .mcp_resident
+                                .toggle_direct(owner, capability);
+                            cx.notify();
+                        })),
+                ),
             );
         }
         if direct & Direct::Mqtt.bit() != 0 {
@@ -2240,277 +2262,39 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 .find(|c| c.id == owner)
                 .is_some_and(|c| c.mqtt_login.is_some());
             direct_controls = direct_controls.child(
-                regular_button(Button::new("resident-mcp-mqtt-login").outline())
-                    .label(if granted {
-                        w("撤销 MQTT 凭据", "Revoke MQTT credentials")
-                    } else {
-                        w("授权当前 MQTT 凭据", "Grant current MQTT credentials")
-                    })
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if granted {
-                            app.preferences.mcp_resident.set_mqtt_login(owner, None);
-                        } else if let Some((profile, username, password)) =
-                            app.devices_ui.mcp_tls_login(cx)
-                        {
-                            app.preferences.mcp_resident.set_mqtt_login(
-                                owner,
-                                Some(LocalMqttLogin {
-                                    profile,
-                                    username,
-                                    password,
-                                }),
-                            );
-                        }
-                        cx.notify();
-                    })),
+                div().w_full().flex().justify_end().py(px(space::XS)).child(
+                    regular_button(Button::new("resident-mcp-mqtt-login").outline())
+                        .label(if granted {
+                            w("撤销 MQTT 凭据", "Revoke MQTT credentials")
+                        } else {
+                            w("授权当前 MQTT 凭据", "Grant current MQTT credentials")
+                        })
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if granted {
+                                app.preferences.mcp_resident.set_mqtt_login(owner, None);
+                            } else if let Some((profile, username, password)) =
+                                app.devices_ui.mcp_tls_login(cx)
+                            {
+                                app.preferences.mcp_resident.set_mqtt_login(
+                                    owner,
+                                    Some(LocalMqttLogin {
+                                        profile,
+                                        username,
+                                        password,
+                                    }),
+                                );
+                            }
+                            cx.notify();
+                        })),
+                ),
             );
         }
         root = root.child(card(
             Some(w("主动发现与连接", "Direct discovery and connections")),
             direct_controls,
         ));
-        let existing = s
-            .clients
-            .iter()
-            .find(|c| c.id == owner)
-            .map(|c| c.profiles.as_slice())
-            .unwrap_or(&[]);
-        let candidates =
-            context
-                .available_ports
-                .iter()
-                .map(|port| {
-                    connection::Target::Uart(janus_services::ConnectParams {
-                        port_name: port.port_name.clone(),
-                        ..context.serial_params.clone()
-                    })
-                })
-                .chain(
-                    context
-                        .devices_ui
-                        .lua_tcp_profiles()
-                        .map(|(host, port)| connection::Target::Tcp(host.to_owned(), port)),
-                )
-                .chain(
-                    context
-                        .devices_ui
-                        .mcp_tcp_draft(cx)
-                        .map(|(host, port)| connection::Target::Tcp(host, port)),
-                )
-                .chain(
-                    context
-                        .devices_ui
-                        .mcp_rfc_draft(cx)
-                        .map(|(host, port, serial)| {
-                            connection::Target::Rfc2217(host, port, serial)
-                        }),
-                )
-                .chain(context.devices_ui.lua_ble_profiles(cx).into_iter().map(
-                    |(peer, rx, tx)| {
-                        connection::Target::Ble(peer, rx.trim().to_owned(), tx.trim().to_owned())
-                    },
-                ));
-        let mut profiles = div().flex().flex_wrap().gap(px(space::SM));
-        let mut rendered = Vec::new();
-        for target in existing.iter().map(|p| p.target.clone()).chain(candidates) {
-            if rendered.contains(&target) || !target.valid() {
-                continue;
-            }
-            let button = Button::new(("resident-mcp-profile", rendered.len()));
-            rendered.push(target.clone());
-            let selected = existing.iter().any(|p| p.target == target);
-            profiles = profiles.child(
-                regular_button(if selected {
-                    button.primary()
-                } else {
-                    button.outline()
-                })
-                .label(target.label())
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let mcp = &mut app.preferences.mcp_resident;
-                    if mcp.enabled {
-                        mcp.toggle_profile(owner, target.clone());
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        root = root
-            .child(w("允许打开的连接", "Approved connection profiles"))
-            .child(profiles);
     }
-    let mut ports = div().flex().flex_wrap().gap(px(space::SM));
-    for port in context.connected_ports {
-        let port = port.clone();
-        let selected = s.clients.iter().find(|c| c.id == owner).is_some_and(|c| {
-            c.devices
-                .iter()
-                .any(|d| matches!(d.route.scope, Scope::Uart) && d.label == port)
-        });
-        ports = ports.child(
-            regular_button({
-                let button = Button::new(format!("resident-mcp-port-{port}"));
-                if selected {
-                    button.primary()
-                } else {
-                    button.outline()
-                }
-            })
-            .label(port.clone())
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if !app.preferences.mcp_resident.enabled {
-                    return;
-                }
-                let candidates = app
-                    .live_configs
-                    .iter()
-                    .filter_map(|(id, params)| {
-                        (params.port_name == port)
-                            .then(|| app.service.session_key(*id))
-                            .flatten()
-                    })
-                    .filter(|key| {
-                        app.service
-                            .live_session(*key)
-                            .is_some_and(|v| v.state == TransportState::Open)
-                    })
-                    .collect::<Vec<_>>();
-                if let [key] = candidates.as_slice() {
-                    app.preferences.mcp_resident.toggle_device(
-                        owner,
-                        *key,
-                        port.clone(),
-                        Scope::Uart,
-                    );
-                    cx.notify();
-                }
-            })),
-        );
-    }
-    let mut tcp = div().flex().flex_wrap().gap(px(space::SM));
-    for (key, label) in context.devices_ui.mcp_tcp_sessions() {
-        let selected = s.selected(owner, key, &Scope::Tcp);
-        tcp = tcp.child(
-            regular_button({
-                let b = Button::new(("resident-mcp-tcp", key.session_id));
-                if selected { b.primary() } else { b.outline() }
-            })
-            .label(label.clone())
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if app.preferences.mcp_resident.enabled
-                    && app
-                        .devices_ui
-                        .mcp_tcp_sessions()
-                        .iter()
-                        .any(|(candidate, _)| *candidate == key)
-                    && app
-                        .service
-                        .live_session(key)
-                        .is_some_and(|session| session.state == TransportState::Open)
-                {
-                    app.preferences.mcp_resident.toggle_device(
-                        owner,
-                        key,
-                        label.clone(),
-                        Scope::Tcp,
-                    );
-                    cx.notify();
-                }
-            })),
-        );
-    }
-    let mut addressed = div().flex().flex_col().gap(px(space::SM));
-    for (i, candidate) in context
-        .devices_ui
-        .mcp_ble_candidates(context.service)
-        .into_iter()
-        .enumerate()
-    {
-        let scope = Scope::Ble {
-            rx: candidate.rx,
-            tx: candidate.tx,
-            mode: candidate.mode,
-        };
-        let selected = s.selected(owner, candidate.key, &scope);
-        let mode = match candidate.mode {
-            janus_services::ble::WriteMode::WithResponse => w("有响应", "With response"),
-            janus_services::ble::WriteMode::WithoutResponse => w("无响应", "Without response"),
-        };
-        let label = format!(
-            "{} · RX {:032x} · TX {:032x} · {mode}",
-            candidate.label, candidate.rx.characteristic, candidate.tx.characteristic
-        );
-        addressed = addressed.child(
-            regular_button({
-                let b = Button::new(("resident-mcp-ble", i));
-                if selected { b.primary() } else { b.outline() }
-            })
-            .label(label)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if app.preferences.mcp_resident.enabled
-                    && app
-                        .devices_ui
-                        .mcp_ble_candidates(&app.service)
-                        .contains(&candidate)
-                {
-                    app.preferences.mcp_resident.toggle_device(
-                        owner,
-                        candidate.key,
-                        candidate.label.clone(),
-                        scope.clone(),
-                    );
-                    cx.notify();
-                }
-            })),
-        );
-    }
-    let mut mqtt = div().flex().flex_col().gap(px(space::SM));
-    let topics = context.devices_ui.mcp_mqtt_candidates(context.service);
-    for (i, (key, label, rx, tx)) in topics
-        .into_iter()
-        .flat_map(|(key, label, rxs, tx)| {
-            rxs.into_iter()
-                .map(move |rx| (key, label.clone(), rx, tx.clone()))
-        })
-        .enumerate()
-    {
-        let scope = Scope::Mqtt {
-            rx: rx.clone(),
-            tx: tx.clone(),
-        };
-        let selected = s.selected(owner, key, &scope);
-        let text = format!("{label} · RX {rx} · TX {tx}");
-        mqtt = mqtt.child(
-            regular_button({
-                let b = Button::new(("resident-mcp-mqtt", i));
-                if selected { b.primary() } else { b.outline() }
-            })
-            .label(text)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if app.preferences.mcp_resident.enabled
-                    && app.devices_ui.mcp_mqtt_candidates(&app.service).iter().any(
-                        |(k, _, rxs, pub_topic)| *k == key && rxs.contains(&rx) && *pub_topic == tx,
-                    )
-                {
-                    app.preferences.mcp_resident.toggle_device(
-                        owner,
-                        key,
-                        label.clone(),
-                        scope.clone(),
-                    );
-                    cx.notify();
-                }
-            })),
-        );
-    }
-    root.child(w("授权串口", "Authorized UART"))
-        .child(ports)
-        .child(w("授权 TCP 连接", "Authorized TCP connections"))
-        .child(tcp)
-        .child(w("授权 BLE 特征", "Authorized BLE characteristics"))
-        .child(addressed)
-        .child(w("授权 MQTT 主题", "Authorized MQTT topics"))
-        .child(mqtt)
+    root
 }
 
 #[cfg(test)]

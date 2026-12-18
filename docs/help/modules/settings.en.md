@@ -43,4 +43,4 @@ Changing the root does not move existing files. Active recordings keep the path 
 
 ## Local MCP
 
-In **Settings → MCP**, enable the listener, select an access level, and trust the client. For each trusted client, choose direct serial discovery and open, BLE scan and connect, TCP or MQTT connect, and the permitted data operations. Individual profiles and existing live routes can also be granted. See [Janus MCP tool reference](mcp-tools.en.md).
+In **Settings → MCP**, enable the listener, select an access level, and trust the client. For each trusted client, choose direct serial discovery and open, BLE scan and connect, TCP or MQTT connect, and the permitted data operations. See [Janus MCP tool reference](mcp-tools.en.md).

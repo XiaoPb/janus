@@ -733,26 +733,18 @@ impl Link {
     }
 }
 
+fn ble_has_discovery_proof(ui_scan_contains_peer: bool, mcp_scan_validated: bool) -> bool {
+    ui_scan_contains_peer || mcp_scan_validated
+}
+
+#[test]
+fn active_mcp_ble_scan_does_not_require_the_ble_page_scan_cache() {
+    assert!(ble_has_discovery_proof(false, true));
+    assert!(ble_has_discovery_proof(true, false));
+    assert!(!ble_has_discovery_proof(false, false));
+}
+
 impl DeviceWorkspace {
-    pub(crate) fn mcp_rfc_draft(
-        &self,
-        cx: &Cx<'_>,
-    ) -> Option<(String, u16, janus_services::ConnectParams)> {
-        let draft = self.network.as_ref()?.rfc_client.as_ref()?.profile(cx);
-        if let NetworkTarget::Rfc2217 { host, port, serial } = rfc2217::target(&draft).ok()? {
-            Some((host, port, serial))
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn mcp_tcp_draft(&self, cx: &Cx<'_>) -> Option<(String, u16)> {
-        let draft = self.editors.get(&("tcp", 0))?.snapshot(cx);
-        let host = draft.host.trim().to_owned();
-        let port = draft.port.trim().parse().ok()?;
-        Some((host, port))
-    }
-
     /// Cached history only: rendering a Lua grant never reads disk or dials a host.
     pub(crate) fn lua_tcp_profiles(&self) -> impl Iterator<Item = (&str, u16)> {
         self.network
@@ -828,17 +820,33 @@ impl DeviceWorkspace {
     }
 
     pub(crate) fn reserve_lua_ble(&mut self, peer: &ScanDevice) -> Result<Arc<()>, &'static str> {
+        self.reserve_ble(peer, false)
+    }
+
+    /// Only for peers checked against a current, caller-owned MCP scan.
+    /// A validated discovery source does not waive local or native occupancy.
+    pub(crate) fn reserve_mcp_ble(&mut self, peer: &ScanDevice) -> Result<Arc<()>, &'static str> {
+        self.reserve_ble(peer, true)
+    }
+
+    fn reserve_ble(
+        &mut self,
+        peer: &ScanDevice,
+        mcp_scan_validated: bool,
+    ) -> Result<Arc<()>, &'static str> {
         let Some(net) = self.network.as_mut() else {
             return Err("not_found");
         };
         if net.scan.busy
             || net.busy.contains(&Route::Ble)
-            || !net
-                .scan
-                .result
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .is_some_and(|devices| devices.iter().any(|d| d.same_device(peer)))
+            || !ble_has_discovery_proof(
+                net.scan
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .is_some_and(|devices| devices.iter().any(|d| d.same_device(peer))),
+                mcp_scan_validated,
+            )
             || self.mock.sessions.values().any(|s| {
                 s.online
                     && s.network

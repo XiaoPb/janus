@@ -12,7 +12,7 @@ Start **Settings → MCP** in the running Janus desktop app. The listener is off
 | Advanced | Device debugging capabilities plus reading UART modem inputs and changing UART DTR/RTS. |
 | Custom | Choose capabilities individually; the tool list reflects the enabled switches. |
 
-A level never grants a target. Select the trusted client and its devices/routes or connection profiles in Janus. Changing or revoking access blocks later calls; a command already handed to a device cannot be recalled. Refresh the client tool list or reconnect after changing levels.
+An access level limits what clients may do. Enable capabilities separately for each trusted client. Changing or revoking access blocks later calls; a command already handed to a device cannot be recalled. Refresh the client tool list or reconnect after changing levels.
 
 ## Connect an AI client
 
@@ -31,11 +31,11 @@ The status card counts trusted clients. Copy instructions and Copy endpoint do n
 
 ## Direct discovery and connections
 
-Under the selected trusted client, enable **Direct discovery and connections**. The global Manage connections switch is still required. Discovery, opening, and direct read/send/line control are separate. When enabled, a capability does not require ticking individual ports or hosts. Previously approved profiles and manually granted streams still work.
+Under the selected trusted client, enable **Direct discovery and connections**. The global Manage connections switch is still required. Discovery, opening, and direct read/send/line control are separate. When enabled, a capability does not require ticking individual ports or hosts. The settings page does not have a per-device approval list; use the enabled capability to open a new connection. RFC 2217 uses the TCP switch and accepts an IP address or localhost.
 
 - Serial: discover local ports, then choose one exact port and optional settings (115200, 8N1 by default).
 - BLE (Windows native): scan, poll results, and optionally run GATT inspection for one result. Inspection does not subscribe or write. Open with exact RX/TX characteristic UUIDs or leave both blank for one unambiguous route. Scan results expire after 60 seconds; an inspection result is available for one read.
-- TCP/MQTT: loopback and private addresses by default. Public access needs the separate public-network capability. DNS results are filtered before dialing; TLS still authenticates the original host. Direct public MQTT requires TLS/WSS. MQTT TCP/WS accepts an explicit broker and a single optional WebSocket path; TLS/WSS uses a unique local saved profile for the CA and TLS identity. Choose at least one exact RX or TX topic. TX and RX require their corresponding direct permissions. An RX connection is not available before SUBACK.
+- TCP/RFC 2217/MQTT: loopback and private addresses by default. Public access needs the separate public-network capability. DNS results are filtered before dialing; TLS still authenticates the original host. Direct public MQTT requires TLS/WSS. MQTT TCP/WS accepts an explicit broker and a single optional WebSocket path; TLS/WSS uses a unique local saved profile for the CA and TLS identity. Choose at least one exact RX or TX topic. TX and RX require their corresponding direct permissions. An RX connection is not available before SUBACK.
 - For authenticated MQTT, select the saved TLS/WSS profile in the MQTT editor, fill the masked credential fields, then click **Grant current MQTT credentials** for the chosen MCP client. Call mqtt_open with profile_name and authenticated=true. Credentials stay in Janus memory, are scoped to that profile and never returned by MCP. Revoking the grant retires connections using it.
 - For every direct open, poll with the returned profile handle. On success, use the device handle with the existing data tools. Close with connection_close. Removing a capability retires only the relevant client-owned connections; bytes already submitted cannot be recalled. Agent-created profiles are not saved.
 
@@ -54,6 +54,7 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `ble_open` | Connect BLE | `{scan, peer, rx_uuid?, tx_uuid?}` | Pending profile. |
 | `ble_characteristics` | Connect BLE | `{device}` | Characteristics of an owned live BLE connection. |
 | `tcp_open` | Connect TCP | `{host, port}` | Pending profile. |
+| `rfc2217_open` | Connect TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | Pending RFC 2217 client profile (data tools use tcp_*). |
 | `mqtt_open` | Connect MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | Pending profile; specify a host and port or saved profile, not both. |
 | `devices_list` | Any device capability | `{}` | `devices` array of the caller’s live grants: `device`, `name`, `transport`, `status`, `owned`. |
 | `connection_profiles` | Manage connections | `{}` | `profiles` array: `profile`, `name`, `transport`, `status` (`available`, `connecting`, `connected`), `device` (number or null). |
@@ -78,7 +79,7 @@ Tool success is wrapped in MCP `content`; the text item contains JSON. A tool fa
 - **TCP:** grant a client stream, one accepted server peer, or an RFC 2217 client data stream. An accepted peer does not grant its listener or other peers. Approved TCP and RFC 2217 client profiles can open without a prior connection. For RFC 2217, prepare the draft in Janus’s TCP/RFC 2217 page and approve it in MCP settings. Use `tcp_*` for data only; remote serial control and server administration are not exposed.
 - **BLE (Windows):** grant exact RX/TX characteristic paths for a live connection, or approve a profile from Janus’s discovery cache. First scan in Janus and explicitly select both RX and TX characteristic UUIDs. Approval freezes the native device identity and requested UUIDs. On open, Janus resolves the full service/characteristic paths and prefers write with response when supported, otherwise write without response. The receive tool returns only the latest complete packet on the granted RX path. MCP does not autonomously scan.
 - **MQTT:** grant a confirmed exact RX subscription and configured exact TX topic. No wildcards, subscription management, retained publishing or active opening; publishing uses QoS 0.
-- Each client can hold up to eight live grants and eight approved profiles. Approved UART, TCP client, RFC 2217 client and Windows BLE profiles are inert until opened. A pending open has a 15-second budget; an owned connection lease lasts at most 24 hours. Closing by profile cannot close sessions manually opened in Janus. Revoking a profile, disabling connection management or stopping service retires its owned connections.
+- Each client can hold up to eight live handles. A pending open has a 15-second budget; an owned connection lease lasts at most 24 hours. Closing by profile cannot close sessions manually opened in Janus.
 - Protocol binding/decoding and protocol commands, MCP automation, plot access, factory and OTA are not in this catalog. The MCP endpoint exposes neither generic OS commands nor arbitrary files or device endpoints.
 
 ## Local test and troubleshooting

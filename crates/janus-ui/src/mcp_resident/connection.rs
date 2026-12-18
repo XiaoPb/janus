@@ -11,6 +11,7 @@ pub(super) const MAX_OPEN: usize = 8;
 #[derive(Clone)]
 pub(super) enum Target {
     Uart(ConnectParams),
+    #[cfg(test)]
     Tcp(String, u16),
     DirectTcp(String, u16, janus_services::DialScope),
     Rfc2217(String, u16, ConnectParams),
@@ -27,6 +28,7 @@ impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Uart(a), Self::Uart(b)) => a == b,
+            #[cfg(test)]
             (Self::Tcp(ah, ap), Self::Tcp(bh, bp)) => ah == bh && ap == bp,
             (Self::Rfc2217(ah, ap, aser), Self::Rfc2217(bh, bp, bser)) => {
                 ah == bh && ap == bp && aser == bser
@@ -58,10 +60,12 @@ impl Target {
     pub(super) fn label(&self) -> String {
         match self {
             Self::Uart(p) => format!("{} · {} bps", p.port_name, p.baud_rate),
-            Self::Tcp(host, port) | Self::DirectTcp(host, port, _) if host.contains(':') => {
+            Self::DirectTcp(host, port, _) if host.contains(':') => {
                 format!("[{host}]:{port}")
             }
-            Self::Tcp(host, port) | Self::DirectTcp(host, port, _) => format!("{host}:{port}"),
+            Self::DirectTcp(host, port, _) => format!("{host}:{port}"),
+            #[cfg(test)]
+            Self::Tcp(host, port) => format!("{host}:{port}"),
             Self::Rfc2217(host, port, params) => {
                 format!("RFC 2217 {host}:{port} · {} bps", params.baud_rate)
             }
@@ -79,6 +83,7 @@ impl Target {
     fn profile(&self) -> Result<LuaProfile, &'static str> {
         match self {
             Self::Uart(p) => LuaProfile::serial(p.clone()),
+            #[cfg(test)]
             Self::Tcp(host, port) => LuaProfile::network(NetworkTarget::TcpHost {
                 host: host.clone(),
                 port: *port,
@@ -110,7 +115,9 @@ impl Target {
     pub(super) fn domain(&self) -> &'static str {
         match self {
             Self::Uart(_) => "uart",
-            Self::Tcp(..) | Self::DirectTcp(..) | Self::Rfc2217(..) => "tcp",
+            Self::DirectTcp(..) | Self::Rfc2217(..) => "tcp",
+            #[cfg(test)]
+            Self::Tcp(..) => "tcp",
             Self::Ble(..) => "ble",
             Self::Mqtt(..) => "mqtt",
         }
@@ -126,6 +133,16 @@ impl Target {
         }
     }
 
+    pub(super) fn reserve_direct(
+        &self,
+        workspace: &mut crate::pages::connect::DeviceWorkspace,
+    ) -> Result<Option<Arc<()>>, &'static str> {
+        match self {
+            Self::Ble(peer, ..) => workspace.reserve_mcp_ble(peer).map(Some),
+            _ => self.reserve(workspace),
+        }
+    }
+
     pub(super) fn has_mqtt_subscription(&self) -> bool {
         matches!(self, Self::Mqtt(_,rx,_,_,_) if !rx.is_empty())
     }
@@ -135,6 +152,11 @@ impl Target {
     }
 
     pub(super) fn needs_public(&self) -> bool {
+        if let Self::Rfc2217(host, ..) = self {
+            return !host
+                .parse()
+                .is_ok_and(|ip| janus_services::DialScope::Local.allows(ip));
+        }
         matches!(
             self,
             Self::DirectTcp(_, _, janus_services::DialScope::Public)
@@ -272,7 +294,9 @@ impl Job {
     ) -> Result<Scope, &'static str> {
         match target {
             Target::Uart(_) => Ok(Scope::Uart),
-            Target::Tcp(..) | Target::DirectTcp(..) | Target::Rfc2217(..) => Ok(Scope::Tcp),
+            Target::DirectTcp(..) | Target::Rfc2217(..) => Ok(Scope::Tcp),
+            #[cfg(test)]
+            Target::Tcp(..) => Ok(Scope::Tcp),
             Target::Mqtt(_, rx, tx, _, _) => Ok(Scope::Mqtt {
                 rx: rx.clone(),
                 tx: tx.clone(),
