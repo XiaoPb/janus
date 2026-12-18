@@ -97,7 +97,7 @@ pub(crate) fn run_with<T: Transport + Send>(
                 }
             }
             Selected::Command(Ok(Command::SetSerialLine(id, control))) => {
-                out.completed(id, transport.set_serial_line(control));
+                out.serial_line_set(id, control, transport.set_serial_line(control));
             }
             Selected::Command(Ok(Command::ReadSerialLines(id))) => {
                 out.serial_lines_read(id, transport.serial_line_status());

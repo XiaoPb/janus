@@ -754,6 +754,26 @@ impl DeviceWorkspace {
             .filter(|s| s.online && s.kind == kind)
             .count()
     }
+    pub(crate) fn collapsed_uart_modem_indicators(
+        &self,
+        key: janus_services::SessionKey,
+        width: f32,
+        t: Tokens,
+        en: bool,
+    ) -> Option<Div> {
+        let id = key.session_id;
+        let s = self.mock.sessions.get(&id)?;
+        let f = self.fields.get(&id)?;
+        (s.kind == "uart"
+            && s.hardware
+            && s.online
+            && s.panel != Some(Panel::Config)
+            && f.sidebar.visible_width(width).is_none())
+        .then(|| {
+            session_params::uart_modem_indicators(&f.tools.uart_lines, Some(key), t, en, false)
+        })
+    }
+
     pub(crate) fn terminal_rx_status(&self, kind: &str, id: u64, total: u64, en: bool) -> String {
         if self.active_terminal_id(kind) != Some(id) {
             return String::new();

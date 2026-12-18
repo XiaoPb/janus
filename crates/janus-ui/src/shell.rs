@@ -368,6 +368,20 @@ impl JanusApp {
         window: &Window,
     ) -> impl IntoElement + use<> {
         let status = self.tab_status();
+        let uart_modem = if !self.is_mock() && self.route == Route::Uart {
+            self.live_tab
+                .and_then(|id| self.service.session_key(id))
+                .and_then(|key| {
+                    self.devices_ui.collapsed_uart_modem_indicators(
+                        key,
+                        pages::workspace_width(self, window),
+                        t,
+                        self.language == Language::English,
+                    )
+                })
+        } else {
+            None
+        };
         let recording = (!self.is_mock() && self.route.is_device())
             .then(|| self.capture_footer(self.route.key(), self.language == Language::English))
             .flatten();
@@ -467,6 +481,11 @@ impl JanusApp {
                             .child(value)
                     })),
             )
+            .children(uart_modem.map(|row| {
+                row.border_l_1()
+                    .border_color(rgb(t.line))
+                    .pl(crate::ui::design::text_space::SM)
+            }))
             .children(recording.map(|(label, detail)| {
                 div()
                     .id("capture-status")

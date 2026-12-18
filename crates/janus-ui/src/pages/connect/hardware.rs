@@ -425,6 +425,53 @@ impl JanusApp {
             _ => {}
         }
     }
+    fn uart_modem_visible(&self, id: u64) -> bool {
+        #[cfg(windows)]
+        if self.mcp_window.hidden() {
+            return false;
+        }
+        if self.is_mock() || !self.live_configs.contains_key(&id) {
+            return false;
+        }
+        let shown = self.session_windows.away(crate::Route::Uart, id)
+            || (self.route == crate::Route::Uart && self.live_tab == Some(id));
+        shown
+            && self
+                .devices_ui
+                .mock
+                .sessions
+                .get(&id)
+                .is_some_and(|s| s.hardware && s.online && s.kind == "uart")
+    }
+
+    pub(crate) fn poll_uart_modem_indicators(&mut self, now: Instant) {
+        for id in self.live_configs.keys().copied() {
+            if !self.uart_modem_visible(id) {
+                continue;
+            }
+            let Some(key) = self.service.session_key(id) else {
+                continue;
+            };
+            let Some(f) = self.devices_ui.fields.get_mut(&id) else {
+                continue;
+            };
+            let state = &mut f.tools.uart_lines;
+            if state.owner != Some(key) {
+                *state = session_params::UartLines::default();
+                state.owner = Some(key);
+            }
+            if !state.schedule_poll(now, f.tools.serial_pending.is_some()) {
+                continue;
+            }
+            if let Ok(request) = self
+                .service
+                .execute(key, janus_services::Control::ReadSerialLines)
+            {
+                state.poll_request = Some(request);
+            }
+        }
+    }
+
     pub(super) fn uart_line_action(
         &mut self,
         id: u64,
@@ -484,11 +531,30 @@ impl JanusApp {
         event: &janus_services::TransportEvent,
     ) -> bool {
         use janus_services::TransportEvent;
+        if !matches!(
+            event,
+            TransportEvent::SerialLineSet { .. }
+                | TransportEvent::SerialLinesRead { .. }
+                | TransportEvent::CommandCompleted { .. }
+                | TransportEvent::Closing
+                | TransportEvent::Closed { .. }
+        ) {
+            return false;
+        }
         let id = key.session_id;
+        let visible = self.uart_modem_visible(id);
+        let output_ack = matches!(event, TransportEvent::SerialLineSet { .. });
+        if output_ack && self.service.session_key(id) != Some(key) {
+            return false;
+        }
         let Some(f) = self.devices_ui.fields.get_mut(&id) else {
             return false;
         };
-        let changed = f.tools.uart_lines.observe(key, event);
+        if output_ack && f.tools.uart_lines.owner != Some(key) {
+            f.tools.uart_lines = session_params::UartLines::default();
+            f.tools.uart_lines.owner = Some(key);
+        }
+        let changed = f.tools.uart_lines.observe(key, event) && visible;
         let Some((pending, request, _, _)) = &f.tools.serial_pending else {
             return changed;
         };

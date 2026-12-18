@@ -400,6 +400,7 @@ impl JanusApp {
                         pages::settings::check_if_due(view, cx);
                     }
                     view.status_second = second;
+                    view.poll_uart_modem_indicators(Instant::now());
                     let events = view.drain_events();
                     if (!view.is_mock()
                         && (view.validate_live_repeats(cx)

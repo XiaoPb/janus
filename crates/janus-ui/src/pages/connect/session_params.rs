@@ -11,6 +11,9 @@ pub(super) struct UartLines {
     pub failed: bool,
     status: Option<SerialLineStatus>,
     outputs: [bool; 3],
+    shown_outputs: [Option<bool>; 2],
+    pub poll_request: Option<RequestId>,
+    pub next_poll: Option<Instant>,
 }
 
 impl UartLines {
@@ -18,9 +21,34 @@ impl UartLines {
         if self.owner != Some(key) {
             return false;
         }
-        if matches!(event, TransportEvent::Closed { .. }) {
+        if matches!(
+            event,
+            TransportEvent::Closing | TransportEvent::Closed { .. }
+        ) {
             *self = Self::default();
             return true;
+        }
+        if let TransportEvent::SerialLineSet { control, .. } = event {
+            let (index, level) = match control {
+                SerialLineControl::Dtr(level) => (0, *level),
+                SerialLineControl::Rts(level) => (1, *level),
+                SerialLineControl::Break(_) => return false,
+            };
+            return self.shown_outputs[index].replace(level) != Some(level);
+        }
+        match event {
+            TransportEvent::SerialLinesRead { request_id, status }
+                if self.poll_request == Some(*request_id) =>
+            {
+                return self.status.replace(*status).as_ref() != Some(status);
+            }
+            TransportEvent::CommandCompleted { request_id, result }
+                if self.poll_request == Some(*request_id) =>
+            {
+                self.poll_request = None;
+                return result.is_err() && self.status.take().is_some();
+            }
+            _ => {}
         }
         let Some((request, command)) = self.pending else {
             return false;
@@ -35,6 +63,9 @@ impl UartLines {
             TransportEvent::CommandCompleted { request_id, result } if *request_id == request => {
                 self.pending = None;
                 self.failed = result.is_err();
+                if result.is_err() && command.is_none() {
+                    self.status = None;
+                }
                 if result.is_ok() {
                     match command {
                         Some(SerialLineControl::Dtr(v)) => self.outputs[0] = v,
@@ -47,6 +78,106 @@ impl UartLines {
             }
             _ => false,
         }
+    }
+    pub(super) fn schedule_poll(&mut self, now: Instant, configuring: bool) -> bool {
+        if configuring
+            || self.pending.is_some()
+            || self.poll_request.is_some()
+            || self.next_poll.is_some_and(|next| next > now)
+        {
+            return false;
+        }
+        self.next_poll = Some(now + Duration::from_millis(500));
+        true
+    }
+
+    fn indicators(&self, owner: Option<SessionKey>) -> [Option<bool>; 6] {
+        let mut values = [None; 6];
+        if owner.is_some() && self.owner == owner {
+            if let Some(s) = self.status {
+                values[..4].copy_from_slice(&[Some(s.cts), Some(s.dsr), Some(s.dcd), Some(s.ri)]);
+            }
+            values[4..].copy_from_slice(&self.shown_outputs);
+        }
+        values
+    }
+}
+
+pub(super) fn uart_modem_indicators(
+    state: &UartLines,
+    owner: Option<SessionKey>,
+    t: Tokens,
+    en: bool,
+    expanded: bool,
+) -> Div {
+    let labels = ["CTS", "DSR", "DCD", "RI", "DTR", "RTS"];
+    let mut items = labels
+        .into_iter()
+        .zip(state.indicators(owner))
+        .enumerate()
+        .map(move |(i, (name, state))| {
+            let meaning = match (state, en) {
+                (Some(true), true) => "Asserted",
+                (Some(false), true) => "Deasserted",
+                (None, true) => "Unavailable",
+                (Some(true), false) => "有效",
+                (Some(false), false) => "无效",
+                (None, false) => "未知",
+            };
+            let direction = match (i < 4, en) {
+                (true, true) => "Input",
+                (false, true) => "Output",
+                (true, false) => "输入",
+                (false, false) => "输出",
+            };
+            let description = format!("{name} · {direction} · {meaning}");
+            let dot = div()
+                .size(px(space::SM))
+                .flex_shrink_0()
+                .rounded(crate::ui::design::corner::FULL)
+                .border_1()
+                .border_color(rgb(match state {
+                    Some(true) => t.accent,
+                    Some(false) => t.ink_muted,
+                    None => t.line,
+                }))
+                .when_some(state, |el, high| {
+                    el.bg(rgb(if high { t.accent } else { t.surface_hover }))
+                });
+            div()
+                .flex()
+                .items_center()
+                .id(("uart-modem-signal", i))
+                .when(expanded, |el| el.flex_1())
+                .gap(px(space::XS))
+                .aria_label(description.clone())
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(description.clone()).build(w, cx)
+                })
+                .child(dot)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if state == Some(true) {
+                            t.accent
+                        } else {
+                            t.ink_muted
+                        }))
+                        .child(name),
+                )
+        });
+    if expanded {
+        col()
+            .gap(px(space::XS))
+            .child(line().children(items.by_ref().take(3)))
+            .child(line().children(items))
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(space::SM))
+            .children(items)
     }
 }
 
@@ -99,18 +230,6 @@ fn line_controls(
         );
     }
     let mut body = col().child(controls);
-    if let Some(status) = state.status {
-        body = body.child(text(
-            format!(
-                "CTS {}  DSR {}  DCD {}  RI {}",
-                u8::from(status.cts),
-                u8::from(status.dsr),
-                u8::from(status.dcd),
-                u8::from(status.ri)
-            ),
-            t.ink,
-        ));
-    }
     if state.failed {
         body = body.child(text(
             l("串口线路操作失败", "Serial line operation failed"),
@@ -179,7 +298,10 @@ pub(super) fn sidebar(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx
         if !s.config_error.is_empty() {
             body = body.child(text(tr(en, s.config_error), t.danger));
         }
-        return body.child(line_controls(s, f, t, en, true, cx));
+        let state = &f.tools.uart_lines;
+        return body
+            .child(uart_modem_indicators(state, state.owner, *t, en, true))
+            .child(line_controls(s, f, t, en, true, cx));
     }
     for (label, value) in super::session_sidebar::parameters(s, f, en) {
         if !value.is_empty() {
@@ -252,7 +374,14 @@ pub(super) fn render(
                 t.ink,
             ))
             .child(profile_form::session_controls(s, f, en, cx))
-            .child(line_controls(s, f, t, en, false, cx));
+            .child(line_controls(s, f, t, en, false, cx))
+            .child(uart_modem_indicators(
+                &f.tools.uart_lines,
+                f.tools.uart_lines.owner,
+                *t,
+                en,
+                true,
+            ));
         if !s.config_error.is_empty() {
             card = card.child(text(tr(en, s.config_error), t.danger));
         }
@@ -365,6 +494,83 @@ mod tests {
 #[cfg(test)]
 mod line_control_tests {
     use super::*;
+
+    #[test]
+    fn modem_indicators_poll_at_most_twice_per_second_and_ignore_unchanged_or_stale_events() {
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 2,
+        };
+        let stale = SessionKey { epoch: 1, ..key };
+        let mut state = UartLines {
+            owner: Some(key),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        assert_eq!(state.indicators(Some(key)), [None; 6]);
+        assert!(!state.schedule_poll(now, true));
+        assert!(state.schedule_poll(now, false));
+        assert!(!state.schedule_poll(now + Duration::from_millis(499), false));
+        state.poll_request = Some(9);
+        assert!(!state.schedule_poll(now + Duration::from_secs(2), false));
+        let input = TransportEvent::SerialLinesRead {
+            request_id: 9,
+            status: SerialLineStatus {
+                cts: true,
+                dsr: false,
+                dcd: true,
+                ri: false,
+            },
+        };
+        let completion = TransportEvent::CommandCompleted {
+            request_id: 9,
+            result: Ok(()),
+        };
+        assert!(!state.observe(stale, &input));
+        assert!(state.observe(key, &input));
+        assert!(!state.observe(key, &input));
+        assert!(!state.observe(key, &completion));
+        assert_eq!(
+            state.indicators(Some(key)),
+            [Some(true), Some(false), Some(true), Some(false), None, None]
+        );
+        assert!(state.schedule_poll(now + Duration::from_millis(500), false));
+        state.poll_request = Some(10);
+        let error = TransportEvent::CommandCompleted {
+            request_id: 10,
+            result: Err(janus_transports::TransportError::Unsupported),
+        };
+        assert!(state.observe(key, &error));
+        assert_eq!(state.indicators(Some(key)), [None; 6]);
+    }
+
+    #[test]
+    fn modem_outputs_report_only_acknowledged_controls_and_never_change_manual_toggles() {
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 2,
+        };
+        let stale = SessionKey { epoch: 1, ..key };
+        let mut state = UartLines {
+            owner: Some(key),
+            ..Default::default()
+        };
+        let dtr = TransportEvent::SerialLineSet {
+            request_id: 42,
+            control: SerialLineControl::Dtr(true),
+        };
+        assert!(!state.observe(stale, &dtr));
+        assert!(state.observe(key, &dtr));
+        assert!(!state.observe(key, &dtr));
+        assert!(!state.outputs[0]);
+        assert_eq!(
+            state.indicators(Some(key)),
+            [None, None, None, None, Some(true), None]
+        );
+        assert_eq!(state.indicators(Some(stale)), [None; 6]);
+        assert!(state.observe(key, &TransportEvent::Closing));
+        assert_eq!(state.indicators(Some(key)), [None; 6]);
+    }
 
     #[test]
     fn line_control_requires_matching_session_epoch_and_request() {

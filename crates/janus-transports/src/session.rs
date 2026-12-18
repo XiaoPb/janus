@@ -89,6 +89,11 @@ pub enum Event {
         request_id: RequestId,
         status: crate::SerialLineStatus,
     },
+    /// A UART output command accepted by the driver, before its completion.
+    SerialLineSet {
+        request_id: RequestId,
+        control: crate::SerialLineControl,
+    },
     /// Broker grant from a validated SUBACK, before its terminal completion.
     MqttSubscriptionGranted {
         request_id: RequestId,
@@ -293,6 +298,27 @@ impl Output {
 
     pub(crate) fn completed(&self, id: RequestId, result: Result<()>) {
         if self.progress.lock().pending.remove(&id).is_some() {
+            self.emit(Event::CommandCompleted {
+                request_id: id,
+                result,
+            });
+        }
+    }
+
+    pub(crate) fn serial_line_set(
+        &self,
+        id: RequestId,
+        control: crate::SerialLineControl,
+        result: Result<()>,
+    ) {
+        if result.is_err() {
+            return self.completed(id, result);
+        }
+        if self.progress.lock().pending.remove(&id).is_some() {
+            self.emit(Event::SerialLineSet {
+                request_id: id,
+                control,
+            });
             self.emit(Event::CommandCompleted {
                 request_id: id,
                 result,
@@ -723,6 +749,62 @@ mod tests {
             tx: Route::Default,
             topics: false,
         }
+    }
+
+    #[test]
+    fn serial_output_events_only_report_success_and_precede_completion() {
+        let mut session = Session::new(stream_caps(), |commands, out| {
+            out.opened();
+            for result in [Ok(()), Err(TransportError::Unsupported)] {
+                let Command::SetSerialLine(id, control) = commands.recv_timeout(WAIT).unwrap()
+                else {
+                    panic!("UART output control expected")
+                };
+                out.serial_line_set(id, control, result);
+                // A second emission must not duplicate either terminal event.
+                out.serial_line_set(id, control, Ok(()));
+            }
+            assert!(matches!(
+                commands.recv_timeout(WAIT).unwrap(),
+                Command::Close
+            ));
+            Ok(())
+        })
+        .with_serial_lines();
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        let next = || events.recv_timeout(WAIT).unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        let control = crate::SerialLineControl::Dtr(true);
+        let ok = session.execute(Control::SetSerialLine(control)).unwrap();
+        assert_eq!(
+            next(),
+            Event::SerialLineSet {
+                request_id: ok,
+                control
+            }
+        );
+        assert_eq!(
+            next(),
+            Event::CommandCompleted {
+                request_id: ok,
+                result: Ok(())
+            }
+        );
+        let fail = session
+            .execute(Control::SetSerialLine(crate::SerialLineControl::Rts(true)))
+            .unwrap();
+        assert_eq!(
+            next(),
+            Event::CommandCompleted {
+                request_id: fail,
+                result: Err(TransportError::Unsupported)
+            }
+        );
+        session.close().unwrap();
+        assert_eq!(next(), Event::Closing);
+        assert!(matches!(next(), Event::Closed { .. }));
     }
 
     #[test]

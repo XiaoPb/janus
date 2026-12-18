@@ -7,6 +7,8 @@
 3. Choose receive framing. **Lines · LF** waits for LF and buffers an unfinished line, with a 4096-byte line buffer limit. Changing framing clears unfinished data from that buffer. Choose **Raw blocks** for binary data without line breaks. These are read chunks, not protocol frames.
 4. Connect to open the port's own tab; verify the applied settings and activity in the status bar. A successful connection does not mean the device transmits on its own. If you adjust parameters via the session's parameter control, edited values are not applied until the change succeeds.
 
+The six UART indicators appear in Connection parameters when the device sidebar is open, or in the bottom status bar when it is closed. CTS, DSR, DCD and RI are read from the port. DTR and RTS show the last command acknowledged by the port for this connection; they are not pin measurements. Hover a light for its state. The indicators do not change the lines.
+
 ## Send, filter, and record
 
 | Task | How |
