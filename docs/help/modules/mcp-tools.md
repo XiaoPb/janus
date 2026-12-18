@@ -56,7 +56,7 @@
 | `ble_characteristics` | 连接 BLE | `{device}` | 当前自建 BLE 连接的特征。 |
 | `tcp_open` | 连接 TCP | `{host, port}` | 连接中的配置句柄。 |
 | `rfc2217_open` | 连接 TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | 连接中的 RFC 2217 客户端配置（用 tcp_* 收发）。 |
-| `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
+| `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
 | `protocol_catalog` | 绑定与读取协议 | `{}` | 解析器 ID 与配置要求。 |
 | `protocol_bind` | 绑定与读取协议 | `{device, protocol, topic?, rule?}` | 绑定解析器，返回代次及初始游标。 |
 | `protocol_unbind` | 绑定与读取协议 | `{device, generation}` | 仅卸载本客户端的解析器。 |
@@ -79,14 +79,22 @@
 | `ble_status`、`mqtt_status` | 接收与状态 | `{device?}` | 授权接收路由的 `cached_bytes`。 |
 | `uart_read`、`tcp_read` | 接收与状态 | `{device?}` | `hex`：授权后最近最多 2,048 字节；读取不清空。 |
 | `ble_read`、`mqtt_read` | 接收与状态 | `{device?}` | `hex`：最近一个匹配的完整包，最多 2,048 字节，或空字符串；超长包不返回，不截断。 |
-| `uart_send`、`tcp_send`、`ble_send`、`mqtt_send` | 发送数据 | `{hex, device?}` | 返回 `queued` 请求编号。使用 2–4,096 个十六进制字符，长度为偶数，不加空格或前缀。 |
+| `uart_send`、`tcp_send`、`ble_send` | 发送数据 | `{hex, device?}` | 返回 `queued` 请求编号。使用 2–4,096 个十六进制字符，长度为偶数，不加空格或前缀。 |
 | `uart_get_lines` | 串口线路控制 | `{device?}` | 返回 `queued` 请求编号，轮询取得 CTS、DSR、DCD、RI。 |
 | `uart_set_line` | 串口线路控制 | `{line, level, device?}` | 返回 `queued` 请求编号。`line` 为 `"dtr"` 或 `"rts"`，`level` 为布尔值。 |
 | `uart_poll` | 发送数据或串口线路控制 | `{id, device?}` | `status` 为 `pending`、`completed` 或 `failed`；`lines` 为 null 或含 `cts`、`dsr`、`dcd`、`ri` 的对象。 |
+| `mqtt_send` | 发送数据 | `{hex, device?, qos?, retain?}` | 发布到已配置的精确 TX 主题；显式高级参数仅用于客户端自己打开的连接。 |
 | `tcp_poll`、`ble_poll`、`mqtt_poll` | 发送数据 | `{id, device?}` | 同样的回执格式，`lines: null`。 |
 
 成功结果的 JSON 位于 MCP 的 `content` 文本项内；失败返回 `isError` 与原因文本。用原客户端、原设备和非负整数请求编号轮询；回执 30 秒过期，每路最多保留 32 项。完成回执只说明本地操作完成，不代表对端设备已执行。
 
+### MQTT 高级能力
+
+- `mqtt_open` 可用 `subscription: {"qos":1}` 为精确 `rx_topic` 设置 MQTT 3.1.1 或 5 的订阅 QoS。MQTT 5 另支持 `identifier`（1–268435455）、`no_local`、`retain_as_published`、`retain_handling`（`always`、`new_only`、`never`）、最多 16 个有序的 `user_properties`（`{"name":"key","value":"value"}`，每个字段最多 256 UTF-8 字节，可重名）。
+- MQTT 5 可用 `subscription: {"shared_group":"workers","qos":1}` 和 `rx_topic:"sensor/in"` 创建共享订阅。Janus 向代理订阅 `$share/workers/sensor/in`，收包、协议解析和自动化仍使用精确主题 `sensor/in`。不支持通配符；共享订阅不能开启 `no_local`。Janus 创建独立的非恢复连接；使用保存的配置也不会复用界面客户端 ID 或会话。
+- 客户端自己打开的连接上，`mqtt_send` 支持 `qos:0|1|2` 与 `retain:true|false`。默认仍为 QoS 0、不保留。QoS 0 的 `mqtt_poll` 仅表示本地发送完成，QoS 1/2 则等待 PUBACK/PUBCOMP，不代表订阅端已处理消息。保留消息可能在连接关闭后仍存于代理。
+
+### 协议绑定
 
 协议工具只作用于客户端自己打开的串口、TCP/RFC 2217、BLE 或 MQTT。不会接管界面绑定的解析器，也不回放绑定前的接收。BLE 使用连接时选定的收发特征。需同时启用「绑定与读取协议」和「读取主动连接」；字节流的类型化查询还需启用「发送只读协议查询」和「向主动连接发送」。
 
@@ -99,7 +107,7 @@ JSON Lines 的规则填写 pointer（JSON Pointer）和 channel。分割符或�
 - **串口**：授权现有数据流，或批准一个本机连接配置。DTR/RTS 可能影响硬件，只在需要时开启高级权限。
 - **TCP**：用 tcp_open 或 rfc2217_open 主动连接，再用 tcp_* 收发；不开放远端串口线路控制和监听器管理。
 - **BLE（Windows）**：可授权现有连接的确切 RX/TX 特征路径，也可从 Janus 的发现缓存批准连接配置。先在 Janus 扫描并明确选择 RX 和 TX 特征 UUID。批准时锁定原生设备身份和所选 UUID；连接时解析完整的服务与特征路径，支持有响应写入时优先采用，否则使用无响应写入。接收只返回授权 RX 路径最近的完整包。MCP 不会主动扫描。
-- **MQTT**：收发使用精确主题，按 QoS 0 发布且不保留；确认 SUBACK 后才提供接收通道。
+- **MQTT**：借用会话按确认过的精确 RX/TX 收发，只支持 QoS 0、不保留。客户端自己打开的连接支持上述高级能力。更改订阅过滤器需新建连接。
 - 每个客户端最多持有八个活动句柄；打开请求最多 15 秒，自建连接最长 24 小时。通过连接配置关闭时，不影响在 Janus 手动打开的会话。
 - 当前目录没有协议绑定、解码或命令、自动化、图表、产测和 OTA 工具，也不开放通用系统命令、任意文件或任意目标。
 

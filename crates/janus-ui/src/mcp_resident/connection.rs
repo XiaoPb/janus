@@ -18,7 +18,7 @@ pub(super) enum Target {
     Ble(janus_services::ScanDevice, String, String),
     Mqtt(
         Box<janus_services::MqttProfile>,
-        String,
+        Option<mqtt::Subscription>,
         String,
         janus_services::DialScope,
         Option<Arc<LocalMqttLogin>>,
@@ -144,7 +144,7 @@ impl Target {
     }
 
     pub(super) fn has_mqtt_subscription(&self) -> bool {
-        matches!(self, Self::Mqtt(_,rx,_,_,_) if !rx.is_empty())
+        matches!(self, Self::Mqtt(_, Some(_), _, _, _))
     }
 
     pub(super) fn has_mqtt_login(&self) -> bool {
@@ -225,7 +225,7 @@ pub(super) struct Job {
     runner: LuaConnections,
     deadline: Instant,
     pub(super) handle: Option<(u32, SessionKey)>,
-    mqtt_rx: Option<String>,
+    mqtt_rx: Option<mqtt::Subscription>,
     mqtt_submitted: bool,
 }
 
@@ -252,7 +252,7 @@ impl Job {
             deadline: now + OPEN_BUDGET,
             handle: None,
             mqtt_rx: match target {
-                Target::Mqtt(_, rx, _, _, _) if !rx.is_empty() => Some(rx.clone()),
+                Target::Mqtt(_, rx, _, _, _) => rx.clone(),
                 _ => None,
             },
             mqtt_submitted: false,
@@ -269,21 +269,22 @@ impl Job {
         let ready = self.runner.poll(app, ALIAS)?;
         if let (Some(key), Some(rx)) = (ready, self.mqtt_rx.as_ref()) {
             if !self.mqtt_submitted {
-                app.execute(
-                    key,
-                    Control::MqttSubscribe(rx.clone(), janus_services::mqtt::MqttQos::AtMostOnce),
-                )
-                .map_err(|_| "MQTT subscription could not be submitted")?;
+                app.execute(key, rx.control())
+                    .map_err(|_| "MQTT subscription could not be submitted")?;
                 self.mqtt_submitted = true;
             }
             if !app
                 .mqtt_snapshot_since(key, u64::MAX)
-                .is_some_and(|s| s.granted_qos.contains_key(rx))
+                .is_some_and(|s| s.granted_qos.contains_key(&rx.filter))
             {
                 return Ok(None);
             }
         }
         Ok(ready)
+    }
+
+    pub(super) fn mqtt_filter(&self) -> Option<String> {
+        self.mqtt_rx.as_ref().map(|s| s.filter.clone())
     }
 
     pub(super) fn scope(
@@ -298,7 +299,7 @@ impl Job {
             #[cfg(test)]
             Target::Tcp(..) => Ok(Scope::Tcp),
             Target::Mqtt(_, rx, tx, _, _) => Ok(Scope::Mqtt {
-                rx: rx.clone(),
+                rx: rx.as_ref().map(|r| r.topic.clone()).unwrap_or_default(),
                 tx: tx.clone(),
             }),
             Target::Ble(..) => {
@@ -441,7 +442,12 @@ mod tests {
         };
         let target = Target::Mqtt(
             Box::new(profile),
-            "janus/direct/rx".into(),
+            mqtt::Subscription::parse(
+                "janus/direct/rx",
+                None,
+                janus_services::mqtt::MqttVersion::V311,
+            )
+            .unwrap(),
             "janus/direct/tx".into(),
             janus_services::DialScope::Local,
             None,

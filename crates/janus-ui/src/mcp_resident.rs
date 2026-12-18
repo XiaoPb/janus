@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 
 mod automation;
 mod connection;
+mod mqtt;
 mod protocol;
 mod store;
 
@@ -197,6 +198,7 @@ struct RouteState {
     protocol: Option<protocol::Access>,
     mqtt_protocol: Option<protocol::MqttDecoder>,
     mqtt_generation: u64,
+    mqtt_filter: Option<String>,
     run: Option<automation::Run>,
     protocol_seed: Option<janus_services::StreamBinding>,
     requests: Vec<Pending>,
@@ -827,6 +829,14 @@ fn tools_for(permissions: Permissions, direct: u16) -> Value {
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}}),
         ]);
     }
+    if let Some(tool) = definitions.iter_mut().find(|t| t["name"] == "mqtt_send") {
+        tool["description"] = json!(
+            "Queue HEX bytes on the authorized MQTT TX topic. Optional QoS and retain require a client-owned connection."
+        );
+        tool["inputSchema"]["properties"]["qos"] =
+            json!({"type":"integer","minimum":0,"maximum":2});
+        tool["inputSchema"]["properties"]["retain"] = json!({"type":"boolean","default":false});
+    }
     // Existing single-device clients may omit the handle only when unambiguous.
     for tool in &mut definitions {
         tool["inputSchema"]["properties"]["device"] = json!({"type":"integer","minimum":1,"description":"Granted device handle from devices_list."});
@@ -894,7 +904,7 @@ fn direct_tools(mask: u16) -> Vec<Value> {
         })),
         tool("mqtt_open", "Connect to one MQTT broker. Configure the exact topics used by this connection; TLS/WSS use a local saved profile.", &[], json!({
             "host":string(),"port":number(1,65_535),"profile_name":string(),
-            "version":{"enum":["3.1.1","5"]},"ws_path":string(),"rx_topic":string(),"tx_topic":string(),"authenticated":{"type":"boolean"}
+            "version":{"enum":["3.1.1","5"]},"ws_path":string(),"rx_topic":string(),"tx_topic":string(),"authenticated":{"type":"boolean"},"subscription":mqtt::subscription_schema()
         })),
     ].into_iter().filter(|t| {
         t["name"].as_str().and_then(Direct::tool).is_some_and(|group| mask & group.bit() != 0)
@@ -1267,6 +1277,7 @@ fn execute_direct(
                 "rx_topic",
                 "tx_topic",
                 "authenticated",
+                "subscription",
             ]) =>
         {
             let (Some(rx), Some(tx)) = (optional("rx_topic", 256), optional("tx_topic", 256))
@@ -1352,13 +1363,12 @@ fn execute_direct(
                 }
                 _ => return failure("Authenticated MQTT requires the granted TLS profile"),
             };
-            connection::Target::Mqtt(
-                Box::new(profile),
-                rx.to_owned(),
-                tx.to_owned(),
-                scope,
-                login,
-            )
+            let subscription =
+                match mqtt::Subscription::parse(rx, args.get("subscription"), profile.protocol) {
+                    Ok(value) => value,
+                    Err(message) => return failure(message),
+                };
+            connection::Target::Mqtt(Box::new(profile), subscription, tx.to_owned(), scope, login)
         }
         _ => return failure("Invalid direct connection arguments"),
     };
@@ -1549,7 +1559,11 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
                     || app
                         .service
                         .mqtt_snapshot_since(key, u64::MAX)
-                        .is_some_and(|snapshot| snapshot.granted_qos.contains_key(rx));
+                        .is_some_and(|snapshot| {
+                            snapshot
+                                .granted_qos
+                                .contains_key(state.mqtt_filter.as_deref().unwrap_or(rx))
+                        });
             }
             return true;
         }
@@ -1718,6 +1732,7 @@ fn connection_call(
                     };
                     let mut route = RouteState::new(key, scope, effective);
                     route.owned = true;
+                    route.mqtt_filter = job.mqtt_filter();
                     route.protocol_seed = service.stream_binding(key.session_id).ok();
                     owner.devices.push(DeviceGrant {
                         id,
@@ -1827,7 +1842,13 @@ fn execute_bound(
             let hex: String = state.recent.iter().map(|b| format!("{b:02x}")).collect();
             output(json!({"hex":hex}))
         }
-        "send" if args.len() == 1 => {
+        "send"
+            if args.len() == 1
+                || (domain == "mqtt"
+                    && args
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "hex" | "qos" | "retain"))) =>
+        {
             let Some(bytes) = args.get("hex").and_then(Value::as_str).and_then(parse_hex) else {
                 return failure("Invalid hex bytes");
             };
@@ -1844,10 +1865,10 @@ fn execute_bound(
                     ),
                 ),
                 Scope::Mqtt { tx, .. } => {
-                    if tx.is_empty() {
-                        return failure("MQTT publishing not configured");
-                    }
-                    service.send_request(key, SendRequest::topic(tx.clone(), bytes))
+                    return match mqtt::publish(state, service, key, tx, bytes, args) {
+                        Ok(id) => track(state, client, Ok(id), now),
+                        Err(message) => failure(message),
+                    };
                 }
             };
             track(state, client, result, now)
