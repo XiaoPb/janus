@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn git(args: &[&str]) -> Option<String> {
@@ -118,9 +119,41 @@ fn stamp_components() {
     println!("cargo:rustc-env=JANUS_COMPONENT_TABLER={tag}");
 }
 
+fn stamp_update_key() {
+    const INPUT: &str = "JANUS_UPDATE_MINISIGN_PUBLIC_KEY";
+    const REQUIRED: &str = "JANUS_REQUIRE_SIGNED_UPDATES";
+    println!("cargo:rerun-if-env-changed={INPUT}");
+    println!("cargo:rerun-if-env-changed={REQUIRED}");
+    let required = match env::var(REQUIRED).as_deref() {
+        Ok("true") => true,
+        Ok("false") | Err(env::VarError::NotPresent) => false,
+        _ => panic!("{REQUIRED} must be true or false"),
+    };
+    let key = match env::var(INPUT) {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => String::new(),
+        Err(_) => panic!("{INPUT} must be one base64 line"),
+    };
+    if key.is_empty() {
+        assert!(!required, "Signed update builds need {INPUT}");
+    } else {
+        // Only a single Ed25519 Minisign public-key record is accepted here.
+        assert!(
+            key.len() == 56
+                && STANDARD
+                    .decode(&key)
+                    .is_ok_and(|decoded| decoded.len() == 42 && decoded.starts_with(b"Ed"))
+                && minisign_verify::PublicKey::from_base64(&key).is_ok(),
+            "{INPUT} must be a one-line Ed25519 Minisign public key"
+        );
+    }
+    println!("cargo:rustc-env=JANUS_PINNED_UPDATE_KEY={key}");
+}
+
 fn main() {
     stamp_source_revision();
     stamp_components();
+    stamp_update_key();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

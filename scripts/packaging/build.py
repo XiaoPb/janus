@@ -100,14 +100,17 @@ def licenses(dst):
     if with_lua():
         put(PACKAGING / "Lua-LICENSE", dst / "Lua-LICENSE")
     put(ROOT / "LICENSE", dst / "LICENSE")
+    put(PACKAGING / "Minisign-Verify-LICENSE", dst / "Minisign-Verify-LICENSE")
     put(ICON / "tabler/LICENSE", dst / "Tabler-LICENSE")
     put(ICON / "lucide/LICENSE", dst / "Lucide-LICENSE")
 
 
 def unsigned_windows_tag_allowed():
     """Only exact release tags with explicit approval."""
+    from publish_release import LEGACY_UNSIGNED_TAGS
+
     return (
-        VERSION in {"0.1.0", "0.2.0", "0.3.0"}
+        f"v{VERSION}" in LEGACY_UNSIGNED_TAGS
         and os.getenv("GITHUB_EVENT_NAME") == "push"
         and os.getenv("GITHUB_REF_TYPE") == "tag"
         and os.getenv("GITHUB_REF_NAME") == f"v{VERSION}"
@@ -116,14 +119,27 @@ def unsigned_windows_tag_allowed():
 
 def windows_signing():
     mode = os.getenv("JANUS_WINDOWS_SIGNING", "unsigned")
-    if mode not in {"unsigned", "development", "release"}:
+    if mode not in {"unsigned", "development", "release", "minisign"}:
         raise ValueError("Invalid JANUS_WINDOWS_SIGNING")
+    if mode == "minisign":
+        from release_minisign import public_key
+
+        if (os.getenv("GITHUB_EVENT_NAME") != "push"
+                or os.getenv("GITHUB_REF_TYPE") != "tag"
+                or os.getenv("GITHUB_REF_NAME") != f"v{VERSION}"
+                or unsigned_windows_tag_allowed()
+                or os.getenv("JANUS_REQUIRE_SIGNED_UPDATES") != "true"):
+            raise ValueError("Windows Minisign staging requires an exact signed GitHub release tag")
+        public_key(os.getenv("JANUS_UPDATE_MINISIGN_PUBLIC_KEY", ""))
+        # Authenticode is separate. The protected CI job must sign the manifest
+        # after all three package jobs finish, before publication.
+        return None
     if os.getenv("GITHUB_REF_TYPE") == "tag" and mode != "release":
         allowed = (mode == "unsigned"
                    and os.getenv("JANUS_APPROVED_UNSIGNED_WINDOWS") == "true"
                    and unsigned_windows_tag_allowed())
         if not allowed:
-            raise ValueError("Windows version-tag packages require trusted release signing")
+            raise ValueError("Windows version-tag packages require trusted release signing or protected Minisign staging")
     if mode == "unsigned":
         return None
     thumbprint = os.getenv("JANUS_WINDOWS_SIGNING_THUMBPRINT", "")

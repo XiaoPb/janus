@@ -63,6 +63,8 @@ class Packaging(unittest.TestCase):
             GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v0.1.0",
             JANUS_WINDOWS_SIGNING="unsigned", JANUS_APPROVED_UNSIGNED_WINDOWS="true",
             JANUS_WITH_LUA="false",
+            JANUS_REQUIRE_SIGNED_UPDATES="false",
+            JANUS_UPDATE_MINISIGN_PUBLIC_KEY="",
         )
         with patch.object(build, "VERSION", "0.1.0"), patch.dict(os.environ, tag):
             self.assertIsNone(build.windows_signing())
@@ -78,12 +80,8 @@ class Packaging(unittest.TestCase):
         }):
             self.assertIsNone(build.windows_signing())
 
-        with patch.object(build, "VERSION", "0.3.0"), patch.dict(os.environ, {
-            **tag, "GITHUB_REF_NAME": "v0.3.0",
-        }):
-            self.assertIsNone(build.windows_signing())
-
         for version, changes in [
+            ("0.3.0", {"GITHUB_REF_NAME": "v0.3.0"}),
             ("0.3.1", {"GITHUB_REF_NAME": "v0.3.1"}),
             ("0.4.0", {"GITHUB_REF_NAME": "v0.4.0"}),
             ("0.3.0", {"GITHUB_REF_NAME": "v0.3.0-rc.1"}),
@@ -103,6 +101,25 @@ class Packaging(unittest.TestCase):
                     patch.dict(os.environ, {**tag, **changes}):
                 with self.assertRaisesRegex(ValueError, "require trusted release signing"):
                     build.windows_signing()
+
+    def test_windows_minisign_staging_requires_signed_exact_tag_and_public_key(self):
+        # Canonical wire format; no private key is needed to stage artifacts.
+        key = "RWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        env = dict(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v0.3.0",
+                   JANUS_WINDOWS_SIGNING="minisign", JANUS_REQUIRE_SIGNED_UPDATES="true",
+                   JANUS_UPDATE_MINISIGN_PUBLIC_KEY=key)
+        with patch.object(build, "VERSION", "0.3.0"), patch.dict(os.environ, env):
+            self.assertIsNone(build.windows_signing())
+            for name, value in [
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("GITHUB_REF_TYPE", "branch"),
+                ("GITHUB_REF_NAME", "v0.4.0-other"),
+                ("JANUS_REQUIRE_SIGNED_UPDATES", "false"),
+                ("JANUS_UPDATE_MINISIGN_PUBLIC_KEY", ""),
+            ]:
+                with self.subTest(name=name), patch.dict(os.environ, {name: value}):
+                    with self.assertRaises(ValueError):
+                        build.windows_signing()
 
     def test_unix_paths(self):
         binary = self.root / "janus-ui"

@@ -9,48 +9,50 @@ All three platform test jobs must pass before packaging starts.
 
 ### Publish a version tag
 
-The exact tags `v0.1.0`, `v0.2.0`, and `v0.3.0` have individually approved exceptions
-for unsigned Windows packages on hosted Windows. This does not authorize
-unsigned release candidates or later tags. CI still requires tag ancestry,
-successful tests, and verified assets before publishing.
+Only the exact historical tags `v0.1.0` and `v0.2.0` remain exceptions
+for unsigned GitHub releases. Starting with `v0.3.0`, all other tag pushes, including release
+candidates, require Minisign signatures for all three platform manifests.
+Branch pushes, pull requests, source builds, and the Store pipeline do not
+receive the private key.
 
 1. Set the workspace version and write the public highlights in
    `docs/releases/v<version>.md`. Merge the reviewed commit to `master`.
-   Keep that branch and version-tag creation protected. Do not tag before all
-   applicable signing and GitHub prerequisites below are ready.
-2. Provision a **dedicated isolated, ephemeral Windows x64 signing runner**,
-   limited by a GitHub runner group or equivalent controls to this trusted
-   release workflow/ref. Register its label `janus-release-signing`, install
-   NSIS and WiX 3.14, the pinned Rust toolchain prerequisites and PowerShell, and provision
-   the real private key for the signing account. Never register an unrestricted
-   always-on or personal workstation runner on a public repo. If a sufficiently
-   restricted runner cannot be provisioned, keep releases blocked or use a
-   managed signing service instead. A protected environment is an additional
-   gate, not a substitute for restricting which workflows can target the runner.
-3. Create the protected `windows-release-signing` environment, restrict it to
-   trusted version tags and set its nonsecret variables
-   `JANUS_WINDOWS_SIGNING_THUMBPRINT` and `JANUS_WINDOWS_TIMESTAMP_URL`.
-   Only after the environment and the runner are configured, set the repository
-   variable `JANUS_RELEASE_SIGNER_READY=true`. Do not store a private key or
-   development certificate in the repository, Actions artifacts or workflow.
-4. Push the intended version tag. CI requires the tagged commit to be on
-   `origin/master`; only the protected Windows tag job can sign packages. CI
-   then verifies this exact run attempt's three sets of packages and checksums.
-   It builds the title `Janus v<version>` and release body (versioned highlights,
-   asset table, SHA-256 values, and commit/CI links), creates a draft and checks
-   GitHub's uploaded asset sizes and SHA-256 digests before publishing. A
-   prerelease version suffix marks the Release as a prerelease.
-5. On a failure, no incomplete Release is made public. Re-run **all jobs**
-   on the same workflow run to regenerate the three artifact sets. A retry
-   resumes only its own unchanged draft and only reuses fully verified assets.
-   If GitHub exposes no digest, an upload is incomplete, or an unrelated draft
-   exists, stop and review the draft manually. The workflow does not replace
-   existing public Releases or overwrite draft assets.
+   Protect that branch and restrict creation of release tags to maintainers.
+2. Pin the **bare Ed25519 Minisign public key** (the second line of a
+   Minisign public-key file) in the repository Actions variable
+   `JANUS_UPDATE_MINISIGN_PUBLIC_KEY`. This public value is snapshotted by
+   preflight and injected into each official GitHub build. It is not a secret.
+3. In the `release-minisign` Actions environment, permit version tags only
+   and require a maintainer's approval. Store the encrypted Minisign **private
+   key file contents** in the environment secret `JANUS_MINISIGN_SECRET_KEY`
+   and its passphrase in the environment secret `JANUS_MINISIGN_PASSWORD`.
+   Do not add either as a repository-level secret, variable, workflow
+   parameter, committed file, log, or artifact. Keep a protected offline
+   backup separately. Review the tag SHA and exact signing workflow before
+   approving; repository or environment administrators can alter policies.
+4. Push the intended tag. CI requires the tagged commit to be on
+   `origin/master` and all three test jobs to pass. Hosted builders package
+   with the public key only. The protected signer runs on a separate runner,
+   validates all package hashes, signs the three exact SHA256SUMS files, and
+   uploads just their `.minisig` files. The publisher independently checks
+   the signatures and every expected package and digest before creating a
+   draft. It verifies GitHub's uploaded asset sizes and digests and the tag
+   again before publishing. A prerelease version suffix marks the Release
+   as a prerelease.
+5. On failure, no incomplete Release is made public. Re-run **all jobs**
+   on the same workflow run to regenerate all artifacts. A retry only resumes
+   its own unchanged draft and only reuses fully verified assets. The
+   workflow does not replace existing public Releases or overwrite draft assets.
+6. Do not rotate the public variable as a routine step: existing clients pin
+   the old key. Coordinate a verified trust migration (or an explicit manual
+   update if the old key is compromised) before changing it.
 
-A manual package build never publishes a release. Except for the two exact
-approved tags above, Windows tag packaging fails closed without trusted signing.
-macOS uses an ad hoc app signature; the installers are not Developer ID-signed
-or notarized.
+Minisign proves publishing authenticity to the Janus updater, not OS-level
+trust. Hosted Windows GitHub packages have no Authenticode signature under
+this scheme. macOS uses an ad hoc app signature; the installers are not
+Developer ID-signed or notarized. Microsoft Store MSIX remains separate and
+does not use Janus's GitHub update channel.
+
 
 | Platform | Portable | Installation |
 | --- | --- | --- |
@@ -65,9 +67,18 @@ Ubuntu 24.04 build as the tarball and needs compatible host desktop libraries;
 it is not a promise of compatibility with older or arbitrary Linux distributions.
 MSI and NSIS are alternative installations, not in-place upgrades of each other.
 
-Verify with `sha256sum -c *-SHA256SUMS` (macOS: `shasum -a 256 -c`) or compare
-`Get-FileHash -Algorithm SHA256` on Windows. Hashes detect corruption, not
-publisher identity.
+For manual verification, obtain the [Janus release public key](../../docs/upgrade/release-signatures.md)
+from a trusted source independently of the package download. In the directory containing the
+package, its platform manifest, and the manifest's signature:
+
+    minisign -Vm janus-<version>-<platform>-SHA256SUMS -P <trusted-public-key>
+    sha256sum -c janus-<version>-<platform>-SHA256SUMS
+
+Use `shasum -a 256 -c` on macOS or compare the selected package's
+`Get-FileHash -Algorithm SHA256` with its exact row on Windows. If you downloaded
+only one package, compare just its own row rather than requiring every format.
+Verify the signature **before** trusting any hash in the manifest. A SHA-256
+match alone detects corruption, not publisher identity.
 
 ## Local reproduction
 
@@ -157,18 +168,16 @@ EXE; the NSIS setup EXE is signed after assembly. Development signatures are not
 for distribution. With no signing mode configured, the packager adds no
 signatures.
 
-For a **Windows release**, first provision an externally issued code-signing
+For separate **Windows Authenticode distribution**, provision an externally issued code-signing
 certificate with its signing key accessible to the Windows build account in
 `Cert:\CurrentUser\My` (for example through a supported hardware key provider).
 On that signing host set `JANUS_WINDOWS_SIGNING=release`,
 `JANUS_WINDOWS_SIGNING_THUMBPRINT`, and `JANUS_WINDOWS_TIMESTAMP_URL` to the
 HTTPS URL supplied by the timestamp authority. The packager aborts if the
 signer is missing, untrusted, self-signed, expired, or either executable lacks a
-verifiable timestamped signature. Signed files are hashed after signing. Except for the approved unsigned `v0.1.0`, `v0.2.0`, and `v0.3.0` tags, Windows
-version-tag builds enforce the same policy. No version-tag build can use development mode.
-The protected release signing host needs the real signing identity before a
-version tag is pushed; a thumbprint alone cannot provision a private key. The generated
-NSIS uninstaller is not signed separately.
+verifiable timestamped signature. Signed files are hashed after signing.
+This optional mode is not the hosted GitHub release signature; do not substitute a
+development signature for it. The generated NSIS uninstaller is not signed separately.
 
 ## Acceptance before distribution
 

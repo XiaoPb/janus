@@ -12,6 +12,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from release_minisign import verify_manifest
+
 # GitHub artifact names depend on runner.os and runner.arch; release stems use
 # Python platform.machine() normalization from build.py.
 PLATFORMS = (
@@ -19,6 +21,7 @@ PLATFORMS = (
     ("macOS-ARM64", "macos-aarch64", "macOS Apple Silicon", "-portable.zip", ".pkg", ".dmg"),
     ("Linux-X64", "linux-x86_64", "Ubuntu 24.04 x64", "-portable.tar.gz", ".deb", ".AppImage"),
 )
+LEGACY_UNSIGNED_TAGS = frozenset(("v0.1.0", "v0.2.0"))
 
 
 @dataclass(frozen=True)
@@ -36,8 +39,14 @@ def file_asset(path):
     return Asset(path, digest, path.stat().st_size)
 
 
-def packages(root, version, attempt):
-    """Require the exact three CI groups and all twelve expected regular files."""
+def packages(root, version, attempt, *, signatures=None, public_key=None):
+    """Require the exact three CI groups and, for signing releases, their signatures."""
+    if (signatures is None) != (public_key is None):
+        raise ValueError("Both signature directory and public key are required")
+    if signatures is not None:
+        required = {f"janus-{version}-{platform}-SHA256SUMS.minisig" for _, platform, *_ in PLATFORMS}
+        if signatures.is_symlink() or not signatures.is_dir() or {p.name for p in signatures.iterdir()} != required:
+            raise ValueError("Expected exactly three platform Minisign signatures")
     directories = {f"janus-{runner}-{attempt}" for runner, *_ in PLATFORMS}
     if {p.name for p in root.iterdir()} != directories:
         raise ValueError("Expected exactly three platform artifacts from this workflow attempt")
@@ -58,6 +67,10 @@ def packages(root, version, attempt):
         expected = [f"{asset.digest}  {asset.path.name}" for asset in items[:-1]]
         if sorted(actual) != sorted(expected):
             raise ValueError(f"Checksum mismatch: {checksums.name}")
+        if signatures is not None:
+            signature = signatures / (checksums.name + ".minisig")
+            verify_manifest(checksums, signature, public_key)
+            items.append(file_asset(signature))
         groups.append((label, items))
     return groups
 
@@ -154,12 +167,21 @@ def release_body(repository, tag, sha, run_id, highlights, groups):
     ]
     link = lambda name: f"[{name}]({web}/releases/download/{tag}/{name})"
     for label, items in groups:
-        for asset in items[:-1]:
-            lines.append(f"| {label} | {link(asset.path.name)} | `{asset.digest}` |")
-    manifests = " · ".join(link(items[-1].path.name) for _, items in groups)
+        for asset in items:
+            if not asset.path.name.endswith(("-SHA256SUMS", "-SHA256SUMS.minisig")):
+                lines.append(f"| {label} | {link(asset.path.name)} | `{asset.digest}` |")
+    manifests = " · ".join(
+        link(asset.path.name) for _, items in groups for asset in items
+        if asset.path.name.endswith("-SHA256SUMS")
+    )
+    signatures = " · ".join(
+        link(asset.path.name) for _, items in groups for asset in items
+        if asset.path.name.endswith("-SHA256SUMS.minisig")
+    )
     lines.extend([
         "",
         f"校验清单 / Checksum files: {manifests}",
+        *([f"Minisign: {signatures}"] if signatures else []),
         "",
         f"源码 / Source: [`{sha[:7]}`]({web}/commit/{sha}) · [CI]({web}/actions/runs/{run_id})",
         "",
@@ -206,7 +228,7 @@ def publish(api, tag, sha, title, body, expected):
     print(f"Published {title}: {result['html_url']}")
 
 
-def main(root):
+def main(root, signature_dir=None):
     if os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF_TYPE") != "tag":
         raise ValueError("Public release requires a tag push")
     tag = os.environ["GITHUB_REF_NAME"]
@@ -225,7 +247,11 @@ def main(root):
     version = tomllib.loads((repo / "Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
     if tag != f"v{version}":
         raise ValueError("Tag and package versions differ")
-    groups = packages(root, version, attempt)
+    signed = tag not in LEGACY_UNSIGNED_TAGS
+    if signed != (signature_dir is not None):
+        raise ValueError("This release requires its exact signature policy")
+    groups = packages(root, version, attempt, signatures=signature_dir,
+                      public_key=os.environ["JANUS_UPDATE_MINISIGN_PUBLIC_KEY"] if signed else None)
     notes = (repo / "docs/releases" / f"{tag}.md").read_text("utf8")
     if not notes.strip():
         raise ValueError("Add reviewed release highlights before publishing")
@@ -236,6 +262,6 @@ def main(root):
 
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]))
+        main(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) == 3 else None)
     except (ValueError, OSError, KeyError) as error:
         raise SystemExit(f"Release stopped: {error}") from None

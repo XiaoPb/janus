@@ -42,3 +42,5 @@ Windows 本地正式程序 v0.1.0-30c0425，本机开发签名有效；不是新
 - [文档迁移对照](migration-map.md)
 - [Windows 原生材质实验验收（默认关闭）](windows-material-probe.md)
 - [Windows 窗口关闭与 UI Automation 回归检查](windows-uia-close.md)
+
+- [GitHub 发布签名与校验 / GitHub release signatures](release-signatures.md)

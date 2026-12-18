@@ -1,8 +1,13 @@
-//! Bounded, read-only release discovery. No credentials, redirects or executable downloads.
+//! Bounded, read-only release discovery and signed checksum validation. No executable downloads.
+mod signing;
 use crate::windows_delivery::{self, Delivery};
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{Request, body::Bytes};
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper::{Request, Uri, body::Bytes};
+use hyper_rustls::HttpsConnector;
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
 use semver::Version;
 use serde::Deserialize;
 use std::time::Duration;
@@ -36,6 +41,7 @@ pub(crate) enum FeedError {
     Http(u16),
     Invalid,
     TooLarge,
+    UnverifiableRelease,
 }
 
 impl std::fmt::Display for FeedError {
@@ -73,14 +79,55 @@ async fn fetch(channel: Channel) -> Result<Check, FeedError> {
         .enable_http1()
         .build();
     let client = Client::builder(TokioExecutor::new()).build(https);
-    let req = Request::get(API)
+    let feed = request(
+        &client,
+        API.parse().map_err(|_| FeedError::Invalid)?,
+        "application/vnd.github+json",
+    )
+    .await?;
+    validate_status(feed.status().as_u16())?;
+    let bytes = bounded_body(feed, MAX_BYTES).await?;
+    let (check, candidate) = select_entries(
+        &bytes,
+        channel,
+        env!("CARGO_PKG_VERSION"),
+        Some(signing::candidate),
+    )?;
+    if matches!(check, Check::Available { .. }) {
+        let candidate = candidate.ok_or(FeedError::UnverifiableRelease)?;
+        let key = env!("JANUS_PINNED_UPDATE_KEY");
+        if key.is_empty() {
+            return Err(FeedError::UnverifiableRelease);
+        }
+        let (manifest, signature) = tokio::try_join!(
+            fetch_release_document(&client, &candidate.manifest, signing::MAX_MANIFEST_BYTES),
+            fetch_release_document(&client, &candidate.signature, signing::MAX_SIGNATURE_BYTES),
+        )?;
+        signing::verify(key, &candidate.packages, &manifest, &signature)?;
+    }
+    Ok(check)
+}
+
+type HttpsClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
+
+async fn request(
+    client: &HttpsClient,
+    uri: Uri,
+    accept: &'static str,
+) -> Result<hyper::Response<hyper::body::Incoming>, FeedError> {
+    let req = Request::get(uri)
         .header("User-Agent", concat!("Janus/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", accept)
         .body(Empty::<Bytes>::new())
         .map_err(|_| FeedError::Invalid)?;
-    let response = client.request(req).await.map_err(|_| FeedError::Network)?;
-    validate_status(response.status().as_u16())?;
-    let bytes = Limited::new(response.into_body(), MAX_BYTES)
+    client.request(req).await.map_err(|_| FeedError::Network)
+}
+
+async fn bounded_body(
+    response: hyper::Response<hyper::body::Incoming>,
+    max_bytes: usize,
+) -> Result<Bytes, FeedError> {
+    Ok(Limited::new(response.into_body(), max_bytes)
         .collect()
         .await
         .map_err(|e| {
@@ -90,8 +137,47 @@ async fn fetch(channel: Channel) -> Result<Check, FeedError> {
                 FeedError::Network
             }
         })?
-        .to_bytes();
-    select(&bytes, channel, env!("CARGO_PKG_VERSION"))
+        .to_bytes())
+}
+
+fn redirect_target(location: &str) -> Result<Uri, FeedError> {
+    let target: Uri = location.parse().map_err(|_| FeedError::Invalid)?;
+    if target.scheme_str() != Some("https")
+        || !matches!(
+            target.authority().map(|authority| authority.as_str()),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
+        || target.path() == "/"
+    {
+        return Err(FeedError::Invalid);
+    }
+    Ok(target)
+}
+
+async fn fetch_release_document(
+    client: &HttpsClient,
+    document: &AdvertisedPackage,
+    limit: usize,
+) -> Result<Bytes, FeedError> {
+    let url: Uri = document.url.parse().map_err(|_| FeedError::Invalid)?;
+    let mut response = request(client, url, "application/octet-stream").await?;
+    // The exact canonical download URL was selected above. Follow at most one
+    // redirect to GitHub's release CDN. Never use a system handler or send credentials.
+    if matches!(response.status().as_u16(), 302 | 303 | 307 | 308) {
+        let location = response
+            .headers()
+            .get(hyper::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(FeedError::Invalid)?;
+        let target = redirect_target(location)?;
+        response = request(client, target, "application/octet-stream").await?;
+    }
+    validate_status(response.status().as_u16())?;
+    let bytes = bounded_body(response, limit).await?;
+    if u64::try_from(bytes.len()).ok() != Some(document.bytes) {
+        return Err(FeedError::UnverifiableRelease);
+    }
+    Ok(bytes)
 }
 
 fn validate_status(status: u16) -> Result<(), FeedError> {
@@ -120,41 +206,29 @@ enum PackageTarget {
     Ubuntu2404X64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PackageForm {
     Portable,
     Installer,
 }
 
-type PackageMatrixRow = (
-    PackageTarget,
-    &'static str,
-    [(PackageForm, &'static str); 2],
-);
+type PackageMatrixRow = (PackageTarget, &'static str, [&'static str; 3]);
 const PACKAGE_MATRIX: [PackageMatrixRow; 3] = [
     (
         PackageTarget::WindowsX64,
         "windows-x86_64",
-        [
-            (PackageForm::Portable, "-portable.zip"),
-            (PackageForm::Installer, "-setup.exe"),
-        ],
+        ["-portable.zip", "-setup.exe", ".msi"],
     ),
     (
         PackageTarget::MacAppleSilicon,
         "macos-aarch64",
-        [
-            (PackageForm::Portable, "-portable.zip"),
-            (PackageForm::Installer, ".pkg"),
-        ],
+        ["-portable.zip", ".pkg", ".dmg"],
     ),
     (
         PackageTarget::Ubuntu2404X64,
         "linux-x86_64",
-        [
-            (PackageForm::Portable, "-portable.tar.gz"),
-            (PackageForm::Installer, ".deb"),
-        ],
+        ["-portable.tar.gz", ".deb", ".AppImage"],
     ),
 ];
 
@@ -168,6 +242,7 @@ struct AdvertisedPackage {
     sha256: String,
 }
 
+#[cfg(test)]
 fn advertised_package(
     release: &Release<serde_json::Value>,
     version: &Version,
@@ -175,12 +250,23 @@ fn advertised_package(
     form: PackageForm,
 ) -> Option<AdvertisedPackage> {
     let (_, platform, forms) = PACKAGE_MATRIX.iter().find(|row| row.0 == target)?;
-    let (_, suffix) = forms.iter().find(|row| row.0 == form)?;
+    let suffix = match form {
+        PackageForm::Portable => forms[0],
+        PackageForm::Installer => forms[1],
+    };
     // Follow the packaging version grammar and exact canonical tag.
     if !version.build.is_empty() || release.tag_name != format!("v{version}") {
         return None;
     }
     let name = format!("janus-{version}-{platform}{suffix}");
+    advertised_asset(release, &name, MAX_ASSET_BYTES)
+}
+
+fn advertised_asset(
+    release: &Release<serde_json::Value>,
+    name: &str,
+    limit: u64,
+) -> Option<AdvertisedPackage> {
     let url = format!("{ASSET_ROOT}{}/{name}", release.tag_name);
     let assets = release
         .assets
@@ -189,7 +275,7 @@ fn advertised_package(
         .filter(|assets| assets.len() <= 32)?;
     let mut own = assets
         .iter()
-        .filter(|row| row["name"].as_str() == Some(&name));
+        .filter(|row| row["name"].as_str() == Some(name));
     let row = own.next()?;
     let id = row["id"].as_u64().filter(|id| *id > 0)?;
     if own.next().is_some()
@@ -206,9 +292,7 @@ fn advertised_package(
     {
         return None;
     }
-    let bytes = row["size"]
-        .as_u64()
-        .filter(|n| (1..=MAX_ASSET_BYTES).contains(n))?;
+    let bytes = row["size"].as_u64().filter(|n| (1..=limit).contains(n))?;
     let digest = row["digest"].as_str()?.strip_prefix("sha256:")?;
     if digest.len() != 64
         || !digest
@@ -219,7 +303,7 @@ fn advertised_package(
     }
     Some(AdvertisedPackage {
         id,
-        name,
+        name: name.to_owned(),
         url,
         bytes,
         sha256: digest.to_owned(),
@@ -244,11 +328,13 @@ fn accepts(channel: Channel, version: &Version, prerelease: bool) -> bool {
     }
 }
 
+#[cfg(test)]
 fn select(body: &[u8], channel: Channel, installed: &str) -> Result<Check, FeedError> {
     // Existing update discovery intentionally remains metadata-only.
     select_with_package(body, channel, installed, None).map(|(check, _)| check)
 }
 
+#[cfg(test)]
 fn select_with_package(
     body: &[u8],
     channel: Channel,
@@ -264,7 +350,7 @@ fn select_with_package(
                 advertised_package(release, version, target, form)
             }),
         ),
-        None => select_entries::<serde::de::IgnoredAny>(
+        None => select_entries::<serde::de::IgnoredAny, AdvertisedPackage>(
             body,
             channel,
             installed,
@@ -273,12 +359,12 @@ fn select_with_package(
     }
 }
 
-fn select_entries<A: serde::de::DeserializeOwned>(
+fn select_entries<A: serde::de::DeserializeOwned, T>(
     body: &[u8],
     channel: Channel,
     installed: &str,
-    package: Option<impl FnOnce(&Release<A>, &Version) -> Option<AdvertisedPackage>>,
-) -> Result<(Check, Option<AdvertisedPackage>), FeedError> {
+    package: Option<impl FnOnce(&Release<A>, &Version) -> Option<T>>,
+) -> Result<(Check, Option<T>), FeedError> {
     let current = Version::parse(installed).map_err(|_| FeedError::Invalid)?;
     let entries: Vec<Release<A>> = serde_json::from_slice(body).map_err(|_| FeedError::Invalid)?;
     if entries.len() > 100 {
@@ -415,6 +501,23 @@ mod tests {
             let mut r = item("v2.0.0");
             r["html_url"] = json!(bad);
             assert_eq!(run(vec![r], Channel::Stable), Err(FeedError::Invalid));
+        }
+    }
+
+    #[test]
+    fn release_download_redirects_must_stay_on_the_exact_https_cdn() {
+        assert!(redirect_target("https://release-assets.githubusercontent.com/object?q=1").is_ok());
+        assert!(redirect_target("https://objects.githubusercontent.com/object").is_ok());
+        for invalid in [
+            "/relative",
+            "https://release-assets.githubusercontent.com.evil.invalid/a",
+            "https://release-assets.githubusercontent.com@evil.invalid/a",
+            "https://release-assets.githubusercontent.com:443/a",
+            "https://release-assets.githubusercontent.com/",
+            "http://objects.githubusercontent.com/a",
+            "https://api.github.com/a",
+        ] {
+            assert_eq!(redirect_target(invalid), Err(FeedError::Invalid));
         }
     }
 
