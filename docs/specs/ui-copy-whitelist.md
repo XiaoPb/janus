@@ -52,6 +52,8 @@
 
 - Windows MCP 托盘：关闭 Janus？ / Close Janus?；收起到系统托盘后，本机 MCP 仍保持运行。 / Keep Janus in the system tray to leave local MCP running.；取消 / Cancel、退出 Janus / Exit Janus、打开 Janus / Open Janus、收起到系统托盘 / Keep in system tray、Janus 本机 MCP / Janus Local MCP。注册失败：系统托盘不可用 / System tray unavailable；Janus 窗口仍打开，本机 MCP 未停止。 / Janus is still open; local MCP has not been stopped.
 
+- MCP 设置：允许 AI 客户端访问 / Allow AI client access、使用说明 / User guide、访问状态 / Access status、已开启 / Enabled、正在启动 / Starting、已信任客户端 / Trusted clients（含计数）、交给 AI 配置 / Configure with AI、复制指令 / Copy instructions、客户端配置 / Client configuration、复制地址 / Copy endpoint、访问等级 / Access level、仅信任 / Trusted only、只读 / Read only、联调 / Device debugging、高级 / Advanced、自定义 / Custom。
+
 ## 本地 MCP 开发预览（Windows，默认关闭）
 
 - 本地 MCP（开发预览） / Local MCP (Development Preview)；波形 / Waveform；开始配对 / Start Pairing；配对中 / Pairing；不共享统计 / No Statistics；冻结视口统计 / Frozen Viewport Statistics。

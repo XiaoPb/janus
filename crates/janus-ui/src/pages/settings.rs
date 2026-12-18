@@ -1398,11 +1398,7 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .gap(px(space::SM))
-                .children((!context.mock()).then(|| {
-                    visual::group(t)
-                        .py(px(space::MD))
-                        .child(crate::mcp_resident::panel(context, cx))
-                }))
+                .children((!context.mock()).then(|| crate::mcp_resident::panel(context, cx)))
                 .children(context.mock().then(|| {
                     visual::group(t)
                         .py(px(space::MD))

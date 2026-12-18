@@ -50,4 +50,5 @@ The guides describe the current 0.2-series implementation. Earlier builds withou
 ## Settings and updates
 
 - [Settings and storage](modules/settings.en.md)
+- [Janus MCP tool reference](modules/mcp-tools.en.md)
 - [About, updates, and feedback](modules/updates.en.md)

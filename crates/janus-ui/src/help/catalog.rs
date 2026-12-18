@@ -26,6 +26,8 @@ fn source(path: &str) -> Option<&'static str> {
         "help/modules/ble.md",
         "help/modules/factory.en.md",
         "help/modules/factory.md",
+        "help/modules/mcp-tools.en.md",
+        "help/modules/mcp-tools.md",
         "help/modules/mqtt.en.md",
         "help/modules/mqtt.md",
         "help/modules/ota.en.md",
@@ -534,12 +536,12 @@ mod tests {
     #[test]
     fn bilingual_help_catalog_registers_compile_time_sources() {
         let c = catalog().unwrap();
-        assert_eq!(c.pages().count(), 18);
+        assert_eq!(c.pages().count(), 19);
         for p in c.pages().filter(|p| p.id != "home") {
             // A data-only reference should not duplicate the guide screenshot.
             assert_eq!(
                 p.screenshots.is_empty(),
-                p.id == "protocol-tests.guide",
+                matches!(p.id.as_str(), "protocol-tests.guide" | "mcp-tools"),
                 "{}",
                 p.id
             );

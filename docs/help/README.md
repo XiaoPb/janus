@@ -50,4 +50,5 @@
 ## 设置与更新
 
 - [设置与存储](modules/settings.md)
+- [Janus MCP 工具参考](modules/mcp-tools.md)
 - [关于、更新与反馈](modules/updates.md)

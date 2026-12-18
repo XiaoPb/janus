@@ -3,7 +3,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     switch::Switch,
 };
-use gpui_kit::{ClipboardItem, Context, Div, ParentElement, Styled, div, px};
+use gpui_kit::{ClipboardItem, Context, Div, IntoElement, ParentElement, Styled, div, px};
 use hyper::StatusCode;
 use janus_services::{
     AppEvent, Control, SendRequest, SerialLineControl, SessionKey, TransportEvent, TransportState,
@@ -102,7 +102,7 @@ enum Capability {
     SerialLines,
     Connections,
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Permissions {
     receive: bool,
     send: bool,
@@ -139,6 +139,44 @@ impl Permissions {
             Capability::Send => self.send = enabled,
             Capability::SerialLines => self.serial_lines = enabled,
             Capability::Connections => self.connections = enabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    TrustedOnly,
+    ReadOnly,
+    Debugging,
+    Advanced,
+}
+impl Level {
+    const ALL: [Self; 4] = [
+        Self::TrustedOnly,
+        Self::ReadOnly,
+        Self::Debugging,
+        Self::Advanced,
+    ];
+
+    fn permissions(self) -> Permissions {
+        Permissions {
+            receive: !matches!(self, Self::TrustedOnly),
+            send: matches!(self, Self::Debugging | Self::Advanced),
+            connections: matches!(self, Self::Debugging | Self::Advanced),
+            serial_lines: self == Self::Advanced,
+        }
+    }
+
+    fn label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::TrustedOnly, false) => "仅信任",
+            (Self::TrustedOnly, true) => "Trusted only",
+            (Self::ReadOnly, false) => "只读",
+            (Self::ReadOnly, true) => "Read only",
+            (Self::Debugging, false) => "联调",
+            (Self::Debugging, true) => "Device debugging",
+            (Self::Advanced, false) => "高级",
+            (Self::Advanced, true) => "Advanced",
         }
     }
 }
@@ -202,11 +240,18 @@ impl Resident {
     }
 
     fn set_capability(&mut self, capability: Capability, enabled: bool) {
-        if self.permissions.get(capability) == enabled {
+        let mut permissions = self.permissions;
+        permissions.set(capability, enabled);
+        self.set_permissions(permissions);
+    }
+
+    fn set_permissions(&mut self, permissions: Permissions) {
+        if self.permissions == permissions {
             return;
         }
-        self.permissions.set(capability, enabled);
-        if matches!(capability, Capability::Connections) && !enabled {
+        let drop_owned = self.permissions.connections && !permissions.connections;
+        self.permissions = permissions;
+        if drop_owned {
             for client in &mut self.clients {
                 client.profiles.clear();
                 client.devices.retain(|device| !device.route.owned);
@@ -1101,41 +1146,99 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     let s = &context.preferences.mcp_resident;
     let en = context.language == Language::English;
     let w = |zh, eng| if en { eng } else { zh };
-    let mut root = div().flex().flex_col().gap(px(space::SM)).child(
-        regular_button(Button::new("resident-mcp-enable"))
-            .label(if s.grants.is_some() {
-                w("关闭本机 MCP", "Stop local MCP")
-            } else {
-                w("启用本机 MCP", "Start local MCP")
-            })
-            .on_click(cx.listener(|app, _, window, cx| {
-                if app.preferences.mcp_resident.grants.is_some() {
-                    app.preferences.mcp_resident.stop();
-                } else {
-                    start(app, window, cx);
-                }
-                cx.notify();
-            })),
-    );
-    if s.failed {
-        root = root.child(w("无法启动本机 MCP", "Could not start local MCP"));
+    let t = &context.tokens;
+    let card = |title: Option<&'static str>, body: Div| {
+        crate::ui::card(t, title.map(Into::into), body.into_any_element())
+    };
+    let row = || {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::SM))
+    };
+    let controls = || div().flex().flex_wrap().items_center().gap(px(space::SM));
+    let access = w("允许 AI 客户端访问", "Allow AI client access");
+    let mut root =
+        div().flex().flex_col().gap(px(space::SM)).child(card(
+            None,
+            row().child(access).child(
+                controls()
+                    .child(
+                        regular_button(Button::new("resident-mcp-help").outline())
+                            .label(w("使用说明", "User guide"))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_help("mcp-tools", window, cx)
+                            })),
+                    )
+                    .child(
+                        Switch::new("resident-mcp-enable")
+                            .checked(s.grants.is_some())
+                            .accessibility_label(access)
+                            .on_change(cx.listener(|app, enabled: &bool, window, cx| {
+                                if *enabled {
+                                    start(app, window, cx);
+                                } else {
+                                    app.preferences.mcp_resident.stop();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            ),
+        ));
+    if s.enabled || s.grants.is_some() || s.failed {
+        let (tone, label) = if s.failed {
+            (
+                crate::ui::BadgeTone::Danger,
+                w("无法启动本机 MCP", "Could not start local MCP"),
+            )
+        } else if s.enabled {
+            (crate::ui::BadgeTone::Ok, w("已开启", "Enabled"))
+        } else {
+            (crate::ui::BadgeTone::Neutral, w("正在启动", "Starting"))
+        };
+        let mut status = controls().child(w("访问状态", "Access status"));
+        if s.enabled {
+            let clients = format!(
+                "{}: {}",
+                w("已信任客户端", "Trusted clients"),
+                s.clients.len()
+            );
+            status = status.child(clients);
+        }
+        root = root.child(card(
+            None,
+            row().child(status).child(crate::ui::badge(t, tone, label)),
+        ));
     }
     if !s.enabled {
         return root;
     }
-    root = root.child(
-        regular_button(Button::new("resident-mcp-token"))
-            .label(w("生成并复制客户端令牌", "Generate and copy client token"))
-            .on_click(cx.listener(|app, _, _, cx| {
-                if let Some(auth) = app.preferences.mcp_resident.grants.as_ref()
-                    && let Ok(mut auth) = auth.lock()
-                    && let Ok((_, token)) = auth.issue(Instant::now())
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(token.expose().to_owned()));
-                }
+    let setup = w("交给 AI 配置", "Configure with AI");
+    root = root.child(card(None, row().child(setup).child(
+        regular_button(Button::new("resident-mcp-copy-instructions").outline())
+            .label(w("复制指令", "Copy instructions"))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let prompt = if en {
+                    format!("Add Janus as an MCP server named janus. Use Streamable HTTP at http://127.0.0.1:{PORT}/mcp and read the bearer token from JANUS_MCP_TOKEN or the client's protected secret prompt. Preserve other MCP servers and never write the token into the configuration or print it. Explain how to reload the client. Start Janus and enable MCP locally before connecting.")
+                } else {
+                    format!("请添加名为 janus 的 MCP 服务器，使用 Streamable HTTP 连接 http://127.0.0.1:{PORT}/mcp。从 JANUS_MCP_TOKEN 环境变量或客户端的密码式输入读取 Bearer 令牌，不要把令牌写入配置或打印。保留其他 MCP 服务器并说明如何重新加载。连接前须先启动 Janus 并在本机启用 MCP。")
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(prompt));
             })),
-    );
-    let mut templates = div().flex().flex_wrap().gap(px(space::SM));
+    )));
+    let token_button = regular_button(Button::new("resident-mcp-token"))
+        .label(w("生成并复制客户端令牌", "Generate and copy client token"))
+        .on_click(cx.listener(|app, _, _, cx| {
+            if let Some(auth) = app.preferences.mcp_resident.grants.as_ref()
+                && let Ok(mut auth) = auth.lock()
+                && let Ok((_, token)) = auth.issue(Instant::now())
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(token.expose().to_owned()));
+            }
+        }));
+    let mut templates = controls();
     for (i, label, client) in [
         (0_usize, "Codex", LocalMcpClient::Codex),
         (1, "Claude Code", LocalMcpClient::ClaudeCode),
@@ -1151,23 +1254,65 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 })),
         );
     }
-    root = root.child(templates).child(
-        regular_button(Button::new("resident-mcp-revoke"))
-            .label(w("撤销所有客户端令牌", "Revoke all client tokens"))
-            .on_click(cx.listener(|app, _, _, cx| {
+    root = root.child(card(
+        Some(w("客户端配置", "Client configuration")),
+        controls()
+            .child(templates)
+            .child(
+                regular_button(Button::new("resident-mcp-copy-endpoint").outline())
+                    .label(w("复制地址", "Copy endpoint"))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                            "http://127.0.0.1:{PORT}/mcp"
+                        )));
+                    })),
+            )
+            .child(token_button),
+    ));
+    let revoke = regular_button(Button::new("resident-mcp-revoke"))
+        .label(w("撤销所有客户端令牌", "Revoke all client tokens"))
+        .on_click(cx.listener(|app, _, _, cx| {
+            let state = &mut app.preferences.mcp_resident;
+            if let Some(auth) = &state.grants
+                && let Ok(mut auth) = auth.lock()
+            {
+                *auth = LocalAuth::default();
+                state.rpc = LocalRpc::default();
+                state.clients.clear();
+                state.editing = None;
+                state.binding_cycle.fetch_add(1, Ordering::AcqRel);
+            }
+            cx.notify();
+        }));
+    let level = Level::ALL
+        .into_iter()
+        .find(|level| level.permissions() == s.permissions);
+    let mut presets = controls();
+    for (i, preset) in Level::ALL.into_iter().enumerate() {
+        let button = Button::new(("resident-mcp-level", i));
+        presets = presets.child(
+            regular_button(if level == Some(preset) {
+                button.primary()
+            } else {
+                button.outline()
+            })
+            .label(preset.label(en))
+            .on_click(cx.listener(move |app, _, _, cx| {
                 let state = &mut app.preferences.mcp_resident;
-                if let Some(auth) = &state.grants
-                    && let Ok(mut auth) = auth.lock()
-                {
-                    *auth = LocalAuth::default();
-                    state.rpc = LocalRpc::default();
-                    state.clients.clear();
-                    state.editing = None;
-                    state.binding_cycle.fetch_add(1, Ordering::AcqRel);
+                if state.enabled {
+                    state.set_permissions(preset.permissions());
+                    cx.notify();
                 }
-                cx.notify();
             })),
-    );
+        );
+    }
+    if level.is_none() {
+        presets = presets.child(crate::ui::badge(
+            t,
+            crate::ui::BadgeTone::Neutral,
+            w("自定义", "Custom"),
+        ));
+    }
     let mut capabilities = div().flex().flex_wrap().gap(px(space::SM));
     for (i, capability, label) in [
         (
@@ -1207,7 +1352,16 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 ),
         );
     }
-    root = root.child(capabilities);
+    root = root.child(card(
+        Some(w("访问等级", "Access level")),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::SM))
+            .child(presets)
+            .child(capabilities)
+            .child(controls().child(revoke)),
+    ));
     let mut clients = div().flex().flex_wrap().gap(px(space::SM));
     for client in &s.clients {
         let id = client.id;
@@ -1477,6 +1631,72 @@ mod tests {
             r.set_capability(c, true);
         }
         r.permissions
+    }
+
+    #[test]
+    fn bilingual_help_catalog_matches_every_shipped_resident_tool() {
+        use std::collections::BTreeSet;
+        let catalog = tools(Level::Advanced.permissions());
+        let names: BTreeSet<_> = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|definition| definition["name"].as_str().unwrap())
+            .collect();
+        for help in [
+            include_str!("../../../docs/help/modules/mcp-tools.md"),
+            include_str!("../../../docs/help/modules/mcp-tools.en.md"),
+        ] {
+            let documented: BTreeSet<_> = help
+                .lines()
+                .filter_map(|line| line.strip_prefix("| `"))
+                .filter_map(|line| line.split('|').next())
+                .flat_map(|cell| cell.split('`').step_by(2))
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect();
+            assert_eq!(documented, names);
+        }
+    }
+
+    #[test]
+    fn preset_tiers_are_enforced_by_the_tool_catalog_and_downgrade_revokes_open_profiles() {
+        let names = |level: Level| {
+            tools(level.permissions())
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let [trusted, read, debug, advanced] = Level::ALL.map(names);
+        assert!(trusted.is_empty());
+        assert!(read.iter().any(|name| name == "devices_list"));
+        assert!(
+            !read
+                .iter()
+                .any(|name| name.ends_with("_send") || name.starts_with("connection_"))
+        );
+        assert!(read.iter().all(|name| debug.contains(name)));
+        assert!(debug.iter().any(|name| name == "connection_open"));
+        assert!(debug.iter().any(|name| name == "tcp_send"));
+        assert!(!debug.iter().any(|name| name == "uart_set_line"));
+        assert!(debug.iter().all(|name| advanced.contains(name)));
+        assert!(advanced.iter().any(|name| name == "uart_set_line"));
+        let mut r = Resident::default();
+        r.set_permissions(Level::Advanced.permissions());
+        let owner = LocalAuth::default().issue(Instant::now()).unwrap().0;
+        r.admit_client(owner);
+        r.toggle_profile(
+            owner,
+            connection::Target::Tcp("127.0.0.1".to_owned(), 20550),
+        );
+        assert_eq!(r.clients[0].profiles.len(), 1);
+        let before = r.binding_cycle.load(Ordering::Acquire);
+        r.set_permissions(Level::ReadOnly.permissions());
+        assert_eq!(r.binding_cycle.load(Ordering::Acquire), before + 1);
+        assert!(r.clients[0].profiles.is_empty());
+        assert!(!r.permissions.allows("uart_set_line"));
     }
 
     #[test]

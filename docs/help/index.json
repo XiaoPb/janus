@@ -914,6 +914,53 @@
           ]
         },
         {
+          "id": "mcp-tools",
+          "titles": {
+            "zh-CN": "Janus MCP 工具参考",
+            "en": "Janus MCP tool reference"
+          },
+          "zh-CN": "help/modules/mcp-tools.md",
+          "en": "help/modules/mcp-tools.en.md",
+          "anchors": [
+            {
+              "id": "access",
+              "headings": {
+                "zh-CN": "访问与权限等级",
+                "en": "Access and permission levels"
+              }
+            },
+            {
+              "id": "setup",
+              "headings": {
+                "zh-CN": "添加 AI 客户端",
+                "en": "Connect an AI client"
+              }
+            },
+            {
+              "id": "tools",
+              "headings": {
+                "zh-CN": "工具与参数",
+                "en": "Tools and arguments"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "路由与连接边界",
+                "en": "Route and connection limits"
+              }
+            },
+            {
+              "id": "troubleshooting",
+              "headings": {
+                "zh-CN": "本机验证与排障",
+                "en": "Local test and troubleshooting"
+              }
+            }
+          ],
+          "screenshots": []
+        },
+        {
           "id": "updates.guide",
           "titles": {
             "zh-CN": "关于、更新与反馈",
