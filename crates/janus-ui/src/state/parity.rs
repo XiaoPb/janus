@@ -55,8 +55,9 @@ fn fixture(id: &str) -> Option<Fixture> {
         "settings-serial" => Setting(3),
         "settings-plot" => Setting(4),
         "settings-data" => Setting(5),
-        "settings-shortcuts" => Setting(6),
-        "settings-about" => Setting(7),
+        "settings-mcp" => Setting(6),
+        "settings-shortcuts" => Setting(7),
+        "settings-about" => Setting(8),
         "settings-custom" => Setting(0),
         "settings-material-acrylic-legacy" => Material(2, false, true),
         _ => {
@@ -203,7 +204,8 @@ mod tests {
                 recent: false
             }),
         );
-        assert_eq!(fixture("settings-about"), Some(Fixture::Setting(7)));
+        assert_eq!(fixture("settings-mcp"), Some(Fixture::Setting(6)));
+        assert_eq!(fixture("settings-about"), Some(Fixture::Setting(8)));
         assert_eq!(fixture("uart"), Some(Fixture::Device(Route::Uart)));
         assert_eq!(fixture("protocols-map"), Some(Fixture::Protocol));
         assert_eq!(fixture("settings-custom"), Some(Fixture::Setting(0)));

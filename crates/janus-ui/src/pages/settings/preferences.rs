@@ -8,6 +8,7 @@ pub enum Section {
     Connection,
     Plot,
     Storage,
+    Mcp,
     Shortcuts,
     About,
 }
@@ -28,8 +29,8 @@ fn read_density<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ListDensity, 
         Saved::Legacy(false) => ListDensity::Comfortable,
     })
 }
-pub const SECTIONS: [Section; 8] = [
-    Appearance, Language, Terminal, Connection, Plot, Storage, Shortcuts, About,
+pub const SECTIONS: [Section; 9] = [
+    Appearance, Language, Terminal, Connection, Plot, Storage, Mcp, Shortcuts, About,
 ];
 impl Section {
     pub fn label_key(self) -> &'static str {
@@ -40,6 +41,7 @@ impl Section {
             Connection => "prefs_connection_defaults",
             Plot => "prefs_plot_and_csv",
             Storage => "prefs_data_and_storage",
+            Mcp => "prefs_mcp",
             Shortcuts => "prefs_shortcuts",
             About => "prefs_about_and_diagnostics",
         }
@@ -413,7 +415,7 @@ impl Values {
             }
             Storage if !self.raw && !self.text => Err("至少预选一种记录格式。"),
             Storage if self.lines == 0 || self.mib == 0 => Err("显示行数和分段大小必须为正。"),
-            Shortcuts | About => Err("只读分类。"),
+            Mcp | Shortcuts | About => Err("只读分类。"),
             _ => Ok(()),
         }
     }

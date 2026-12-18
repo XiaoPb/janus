@@ -236,6 +236,7 @@ impl Preferences {
             "settings-serial" => Connection,
             "settings-plot" => Plot,
             "settings-data" => Storage,
+            "settings-mcp" => Mcp,
             "settings-shortcuts" => Shortcuts,
             "settings-about" => About,
             _ => return false,
@@ -399,7 +400,7 @@ impl Preferences {
             return false;
         };
         self.state.section = *section;
-        self.sharing.open = *section == Storage;
+        self.sharing.open = *section == Mcp;
         true
     }
 }
@@ -673,6 +674,8 @@ fn localized_feedback(message: &'static str, en: bool) -> &'static str {
 }
 
 impl Preferences {
+    pub(crate) const CATEGORY_COUNT: usize = SECTIONS.len();
+
     pub(crate) fn tab_status(&self, locale: &str) -> String {
         let section = self.state.section;
         let en = locale == "en";
@@ -735,7 +738,7 @@ pub fn render(
                 l(section.label_key())
             }),
     );
-    let editable = !matches!(section, About | Shortcuts);
+    let editable = !matches!(section, About | Shortcuts | Mcp);
     if editable {
         head = head.child(
             div()
@@ -1389,6 +1392,12 @@ pub fn render(
                     w("预选录制格式", "Recording formats"),
                 ))
                 .child(visual::rows(t, body))
+        }),
+        Mcp => render_section(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
                 .children((!context.mock()).then(|| {
                     visual::group(t)
                         .py(px(space::MD))
@@ -1716,6 +1725,7 @@ mod localization_tests {
             "settings-serial",
             "settings-plot",
             "settings-data",
+            "settings-mcp",
             "settings-shortcuts",
             "settings-about",
         ]

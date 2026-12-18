@@ -2138,7 +2138,7 @@ pub fn run() {
                                     }
                                 }
                                 if route == Route::Settings {
-                                    for index in 1..8 {
+                                    for index in 1..pages::settings::Preferences::CATEGORY_COUNT {
                                         app.update(cx, |model, cx| {
                                             assert!(model.preferences.smoke_select_category(index));
                                             cx.notify();

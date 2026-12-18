@@ -120,7 +120,7 @@ def check_trace(trace, size, required=(), variant=None, require_keyboard=False):
         if route in DEVICES:
             needed.update(("session", "recorder"))
         if route == "Settings":
-            needed.update(f"category={i}" for i in range(1, 8))
+            needed.update(f"category={i}" for i in range(1, 9))
         if route == "Plot":
             docs = {s for s in seen if re.fullmatch(r"document=[1-9]\d*", s)}
             require(len(docs) >= 3, f"not enough distinct plot documents: compact={compact}")

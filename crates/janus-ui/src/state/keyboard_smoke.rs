@@ -405,12 +405,13 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
                     .smoke_category_focus(0)
                     .focus(window, cx);
                 draw(window, cx);
+                let last = crate::pages::settings::Preferences::CATEGORY_COUNT - 1;
                 for (key, expected) in [
                     ("up", 0),
                     ("down", 1),
-                    ("end", 7),
-                    ("down", 7),
-                    ("up", 6),
+                    ("end", last),
+                    ("down", last),
+                    ("up", last - 1),
                     ("home", 0),
                 ] {
                     press(window, cx, key);

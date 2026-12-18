@@ -24,7 +24,7 @@ pub struct Snapshot {
 }
 fn check(v: &Values) -> Result<(), &'static str> {
     for s in SECTIONS {
-        if !matches!(s, Section::Shortcuts | Section::About) {
+        if !matches!(s, Section::Mcp | Section::Shortcuts | Section::About) {
             v.validate(s)?;
         }
     }

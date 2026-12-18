@@ -43,7 +43,7 @@ Changing the root does not move existing files. Active recordings keep the path 
 
 ## Local MCP
 
-In **Settings → Storage**, start Local MCP, open a device session, and select a UART, TCP client, BLE characteristic pair or MQTT topic pair explicitly under the matching authorization list. The service is off by default and listens only on `127.0.0.1:37387` at `/mcp`; it does not accept external or browser traffic. Use **Generate and copy client token**, then select Codex, Claude Code, or VS Code to copy that client's configuration. Codex and Claude Code read the client environment variable `JANUS_MCP_TOKEN`; VS Code asks for a password-style input. The templates contain no secret. Do not save the token in shared files or logs.
+In **Settings → MCP**, start Local MCP, open a device session, and select a UART, TCP client, BLE characteristic pair or MQTT topic pair explicitly under the matching authorization list. The service is off by default and listens only on `127.0.0.1:37387` at `/mcp`; it does not accept external or browser traffic. Use **Generate and copy client token**, then select Codex, Claude Code, or VS Code to copy that client's configuration. Codex and Claude Code read the client environment variable `JANUS_MCP_TOKEN`; VS Code asks for a password-style input. The templates contain no secret. Do not save the token in shared files or logs.
 
 The first connection prompts for trust in Janus. Before approval, requests are rejected; reconnect the client after approving once. Use **Revoke all client tokens** to stop access. Trust lasts for the current service run only. Stopping the service or exiting Janus removes trust. After reconnecting a device, select the new session explicitly.
 

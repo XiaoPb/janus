@@ -19,7 +19,7 @@ def trace():
             if route == "Plot":
                 cases += ["document=1", "document=2", "document=3"]
             if route == "Settings":
-                cases.extend(f"category={i}" for i in range(1, 8))
+                cases.extend(f"category={i}" for i in range(1, 9))
             if route == "Tools":
                 cases.append("category=ota")
             for case in cases:
@@ -31,7 +31,7 @@ def trace():
 class Gate(unittest.TestCase):
     def test_extensible_cases_and_real_scale_are_not_inferred_from_size(self):
         result = check_trace(trace(), "1024x720", [("Tools", "category=ota")])
-        self.assertEqual(result["draws"], 56)
+        self.assertEqual(result["draws"], 58)
         self.assertTrue(result["viewportMatches"] and result["targetDpiObserved"])
         altered = trace().replace("dpi_scale=1.25", "dpi_scale=1.5").replace("viewport_w=1024", "viewport_w=1905")
         row = check_trace(altered, "1024x720")
@@ -40,8 +40,8 @@ class Gate(unittest.TestCase):
 
     def test_same_total_cannot_hide_missing_or_duplicate_cases(self):
         for old, new in [("recorder", "unexpected"), ("document=3", "document=1"),
-                         ("category=7", "category=8"), ("category=ota", "other"),
-                         ("JANUS_SMOKE_OK 56", "JANUS_SMOKE_OK 0")]:
+                         ("category=8", "category=9"), ("category=ota", "other"),
+                         ("JANUS_SMOKE_OK 58", "JANUS_SMOKE_OK 0")]:
             with self.subTest(old=old), self.assertRaises(ValueError):
                 check_trace(trace().replace(old, new, 1), "1024x720")
 

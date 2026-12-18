@@ -57,6 +57,7 @@ fn section_icon(section: Section) -> IconId {
         Connection => IconId::Connection,
         Plot => IconId::Plot,
         Storage => IconId::OpenFolder,
+        Mcp => IconId::Connection,
         Shortcuts => IconId::Keyboard,
         About => IconId::Info,
     }
