@@ -2,7 +2,7 @@
 
 [English](submission-checklist.en.md) · [材料索引](README.md)
 
-本目录提供公开隐私政策和商品页文案。当前仓库已有独立的 Windows 安装包和便携版流程；这不是 MSIX Manifest、打包脚本或商店提交。下列关卡需按实际候选包逐项完成。
+本目录提供公开隐私政策和商品页文案；[交接草稿](handoff.md) 提供已知身份、认证备注和素材单，[发布者待填资料](owner-inputs.md) 只列仍需确认的项目。当前仓库已有独立的 Windows 安装包和便携版流程；这不是 MSIX Manifest、打包脚本或商店提交。下列关卡需按实际候选包逐项完成。
 
 ## 1. Partner Center 与商品页
 
@@ -38,9 +38,10 @@
 ## 3. 安装、数据和认证验收
 
 - [ ] 使用干净的 Windows 测试环境，普通用户验收安装、启动、中文／英文、更新覆盖、卸载，可写目录和数据保留／移除行为。测试断网、无设备、取消权限及磁盘只读时的提示。检查托盘退出和 MCP 默认关闭、仅回环监听、撤销信任及客户端可能外发数据的说明。
+- [ ] 用全新本机配置验证首屏隐私说明、双语政策链接和明确同意。无预选同意；仅打开链接、拒绝或关窗时不会进入工作区。确认接受标记只包含政策版本，保存在本机用户配置中；检查退出无拒绝记录、写入失败不进入、已有安装升级且没有有效标记时仍拦截。不把这个确认当成个人健康数据同意、自动分类或对第三方服务的授权。
 - [ ] 用模拟或获准测试设备验证 UART、BLE、TCP、MQTT TLS/WSS；用本地例子验证 CSV、波形、录制、自动化和公开隐私链接。WACK 如可用可做预检，不替代 Partner Center 包验证及正式认证；对照[官方就绪清单](https://learn.microsoft.com/en-us/windows/apps/publish/store-readiness-checklist)。
-- [ ] 在认证备注中提供不依赖专用硬件的可操作步骤：启动、打开公开隐私页、用非敏感 CSV 和本机 TCP/Broker 验收；列明 BLE、串口和 OTA 的设备前提。默认不需要 Janus 账号，不提交生产凭据。
-- [ ] GH 传感器等负载可能用于识别个人的心率、血氧等健康信息；不要因产品不是医疗工具而忽略审核。按 [Store 政策 10.5.4、10.5.5](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies#105-personal-information) 验证安全处理与加密要求。Store 候选版要么排除这类高度敏感数据的采集、存储及传输，要么证明与功能相关且在操作前取得明示同意，并验证存储安全、撤销／删除与出站控制。关于页的隐私链接不是同意机制，文档不构成合规验收。
+- [ ] 在认证备注中提供不依赖专用硬件的可操作步骤：启动、打开公开隐私页、加载[合成 CSV](fixtures/synthetic-plot.csv)；仅在已有本机 TCP 回环或测试 Broker 时扩展测试收发；列明 BLE、串口和 OTA 的设备前提。默认不需要 Janus 账号，不提交生产凭据。
+- [ ] GH 功能的发布范围只包括不含个人信息的硬件调试数据；录制和验收只用此类输入。通用解析器不能识别个人信息，也不可借此范围声明跳过真实数据流审查。若未来允许可关联个人的心率、血氧等健康信息，先进行单独的合规和产品审查。按 [Store 政策 10.5.4、10.5.5](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies#105-personal-information) 验证安全处理与加密要求。在个人健康场景进入产品范围前，不得将采集、存储及传输纳入 Store 版；如未来有明确授权，再验证必要性、独立明示同意、存储安全、撤销／删除和出站控制。普通隐私首屏与关于链接都不是这类独立授权，文档也不构成合规验收。
 - [ ] 提交前由发布者最终确认公开政策、市场、价格、声明和支持信息，并核对实际提交包的 SHA-256、版本、架构。正式发布后从 Store 安装／升级一次并检查应用页面与 Store 列表。
 
 依据：[本地预检说明](https://learn.microsoft.com/en-us/windows/msix/package/packaging-uwp-apps#validate-your-app-package-locally) · [认证故障排查](https://learn.microsoft.com/en-us/windows/apps/publish/fix-submission-failures)。

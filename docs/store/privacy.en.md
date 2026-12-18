@@ -4,6 +4,10 @@
 
 This policy applies to the Janus desktop application. Janus is a local device-debugging tool. It does not require a Janus account and does not include advertising, usage analytics telemetry, or automatic crash-report uploads. This policy does not replace the policies of your operating system, Microsoft Store, GitHub, email service, third-party devices, brokers, or AI clients.
 
+## First use and intended scope
+
+On first use, or after an upgrade if no acceptance for the current policy is recorded, Janus shows a privacy notice and a link to this policy. Opening the link does not record consent. You can agree to enter the app or exit instead. Exiting does not save a refusal record. Janus stores only the accepted policy revision in your local user configuration, without an account, timestamp, or device data, and does not transmit the record. GH features are intended for hardware debugging with non-personal data, not for collecting or processing personal health information. Janus does not automatically determine whether an input can be linked to a person. Do not use health data that contains names, linkable device identifiers, or other personal identifiers. First-use consent is not permission to process personal health data and does not replace separate authorization for third-party services.
+
 ## What Janus processes on your computer
 
 - **Connections and debugging.** When you scan for, connect to, or use a device, Janus processes relevant port names, device names or addresses, network addresses and topics, and the data you send and receive. It uses them to connect, display the session, parse protocols, plot data, or run automation you enable. You and the connected device determine the data's content. It can include identifiers, credentials, or sensitive readings such as heart rate and blood oxygen. Do not test with real devices or data containing personal information unless you have appropriate authorization and safeguards.

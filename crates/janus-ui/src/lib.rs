@@ -17,6 +17,7 @@ mod mcp_live;
 pub mod pages;
 mod platform_paths;
 mod plot_smoke;
+mod privacy;
 mod runtime_log;
 pub mod state;
 pub mod theme;
@@ -192,6 +193,10 @@ pub struct JanusApp {
     plot_workspace: pages::plot::PlotWorkspace,
     searching: bool,
     search: Entity<InputState>,
+}
+
+fn is_isolated_fixture(mode: ServiceMode, fixture: bool) -> bool {
+    fixture && mode == ServiceMode::Mock
 }
 
 /// Normal launches always use real transports. Explicit fixture launches
@@ -1611,43 +1616,37 @@ pub fn run() {
     } else {
         None
     };
-    let preferences = if fixture_mode || workspace_probe_enabled() {
-        pages::settings::Preferences::fixture()
-    } else {
-        pages::settings::Preferences::load_local()
-    };
-    // Keep all explicit fixture entry points isolated from the user's log files.
-    let _runtime_log = (!fixture_mode
-        && !std::env::args().any(|arg| arg.starts_with("--smoke") || arg.starts_with("--probe")))
-    .then(runtime_log::start)
-    .flatten();
-    if _runtime_log.is_some() {
-        let applied = preferences.applied();
-        runtime_log::configure(
-            applied.storage_root().map(runtime_log::directory),
-            applied.app_log_level,
-        );
-        runtime_log::emit(runtime_log::Event::Started);
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            runtime_log::panic_marker();
-            previous(info);
-        }));
-    }
-    #[cfg(all(windows, feature = "frame-timing"))]
-    start_frame_timing();
-
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            theme::init(cx);
-            cx.on_window_closed(|cx, _window_id| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
+    // The log guard lives for the whole event loop, but is created only inside
+    // the same consent-approved path that initializes Janus and its transports.
+    let runtime_log = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let startup_log = std::rc::Rc::clone(&runtime_log);
+    let launch = move |cx: &mut App, privacy_window: Option<AnyWindowHandle>| {
+        let preferences = if fixture_mode || workspace_probe_enabled() {
+            pages::settings::Preferences::fixture()
+        } else {
+            pages::settings::Preferences::load_local()
+        };
+        // Keep all explicit fixture entry points isolated from the user's log files.
+        let started_log = (!fixture_mode
+            && !std::env::args().any(|arg| arg.starts_with("--smoke") || arg.starts_with("--probe")))
+        .then(runtime_log::start)
+        .flatten();
+        if started_log.is_some() {
+            let applied = preferences.applied();
+            runtime_log::configure(
+                applied.storage_root().map(runtime_log::directory),
+                applied.app_log_level,
+            );
+            runtime_log::emit(runtime_log::Event::Started);
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                runtime_log::panic_marker();
+                previous(info);
+            }));
+        }
+        #[cfg(all(windows, feature = "frame-timing"))]
+        start_frame_timing();
+        *startup_log.borrow_mut() = started_log;
 
             // The app draws its own title bar: the window keeps a transparent
             // client-side decoration so dragging, resizing and the window controls
@@ -1688,6 +1687,11 @@ pub fn run() {
             });
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
+                if let Some(privacy_window) = privacy_window {
+                    let _ = cx.update(|cx| {
+                        privacy_window.update(cx, |_, window, _| window.remove_window())
+                    });
+                }
                 #[cfg(windows)]
                 {
                     let app = app.downgrade();
@@ -2378,12 +2382,44 @@ pub fn run() {
             if !smoke && !live_smoke && !protocol_tearoff {
                 cx.activate(true);
             }
+    };
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            theme::init(cx);
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            // Only deterministic Mock fixtures may bypass interactive acceptance.
+            // Hardware smoke/probe entry points obey the same gate as normal use.
+            if is_isolated_fixture(mode, fixture_mode) || privacy::accepted() {
+                launch(cx, None);
+            } else {
+                privacy::open(cx, move |cx, gate| launch(cx, Some(gate)));
+            }
         });
+    drop(runtime_log);
 }
 
 #[cfg(test)]
 pub mod tests {
-    use super::{ServiceMode, accepts_plot_sample, fixture_driver_allowed, startup_mode};
+    use super::{
+        ServiceMode, accepts_plot_sample, fixture_driver_allowed, is_isolated_fixture, startup_mode,
+    };
+
+    #[test]
+    fn privacy_bypass_requires_a_confirmed_mock_fixture() {
+        assert!(is_isolated_fixture(ServiceMode::Mock, true));
+        assert!(!is_isolated_fixture(ServiceMode::Mock, false));
+        assert!(!is_isolated_fixture(ServiceMode::Hardware, true));
+        assert!(!is_isolated_fixture(ServiceMode::Hardware, false));
+    }
 
     #[test]
     fn fixture_driver_requires_exact_opt_in_and_never_uses_hardware() {

@@ -4,7 +4,7 @@
 
 ## Name
 
-Janus
+Janus Device Studio
 
 ## Short description
 
@@ -20,7 +20,7 @@ Janus is a desktop tool for embedded developers and device integration. Connect 
 - Periodic sending, command sequences, automatic replies, and Lua automation.
 - Simplified Chinese and English interfaces, with light and dark appearances.
 
-Device features require compatible hardware and available drivers. Network features need a reachable endpoint. Janus is a development and debugging tool, not a tool for diagnosis or treatment.
+Device features require compatible hardware and available drivers. Network features need a reachable endpoint. GH features are for hardware debugging with non-personal data, not for personal health-data collection or analysis, diagnosis, or treatment.
 
 ## Submission notes and assets
 

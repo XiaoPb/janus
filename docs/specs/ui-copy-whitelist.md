@@ -123,3 +123,15 @@
 
 - MCP 协议能力：绑定与读取协议 / Bind and read protocols、发送只读协议查询 / Send read-only protocol queries、运行设备自动化 / Run device automation。
 - MCP 信任与续期：续期此 MCP 客户端的信任？ / Renew trust for this MCP client?；信任有效期为 15 天，客户端只能使用已启用的能力。 / Trust is valid for 15 days. The client can use only the enabled capabilities.；撤销此客户端令牌 / Revoke this client token；无法读取或保存 MCP 授权 / Could not read or save MCP authorization。
+
+### 首次启动隐私确认 / First-launch privacy notice
+
+| 用途 | 中文 | English |
+| --- | --- | --- |
+| 标题 | 隐私与数据 | Privacy and data |
+| 语言切换 | English | 简体中文 |
+| 说明 | Janus 在本机处理设备数据，不会自动上传给开发者。你主动连接的设备、服务或授权的本机 MCP 客户端，可能接收你发送或授权访问的数据。继续不会授予 MCP 权限，也不会开启录制、共享或自动更新。 | Janus processes device data locally and does not automatically upload it to the developer. Devices, services, or local MCP clients you authorize may receive data you send or grant access to. Continuing does not grant MCP access or enable recording, sharing, or automatic updates. |
+| 查看声明 | 查看隐私声明 | Read privacy policy |
+| 确认 | 同意并继续 | Agree and continue |
+| 拒绝 | 不同意并退出 | Decline and exit |
+| 保存失败 | 无法保存同意记录。请检查配置目录的写入权限后重试。 | Could not save your choice. Check that the configuration folder is writable, then try again. |

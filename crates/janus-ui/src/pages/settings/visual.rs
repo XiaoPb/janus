@@ -4,6 +4,7 @@ use crate::components::{
     app_icon::{Icon, IconId},
     brand_mark::BrandMark,
 };
+use crate::privacy::policy_url as privacy_policy_url;
 use crate::ui::grid::{Columns, Grid};
 mod rail_metrics {
     pub const MIN_WIDTH: f32 = 184.;
@@ -1203,14 +1204,6 @@ pub(super) fn about_title(locale: &str) -> &'static str {
         word(locale == "en", "关于与更新", "About & updates")
     } else {
         word(locale == "en", "关于", "About")
-    }
-}
-
-fn privacy_policy_url(locale: &str) -> &'static str {
-    if locale == "en" {
-        "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.en.md"
-    } else {
-        "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.md"
     }
 }
 
