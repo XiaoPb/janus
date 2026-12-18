@@ -399,6 +399,9 @@ mod tests {
             due: now,
             paused: None,
             owner: None,
+            resident_deadline: None,
+            #[cfg(feature = "ble-native")]
+            resident_gatt_mode: None,
             sequence: None,
             watermark: now,
             inbox: Default::default(),
