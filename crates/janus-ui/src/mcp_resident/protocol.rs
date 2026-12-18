@@ -698,6 +698,83 @@ mod tests {
     }
 
     #[test]
+    fn mqtt_broker_packet_reaches_only_the_bound_topic_decoder() {
+        use janus_services::EventFilter;
+        use std::sync::mpsc::sync_channel;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready, send) = sync_channel(1);
+        let (done, hold) = sync_channel(1);
+        let broker = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut hello = [0; 16];
+            peer.read_exact(&mut hello).unwrap();
+            assert_eq!(hello[0], 0x10);
+            peer.write_all(&[0x20, 2, 0, 0]).unwrap();
+            let mut subscribe = [0; 8];
+            peer.read_exact(&mut subscribe).unwrap();
+            assert_eq!(&subscribe, b"\x82\x06\0\x01\0\x01a\0");
+            peer.write_all(&[0x90, 3, 0, 1, 0]).unwrap();
+            send.recv_timeout(Duration::from_secs(4)).unwrap();
+            for (topic, payload) in [
+                (b'b', br#"{"x":99.9}"#.as_slice()),
+                (b'a', br#"{"x":12.5}"#.as_slice()),
+            ] {
+                let mut bytes = vec![0x30, (payload.len() + 3) as u8, 0, 1, topic];
+                bytes.extend_from_slice(payload);
+                peer.write_all(&bytes).unwrap();
+            }
+            hold.recv_timeout(Duration::from_secs(4)).unwrap();
+        });
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        let events = app.subscribe(EventFilter::all());
+        let key = app
+            .connect_mqtt(address, "j1", Duration::from_secs(2))
+            .unwrap();
+        app.execute(key, Control::Subscribe("a".into())).unwrap();
+        wait(&mut app, |app| {
+            app.mqtt_snapshot_since(key, u64::MAX)
+                .is_some_and(|s| s.granted_qos.contains_key("a"))
+        });
+        let mut state = RouteState::new(
+            key,
+            Scope::Mqtt {
+                rx: "a".into(),
+                tx: "b".into(),
+            },
+            Level::Advanced.permissions(),
+        );
+        state.owned = true;
+        let bind =
+            json!({"protocol":"json-lines","topic":"a","rule":{"pointer":"/x","channel":"value"}});
+        assert_eq!(
+            body(call(&mut app, &mut state, "protocol_bind", bind))["topic"],
+            "a"
+        );
+        ready.send(()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(3);
+        while state.mqtt_protocol.as_ref().unwrap().latest < 1 {
+            assert!(Instant::now() < limit, "MQTT packet did not reach decoder");
+            app.pump();
+            while let Ok(event) = events.try_recv() {
+                state.observe(&event);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let result = body(call(
+            &mut app,
+            &mut state,
+            "protocol_read",
+            json!({"generation":1}),
+        ));
+        assert_eq!(result["records"].as_array().unwrap().len(), 1);
+        assert_eq!(result["records"][0]["fields"], json!([["value", 12.5]]));
+        done.send(()).unwrap();
+        broker.join().unwrap();
+    }
+
+    #[test]
     fn mqtt_requires_exact_topic_and_isolates_packets_cursors_and_generations() {
         use janus_core::Direction::{Rx, Tx};
         use janus_services::{Boundary, Packet, Route};
