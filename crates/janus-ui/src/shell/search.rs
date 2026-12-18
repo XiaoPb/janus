@@ -15,7 +15,7 @@ struct SearchGeometry {
 
 impl SearchGeometry {
     fn centered(window_width: f32, caption_left: f32) -> Self {
-        let caption_right = 2. * shell::CAPTION_QUICK_WIDTH + 3. * shell::CAPTION_BUTTON_WIDTH;
+        let caption_right = shell::MAIN_CAPTION_CONTROLS_WIDTH;
         let reserve = caption_left.max(caption_right) + space::SM;
         let width = (window_width - 2. * reserve).clamp(0., shell::SEARCH_DIALOG_WIDTH);
         Self {
@@ -38,11 +38,14 @@ impl SearchGeometry {
 
 #[::core::prelude::v1::test]
 fn search_centers_with_symmetric_caption_reservations_and_an_anchored_popup() {
-    for width in [880., 1280.] {
+    for width in [shell::MIN_WINDOW_WIDTH, 880., 1280.] {
         for caption in [56., 300.] {
             let search = SearchGeometry::centered(width, caption);
             assert_eq!(search.left + search.width / 2., width / 2.);
             assert!(search.left >= caption + space::SM);
+            // Help, language, and theme are separate quick actions.
+            let right_controls = 3. * shell::CAPTION_QUICK_WIDTH + 3. * shell::CAPTION_BUTTON_WIDTH;
+            assert!(width - search.left - search.width >= right_controls + space::SM);
             assert_eq!(search.popup_top() - search.top - control::FORM, space::XS);
             assert!(search.width > 0.);
         }

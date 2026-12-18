@@ -519,6 +519,10 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         icon,
     )
     .on_click(cx.listener(move |app, _, _, cx| app.set_theme_mode(mode, cx)));
+    let help_button = quick_button("header-help", word("打开帮助", "Open help"), IconId::Info)
+        .on_click(cx.listener(|app, _, window, cx| app.open_help("home", window, cx)));
+    let quick_actions: [Button; shell::MAIN_CAPTION_QUICK_COUNT] =
+        [help_button, language_button, theme_button];
     // GPUI picks the first registered control in the mouse hit chain. Occlude
     // the caption under each button (including quick switches), not under the
     // brand or spacers. A closing modal must not expose a drag target either.
@@ -539,18 +543,13 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .flex()
                 .items_center()
                 .h_full()
-                .child(
+                .flex_shrink_0()
+                .children(quick_actions.into_iter().map(|button| {
                     div()
                         .occlude()
                         .w(px(shell::CAPTION_QUICK_WIDTH))
-                        .child(language_button),
-                )
-                .child(
-                    div()
-                        .occlude()
-                        .w(px(shell::CAPTION_QUICK_WIDTH))
-                        .child(theme_button),
-                )
+                        .child(button)
+                }))
                 .child(controls(
                     "window-min",
                     word("最小化", "Minimize"),
