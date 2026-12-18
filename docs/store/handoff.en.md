@@ -36,6 +36,8 @@ Provide the [synthetic plot CSV](fixtures/synthetic-plot.csv) with the certifica
 
 ## Asset capture sheet
 
+- Use the rendered images in the [feature gallery](../readme/gallery.en.md) for promotion. Keep native candidate screenshots for certification as described below.
+
 - Capture real installed Store candidate windows. The names below are placeholders, not existing images. Make separate Chinese and English sets. Prefer 1920×1080 PNG. Desktop screenshots must be at least 1366×768 and no more than 50 MB each; upload per language with localized captions. See [Microsoft's image requirements](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/screenshots-and-images).
 - Suggested order: `01-device-session.png`, a device session and protocol; `02-connection-manager.png`, connections; `03-waveforms.png`, a local non-personal waveform; `04-automation.png`, a sequence. Internal certification evidence: `05-privacy-first-run.png`, consent screen, and `06-about-store.png`, About without GitHub update actions. Omit features not in the candidate.
 - Use synthetic or verified non-personal test inputs. Exclude account names, device addresses, real health measurements, personal paths, test passwords and credentials. Do not use mocked screenshots or screenshots from a different edition as Store acceptance evidence.

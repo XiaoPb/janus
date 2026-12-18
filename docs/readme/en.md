@@ -11,9 +11,11 @@
 
 <p align="center"><a href="../../README.md">简体中文</a> · English</p>
 
-![Janus desktop workspace](images/overview.jpg)
+![Janus desktop workspace](images/overview-en.jpg)
 
-*Serial terminal: traffic history, encoding selection, and sending.*
+*Connect devices, inspect traffic, plot waveforms, and automate tasks in one workspace.*
+
+[Browse the feature gallery](gallery.en.md)
 
 ## Quick start
 
@@ -44,9 +46,13 @@ MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 support
 
 UART also has a [VT100 screen](../screens/uart/README.md): a dark interactive view with a bounded grid sized to the workspace. Type directly into the screen to send; switch back to use the traffic log or HEX mode. The desktop uses GPUI Kit 1.0. See [About](../screens/settings/README.md) for the component versions in your build.
 
-![Janus waveform workspace](images/waveform.jpg)
+![Janus waveform workspace](images/waveform-en.jpg)
 
-*Waveform workspace: live multi-channel plots, statistics, and linked X axes.*
+*Plot workspace: view channels from a sample CSV, or open a live plot from a device protocol.*
+
+[Serial and VT100](images/terminal-en.jpg) · [Protocol decoding](images/protocols-en.jpg) · [Lua automation](images/lua-en.jpg) · [Firmware updates](images/ota_goodix-en.jpg)
+
+Local MCP is off by default. When enabled, it listens only on the loopback interface and exposes tools according to the permissions you grant. See the [MCP tool reference](../help/modules/mcp-tools.en.md).
 
 ## Documentation and contributing
 

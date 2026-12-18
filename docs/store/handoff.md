@@ -36,6 +36,8 @@
 
 ## 素材生成单
 
+- 宣传位可从[中英文功能图集](../readme/gallery.md)选用渲染图；商店送审仍按下列要求准备候选包原始截图。
+
 - 使用实际安装的 Windows Store 候选窗口；没有候选之前，下列文件仅为占位清单。简中和英文各拍一套，建议 1920×1080 PNG；Microsoft 桌面截图最小 1366×768、每张上限 50 MB，上传时按各语言填有对应图片和说明的条目。见 [Store 截图规格](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/screenshots-and-images)。
 - 取景顺序：`01-device-session.png` 设备收发与协议；`02-connection-manager.png` 连接管理；`03-waveforms.png` 本地样本波形；`04-automation.png` 命令序列。内部认证附件另取 `05-privacy-first-run.png` 同意页、`06-about-store.png` 商店版关于页，验证无 GitHub 更新入口。实际未纳入候选包的功能不截图。
 - 使用合成或明确非个人数据，隐藏用户名、账户、设备地址、真实健康数据、路径、测试口令和凭据。不把占位图、调试版窗口或其他发行包截图当成 Store 版证据。

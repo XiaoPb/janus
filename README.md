@@ -13,7 +13,9 @@
 
 ![Janus 桌面应用工作区](docs/readme/images/overview.jpg)
 
-*串口会话：收发记录、编码切换与发送。*
+*在一个工作区连接设备、查看收发记录、分析波形和运行自动化。*
+
+[浏览功能图集](docs/readme/gallery.md)
 
 ## 快速开始
 
@@ -46,7 +48,11 @@ MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 
-*波形工作区：多通道实时曲线、统计与 X 轴联动。*
+*绘图工作区：打开示例 CSV 后，按通道查看波形。也可从设备协议打开实时绘图。*
+
+[串口与 VT100](docs/readme/images/terminal.jpg) · [协议解析](docs/readme/images/protocols.jpg) · [Lua 自动化](docs/readme/images/lua.jpg) · [固件升级](docs/readme/images/ota_goodix.jpg)
+
+本机 MCP 默认关闭。启用后仅监听回环接口，并按你的授权向本机客户端开放工具。详见 [MCP 工具参考](docs/help/modules/mcp-tools.md)。
 
 ## 文档与贡献
 

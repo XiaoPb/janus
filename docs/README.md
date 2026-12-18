@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [English](readme/en.md) · [项目地图](../PROJECT_STRUCTURE.md) · [贡献入口](../CONTRIBUTING.md)
 
-[应用帮助（中文）](help/README.md) · [In-app help (English)](help/en.md)
+[应用帮助（中文）](help/README.md) · [In-app help (English)](help/en.md) · [功能图集](readme/gallery.md) · [Feature gallery](readme/gallery.en.md)
 
 ## 按任务查找
 
