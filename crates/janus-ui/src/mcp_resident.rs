@@ -47,6 +47,39 @@ struct Pending {
     lines: Option<janus_services::SerialLineStatus>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    Uart,
+    Tcp,
+    Ble {
+        rx: janus_services::ble::Path,
+        tx: janus_services::ble::Path,
+        mode: janus_services::ble::WriteMode,
+    },
+    Mqtt {
+        rx: String,
+        tx: String,
+    },
+}
+impl Scope {
+    fn receive(&self, packet: &janus_services::Packet) -> bool {
+        use janus_services::{Boundary, Route};
+        match self {
+            Self::Uart | Self::Tcp => {
+                packet.route == Route::Default && packet.boundary == Boundary::Stream
+            }
+            Self::Ble { rx, .. } => {
+                packet.route == Route::from(*rx) && packet.boundary == Boundary::Notification
+            }
+            Self::Mqtt { rx, .. } => {
+                matches!(&packet.route, Route::Topic(topic) if topic == rx)
+                    && packet.boundary == Boundary::Message
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Resident {
     grants: Option<Grants>,
@@ -55,7 +88,7 @@ pub(crate) struct Resident {
     enabled: bool,
     failed: bool,
     binding: Option<SessionKey>,
-    tcp: bool,
+    scope: Scope,
     bound_port: Option<String>,
     bound_at: Option<Instant>,
     binding_cycle: Arc<AtomicU64>,
@@ -71,15 +104,15 @@ impl Resident {
         *self = Self::default();
     }
 
-    fn bind(&mut self, key: SessionKey, port: String, tcp: bool) {
-        if self.binding != Some(key) || self.tcp != tcp {
+    fn bind(&mut self, key: SessionKey, port: String, scope: Scope) {
+        if self.binding != Some(key) || self.scope != scope {
             self.recent.clear();
             self.requests.clear();
             self.bound_at = Some(Instant::now());
             self.binding_cycle.fetch_add(1, Ordering::AcqRel);
         }
         self.binding = Some(key);
-        self.tcp = tcp;
+        self.scope = scope;
         self.bound_port = Some(port);
     }
 
@@ -90,9 +123,17 @@ impl Resident {
             match event {
                 TransportEvent::Data { packet, .. }
                     if packet.direction == janus_core::Direction::Rx
-                        && packet.route == janus_services::Route::Default
+                        && self.scope.receive(packet)
                         && self.bound_at.is_some_and(|at| packet.timestamp >= at) =>
                 {
+                    let packet_scope = matches!(self.scope, Scope::Ble { .. } | Scope::Mqtt { .. });
+                    if packet_scope {
+                        self.recent.clear();
+                        // A characteristic notification or MQTT message is never spliced or silently truncated.
+                        if packet.payload.len() > MAX_BYTES {
+                            return;
+                        }
+                    }
                     let data = &packet.payload[packet.payload.len().saturating_sub(MAX_BYTES)..];
                     let excess = (self.recent.len() + data.len()).saturating_sub(MAX_BYTES);
                     self.recent.drain(..excess);
@@ -141,7 +182,7 @@ impl Resident {
 
 fn tools() -> Value {
     let object = || json!({"type":"object","additionalProperties":false});
-    json!([
+    let mut definitions = json!([
         {"name":"uart_status","description":"Read counters for the locally selected live UART session.", "inputSchema":object()},
         {"name":"uart_read","description":"Read up to 2048 bytes received after local UART selection, as hex.", "inputSchema":object()},
         {"name":"uart_send","description":"Submit hex bytes to the locally selected live UART session. A request ID is not a device acknowledgment.",
@@ -157,7 +198,18 @@ fn tools() -> Value {
             "type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}},
         {"name":"uart_set_line","description":"Submit an explicit DTR or RTS change to the locally selected live UART session.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["line","level"],"properties":{"line":{"enum":["dtr","rts"]},"level":{"type":"boolean"}}}}
-    ])
+    ]).as_array().cloned().expect("array");
+    for (prefix, name) in [("ble", "BLE"), ("mqtt", "MQTT")] {
+        definitions.extend([
+            json!({"name":format!("{prefix}_status"),"description":format!("Read the authorized {name} route's cached byte count."),"inputSchema":object()}),
+            json!({"name":format!("{prefix}_read"),"description":format!("Read the last complete, locally authorized {name} packet as hex."),"inputSchema":object()}),
+            json!({"name":format!("{prefix}_send"),"description":format!("Queue HEX bytes on the already authorized {name} TX route."),
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["hex"],"properties":{"hex":{"type":"string","minLength":2,"maxLength":4096}}}}),
+            json!({"name":format!("{prefix}_poll"),"description":"Read completion of the caller's queued operation.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}}),
+        ]);
+    }
+    Value::Array(definitions)
 }
 fn failure(message: &'static str) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":message}]})
@@ -203,13 +255,23 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> V
     let Some(key) = state.binding else {
         return failure("Select a session in Janus");
     };
-    let eligible = if state.tcp {
-        app.devices_ui
+    let eligible = match &state.scope {
+        Scope::Uart => app.live_configs.contains_key(&key.session_id),
+        Scope::Tcp => app
+            .devices_ui
             .mcp_tcp_clients()
             .iter()
-            .any(|(candidate, _)| *candidate == key)
-    } else {
-        app.live_configs.contains_key(&key.session_id)
+            .any(|(candidate, _)| *candidate == key),
+        Scope::Ble { rx, tx, mode } => app
+            .devices_ui
+            .mcp_ble_candidates(&app.service)
+            .iter()
+            .any(|c| c.key == key && c.rx == *rx && c.tx == *tx && c.mode == *mode),
+        Scope::Mqtt { rx, tx } => app.devices_ui.mcp_mqtt_candidates(&app.service).iter().any(
+            |(candidate, _, subscriptions, topic)| {
+                *candidate == key && subscriptions.contains(rx) && topic == tx
+            },
+        ),
     };
     if !eligible {
         return failure("Select a live session in Janus");
@@ -238,32 +300,31 @@ fn execute_bound(
     else {
         return failure("Device session closed");
     };
-    let method = if state.tcp {
-        match method {
-            "tcp_status" => "uart_status",
-            "tcp_read" => "uart_read",
-            "tcp_send" => "uart_send",
-            "tcp_poll" => "uart_poll",
-            _ => return failure("Not authorized for the selected TCP client"),
-        }
-    } else {
-        method
+    let domain = match state.scope {
+        Scope::Uart => "uart",
+        Scope::Tcp => "tcp",
+        Scope::Ble { .. } => "ble",
+        Scope::Mqtt { .. } => "mqtt",
     };
+    let Some((prefix, method)) = method.split_once('_') else {
+        return failure("Unknown tool");
+    };
+    if prefix != domain {
+        return failure("Not authorized for the selected device");
+    }
     let now = Instant::now();
     state.requests.retain(|p| now < p.until);
-    if matches!(method, "uart_send" | "uart_set_line" | "uart_get_lines")
-        && state.requests.len() >= MAX_REQUESTS
-    {
+    if matches!(method, "send" | "set_line" | "get_lines") && state.requests.len() >= MAX_REQUESTS {
         return failure("Request limit reached");
     }
     match method {
-        "uart_get_lines" if args.is_empty() => track(
+        "get_lines" if domain == "uart" && args.is_empty() => track(
             state,
             client,
             service.execute(key, Control::ReadSerialLines),
             now,
         ),
-        "uart_poll" if args.len() == 1 => {
+        "poll" if args.len() == 1 => {
             let Some(id) = args.get("id").and_then(Value::as_u64) else {
                 return failure("Invalid request ID");
             };
@@ -279,25 +340,40 @@ fn execute_bound(
                 .map(|s| json!({"cts":s.cts,"dsr":s.dsr,"dcd":s.dcd,"ri":s.ri}));
             output(json!({"status":p.state,"lines":data}))
         }
-        "uart_status" if args.is_empty() => {
-            output(json!({"rx_bytes":view.rx_bytes,"tx_bytes":view.tx_bytes}))
+        "status" if args.is_empty() => {
+            if matches!(state.scope, Scope::Ble { .. } | Scope::Mqtt { .. }) {
+                output(json!({"cached_bytes":state.recent.len()}))
+            } else {
+                output(json!({"rx_bytes":view.rx_bytes,"tx_bytes":view.tx_bytes}))
+            }
         }
-        "uart_read" if args.is_empty() => {
+        "read" if args.is_empty() => {
             let hex: String = state.recent.iter().map(|b| format!("{b:02x}")).collect();
             output(json!({"hex":hex}))
         }
-        "uart_send" if args.len() == 1 => {
+        "send" if args.len() == 1 => {
             let Some(bytes) = args.get("hex").and_then(Value::as_str).and_then(parse_hex) else {
                 return failure("Invalid hex bytes");
             };
-            track(
-                state,
-                client,
-                service.send_request(key, SendRequest::bytes(bytes)),
-                now,
-            )
+            let result = match &state.scope {
+                Scope::Uart | Scope::Tcp => service.send_request(key, SendRequest::bytes(bytes)),
+                Scope::Ble { tx, mode, .. } => service.execute(
+                    key,
+                    Control::GattWrite(
+                        SendRequest {
+                            route: (*tx).into(),
+                            ..SendRequest::bytes(bytes)
+                        },
+                        *mode,
+                    ),
+                ),
+                Scope::Mqtt { tx, .. } => {
+                    service.send_request(key, SendRequest::topic(tx.clone(), bytes))
+                }
+            };
+            track(state, client, result, now)
         }
-        "uart_set_line" if args.len() == 2 => {
+        "set_line" if domain == "uart" && args.len() == 2 => {
             let control = match (
                 args.get("line").and_then(Value::as_str),
                 args.get("level").and_then(Value::as_bool),
@@ -611,7 +687,8 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     let mut ports = div().flex().flex_wrap().gap(px(space::SM));
     for port in context.connected_ports {
         let port = port.clone();
-        let selected = !s.tcp && s.bound_port.as_deref() == Some(port.as_str());
+        let selected =
+            matches!(s.scope, Scope::Uart) && s.bound_port.as_deref() == Some(port.as_str());
         ports = ports.child(
             regular_button({
                 let button = Button::new(format!("resident-mcp-port-{port}"));
@@ -641,7 +718,9 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                     })
                     .collect::<Vec<_>>();
                 if let [key] = candidates.as_slice() {
-                    app.preferences.mcp_resident.bind(*key, port.clone(), false);
+                    app.preferences
+                        .mcp_resident
+                        .bind(*key, port.clone(), Scope::Uart);
                     cx.notify();
                 }
             })),
@@ -649,7 +728,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     }
     let mut tcp = div().flex().flex_wrap().gap(px(space::SM));
     for (key, label) in context.devices_ui.mcp_tcp_clients() {
-        let selected = s.tcp && s.binding == Some(key);
+        let selected = matches!(s.scope, Scope::Tcp) && s.binding == Some(key);
         tcp = tcp.child(
             regular_button({
                 let b = Button::new(("resident-mcp-tcp", key.session_id));
@@ -668,7 +747,89 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         .live_session(key)
                         .is_some_and(|session| session.state == TransportState::Open)
                 {
-                    app.preferences.mcp_resident.bind(key, label.clone(), true);
+                    app.preferences
+                        .mcp_resident
+                        .bind(key, label.clone(), Scope::Tcp);
+                    cx.notify();
+                }
+            })),
+        );
+    }
+    let mut addressed = div().flex().flex_col().gap(px(space::SM));
+    for (i, candidate) in context
+        .devices_ui
+        .mcp_ble_candidates(context.service)
+        .into_iter()
+        .enumerate()
+    {
+        let scope = Scope::Ble {
+            rx: candidate.rx,
+            tx: candidate.tx,
+            mode: candidate.mode,
+        };
+        let selected = s.binding == Some(candidate.key) && s.scope == scope;
+        let mode = match candidate.mode {
+            janus_services::ble::WriteMode::WithResponse => w("有响应", "With response"),
+            janus_services::ble::WriteMode::WithoutResponse => w("无响应", "Without response"),
+        };
+        let label = format!(
+            "{} · RX {:032x} · TX {:032x} · {mode}",
+            candidate.label, candidate.rx.characteristic, candidate.tx.characteristic
+        );
+        addressed = addressed.child(
+            regular_button({
+                let b = Button::new(("resident-mcp-ble", i));
+                if selected { b.primary() } else { b.outline() }
+            })
+            .label(label)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if app.preferences.mcp_resident.enabled
+                    && app
+                        .devices_ui
+                        .mcp_ble_candidates(&app.service)
+                        .contains(&candidate)
+                {
+                    app.preferences.mcp_resident.bind(
+                        candidate.key,
+                        candidate.label.clone(),
+                        scope.clone(),
+                    );
+                    cx.notify();
+                }
+            })),
+        );
+    }
+    let mut mqtt = div().flex().flex_col().gap(px(space::SM));
+    let topics = context.devices_ui.mcp_mqtt_candidates(context.service);
+    for (i, (key, label, rx, tx)) in topics
+        .into_iter()
+        .flat_map(|(key, label, rxs, tx)| {
+            rxs.into_iter()
+                .map(move |rx| (key, label.clone(), rx, tx.clone()))
+        })
+        .enumerate()
+    {
+        let scope = Scope::Mqtt {
+            rx: rx.clone(),
+            tx: tx.clone(),
+        };
+        let selected = s.binding == Some(key) && s.scope == scope;
+        let text = format!("{label} · RX {rx} · TX {tx}");
+        mqtt = mqtt.child(
+            regular_button({
+                let b = Button::new(("resident-mcp-mqtt", i));
+                if selected { b.primary() } else { b.outline() }
+            })
+            .label(text)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if app.preferences.mcp_resident.enabled
+                    && app.devices_ui.mcp_mqtt_candidates(&app.service).iter().any(
+                        |(k, _, rxs, pub_topic)| *k == key && rxs.contains(&rx) && *pub_topic == tx,
+                    )
+                {
+                    app.preferences
+                        .mcp_resident
+                        .bind(key, label.clone(), scope.clone());
                     cx.notify();
                 }
             })),
@@ -678,6 +839,10 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         .child(ports)
         .child(w("授权 TCP 客户端", "Authorized TCP client"))
         .child(tcp)
+        .child(w("授权 BLE 特征", "Authorized BLE characteristics"))
+        .child(addressed)
+        .child(w("授权 MQTT 主题", "Authorized MQTT topics"))
+        .child(mqtt)
 }
 
 #[cfg(test)]
@@ -691,7 +856,7 @@ mod tests {
             epoch: 1,
         };
         let b = SessionKey { epoch: 2, ..a };
-        resident.bind(a, "COM9".into(), false);
+        resident.bind(a, "COM9".into(), Scope::Uart);
         let packet = |session, direction, route, data: Vec<u8>| AppEvent::Transport {
             session,
             sequence: 1,
@@ -755,7 +920,7 @@ mod tests {
             service.session_key(id).unwrap()
         });
         let mut state = Resident::default();
-        state.bind(a, "COM9".into(), false);
+        state.bind(a, "COM9".into(), Scope::Uart);
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
         let (other, _) = grants.issue(Instant::now()).unwrap();
@@ -843,7 +1008,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let key = service.session_key(id).unwrap();
         let mut state = Resident::default();
-        state.bind(key, "local test".into(), true);
+        state.bind(key, "local test".into(), Scope::Tcp);
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
         let decode = |response: Value| {
@@ -904,6 +1069,69 @@ mod tests {
             "cafe"
         );
         service.disconnect(id).unwrap();
+    }
+
+    #[test]
+    fn addressed_ingress_keeps_exact_route_and_message_boundaries() {
+        use janus_core::Direction::Rx;
+        use janus_services::{Boundary, Route};
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 1,
+        };
+        let rx = janus_services::ble::Path {
+            service: 1,
+            characteristic: 2,
+        };
+        let tx = janus_services::ble::Path {
+            service: 1,
+            characteristic: 3,
+        };
+        let mut resident = Resident::default();
+        let ble = Scope::Ble {
+            rx,
+            tx,
+            mode: janus_services::ble::WriteMode::WithResponse,
+        };
+        let mqtt = Scope::Mqtt {
+            rx: "device/in".into(),
+            tx: "device/out".into(),
+        };
+        for (scope, route, other, boundary) in [
+            (ble, rx.into(), tx.into(), Boundary::Notification),
+            (
+                mqtt,
+                Route::Topic("device/in".into()),
+                Route::Topic("device/other".into()),
+                Boundary::Message,
+            ),
+        ] {
+            resident.bind(key, "local test".into(), scope);
+            let event = |route, boundary, data: Vec<u8>| AppEvent::Transport {
+                session: key,
+                sequence: 1,
+                event: TransportEvent::Data {
+                    packet: janus_services::Packet {
+                        timestamp: Instant::now(),
+                        direction: Rx,
+                        route,
+                        boundary,
+                        payload: data.into(),
+                        retain: false,
+                        mqtt_qos: None,
+                    },
+                    request_id: None,
+                },
+            };
+            resident.observe(&event(other, boundary, vec![9]));
+            resident.observe(&event(route.clone(), Boundary::Stream, vec![9]));
+            assert!(resident.recent.is_empty());
+            resident.observe(&event(route.clone(), boundary, vec![1, 2]));
+            resident.observe(&event(route.clone(), boundary, vec![3]));
+            assert_eq!(resident.recent.make_contiguous(), [3]);
+            resident.observe(&event(route, boundary, vec![0; MAX_BYTES + 1]));
+            assert!(resident.recent.is_empty());
+        }
     }
 
     #[test]

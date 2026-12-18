@@ -48,8 +48,12 @@ mod hardware;
 pub(crate) mod log_filter;
 #[path = "log_filter_ui.rs"]
 mod log_filter_ui;
+#[path = "mcp_ble.rs"]
+mod mcp_ble;
 #[path = "../../live_network.rs"]
 pub(super) mod network;
+#[allow(unused_imports)]
+pub(crate) use mcp_ble::McpBleCandidate;
 #[path = "profile_form.rs"]
 mod profile_form;
 #[path = "../tools/automation/quick_panel.rs"]
@@ -565,6 +569,17 @@ impl DeviceWorkspace {
 
     /// Snapshot only explicitly opened, live TCP client tabs. The service
     /// must still validate the returned generation before an MCP operation.
+    pub(crate) fn mcp_mqtt_candidates(
+        &self,
+        service: &janus_services::AppService,
+    ) -> Vec<(janus_services::SessionKey, String, Vec<String>, String)> {
+        self.mock
+            .sessions
+            .values()
+            .filter_map(|session| network::mqtt::mcp_candidate(session, service))
+            .collect()
+    }
+
     pub(crate) fn mcp_tcp_clients(&self) -> Vec<(janus_services::SessionKey, String)> {
         self.mock
             .sessions

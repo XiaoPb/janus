@@ -12,6 +12,8 @@ pub(crate) use presentation::{hardware_clock, wire_time};
 mod profiles;
 mod recording;
 mod workspace;
+#[allow(unused_imports)]
+pub(crate) use workspace::McpBleCandidate;
 pub(crate) use workspace::TerminalEncoding;
 pub use workspace::{DeviceWorkspace, render_workspace, render_workspace_with_tokens};
 mod form;

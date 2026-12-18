@@ -674,6 +674,16 @@ impl Link {
     pub(crate) fn json_payload(&self) -> bool {
         self.view.json
     }
+    /// Empty/all or multiple RX filters cannot define an exact MCP scope.
+    pub(super) fn mcp_ble_selected_paths(
+        &self,
+    ) -> Option<(janus_services::ble::Path, janus_services::ble::Path)> {
+        let gatt = self.gatt_session.as_ref()?;
+        let [rx] = gatt.filter.as_slice() else {
+            return None;
+        };
+        Some((*rx, gatt.tx?))
+    }
     pub(super) fn gatt_filter(&self) -> &[janus_services::ble::Path] {
         self.gatt_session
             .as_ref()

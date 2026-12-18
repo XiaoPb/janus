@@ -1572,6 +1572,73 @@ pub(in super::super) fn landing(
         .into_any_element()
 }
 
+/// Live grant candidates only: the publish route is the last applied topic,
+/// not the current draft, and the RX list comes from broker-confirmed state.
+pub(in super::super) fn mcp_candidate(
+    session: &super::super::Session,
+    service: &janus_services::AppService,
+) -> Option<(SessionKey, String, Vec<String>, String)> {
+    if session.kind != "mqtt"
+        || !session.hardware
+        || !session.online
+        || !mcp_exact_topic(&session.applied)
+    {
+        return None;
+    }
+    let link = session.network.as_ref()?;
+    let key = link.session_key();
+    if key.session_id != session.id || key.epoch != session.epoch {
+        return None;
+    }
+    let live = service.live_session(key)?;
+    if live.state != janus_services::TransportState::Open || !live.capabilities.topics {
+        return None;
+    }
+    service.mqtt_connack(key)?;
+    // Avoid copying any message history into a local grant candidate.
+    let snapshot = service.mqtt_snapshot_since(key, u64::MAX)?;
+    let rx = mcp_confirmed_topics(&snapshot);
+    (!rx.is_empty()).then(|| (key, link.label.clone(), rx, session.applied.clone()))
+}
+
+fn mcp_exact_topic(topic: &str) -> bool {
+    super::exact(topic) && !topic.starts_with("$share/")
+}
+
+fn mcp_confirmed_topics(snapshot: &MqttSnapshot) -> Vec<String> {
+    let pending: HashSet<_> = snapshot
+        .pending_unsubscribes
+        .iter()
+        .map(String::as_str)
+        .collect();
+    snapshot
+        .subscriptions
+        .iter()
+        .filter(|topic| mcp_exact_topic(topic) && !pending.contains(topic.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_grants_only_confirmed_exact_mqtt_topics() {
+    let snapshot = MqttSnapshot {
+        subscriptions: vec![
+            "test/exact".into(),
+            "test/+".into(),
+            "test/#".into(),
+            "$share/group/test".into(),
+            "test/removing".into(),
+            "".into(),
+            "test/\0".into(),
+        ],
+        pending: vec!["test/pending".into()],
+        pending_unsubscribes: vec!["test/removing".into()],
+        ..Default::default()
+    };
+    assert_eq!(mcp_confirmed_topics(&snapshot), ["test/exact"]);
+}
+
 #[derive(Default, Debug)]
 pub(super) struct View {
     pub(super) snapshot: MqttSnapshot,
