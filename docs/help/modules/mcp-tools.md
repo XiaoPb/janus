@@ -16,18 +16,18 @@
 
 ## 添加 AI 客户端
 
-状态卡显示已信任的客户端数量，不是当前连接数或设备数。可复制交给 AI 的设置指令，也可以复制地址和模板手动配置。复制的文本不含真实令牌。
+状态卡显示已信任的客户端数量。复制指令和复制地址不含令牌；点击 Codex、Claude Code 或 VS Code，则立即为该份配置签发新令牌，填入认证请求头并复制到本机剪贴板，无需再点「生成并复制客户端令牌」。每次点击都会生成独立邀请，不撤销已信任的客户端。
 
-1. 启动监听，选择需要的等级，在 Janus 复制该客户端的配置模板。合并到现有配置，不要覆盖其他服务。
-2. 生成专用客户端令牌。Codex 或 Claude Code 从客户端进程的 `JANUS_MCP_TOKEN` 环境变量读取；VS Code 使用密码式输入。不要把真实令牌发送到对话、写进仓库、共享配置、命令行参数或日志。邀请未批准时，两分钟后失效。
-3. 重载或启动客户端。首次请求会被拒绝并弹出信任提示；在 Janus 确认后重连。然后在 Janus 选中对应客户端，只授予所需设备。
-4. 可停止本机 MCP 或撤销全部令牌以结束访问，服务重启不保留信任。Windows 成功收起托盘后，已授权会话继续运行；邀请新客户端前恢复窗口。如果 Windows 无法注册托盘图标，Janus 保留可见窗口。
+1. 启用 MCP，选择访问等级，点击所需客户端按钮。把复制结果合并到客户端的本机个人配置，不要覆盖其他服务器，也不要保留同一 Janus 条目的旧认证字段。
+2. 在两分钟内启动或重载客户端并在 Janus 批准首次信任，然后重连。超时就重新复制并替换配置中的旧邀请。选择客户端，只授予需要的设备或连接配置。
+3. 配置含明文令牌，不要粘贴到对话、命令行、日志或共享配置，也不要提交到仓库。单独生成令牌用于手动配置；复制指令仍使用不含令牌的设置说明。
+4. 停止 MCP 或撤销令牌可结束访问，信任不跨服务重启。Windows 收入托盘后会保留已授权会话；邀请新客户端前请恢复窗口。
 
 | 客户端 | 合并配置的位置 |
 | --- | --- |
-| Codex | Codex TOML 配置的 `[mcp_servers.janus]`，使用 `url` 与 `bearer_token_env_var`。 |
-| Claude Code | MCP JSON 的 `mcpServers.janus`，设置 `type: "http"`，认证头引用环境变量。 |
-| VS Code | MCP JSON 的 `servers.janus` 以及 `inputs` 中配套的密码式输入。 |
+| Codex | 本机个人 TOML 的 `[mcp_servers.janus]`，通过 `http_headers.Authorization` 发送令牌。 |
+| Claude Code | 本机个人 MCP JSON 的 `mcpServers.janus`，通过 `headers.Authorization` 发送令牌。 |
+| VS Code | 用户级 MCP JSON 的 `servers.janus`，通过 `headers.Authorization` 发送令牌。 |
 
 ## 工具与参数
 

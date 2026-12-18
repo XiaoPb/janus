@@ -16,18 +16,18 @@ A level never grants a target. Select the trusted client and its devices/routes 
 
 ## Connect an AI client
 
-The status card reports the number of trusted clients, not the number of sockets or connected devices. Copy setup instructions for an assistant, or copy the endpoint and a template for manual setup. The copied text never includes the token.
+The status card counts trusted clients. Copy instructions and Copy endpoint do not include tokens. Clicking Codex, Claude Code, or VS Code instead issues a fresh token for that configuration, puts it in the Authorization header, and copies the result to the local clipboard. There is no separate token-generation step. Each click makes a separate invitation without revoking trusted clients.
 
-1. Start the listener, pick the required level, and copy the client template in Janus. Merge it with the existing client configuration without replacing unrelated servers.
-2. Generate a new client token. Supply it to Codex or Claude Code through the client process's `JANUS_MCP_TOKEN` environment variable, or to VS Code through its password-style input. Never paste the actual token into a chat, repository, shared configuration, command-line argument, or log. A fresh invitation expires after two minutes if not approved.
-3. Start or reload the client. The first attempt is rejected pending the trust prompt in Janus; approve it there and reconnect. Choose the corresponding client in Janus and grant only the targets it needs.
-4. Stop local MCP or revoke all tokens to end access. Trust is not persisted across service starts. On Windows, a successful minimize-to-tray keeps existing trusted sessions alive; reopen the UI before inviting a new client. If Windows cannot register the tray icon, the window stays visible.
+1. Enable MCP, select an access level, and click the client button. Merge the result into the client's local personal configuration. Preserve unrelated servers and remove old authentication fields from the same Janus entry.
+2. Start or reload the client and approve first use in Janus within two minutes, then reconnect. If the invitation expires, copy a fresh configuration to replace it. Select the client and grant only the devices or connection profiles it needs.
+3. The copied configuration contains a plaintext token. Do not paste it into chats, command lines, logs, shared settings, or repositories. The separate token button is for manual configuration; copied instructions remain token-free.
+4. Stop MCP or revoke tokens to end access. Trust does not survive a service restart. On Windows, minimizing to the tray preserves trusted sessions; restore the window before inviting a new client.
 
 | Client | Merge the copied configuration into |
 | --- | --- |
-| Codex | `[mcp_servers.janus]` in the Codex TOML configuration. The entry uses `url` and `bearer_token_env_var`. |
-| Claude Code | The `janus` entry under `mcpServers` in the relevant MCP JSON configuration. The entry uses `type: "http"` and an Authorization header referencing the environment variable. |
-| VS Code | The `janus` entry under `servers` and the matching password-style entry under `inputs` in the MCP JSON configuration. |
+| Codex | `[mcp_servers.janus]` in the local personal TOML; `http_headers.Authorization` carries the token. |
+| Claude Code | `mcpServers.janus` in the local personal MCP JSON; `headers.Authorization` carries the token. |
+| VS Code | `servers.janus` in the user-level MCP JSON; `headers.Authorization` carries the token. |
 
 ## Tools and arguments
 

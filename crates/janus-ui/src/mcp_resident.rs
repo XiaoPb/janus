@@ -1,4 +1,5 @@
 use crate::{JanusApp, Language, ServiceMode, ui::design::space, ui::regular_button};
+use gpui_kit::base::Disableable;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     switch::Switch,
@@ -1279,10 +1280,26 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         templates = templates.child(
             regular_button(Button::new(("resident-mcp-config", i)))
                 .label(label)
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        client.configuration(NonZeroU16::new(PORT).unwrap()),
-                    ));
+                .disabled(s.grants.is_none())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let config = app
+                        .preferences
+                        .mcp_resident
+                        .grants
+                        .as_ref()
+                        .and_then(|auth| {
+                            let mut auth = auth.lock().ok()?;
+                            client
+                                .issue_configuration(
+                                    &mut auth,
+                                    NonZeroU16::new(PORT).unwrap(),
+                                    Instant::now(),
+                                )
+                                .ok()
+                        });
+                    if let Some(config) = config {
+                        cx.write_to_clipboard(ClipboardItem::new_string(config));
+                    }
                 })),
         );
     }
