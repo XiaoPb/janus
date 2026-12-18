@@ -26,7 +26,7 @@ use janus_services::{Language, ThemeMode};
 
 const WORDMARK: &[u8] = include_bytes!("../../../../assets/icons/janus-wordmark.svg");
 
-fn wordmark(ink: u32) -> Stateful<Div> {
+pub(crate) fn wordmark(ink: u32) -> Stateful<Div> {
     div()
         .id("janus-wordmark")
         .role(Role::Image)

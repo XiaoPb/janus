@@ -128,10 +128,9 @@
 
 | 用途 | 中文 | English |
 | --- | --- | --- |
-| 标题 | 隐私与数据 | Privacy and data |
+| 标题 | 隐私说明（全文标题见政策） | Privacy policy (full heading in policy) |
 | 语言切换 | English | 简体中文 |
-| 说明 | Janus 在本机处理设备数据，不会自动上传给开发者。你主动连接的设备、服务或授权的本机 MCP 客户端，可能接收你发送或授权访问的数据。继续不会授予 MCP 权限，也不会开启录制、共享或自动更新。 | Janus processes device data locally and does not automatically upload it to the developer. Devices, services, or local MCP clients you authorize may receive data you send or grant access to. Continuing does not grant MCP access or enable recording, sharing, or automatic updates. |
-| 查看声明 | 查看隐私声明 | Read privacy policy |
+| 正文 | [中文隐私政策](../store/privacy.md) | [English privacy policy](../store/privacy.en.md) |
 | 确认 | 同意并继续 | Agree and continue |
 | 拒绝 | 不同意并退出 | Decline and exit |
 | 保存失败 | 无法保存同意记录。请检查配置目录的写入权限后重试。 | Could not save your choice. Check that the configuration folder is writable, then try again. |

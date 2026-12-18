@@ -24,7 +24,7 @@ Identity values are from the existing Partner Center draft. Recheck them there b
 
 ## Draft notes for certification
 
-> Janus Device Studio is a desktop debugging tool for embedded developers. It does not require a Janus account or production credentials. On first use it shows a privacy notice and a policy link. Opening the link does not record consent; choosing to agree allows entry. Declining or closing does not open the debug workspace. The policy is public and can be checked in the system browser; opening the website is not required to use local functions after agreeing.
+> Janus Device Studio is a desktop debugging tool for embedded developers. It does not require a Janus account or production credentials. On first use it shows the full privacy policy offline in a modal inside the main window. Reading it does not record consent; choosing to agree unlocks the workspace in the same window. Declining or closing does not open the debug workspace. The policy is public and can be checked in the system browser; opening the website is not required to use local functions after agreeing.
 >
 > Without specialized hardware, use the [synthetic plot CSV](fixtures/synthetic-plot.csv) to verify plot loading, channel selection and zoom. Verify traffic only if a local TCP loopback endpoint or test broker is already available. Basic certification checks do not require a test server. Use only local, non-personal examples for any packaged scripts.
 >

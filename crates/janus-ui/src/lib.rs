@@ -1620,58 +1620,70 @@ pub fn run() {
     // the same consent-approved path that initializes Janus and its transports.
     let runtime_log = std::rc::Rc::new(std::cell::RefCell::new(None));
     let startup_log = std::rc::Rc::clone(&runtime_log);
-    let launch = move |cx: &mut App, privacy_window: Option<AnyWindowHandle>| {
-        let preferences = if fixture_mode || workspace_probe_enabled() {
-            pages::settings::Preferences::fixture()
-        } else {
-            pages::settings::Preferences::load_local()
-        };
-        // Keep all explicit fixture entry points isolated from the user's log files.
-        let started_log = (!fixture_mode
-            && !std::env::args().any(|arg| arg.starts_with("--smoke") || arg.starts_with("--probe")))
-        .then(runtime_log::start)
-        .flatten();
-        if started_log.is_some() {
-            let applied = preferences.applied();
-            runtime_log::configure(
-                applied.storage_root().map(runtime_log::directory),
-                applied.app_log_level,
-            );
-            runtime_log::emit(runtime_log::Event::Started);
-            let previous = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                runtime_log::panic_marker();
-                previous(info);
-            }));
-        }
-        #[cfg(all(windows, feature = "frame-timing"))]
-        start_frame_timing();
-        *startup_log.borrow_mut() = started_log;
-
-            // The app draws its own title bar: the window keeps a transparent
-            // client-side decoration so dragging, resizing and the window controls
-            // stay native, while the look is fully ours.
-            let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled() || synthetic_gh_plot() || workspace_probe_enabled(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
-            let options = WindowOptions {
-                show: !fixture_driver && !smoke && !live_smoke && !protocol_tearoff,
-                focus: !fixture_driver && !smoke && !live_smoke && !protocol_tearoff,
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(width),px(height)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(ui::design::shell::MIN_WINDOW_WIDTH), px(ui::design::shell::MIN_WINDOW_HEIGHT))),
-                titlebar: Some(TitlebarOptions {
-                    title: None,
-                    appears_transparent: true,
-                    traffic_light_position: None,
-                }),
-                app_owns_titlebar_drag: false,
-                ..Default::default()
+    // The app draws its own title bar: the window keeps a transparent
+    // client-side decoration so dragging, resizing and the window controls
+    // stay native, while the look is fully ours.
+    let (width, height) = state::layout::initial_size(
+        fixture_mode
+            || protocol_probe_enabled()
+            || synthetic_gh_plot()
+            || workspace_probe_enabled(),
+        std::env::var("JANUS_SMOKE_SIZE").ok().as_deref(),
+    );
+    let main_options = move |cx: &App| WindowOptions {
+        show: !fixture_driver && !smoke && !live_smoke && !protocol_tearoff,
+        focus: !fixture_driver && !smoke && !live_smoke && !protocol_tearoff,
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(width), px(height)),
+            cx,
+        ))),
+        window_min_size: Some(size(
+            px(ui::design::shell::MIN_WINDOW_WIDTH),
+            px(ui::design::shell::MIN_WINDOW_HEIGHT),
+        )),
+        titlebar: Some(TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        app_owns_titlebar_drag: false,
+        ..Default::default()
+    };
+    let launch =
+        move |cx: &mut App, gated: Option<(AnyWindowHandle, Entity<privacy::PrivacyGate>)>| {
+            let preferences = if fixture_mode || workspace_probe_enabled() {
+                pages::settings::Preferences::fixture()
+            } else {
+                pages::settings::Preferences::load_local()
             };
-            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            // Keep all explicit fixture entry points isolated from the user's log files.
+            let started_log = (!fixture_mode
+                && !std::env::args()
+                    .any(|arg| arg.starts_with("--smoke") || arg.starts_with("--probe")))
+            .then(runtime_log::start)
+            .flatten();
+            if started_log.is_some() {
+                let applied = preferences.applied();
+                runtime_log::configure(
+                    applied.storage_root().map(runtime_log::directory),
+                    applied.app_log_level,
+                );
+                runtime_log::emit(runtime_log::Event::Started);
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    runtime_log::panic_marker();
+                    previous(info);
+                }));
+            }
+            #[cfg(all(windows, feature = "frame-timing"))]
+            start_frame_timing();
+            *startup_log.borrow_mut() = started_log;
+
+            let build = move |window: &mut Window, cx: &mut App| {
                 cx.new(|cx| {
-                    let mut app = JanusApp::new(window, cx, AppService::with_mode(mode), preferences);
+                    let mut app =
+                        JanusApp::new(window, cx, AppService::with_mode(mode), preferences);
                     if fixture_driver {
                         app.preferences.stage_scene("settings-about");
                         app.goto(Route::Settings);
@@ -1684,14 +1696,18 @@ pub fn run() {
                     }
                     app
                 })
-            });
+            };
+            let opening = if let Some((handle, gate)) = gated {
+                Task::ready(handle.update(cx, |_, window, cx| {
+                    let app = build(window, cx);
+                    gate.update(cx, |gate, cx| gate.enter(app.clone(), cx));
+                    (handle, app)
+                }))
+            } else {
+                gpui_kit::open_window(main_options(cx), cx, build)
+            };
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
-                if let Some(privacy_window) = privacy_window {
-                    let _ = cx.update(|cx| {
-                        privacy_window.update(cx, |_, window, _| window.remove_window())
-                    });
-                }
                 #[cfg(windows)]
                 {
                     let app = app.downgrade();
@@ -2382,7 +2398,7 @@ pub fn run() {
             if !smoke && !live_smoke && !protocol_tearoff {
                 cx.activate(true);
             }
-    };
+        };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -2401,7 +2417,9 @@ pub fn run() {
             if is_isolated_fixture(mode, fixture_mode) || privacy::accepted() {
                 launch(cx, None);
             } else {
-                privacy::open(cx, move |cx, gate| launch(cx, Some(gate)));
+                privacy::open(cx, main_options(cx), move |cx, handle, gate| {
+                    launch(cx, Some((handle, gate)))
+                });
             }
         });
     drop(runtime_log);

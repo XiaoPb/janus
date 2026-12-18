@@ -6,31 +6,37 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, IntoElement, ParentElement, Render,
-    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, Render, Role, StatefulInteractiveElement as _, Styled, Window,
+    WindowControlArea, WindowOptions,
     component::{
-        Disableable as _,
+        Disableable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        text::{MarkdownExtensions, TextView, TextViewState},
     },
     div,
     prelude::FluentBuilder as _,
-    px, rgb, size,
+    px, rgb, rgba,
 };
 
-use crate::ui::{Tokens, design::space, regular_button};
+use crate::{
+    JanusApp,
+    components::{
+        app_icon::{Icon, IconId},
+        brand_mark::BrandMark,
+        title_bar::wordmark,
+    },
+    ui::{
+        Tokens,
+        design::{control, corner, shell, space},
+        regular_button,
+    },
+};
 
 // Bump only when a revised privacy policy needs a fresh acceptance.
 const POLICY_VERSION: &[u8] = b"2026-12-18.1\n";
 const RECEIPT: &str = "privacy-acceptance";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn policy_url(locale: &str) -> &'static str {
-    if locale == "en" || locale.starts_with("en-") {
-        "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.en.md"
-    } else {
-        "https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.md"
-    }
-}
 
 fn check_path(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
@@ -111,36 +117,51 @@ fn save_at(dir: &Path) -> io::Result<()> {
     ))
 }
 
-type Resume = Box<dyn FnOnce(&mut App, AnyWindowHandle)>;
+const POLICY_ZH: &str = include_str!("../../../docs/store/privacy.md");
+const POLICY_EN: &str = include_str!("../../../docs/store/privacy.en.md");
+const POLICY_PANEL_WIDTH: f32 = shell::MIN_WINDOW_WIDTH - space::PAGE * 4.;
+const POLICY_PANEL_INSET: f32 = shell::TITLE_ROW + space::MD;
 
-struct PrivacyGate {
+type Resume = Box<dyn FnOnce(&mut App, AnyWindowHandle, Entity<PrivacyGate>)>;
+
+pub(crate) struct PrivacyGate {
     en: bool,
     failed: bool,
+    reader: [Entity<TextViewState>; 2],
     resume: Option<Resume>,
+    active: Option<Entity<JanusApp>>,
 }
 
-pub(crate) fn open(cx: &mut App, resume: impl FnOnce(&mut App, AnyWindowHandle) + 'static) {
-    let bounds = Bounds::centered(None, size(px(576.), px(360.)), cx);
-    let opening = gpui_kit::open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(480.), px(360.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Janus".into()),
-                ..Default::default()
-            }),
-            focus: true,
-            ..Default::default()
-        },
-        cx,
-        move |_, cx| {
-            cx.new(|_| PrivacyGate {
-                en: false,
-                failed: false,
-                resume: Some(Box::new(resume)),
-            })
-        },
-    );
+impl PrivacyGate {
+    pub(crate) fn enter(&mut self, workspace: Entity<JanusApp>, cx: &mut Context<Self>) {
+        self.active = Some(workspace);
+        cx.notify();
+    }
+}
+
+pub(crate) fn open(
+    cx: &mut App,
+    mut options: WindowOptions,
+    resume: impl FnOnce(&mut App, AnyWindowHandle, Entity<PrivacyGate>) + 'static,
+) {
+    // Even explicit hardware probes cannot run until the user sees this gate.
+    options.show = true;
+    options.focus = true;
+    if let Some(titlebar) = &mut options.titlebar {
+        titlebar.title = Some("Janus".into());
+    }
+    let opening = gpui_kit::open_window(options, cx, move |_, cx| {
+        cx.new(|cx| PrivacyGate {
+            en: false,
+            failed: false,
+            reader: [
+                cx.new(|cx| TextViewState::markdown(POLICY_ZH, cx)),
+                cx.new(|cx| TextViewState::markdown(POLICY_EN, cx)),
+            ],
+            resume: Some(Box::new(resume)),
+            active: None,
+        })
+    });
     cx.spawn(async move |cx| {
         if opening.await.is_ok() {
             cx.update(|cx| cx.activate(true));
@@ -151,91 +172,242 @@ pub(crate) fn open(cx: &mut App, resume: impl FnOnce(&mut App, AnyWindowHandle) 
     .detach();
 }
 
+// The background is a static main-window shell, not an initialized JanusApp.
+// No focusable controls or workspace hotkeys exist behind the consent modal.
+fn locked_shell(tokens: Tokens) -> impl IntoElement {
+    let icons = [
+        IconId::Home,
+        IconId::Uart,
+        IconId::Ble,
+        IconId::Tcp,
+        IconId::Plot,
+        IconId::Settings,
+    ];
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(tokens.background))
+        .text_color(rgb(tokens.ink))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(shell::TITLE_ROW))
+                .window_control_area(WindowControlArea::Drag)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .pl(px(space::LG))
+                        .child(BrandMark::Caption.render(px(control::ICON_COMPACT), tokens))
+                        .child(wordmark(tokens.brand_wordmark)),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .occlude()
+                        .window_control_area(WindowControlArea::Close)
+                        .w(px(shell::CAPTION_BUTTON_WIDTH))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconId::Close).size(px(control::INLINE_ICON))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .w(px(shell::RAIL_COMPACT_WIDTH))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(space::LG))
+                        .pt(px(space::MD))
+                        .children(icons.map(|icon| Icon::new(icon).size(px(control::NAV_ICON)))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .mr(px(shell::FRAME_INSET))
+                        .rounded(corner::LG)
+                        .border_1()
+                        .border_color(rgb(tokens.line))
+                        .bg(rgb(tokens.surface)),
+                ),
+        )
+        .child(div().h(px(shell::STATUS_HEIGHT)))
+}
+
+fn policy_reader(state: &Entity<TextViewState>, en: bool) -> impl IntoElement {
+    div()
+        .id(if en {
+            "privacy-policy-en"
+        } else {
+            "privacy-policy-zh"
+        })
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .child(
+            TextView::new(state)
+                .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                // The whole policy is available offline. References stay visible
+                // as text, not interactions that could leave a pending modal.
+                .link(|_, _| None),
+        )
+}
+
+pub(crate) fn show_policy(en: bool, window: &mut Window, cx: &mut App) {
+    let document = cx.new(|cx| TextViewState::markdown(if en { POLICY_EN } else { POLICY_ZH }, cx));
+    window.open_dialog(cx, move |dialog, window, _| {
+        let viewport = window.viewport_size();
+        dialog
+            .title(if en { "Privacy policy" } else { "隐私说明" })
+            .width(px(POLICY_PANEL_WIDTH).min(viewport.width - px(space::PAGE)))
+            .content({
+                let document = document.clone();
+                move |content, window, _| {
+                    content.child(
+                        div()
+                            .h(window.viewport_size().height * 0.55)
+                            .flex()
+                            .flex_col()
+                            .child(policy_reader(&document, en)),
+                    )
+                }
+            })
+    });
+}
+
 impl Render for PrivacyGate {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(workspace) = &self.active {
+            return workspace.clone().into_any_element();
+        }
+
         let en = self.en;
         let tr = |zh, english| if en { english } else { zh };
         let tokens = Tokens::for_theme(crate::theme_for_appearance(window.appearance()));
         let pending = self.resume.is_none();
         div()
+            .relative()
             .size_full()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(space::LG))
-            .p(px(space::PAGE))
-            .bg(rgb(tokens.surface))
-            .text_color(rgb(tokens.ink))
+            .child(locked_shell(tokens))
             .child(
                 div()
+                    .absolute()
+                    .top(px(shell::TITLE_ROW))
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .occlude()
+                    .bg(rgba((tokens.overlay() << 8) | 0x66)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(POLICY_PANEL_INSET))
+                    .bottom(px(space::XXL))
+                    .left_0()
+                    .right_0()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_lg().child(tr("隐私与数据", "Privacy and data")))
+                    .justify_center()
                     .child(
-                        regular_button(Button::new("privacy-language").ghost())
-                            .label(tr("English", "简体中文"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.en = !this.en;
-                                cx.notify();
-                            })),
+                        div()
+                            .id("privacy-consent")
+                            .role(Role::Dialog)
+                            .aria_label(tr("隐私说明", "Privacy policy"))
+                            .w(px(POLICY_PANEL_WIDTH))
+                            .min_h_0()
+                            .occlude()
+                            .border_1()
+                            .border_color(rgb(tokens.line))
+                            .rounded(corner::LG)
+                            .bg(rgb(tokens.surface))
+                            .text_color(rgb(tokens.ink))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::MD))
+                            .p(px(space::XXL))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        regular_button(Button::new("privacy-language").ghost())
+                                            .label(tr("English", "简体中文"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.en = !this.en;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(policy_reader(&self.reader[usize::from(en)], en))
+                            .when(self.failed, |this| {
+                                this.child(div().text_sm().text_color(rgb(tokens.danger)).child(tr(
+                                    "无法保存同意记录。请检查配置目录的写入权限后重试。",
+                                    "Could not save your choice. Check that the configuration folder is writable, then try again.",
+                                )))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(space::MD))
+                                    .child(
+                                        regular_button(Button::new("privacy-decline").outline())
+                                            .label(tr("不同意并退出", "Decline and exit"))
+                                            .disabled(pending)
+                                            .on_click(|_, _, cx| cx.quit()),
+                                    )
+                                    .child(
+                                        regular_button(Button::new("privacy-accept").primary())
+                                            .label(tr("同意并继续", "Agree and continue"))
+                                            .disabled(pending)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if this.resume.is_none() {
+                                                    return;
+                                                }
+                                                if !crate::platform_paths::config_dir().is_some_and(|dir| save_at(&dir).is_ok()) {
+                                                    this.failed = true;
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                this.failed = false;
+                                                if let Some(resume) = this.resume.take() {
+                                                    let handle = window.window_handle();
+                                                    let gate = cx.entity();
+                                                    cx.defer(move |cx| resume(cx, handle, gate));
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     ),
             )
-            .child(div().text_sm().child(tr(
-                "Janus 在本机处理设备数据，不会自动上传给开发者。你主动连接的设备、服务或授权的本机 MCP 客户端，可能接收你发送或授权访问的数据。继续不会授予 MCP 权限，也不会开启录制、共享或自动更新。",
-                "Janus processes device data locally and does not automatically upload it to the developer. Devices, services, or local MCP clients you authorize may receive data you send or grant access to. Continuing does not grant MCP access or enable recording, sharing, or automatic updates.",
-            )))
-            .child(
-                div().child(
-                    regular_button(Button::new("privacy-policy").outline())
-                        .label(tr("查看隐私声明", "Read privacy policy"))
-                        .on_click(move |_, _, cx| cx.open_url(policy_url(if en { "en" } else { "zh-CN" }))),
-                ),
-            )
-            .when(self.failed, |this| {
-                this.child(div().text_sm().text_color(rgb(tokens.danger)).child(tr(
-                    "无法保存同意记录。请检查配置目录的写入权限后重试。",
-                    "Could not save your choice. Check that the configuration folder is writable, then try again.",
-                )))
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap(px(space::MD))
-                    .child(div().flex_1().child(
-                        regular_button(Button::new("privacy-decline").outline())
-                            .w_full()
-                            .label(tr("不同意并退出", "Decline and exit")).disabled(pending)
-                            .on_click(|_, _, cx| cx.quit()),
-                    ))
-                    .child(div().flex_1().child(
-                        regular_button(Button::new("privacy-accept").primary())
-                            .w_full()
-                            .label(tr("同意并继续", "Agree and continue")).disabled(pending)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if pending || this.resume.is_none() {
-                                    return;
-                                }
-                                if !crate::platform_paths::config_dir().is_some_and(|dir| save_at(&dir).is_ok()) {
-                                    this.failed = true;
-                                    cx.notify();
-                                    return;
-                                }
-                                this.failed = false;
-                                if let Some(resume) = this.resume.take() {
-                                    let gate = window.window_handle();
-                                    cx.defer(move |cx| resume(cx, gate));
-                                }
-                                cx.notify();
-                            })),
-                    )),
-            )
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ships_complete_local_policy_in_both_languages() {
+        for policy in [POLICY_ZH, POLICY_EN] {
+            assert!(policy.starts_with("# Janus"));
+            assert!(policy.matches("\n## ").count() >= 4);
+            assert!(policy.contains("lzh175603@163.com"));
+        }
+    }
 
     #[test]
     fn only_the_exact_current_receipt_is_accepted() {
