@@ -39,6 +39,20 @@
                 "zh-CN": "注意事项",
                 "en": "Things to know"
               }
+            },
+            {
+              "id": "search-switch-and-detach",
+              "headings": {
+                "zh-CN": "搜索、切换与分窗",
+                "en": "Search, switch, and detach"
+              }
+            },
+            {
+              "id": "common-questions",
+              "headings": {
+                "zh-CN": "常见问题",
+                "en": "Common questions"
+              }
             }
           ],
           "screenshots": [
@@ -75,6 +89,20 @@
               "headings": {
                 "zh-CN": "入口与操作",
                 "en": "Open and use"
+              }
+            },
+            {
+              "id": "send-filter-and-record",
+              "headings": {
+                "zh-CN": "收发、筛选与记录",
+                "en": "Send, filter, and record"
+              }
+            },
+            {
+              "id": "vt100-and-the-regular-log",
+              "headings": {
+                "zh-CN": "VT100 屏幕与普通记录",
+                "en": "VT100 and the regular log"
               }
             },
             {
@@ -119,6 +147,13 @@
               }
             },
             {
+              "id": "characteristics-payloads-and-protocols",
+              "headings": {
+                "zh-CN": "特征、载荷与协议",
+                "en": "Characteristics, payloads, and protocols"
+              }
+            },
+            {
               "id": "limits",
               "headings": {
                 "zh-CN": "注意事项",
@@ -150,6 +185,13 @@
               "headings": {
                 "zh-CN": "入口与操作",
                 "en": "Open and use"
+              }
+            },
+            {
+              "id": "loopback-exercise-and-byte-boundaries",
+              "headings": {
+                "zh-CN": "本机练习与字节边界",
+                "en": "Loopback exercise and byte boundaries"
               }
             },
             {
@@ -187,6 +229,13 @@
               }
             },
             {
+              "id": "forwarded-data-and-negotiation-boundaries",
+              "headings": {
+                "zh-CN": "转发的数据与协商边界",
+                "en": "Forwarded data and negotiation boundaries"
+              }
+            },
+            {
               "id": "limits",
               "headings": {
                 "zh-CN": "注意事项",
@@ -218,6 +267,20 @@
               "headings": {
                 "zh-CN": "入口与操作",
                 "en": "Open and use"
+              }
+            },
+            {
+              "id": "subscriptions-publishing-and-previews",
+              "headings": {
+                "zh-CN": "订阅、发布与消息预览",
+                "en": "Subscriptions, publishing, and previews"
+              }
+            },
+            {
+              "id": "mqtt-5-and-session-recovery",
+              "headings": {
+                "zh-CN": "MQTT 5 与会话恢复",
+                "en": "MQTT 5 and session recovery"
               }
             },
             {
@@ -265,6 +328,41 @@
               }
             },
             {
+              "id": "choose-a-parser",
+              "headings": {
+                "zh-CN": "选择解析器",
+                "en": "Choose a parser"
+              }
+            },
+            {
+              "id": "text-protocols",
+              "headings": {
+                "zh-CN": "文本协议",
+                "en": "Text protocols"
+              }
+            },
+            {
+              "id": "waveform-protocols",
+              "headings": {
+                "zh-CN": "波形协议",
+                "en": "Waveform protocols"
+              }
+            },
+            {
+              "id": "gh-and-generic-rpc",
+              "headings": {
+                "zh-CN": "GH 与通用 RPC",
+                "en": "GH and generic RPC"
+              }
+            },
+            {
+              "id": "plotting-and-csv-recording",
+              "headings": {
+                "zh-CN": "绘图与 CSV 录制",
+                "en": "Plotting and CSV recording"
+              }
+            },
+            {
               "id": "limits",
               "headings": {
                 "zh-CN": "注意事项",
@@ -303,6 +401,27 @@
               "headings": {
                 "zh-CN": "注意事项",
                 "en": "Things to know"
+              }
+            },
+            {
+              "id": "configure-csv-and-the-x-axis",
+              "headings": {
+                "zh-CN": "配置 CSV 与 X 轴",
+                "en": "Configure CSV and the X axis"
+              }
+            },
+            {
+              "id": "zoom-link-and-analyze",
+              "headings": {
+                "zh-CN": "缩放、联动与分析",
+                "en": "Zoom, link, and analyze"
+              }
+            },
+            {
+              "id": "preview-export-and-troubleshoot",
+              "headings": {
+                "zh-CN": "预览、导出与排查",
+                "en": "Preview, export, and troubleshoot"
               }
             }
           ],
@@ -375,6 +494,13 @@
                   "headings": {
                     "zh-CN": "双设备示例",
                     "en": "Multi-device example"
+                  }
+                },
+                {
+                  "id": "troubleshoot",
+                  "headings": {
+                    "zh-CN": "实机排查",
+                    "en": "Troubleshoot a live run"
                   }
                 },
                 {
@@ -471,6 +597,27 @@
               }
             },
             {
+              "id": "timers-and-command-sequences",
+              "headings": {
+                "zh-CN": "定时发送与命令序列",
+                "en": "Timers and command sequences"
+              }
+            },
+            {
+              "id": "auto-reply-and-lua",
+              "headings": {
+                "zh-CN": "自动回复与 Lua",
+                "en": "Auto-reply and Lua"
+              }
+            },
+            {
+              "id": "saving-importing-and-shortcuts",
+              "headings": {
+                "zh-CN": "保存、导入与快捷入口",
+                "en": "Saving, importing, and shortcuts"
+              }
+            },
+            {
               "id": "limits",
               "headings": {
                 "zh-CN": "注意事项",
@@ -514,6 +661,20 @@
               }
             },
             {
+              "id": "converters-calculators-and-stopwatch",
+              "headings": {
+                "zh-CN": "数据转换、计算与计时",
+                "en": "Converters, calculators, and stopwatch"
+              }
+            },
+            {
+              "id": "device-tools",
+              "headings": {
+                "zh-CN": "设备相关工具",
+                "en": "Device tools"
+              }
+            },
+            {
               "id": "limits",
               "headings": {
                 "zh-CN": "注意事项",
@@ -545,6 +706,20 @@
               "headings": {
                 "zh-CN": "入口与操作",
                 "en": "Open and use"
+              }
+            },
+            {
+              "id": "protocols-packages-and-options",
+              "headings": {
+                "zh-CN": "协议、文件与选项",
+                "en": "Protocols, packages, and options"
+              }
+            },
+            {
+              "id": "progress-errors-and-recovery",
+              "headings": {
+                "zh-CN": "进度、失败与恢复",
+                "en": "Progress, errors, and recovery"
               }
             },
             {
@@ -586,6 +761,20 @@
               "headings": {
                 "zh-CN": "入口与操作",
                 "en": "Open and use"
+              }
+            },
+            {
+              "id": "file-formats-and-decisions",
+              "headings": {
+                "zh-CN": "输入文件与判定",
+                "en": "File formats and decisions"
+              }
+            },
+            {
+              "id": "minimal-example",
+              "headings": {
+                "zh-CN": "最小示例",
+                "en": "Minimal example"
               }
             },
             {
@@ -638,6 +827,20 @@
                 "zh-CN": "注意事项",
                 "en": "Things to know"
               }
+            },
+            {
+              "id": "key-settings-by-category",
+              "headings": {
+                "zh-CN": "各分类的关键设置",
+                "en": "Key settings by category"
+              }
+            },
+            {
+              "id": "storage-and-logs",
+              "headings": {
+                "zh-CN": "存储与日志",
+                "en": "Storage and logs"
+              }
             }
           ],
           "screenshots": [
@@ -671,6 +874,20 @@
               "headings": {
                 "zh-CN": "注意事项",
                 "en": "Things to know"
+              }
+            },
+            {
+              "id": "check-for-an-update-and-choose-a-package",
+              "headings": {
+                "zh-CN": "检查更新和选择安装包",
+                "en": "Check for an update and choose a package"
+              }
+            },
+            {
+              "id": "report-a-problem-or-suggest-a-feature",
+              "headings": {
+                "zh-CN": "反馈问题和建议",
+                "en": "Report a problem or suggest a feature"
               }
             }
           ],

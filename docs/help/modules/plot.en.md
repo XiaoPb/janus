@@ -2,10 +2,42 @@
 
 ## Open and use
 
-Open CSV accepts CSV, TXT, and all files, parsing them as CSV. Check the header row and X column in preview. For live data, choose a bound device and function. Add a chart and select its lines in the card. Each line starts with an independent Y axis; use Analysis to group them.
+- **Local file:** In Charts, choose **Open CSV**. CSV, TXT, and All files are picker filters; every file is parsed as CSV, not as a device text protocol. The first import previews the opening rows so you can confirm skipped rows, a header, the X axis, and selected columns. Each file has its own tab.
+- **Live data:** Connect a device and bind a parser in Device Protocols. In Charts, select the device and function and open the live plot. The waveform shortcut in a device session can configure the parser and open a detached plot. Live charts use finite values from decoded records, not unparsed log text.
+- **Add a chart:** Each new card has its own channel selector. Select up to four traces per chart, in source order. Add another card to separate different signals or scales.
 
 ## Things to know
 
-CSV must be UTF-8 (BOM allowed), up to 8 MiB. The default 25 Hz can provide elapsed time. Ctrl/⌘ + wheel zooms X; add Shift for Y, or use box zoom and the overview. CSV preview preserves a chosen X column’s original text.
+A local file must be UTF-8 (BOM allowed), at most 8 MiB, with up to 100,000 sample rows, 256 columns, and 2,000,000 cells (whichever limit applies first). Data columns accept finite numbers. Blank cells are gaps; enable the missing-value option to also treat the literal N/A as missing. Text, NaN, and Infinity are not plot values. Import, playback, preview, and export never send bytes to the device.
+
+## Configure CSV and the X axis
+
+1. **Skip rows** counts physical lines at the start of the file. Enter 1, for example, to ignore a comment on the first line. Turn **Header** on if the first remaining record names the columns; otherwise it is a data row and columns become C1, C2, and so on. Headers must be nonempty and unique ignoring case. All data rows must have the same width.
+2. **Default X:** With no X column, the sample rate can turn sample order into relative time. At the default 25 Hz, samples are 0.04 s apart. If the rate is unknown, leave it blank to use the sample index. Estimated time is not a device clock, and a live sample index is not the device's Frame ID.
+3. **Time X:** Let Janus recognize a seconds header (Time, Time (s), Timestamp, or Timestamp (s)), or choose a one-based column explicitly. Use decimal seconds, not ISO dates or integer milliseconds disguised as seconds. Recognized Unix-seconds columns can display in the local time zone. An explicit time column takes precedence over the sample rate.
+4. **Numeric X:** Choose numeric X and a column to retain its units, such as distance, ticks, or sequence numbers. The sample rate does not convert it. Time and numeric X must contain valid, non-decreasing values. Ties are allowed; correct blanks and reversals in the source. Don't also select the X column as a Y series.
+5. **Data columns:** Leave blank to use remaining columns, or give a comma-separated list of one-based numeric columns. For columns time (s), CH0, CH1, comment, choose time column 1 and data columns 2,3. A failed reload leaves the previously valid plot open so you can fix the import settings.
+
+## Zoom, link, and analyze
+
+| Action | Effect |
+| --- | --- |
+| Wheel alone | Scrolls the page, without zooming. |
+| Ctrl/⌘ + wheel | Zooms X around the pointer. Add Shift to zoom Y. |
+| Box zoom, undo, full range | Enable box zoom, then drag over the main chart. Undo the latest zoom or restore the full range. |
+| Overview | Drag its middle to pan, handles to resize, click outside to jump, or drag out a new range. |
+| Link X | Shares visible X ranges across cards, without synchronizing Y groups or scales. |
+
+- **Y axes and readout:** Each visible trace starts with its own axis. In Analysis, group traces with compatible units and scales; leave unlike units separate. Two lines at the same screen height on independent axes do not necessarily have the same value. The first Analysis column chooses one visible trace for the crosshair readout without changing that trace's axis group.
+- **Statistics and offset:** Analysis lists max, min, mean, and difference for the current range, not necessarily the whole file. A trace's X offset aligns it visually without modifying source data. With focus on the offset field, use arrow keys or the wheel; Shift makes larger adjustments.
+- **Time progression:** Pause freezes the live view while incoming samples continue buffering. Resume jumps to the newest buffered sample. Panning or zooming leaves follow mode; use Follow latest to return. CSV playback advances display through the local file only. Detaching a chart does not create a second device subscription for the same tab.
+
+## Preview, export, and troubleshoot
+
+In Analysis, choose CSV preview from a trace menu to review one trace, or whole-chart CSV preview for all visible traces. Multi-trace output follows the source row and channel order. Offsets only decide whether a trace value is inside the range; cells outside it are blank. An explicitly chosen X column retains its original field text in preview and in saved CSV. This is a slice of the visible data, not an unparsed device log or full recording backup.
+
+- **No lines:** Select valid channels, check that data is in the viewport, and that live plotting is not paused. Try Full range. If the live parser has no samples, check Device Protocols before adjusting zoom.
+- **Time looks wrong:** Check the X mode, column, and units. Convert milliseconds to decimal seconds for a time X, or use numeric X to keep the original unit. Use the actual time column for irregular samples instead of estimating with a fixed rate.
+- **Gaps:** Check empty values, optional N/A values, or a gap in live history. Janus does not connect across missing data or replace it with zero.
 
 ![Charts and CSV screen](../images/plot.jpg)

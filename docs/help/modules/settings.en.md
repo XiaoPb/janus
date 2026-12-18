@@ -2,10 +2,41 @@
 
 ## Open and use
 
-Settings controls appearance, fonts, language, and default sidebar states. Terminal settings set default formats, encoding, and display options. Choose a single storage root and open the data, device log, or application log folder from that page.
+Open Settings and select a category. Most changes start as drafts. After validation, use the controls at the bottom of that page. Shortcuts is a reference, and update-channel choices under About are saved separately.
+
+| Control | Effect |
+| --- | --- |
+| Apply for this run | Applies the current section without making the change a startup default. |
+| Save and apply | Applies and retains this section for future launches, without saving unrelated drafts. |
+| Discard changes | Restores the current draft to the applied value; does not undo an earlier application. |
+| Reset this section | Resets this section's draft to defaults. Apply or save after reviewing it. |
+
+For example, try Dark with **Apply for this run**, then choose **Save and apply** if you want it on future launches. If saving fails, check whether the preference location is writable or another instance is editing it.
 
 ## Things to know
 
-Manually collapsing a sidebar does not overwrite its default. Parsed files go in data/, device logs in log/ by transport, and application logs in log/app/. Changing the root does not move existing files.
+- Manually collapsing a sidebar does not overwrite its startup default. The main rail's startup default and the initial sidebar state for new device sessions are separate. Editing a new-session default doesn't reconfigure open connections.
+- Connection defaults initialize forms. They do not open devices, change a connected peer, or overwrite saved connection history. Always check the parameters for the specific session before connecting.
+- The title bar theme button shows the effective mode and switches to explicit Light or Dark. To follow the system again, choose that option under Appearance. Available materials depend on the platform, system transparency and contrast settings. Read the effective-material status when a fallback is applied.
+
+## Key settings by category
+
+- **Appearance:** Choose Light, Dark, or System, an accent, window material, interface font and size, density, contrast, reduced motion, and sidebar defaults. Windows effects such as Mica fall back where unsupported. Choose Solid for predictable contrast or lower rendering cost. Interface and terminal fonts are separate.
+- **Language and time:** Switch Chinese and English, local time or UTC, date style, 12/24-hour time, and milliseconds. These change display formatting, not original CSV cells or the device clock.
+- **Terminal:** Set default receive/send formats, encoding, line ending, follow scrolling, wrapping, timestamps, receive-only view, and ANSI colors. Text uses the encoding and line ending; HEX is the direct byte view. The ANSI color setting is not the VT100 mode toggle.
+- **Connection defaults:** Set initial UART baud rate, data bits, parity, stop bits, and flow control, plus BLE scan duration, TCP timeout, and MQTT keepalive. What a session can use still depends on the transport.
+- **Plot and CSV:** Choose initial header, skip, statistics, X linking, and range preferences. Override them in a chart or import dialog without changing the original file. **Shortcuts** lists existing controls; it is not a key-binding editor.
+
+## Storage and logs
+
+Janus uses a single writable storage root. Use each derived folder's **Open** action to verify its location. By default, a portable Windows build uses the application directory, macOS uses the user's Application Support directory, and Linux uses the user's XDG data directory. You can try a different root before saving it permanently.
+
+| Content | Folder under the root | Purpose |
+| --- | --- | --- |
+| Protocol recordings | data/function-name/ | Decoded CSV for analysis, not a copy of original traffic. |
+| Device logs | log/uart/, log/ble/, log/tcp/, log/mqtt/ | Captured traffic by transport; may contain sensitive payloads. |
+| Application logs | log/app/ | Local diagnostics. The default is Info; choose Off, Error, Warn, Info, Debug, or Trace. |
+
+Changing the root does not move existing files. Active recordings keep the path they started with. Apply the new setting, then start a new recording to use the new location. Application diagnostics are separate from raw device captures and don't record original traffic payloads. If needed, raise the level to reproduce a problem, retain the relevant excerpt, then restore your normal level. Review personal paths, device information, and credentials before sharing.
 
 ![Settings and storage screen](../images/settings.jpg)

@@ -4,6 +4,19 @@
 
 Browse the guides by module. In Janus, use the title bar help icon or choose **Settings → About & updates → Open Help** to read them offline. Screenshots show the actual Windows UI; the chart uses a sample CSV.
 
+## Find a guide by task
+
+| Task | Start here |
+| --- | --- |
+| Check basic send and receive | [Serial and VT100](modules/uart.en.md), [BLE](modules/ble.en.md), [TCP](modules/tcp.en.md), or [MQTT](modules/mqtt.en.md) |
+| Control serial parameters across a network | [RFC 2217](modules/rfc2217.en.md). Plain TCP carries bytes but does not negotiate serial settings. |
+| Extract values from received bytes | [Device protocols and recording](modules/protocols.en.md). Check the input type, record boundary, delimiter, or byte order first. |
+| Plot a file or live stream and take measurements | [Charts and CSV](modules/plot.en.md). File and live sessions both keep controls on the chart page. |
+| Reuse a test sequence | [Automation](modules/automation.en.md) and the [Lua guide](../guides/lua/en/README.md) |
+| Update device firmware or review a production-test result | [Firmware updates](modules/ota.en.md) and [GH3220 offline rehearsal](modules/factory.en.md). A rehearsal is not a hardware pass. |
+
+The guides describe the current 0.2-series implementation. Earlier builds without the title-bar help icon still have the About page entry.
+
 ## Workspace
 
 - [Workspace and shortcuts](modules/workspace.en.md)

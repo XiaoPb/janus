@@ -62,6 +62,18 @@ janus.result("reply_hex", janus.to_hex(reply.bytes))
 janus.finish(true, "reply_received")
 ```
 
+## Troubleshoot a live run
+
+| Symptom | Check first |
+| --- | --- |
+| The script checks successfully but cannot start on a device | Check only compiles. Confirm the matching Worker is installed, select the intended session, and grant the required read or write permissions for this run. |
+| Text is garbled | Lua strings are bytes. Compare `janus.to_hex` output before decoding with `janus.decode`. Set the encoding and terminator for text sends; use `send_hex` for binary data. |
+| A send succeeds without a response | Check frame boundaries. For BLE, check writable TX and notify RX; for MQTT, the topic, acknowledged subscription, and QoS; for serial, the baud, parity, and line ending. Try a known read-only query. |
+| `not_bound` | Check the active binding with the binding API. Do not use data from a different session as proof of success. For borrowed devices use [Device protocols](../../../help/modules/protocols.en.md) to set up the binding, or assign a device owned by this run. |
+| A plot has data but the script misses the current reply | Use the request result or a cursor from the current session to distinguish new input from history. On timeout, verify the route rather than retrying indefinitely. |
+
+See the [Lua API reference](api.md) for precise interfaces and error behavior.
+
 ## Availability and limits
 
 Lua needs a matching optional worker packaged beside the executable. The other automation modes remain available without it. The app verifies worker compatibility before starting the script. This reference documents API 1.1; check `janus.api_version()` in a script.

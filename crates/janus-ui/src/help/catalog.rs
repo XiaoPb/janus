@@ -603,6 +603,41 @@ mod tests {
     }
 
     #[test]
+    fn detailed_guides_expose_each_chapter_in_source_order() {
+        let book = catalog().unwrap();
+        for page in book
+            .pages()
+            .filter(|page| page.paths.zh.starts_with("help/modules/"))
+        {
+            for en in [false, true] {
+                let mut fence = None;
+                let actual = page.text(en).lines().filter_map(|line| {
+                    let trimmed = line.trim_start();
+                    let marker = trimmed.chars().next().filter(|&marker| {
+                        matches!(marker, '`' | '~')
+                            && trimmed.starts_with(&marker.to_string().repeat(3))
+                    });
+                    if let Some(marker) = marker {
+                        if fence.is_none() {
+                            fence = Some(marker);
+                        } else if fence == Some(marker) {
+                            fence = None;
+                        }
+                        return None;
+                    }
+                    fence.is_none().then(|| line.strip_prefix("## ")).flatten()
+                });
+                assert!(page.anchors.len() >= 3, "{}", page.id);
+                assert!(
+                    actual.eq(page.anchors.iter().map(|chapter| chapter.headings.get(en))),
+                    "{} en={en}",
+                    page.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn help_links_cannot_launch_repository_files_or_external_targets() {
         let book = catalog().unwrap();
         assert_eq!(

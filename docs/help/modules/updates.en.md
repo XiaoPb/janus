@@ -2,10 +2,24 @@
 
 ## Open and use
 
-Open Settings → About & Updates for the version, commit, and core components. Expand updates, choose a channel, and check for updates. For a newer release, confirm the architecture and package type on its release page. Expand Feedback in the same page.
+Open **Settings → About & updates**. Copy the Janus version, commit, and running platform shown at the top. Expand **Core components** for the dependency versions in this build. Click the entire **Updates** or **Feedback** row to expand that section. **Open help** opens the offline manual without needing a network connection.
 
 ## Things to know
 
-SHA-256 checks integrity, not publisher identity. Checking, downloading, and installing are separate steps. Remove credentials, device IDs, and personal paths from logs before filing feedback.
+**The current client only checks versions and opens the release page. It does not download, install, or restart the application.** Checks use the public Janus GitHub Releases feed. They do not need GitHub credentials or upload device traffic or logs. SHA-256 confirms a file matches its checksum list; it is not a publisher signature. Don't ignore OS trust notices just because a hash matches.
+
+## Check for an update and choose a package
+
+1. Choose a channel. **Stable** only considers stable releases; **RC** also considers release candidates; **Nightly** also considers nightly releases. Comparison uses version numbers, not upload timestamps or commit dates. Stay on Stable for everyday use unless testing a prerelease.
+2. Select **Check for updates**. If an update is available, select **View release** and confirm it belongs to the intended Janus repository. **No releases in this channel** is not **You're up to date**. If the check fails, check network access and the selected channel.
+3. **Automatically check** is off by default. When enabled, Janus checks about once an hour while running. It saves the channel and switch separately, without saving drafts in other sections.
+4. For an upgrade, read the release notes, then match the OS, CPU, and installation method. For example, v0.2.0 offers ZIP/EXE/MSI for Windows x64, ZIP/PKG/DMG for Apple Silicon macOS, and TAR.GZ/DEB/AppImage targeting Ubuntu 24.04 x64. Portable archives and installers work differently. Back up preferences and important recordings rather than treating the recording folder as replaceable application files.
+5. Match the downloaded file to the platform's SHA-256 list and check signature and notarization information before installing manually. For v0.2.0, Windows packages and the macOS PKG lack publisher signatures; the macOS app is ad hoc signed and not notarized. A signed local development build tells you nothing about the signature of a public installer.
+
+## Report a problem or suggest a feature
+
+1. Describe what you did, what you expected, and what happened. Copy the version and platform. For a transport- or layout-specific issue, include its category, relevant settings, and reproducible steps rather than an entire capture.
+2. In **Feedback**, refresh the local diagnostics and adjust **Include recent logs** and **Hide file and folder names** as needed. Review the preview before copying or saving it as TXT. The log-folder action can help locate the relevant time range. Even with file names hidden, remove credentials, device identifiers, addresses, topics, and personal paths before sharing.
+3. The GitHub bug and feature buttons open blank issue forms of the selected type; they do not attach the report or submit it. Paste only the material you have reviewed. You can also copy the feedback email address and send a message yourself. Do not attach raw device traffic to a public issue.
 
 ![About, updates, and feedback screen](../images/updates.jpg)
