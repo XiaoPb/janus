@@ -64,3 +64,7 @@
 代码内可调用 `janus.api_version()` 确认可用接口。1.1 应用与 1.1 Worker 必须成对更新；启动时先校验版本，再发送脚本与授权。旧的 Lua 源码仍可使用，旧 Worker 二进制不能与新宿主混装。
 
 ![Lua 编辑器与 API 文档入口](../../../help/images/lua.jpg)
+
+### UART 线路控制
+
+脚本自行连接且获写权限的原生串口可调用 `dev:set_dtr(bool)`、`dev:set_rts(bool)`，收到驱动回执后返回 true。`dev:serial_line_status()` 另需读权限，返回布尔字段 `cts`、`dsr`、`dcd` 和 `ri`。改变线路电平可能导致设备重启。Lua 不提供保持型 Break。

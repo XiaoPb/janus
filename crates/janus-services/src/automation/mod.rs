@@ -241,6 +241,11 @@ impl Manager {
                         b.mqtt_granted(*request_id, *qos);
                     }
                 }
+                TransportEvent::SerialLinesRead { request_id, status } => {
+                    if let Plan::External(b) = &mut r.plan {
+                        b.serial_lines_read(*request_id, *status);
+                    }
+                }
                 TransportEvent::CommandCompleted { request_id, result } => {
                     if let Plan::External(b) = &mut r.plan {
                         b.serial_completed(*request_id, result.is_ok());

@@ -275,6 +275,16 @@ local function wrap(g,index,alias,owned_peer)
         end
         return call(g.id,"serial_configure",params)
     end
+    local function serial_line(op,level,read)
+        if d.closed then return nil,"closed" end
+        if g.transport~="uart" then return nil,"unsupported" end
+        if not alias or not g.write or (read and not g.read) then return nil,"permission_denied" end
+        if type(level)~="boolean" then return nil,"invalid_argument" end
+        return call(g.id,op,{level=level})
+    end
+    function dev:set_dtr(level) return serial_line("serial_dtr",level,false) end
+    function dev:set_rts(level) return serial_line("serial_rts",level,false) end
+    function dev:serial_line_status() return serial_line("serial_line_status",false,true) end
     local function mqtt_subscription(op,topic,opts)
         if d.closed then return nil,"closed" end
         if g.transport~="mqtt" then return nil,"unsupported" end

@@ -654,6 +654,30 @@ impl Host for Live {
             };
             return Ok(serde_json::Value::from(granted));
         }
+        if matches!(op, "serial_dtr" | "serial_rts" | "serial_line_status") {
+            use janus_services::SerialLineControl;
+            if !id.starts_with("provisioned-") {
+                return Err("permission_denied".into());
+            }
+            let level = params
+                .as_object()
+                .filter(|v| v.len() == 1)
+                .and_then(|v| v.get("level"))
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| "invalid_argument".to_owned())?;
+            let control = match op {
+                "serial_dtr" => Some(SerialLineControl::Dtr(level)),
+                "serial_rts" => Some(SerialLineControl::Rts(level)),
+                _ => None,
+            };
+            let result = self
+                .authorized_host(id, control.is_none(), true)?
+                .serial_line(control)?;
+            return Ok(match result {
+                Some(s) => serde_json::json!({"cts":s.cts,"dsr":s.dsr,"dcd":s.dcd,"ri":s.ri}),
+                None => serde_json::Value::Bool(true),
+            });
+        }
         if op == "serial_configure" {
             use janus_core::Parity;
             use janus_services::automation::LuaSerialConfig;

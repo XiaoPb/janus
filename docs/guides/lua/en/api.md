@@ -68,3 +68,7 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 The installed protocol-frame example shows how to inspect the current binding, wait for a frame, and report a bounded result. There are no `on_rx` or `on_stop` callbacks or direct plotting calls.
 
 ![Lua editor and API reference entry point](../../../help/images/lua.jpg)
+
+### UART modem lines
+
+On a writable, script-owned native UART, `dev:set_dtr(bool)` and `dev:set_rts(bool)` return true when the driver acknowledges. `dev:serial_line_status()` additionally requires read permission and returns boolean fields `cts`, `dsr`, `dcd` and `ri`. Line changes can reset attached devices; do not toggle lines without knowing the device’s behavior. Lua does not expose latched Break.

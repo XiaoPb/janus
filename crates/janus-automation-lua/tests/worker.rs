@@ -788,9 +788,15 @@ fn serial_configuration_is_typed_and_restricted_to_writable_owned_uart() {
             params: serde_json::Value,
         ) -> Result<serde_json::Value, String> {
             assert_eq!(id, "uart:editable");
-            assert_eq!(op, "serial_configure");
             self.operations.push(params.clone());
-            Ok(params)
+            Ok(match op {
+                "serial_configure" => params,
+                "serial_dtr" | "serial_rts" => serde_json::Value::Bool(true),
+                "serial_line_status" => {
+                    serde_json::json!({"cts":true,"dsr":false,"dcd":true,"ri":false})
+                }
+                _ => panic!("unexpected operation: {op}"),
+            })
         }
     }
     let options = Options {
@@ -824,6 +830,17 @@ settings.dtr=nil
 settings.parity="mark"
 local _,bad=serial:configure_serial(settings)
 assert(bad=="invalid_argument")
+local _,borrowed=janus.device.current():serial_line_status()
+assert(borrowed=="permission_denied")
+local _,read_only=ro:set_dtr(true)
+assert(read_only=="permission_denied")
+local _,non_uart=tcp:set_rts(true)
+assert(non_uart=="unsupported")
+local _,wrong=serial:set_dtr(1)
+assert(wrong=="invalid_argument")
+assert(serial:set_dtr(true) and serial:set_rts(false))
+local lines=assert(serial:serial_line_status())
+assert(lines.cts and not lines.dsr and lines.dcd and not lines.ri)
 "#,
         &options,
         &AtomicBool::new(false),
@@ -832,7 +849,12 @@ assert(bad=="invalid_argument")
     .unwrap();
     assert_eq!(
         host.operations,
-        [serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2})]
+        [
+            serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2}),
+            serde_json::json!({"level":true}),
+            serde_json::json!({"level":false}),
+            serde_json::json!({"level":false})
+        ]
     );
 }
 

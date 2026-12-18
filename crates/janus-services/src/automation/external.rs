@@ -12,6 +12,7 @@ use serde_json::Value;
 enum Request {
     Protocol(Invocation),
     ConfigureSerial(LuaSerialConfig, SerialReply),
+    SerialLine(Option<crate::SerialLineControl>, LineReply),
     MqttControl(MqttQueued),
     Send(Vec<u8>, Sender<u64>),
     PublishMqtt(Vec<u8>, MqttQos, bool, Sender<u64>),
@@ -22,6 +23,17 @@ enum Request {
     Read(usize, Instant, Sender<Vec<u8>>),
     ReadPacket(PacketKind, Instant, PacketReply),
     Finish(Result<(), String>),
+}
+type LineReply = Sender<Result<Option<crate::SerialLineStatus>, &'static str>>;
+enum LineCall {
+    Queued(Option<crate::SerialLineControl>, LineReply),
+    Pending(
+        crate::RequestId,
+        bool,
+        LineReply,
+        Instant,
+        Option<crate::SerialLineStatus>,
+    ),
 }
 type PacketReply = Sender<Result<Option<Packet>, &'static str>>;
 
@@ -46,6 +58,7 @@ pub(super) struct Bridge {
     ble_protocol_grant: Arc<AtomicBool>,
     serial_grant: Arc<AtomicBool>,
     serial: Option<SerialCall>,
+    line: Option<LineCall>,
     mqtt: Option<MqttControl>,
     #[cfg(all(windows, feature = "ble-native"))]
     ble_read_path: Arc<std::sync::OnceLock<crate::ble::Path>>,
@@ -123,6 +136,22 @@ impl ExternalHost {
         let (tx, rx) = flume::bounded(1);
         self.requests
             .try_send(Request::ConfigureSerial(cfg, tx))
+            .map_err(|_| "host unavailable")?;
+        self.wait(rx)?.map_err(str::to_owned)
+    }
+
+    pub fn serial_line(
+        &mut self,
+        control: Option<crate::SerialLineControl>,
+    ) -> Result<Option<crate::SerialLineStatus>, String> {
+        if !self.serial_grant.load(Ordering::Acquire)
+            || matches!(control, Some(crate::SerialLineControl::Break(_)))
+        {
+            return Err("permission denied".into());
+        }
+        let (tx, rx) = flume::bounded(1);
+        self.requests
+            .try_send(Request::SerialLine(control, tx))
             .map_err(|_| "host unavailable")?;
         self.wait(rx)?.map_err(str::to_owned)
     }
@@ -332,6 +361,7 @@ impl Bridge {
                 ble_protocol_grant: ble_protocol_grant.clone(),
                 serial_grant: serial_grant.clone(),
                 serial: None,
+                line: None,
                 mqtt: None,
                 #[cfg(all(windows, feature = "ble-native"))]
                 ble_read_path: ble_read_path.clone(),
@@ -538,6 +568,50 @@ impl Bridge {
         service: &mut AppService,
         key: SessionKey,
     ) -> Result<(), String> {
+        if self.line.is_some() {
+            self.check()?;
+            let now = Instant::now();
+            match self.line.take() {
+                Some(LineCall::Queued(control, reply)) => {
+                    if reply.is_disconnected() {
+                        return Err("cancelled".into());
+                    }
+                    if !self.serial_grant.load(Ordering::Acquire)
+                        || service.lua_serial_port(key).is_none()
+                        || !service.automation_ready(key)
+                    {
+                        let _ = reply.try_send(Err("permission denied"));
+                    } else {
+                        let query = control.is_none();
+                        let cmd = control.map_or(
+                            crate::Control::ReadSerialLines,
+                            crate::Control::SetSerialLine,
+                        );
+                        let until = self
+                            .deadline
+                            .get()
+                            .copied()
+                            .unwrap_or(now + TIMEOUT)
+                            .min(now + TIMEOUT);
+                        if now >= until {
+                            return Err("serial line operation timeout".into());
+                        }
+                        match service.execute(key, cmd) {
+                            Ok(id) => {
+                                self.line = Some(LineCall::Pending(id, query, reply, until, None))
+                            }
+                            Err(_) => {
+                                let _ = reply.try_send(Err("serial line operation unavailable"));
+                            }
+                        }
+                    }
+                }
+                Some(LineCall::Pending(_, _, _, until, _)) if now >= until => {
+                    return Err("serial line operation timeout".into());
+                }
+                state => self.line = state,
+            }
+        }
         if self.serial.is_none() {
             return Ok(());
         }
@@ -581,7 +655,33 @@ impl Bridge {
         Ok(())
     }
 
+    pub(super) fn serial_lines_read(
+        &mut self,
+        id: crate::RequestId,
+        status: crate::SerialLineStatus,
+    ) {
+        if let Some(LineCall::Pending(expected, true, _, _, value)) = &mut self.line
+            && *expected == id
+        {
+            *value = Some(status);
+        }
+    }
+
     pub(super) fn serial_completed(&mut self, id: crate::RequestId, ok: bool) {
+        if matches!(&self.line, Some(LineCall::Pending(expected, ..)) if *expected == id)
+            && let Some(LineCall::Pending(_, query, reply, until, status)) = self.line.take()
+        {
+            let value = if self.check().is_err() {
+                Err("cancelled")
+            } else if Instant::now() >= until {
+                Err("timeout")
+            } else if !ok || (query && status.is_none()) {
+                Err("serial line operation rejected")
+            } else {
+                Ok(status)
+            };
+            let _ = reply.try_send(value);
+        }
         let cancelled = self.check().is_err();
         if self
             .serial
@@ -693,6 +793,7 @@ impl Bridge {
         }
         if self.protocol.is_some()
             || self.serial.is_some()
+            || self.line.is_some()
             || self.mqtt.as_ref().is_some_and(MqttControl::busy)
         {
             return Ok(Next::Idle);
@@ -710,6 +811,10 @@ impl Bridge {
                     } else {
                         let _ = call.2.try_send(Err("permission_denied"));
                     }
+                    return Ok(Next::Idle);
+                }
+                Ok(Request::SerialLine(control, reply)) => {
+                    self.line = Some(LineCall::Queued(control, reply));
                     return Ok(Next::Idle);
                 }
                 Ok(Request::ConfigureSerial(cfg, reply)) => {
@@ -855,6 +960,32 @@ mod tests {
         assert!(host.cancellation().load(Ordering::Acquire));
         assert!(bridge.poll().is_err());
         assert!(bridge.write.is_none());
+    }
+
+    #[test]
+    fn uart_lines_reject_ungranted_and_match_status_to_request() {
+        let (mut bridge, mut host) = Bridge::new();
+        assert!(host.serial_line(None).is_err());
+        bridge.grant_serial_config(&host).unwrap();
+        assert!(
+            host.serial_line(Some(crate::SerialLineControl::Break(true)))
+                .is_err()
+        );
+        let (tx, rx) = flume::bounded(1);
+        let until = Instant::now() + Duration::from_secs(5);
+        bridge.line = Some(LineCall::Pending(32, true, tx, until, None));
+        let status = crate::SerialLineStatus {
+            cts: true,
+            dsr: false,
+            dcd: true,
+            ri: false,
+        };
+        bridge.serial_lines_read(31, status);
+        bridge.serial_completed(31, true);
+        assert!(rx.is_empty());
+        bridge.serial_lines_read(32, status);
+        bridge.serial_completed(32, true);
+        assert_eq!(rx.try_recv(), Ok(Ok(Some(status))));
     }
 
     #[test]

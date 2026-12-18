@@ -695,7 +695,12 @@ fn run_inner(
                     ("mqtt_subscribe" | "mqtt_unsubscribe", "mqtt") => {
                         Some(d.read && owned.devices.contains(&id))
                     }
-                    ("serial_configure", "uart") => Some(d.write && owned.devices.contains(&id)),
+                    ("serial_configure" | "serial_dtr" | "serial_rts", "uart") => {
+                        Some(d.write && owned.devices.contains(&id))
+                    }
+                    ("serial_line_status", "uart") => {
+                        Some(d.read && d.write && owned.devices.contains(&id))
+                    }
                     _ => None,
                 };
                 match allowed {
@@ -713,6 +718,39 @@ fn run_inner(
                                 } else {
                                     Err("invalid_response".into())
                                 }
+                            })
+                        }
+                    }
+                    Some(true)
+                        if matches!(
+                            op.as_str(),
+                            "serial_dtr" | "serial_rts" | "serial_line_status"
+                        ) =>
+                    {
+                        let query = op == "serial_line_status";
+                        if !params.as_object().is_some_and(|fields| {
+                            fields.len() == 1
+                                && fields
+                                    .get("level")
+                                    .and_then(Value::as_bool)
+                                    .is_some_and(|level| !query || !level)
+                        }) {
+                            Err("invalid_argument".into())
+                        } else {
+                            host.transport(&id, &op, params).and_then(|applied| {
+                                let valid = if query {
+                                    applied.as_object().is_some_and(|fields| {
+                                        fields.len() == 4
+                                            && ["cts", "dsr", "dcd", "ri"].iter().all(|key| {
+                                                fields.get(*key).is_some_and(Value::is_boolean)
+                                            })
+                                    })
+                                } else {
+                                    applied == Value::Bool(true)
+                                };
+                                valid
+                                    .then_some(Response::Value(applied))
+                                    .ok_or_else(|| "invalid_response".into())
                             })
                         }
                     }
