@@ -14,11 +14,11 @@
 | PublisherDisplayName | `shenzhen` |
 | Package Family Name / Store ID | `shenzhen.JanusDeviceStudio_kb51g4tdb27b0` / `9NGCJLQMC9J` |
 | 发行平台 | Windows 桌面；首版 x64 建议，Arm64 等对应实测后再增 |
-| 包构建版本 | [候选提交／应用版本／四段包版本]。先验证与 `0.2.0` 对应的 Win32 候选 `0.2.0.0`；若实际上传规则拒绝，再由发布者确认独立映射，不直接改应用显示版本 |
+| 包构建版本 | 本地候选：提交 `2e92c12`，Windows x64，应用 `0.2.0`，MSIX `0.2.0.0`；已通过 MakeAppx 打包和内容检查，尚未 Store 安装或审核。先验证与 `0.2.0` 对应的 Win32 候选 `0.2.0.0`；若实际上传规则拒绝，再由发布者确认独立映射，不直接改应用显示版本 |
 | 商品页 | [简体中文](listing.md) / [English](listing.en.md)；发布前删除候选包未包含的能力 |
 | 隐私政策 | [中文公开地址](https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.md) / [英文公开地址](https://github.com/XiaoPb/janus/blob/master/docs/store/privacy.en.md)；Partner Center 仅填一个 URL 时使用带双语切换的入口 |
 | 项目支持 | [项目仓库](https://github.com/XiaoPb/janus) · [问题反馈](https://github.com/XiaoPb/janus/issues) · [反馈邮箱](mailto:lzh175603@163.com) |
-| 分类与价格 | 开发人员工具，首发免费（建议）；市场、价格、受众均由发布者确认 |
+| 分类与价格 | 开发人员工具（建议）；首发免费，不设限时试用或应用内购买 |
 
 包身份字段来自现有 Partner Center 草稿。构建前逐项对照最新页面，不将认证账户 ID、SID、密码、访问令牌、私钥、PFX 或受邀人员地址写入仓库。
 
@@ -28,9 +28,9 @@
 >
 > 无专用硬件时，用 [绘图测试 CSV](fixtures/synthetic-plot.csv) 打开绘图工作区，检查通道选择与缩放。只有评审环境已有可用的本机 TCP 回环端点或测试 Broker 时才扩展测试收发；基本验收不依赖测试服务器。使用随包脚本能力时，仅使用本机非个人样例。
 >
-> UART、BLE 和 OTA 需要兼容硬件；常规验收不要求刷写固件。GH 使用范围是调试硬件的非个人输出，不是采集、处理或诊断个人健康数据；应用不识别数据是否可关联到个人。本机 MCP（如果候选启用）第一次默认关闭，不是必测路径。Store 版由商店升级，不在关于页访问 GitHub Releases 检查更新。
+> UART、BLE 和 OTA 需要兼容硬件；常规验收不要求刷写固件。GH 使用范围是调试硬件的非个人输出，不是采集、处理或诊断个人健康数据；应用不识别数据是否可关联到个人。本机 MCP第一次默认关闭，不是必测路径。Store 版由商店升级，不在关于页访问 GitHub Releases 检查更新。
 >
-> [Manifest 声明了 runFullTrust 时保留：应用以普通用户权限运行，需现有桌面传输/文件 API 访问串口、BLE、网络、用户选择的本地文件，以及可选 Lua Worker；不借此请求管理员权限，不打包驱动。]
+> [Manifest 声明了 runFullTrust 时保留：应用以普通用户权限运行，需现有桌面传输/文件 API 访问串口、BLE、网络、用户选择的本地文件，以及随包的本机 Lua Worker；不借此请求管理员权限，不打包驱动。]
 
 将 [绘图测试 CSV](fixtures/synthetic-plot.csv) 随认证备注提供，或在公开分支发布后把可下载链接贴入备注。逐句核对正式候选的实际行为后再粘贴。依据：[认证备注指南](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/manage-submission-options)。
 
@@ -41,8 +41,8 @@
 - 使用合成或明确非个人数据，隐藏用户名、账户、设备地址、真实健康数据、路径、测试口令和凭据。不把占位图、调试版窗口或其他发行包截图当成 Store 版证据。
 - 另备：[实际包图标与来源许可]、[应用主图，可选]、[双语发行说明]、[适用的第三方许可通知]；不要复制发行签名密钥。
 
-## 测试分发次序（待批准）
+## 公开首发及验收
 
-1. 对已签本地 x64 MSIX 做侧载预检：首屏隐私、可写路径、回环、卸载和升级。本地签名只证明侧载路径，不能证明 Store 通道。
-2. 获发布者批准后，以 [Private audience](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/visibility-options) 创建定向测试提交 A。经商店安装核实签名分类、确无 GitHub 更新入口／请求，并验证用户数据路径。
-3. 再经批准后提交递增的 B，用同一 Identity/架构从商店 A → B 原位更新（不重装），确认设置和录制仍可访问。保存 [A/B 包版本、SHA-256、认证结果及测试记录]。公开上线是另一个决定；未批准不得改变受众或曝光范围。
+1. 本机验证 Windows x64 候选包并采集真实截图。首发随包包含 Lua Worker 和 MCP；MCP 默认关闭。检查首启隐私确认、可写路径、Lua 样例和 MCP 主动开关。
+2. 首次提交公开面向全部可用市场，不安排 Private audience 私测。基础价选 Free，不开启限时试用或应用内购买。商品页、候选包和 IARC 年龄问卷齐备后送审。
+3. 上架后从实际商店安装，核实签名、商店更新、以及数据保留。后续收费另行设置，并验证试用与授权。

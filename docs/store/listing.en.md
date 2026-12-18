@@ -18,13 +18,14 @@ Janus is a desktop tool for embedded developers and device integration. Connect 
 - Text/HEX traffic, a serial VT100 terminal, search, and session capture.
 - General-purpose protocol parsing, live waveforms, and local CSV plots.
 - Periodic sending, command sequences, automatic replies, and Lua automation.
+- Optional local MCP access for authorized on-device clients. Off by default.
 - Simplified Chinese and English interfaces, with light and dark appearances.
 
 Device features require compatible hardware and available drivers. Network features need a reachable endpoint. GH features are for hardware debugging with non-personal data, not for personal health-data collection or analysis, diagnosis, or treatment.
 
 ## Submission notes and assets
 
-Review the text against the tested Store package. Remove Lua if the package does not include the Lua Worker.
+The launch package includes Lua Worker and local MCP. Confirm the copy against the installed candidate before submitting.
 
 - Privacy policy: [English](privacy.en.md) and [简体中文](privacy.md).
 - Product website: [Janus](https://github.com/XiaoPb/janus).
