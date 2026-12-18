@@ -251,3 +251,59 @@ with serial.serial_for_url('rfc2217://127.0.0.1:' + sys.argv[1], 38400, bytesize
         assert!(cmds.contains(&item), "{item:?} not seen in {cmds:?}");
     }
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires pySerial 3.5 and exclusive JANUS_TEST_PAIR=COM9:COM10"]
+fn pyserial_rfc2217_virtual_uart_lines_and_bytes() {
+    assert_eq!(
+        std::env::var("JANUS_TEST_PAIR").as_deref(),
+        Ok("COM9:COM10")
+    );
+    let mut server = Rfc2217Server::start(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        crate::SerialConfig {
+            port_name: "COM9".into(),
+            baud_rate: 115_200,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let script = r#"
+import serial, sys, time
+assert serial.__version__ == "3.5"
+with serial.Serial("COM10", 115200, timeout=1) as peer:
+    with serial.serial_for_url("rfc2217://" + sys.argv[1], baudrate=115200, timeout=2) as remote:
+        for rts, dtr in [(False, False), (True, False), (False, True), (False, False)]:
+            remote.rts = rts
+            remote.dtr = dtr
+            until = time.monotonic() + 1
+            while (peer.cts, peer.dsr, peer.cd) != (rts, dtr, dtr):
+                assert time.monotonic() < until, (rts, dtr, peer.cts, peer.dsr, peer.cd)
+                time.sleep(.01)
+        remote.break_condition = True
+        remote.break_condition = False
+        # Some virtual UART drivers inject a BREAK placeholder into RX.
+        peer.reset_input_buffer()
+        remote.reset_input_buffer()
+        tx, rx = b"JANUS\xffTX\n", b"JANUS\xffRX\n"
+        remote.write(tx)
+        assert peer.read(len(tx)) == tx
+        peer.write(rx)
+        assert remote.read(len(rx)) == rx
+"#;
+    let output = std::process::Command::new("python")
+        .args(["-B", "-c", script, &server.local_addr().to_string()])
+        .output()
+        .expect("launch local pySerial fixture");
+    server.stop().unwrap();
+    assert!(
+        output.status.success(),
+        "RFC 2217 virtual pair fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Both the fixture process and network server must have dropped their endpoints.
+    for name in ["COM9", "COM10"] {
+        serialport::new(name, 115_200).open().unwrap();
+    }
+}
