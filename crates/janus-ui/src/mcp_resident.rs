@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 const PORT: u16 = 37387;
 const MAX_BYTES: usize = 2048;
 const MAX_REQUESTS: usize = 32;
+const MAX_DEVICE_GRANTS_PER_CLIENT: usize = 8;
 type Grants = Arc<Mutex<LocalAuth>>;
 enum Message {
     Online,
@@ -66,6 +67,15 @@ enum Scope {
     },
 }
 impl Scope {
+    fn domain(&self) -> &'static str {
+        match self {
+            Self::Uart => "uart",
+            Self::Tcp => "tcp",
+            Self::Ble { .. } => "ble",
+            Self::Mqtt { .. } => "mqtt",
+        }
+    }
+
     fn receive(&self, packet: &janus_services::Packet) -> bool {
         use janus_services::{Boundary, Route};
         match self {
@@ -98,6 +108,7 @@ struct Permissions {
 impl Permissions {
     fn allows(self, tool: &str) -> bool {
         match tool {
+            "devices_list" => self.receive || self.send || self.serial_lines,
             "uart_status" | "uart_read" | "tcp_status" | "tcp_read" | "ble_status" | "ble_read"
             | "mqtt_status" | "mqtt_read" => self.receive,
             "uart_send" | "tcp_send" | "tcp_poll" | "ble_send" | "ble_poll" | "mqtt_send"
@@ -124,6 +135,28 @@ impl Permissions {
 }
 
 #[derive(Default)]
+struct RouteState {
+    permissions: Permissions,
+    binding: Option<SessionKey>,
+    scope: Scope,
+    bound_at: Option<Instant>,
+    recent: VecDeque<u8>,
+    requests: Vec<Pending>,
+}
+
+struct DeviceGrant {
+    id: u32,
+    label: String,
+    route: RouteState,
+}
+
+struct TrustedClient {
+    id: ClientId,
+    number: usize,
+    devices: Vec<DeviceGrant>,
+}
+
+#[derive(Default)]
 pub(crate) struct Resident {
     permissions: Permissions,
     grants: Option<Grants>,
@@ -131,14 +164,12 @@ pub(crate) struct Resident {
     rpc: LocalRpc,
     enabled: bool,
     failed: bool,
-    binding: Option<SessionKey>,
-    scope: Scope,
-    bound_port: Option<String>,
-    bound_at: Option<Instant>,
+    clients: Vec<TrustedClient>,
+    editing: Option<ClientId>,
+    next_device: u32,
+    next_client: usize,
     binding_cycle: Arc<AtomicU64>,
     trust_in_progress: bool,
-    recent: VecDeque<u8>,
-    requests: Vec<Pending>,
 }
 impl Resident {
     fn stop(&mut self) {
@@ -153,23 +184,118 @@ impl Resident {
             return;
         }
         self.permissions.set(capability, enabled);
-        self.recent.clear();
-        self.requests.clear();
-        self.bound_at = self.binding.map(|_| Instant::now());
-        // Discard RPCs admitted on the listener before this local decision.
+        for state in self
+            .clients
+            .iter_mut()
+            .flat_map(|client| &mut client.devices)
+        {
+            state.route.reset_buffers(self.permissions);
+        }
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn bind(&mut self, key: SessionKey, port: String, scope: Scope) {
-        if self.binding != Some(key) || self.scope != scope {
-            self.recent.clear();
-            self.requests.clear();
-            self.bound_at = Some(Instant::now());
-            self.binding_cycle.fetch_add(1, Ordering::AcqRel);
+    fn admit_client(&mut self, id: ClientId) {
+        if self.clients.iter().any(|c| c.id == id) {
+            return;
         }
-        self.binding = Some(key);
-        self.scope = scope;
-        self.bound_port = Some(port);
+        self.next_client += 1;
+        self.clients.push(TrustedClient {
+            id,
+            number: self.next_client,
+            devices: Vec::new(),
+        });
+        if self.editing.is_none() {
+            self.editing = Some(id);
+        }
+    }
+
+    fn selected(&self, owner: ClientId, key: SessionKey, scope: &Scope) -> bool {
+        self.clients
+            .iter()
+            .find(|c| c.id == owner)
+            .is_some_and(|client| {
+                client
+                    .devices
+                    .iter()
+                    .any(|device| device.route.binding == Some(key) && &device.route.scope == scope)
+            })
+    }
+
+    fn toggle_device(&mut self, owner: ClientId, key: SessionKey, label: String, scope: Scope) {
+        if self.editing != Some(owner) {
+            return;
+        }
+        let Some(client) = self.clients.iter_mut().find(|c| c.id == owner) else {
+            return;
+        };
+        if let Some(i) = client
+            .devices
+            .iter()
+            .position(|d| d.route.binding == Some(key) && d.route.scope == scope)
+        {
+            client.devices.remove(i);
+        } else {
+            if client.devices.len() >= MAX_DEVICE_GRANTS_PER_CLIENT {
+                return;
+            }
+            let Some(id) = self.next_device.checked_add(1) else {
+                return;
+            };
+            self.next_device = id;
+            client.devices.push(DeviceGrant {
+                id,
+                label,
+                route: RouteState::new(key, scope, self.permissions),
+            });
+        }
+        self.binding_cycle.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn observe(&mut self, event: &AppEvent) {
+        let AppEvent::Transport {
+            session,
+            event: detail,
+            ..
+        } = event
+        else {
+            return;
+        };
+        if matches!(
+            detail,
+            TransportEvent::Closing | TransportEvent::Closed { .. }
+        ) {
+            let mut removed = false;
+            for client in &mut self.clients {
+                let before = client.devices.len();
+                client.devices.retain(|d| d.route.binding != Some(*session));
+                removed |= client.devices.len() != before;
+            }
+            if removed {
+                self.binding_cycle.fetch_add(1, Ordering::AcqRel);
+            }
+            return;
+        }
+        for device in self.clients.iter_mut().flat_map(|c| &mut c.devices) {
+            device.route.observe(event);
+        }
+    }
+}
+impl RouteState {
+    fn new(key: SessionKey, scope: Scope, permissions: Permissions) -> Self {
+        Self {
+            binding: Some(key),
+            scope,
+            bound_at: Some(Instant::now()),
+            permissions,
+            ..Self::default()
+        }
+    }
+
+    fn reset_buffers(&mut self, permissions: Permissions) {
+        self.permissions = permissions;
+        self.recent.clear();
+        self.requests.clear();
+        self.bound_at = self.binding.map(|_| Instant::now());
     }
 
     pub(crate) fn observe(&mut self, event: &AppEvent) {
@@ -198,9 +324,7 @@ impl Resident {
                 }
                 TransportEvent::Closing | TransportEvent::Closed { .. } => {
                     self.binding = None;
-                    self.bound_port = None;
                     self.bound_at = None;
-                    self.binding_cycle.fetch_add(1, Ordering::AcqRel);
                     self.recent.clear();
                     self.requests.clear();
                 }
@@ -266,6 +390,11 @@ fn tools(permissions: Permissions) -> Value {
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":0}}}}),
         ]);
     }
+    // Existing single-device clients may omit the handle only when unambiguous.
+    for tool in &mut definitions {
+        tool["inputSchema"]["properties"]["device"] = json!({"type":"integer","minimum":1,"description":"Granted device handle from devices_list."});
+    }
+    definitions.push(json!({"name":"devices_list","description":"List this client's authorized live device routes and their handles.","inputSchema":object()}));
     definitions.retain(|tool| {
         tool["name"]
             .as_str()
@@ -293,7 +422,7 @@ fn parse_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 fn track(
-    state: &mut Resident,
+    state: &mut RouteState,
     client: ClientId,
     result: Result<u64, janus_services::Error>,
     now: Instant,
@@ -312,36 +441,91 @@ fn track(
         Err(_) => failure("Transport request rejected"),
     }
 }
-fn execute(app: &mut JanusApp, client: ClientId, method: &str, args: Value) -> Value {
-    let state = &mut app.preferences.mcp_resident;
-    let Some(key) = state.binding else {
-        return failure("Select a session in Janus");
+fn select_device(devices: &mut [DeviceGrant], requested: Option<u32>) -> Option<&mut DeviceGrant> {
+    match requested {
+        Some(id) => devices.iter_mut().find(|d| d.id == id),
+        None => match devices {
+            [only] => Some(only),
+            _ => None,
+        },
+    }
+}
+
+fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) -> Value {
+    let resident = &mut app.preferences.mcp_resident;
+    if !resident.permissions.allows(method) {
+        return failure("Tool not enabled in Janus");
+    }
+    let Some(args_object) = args.as_object_mut() else {
+        return failure("Invalid arguments");
     };
-    let eligible = match &state.scope {
-        Scope::Uart => app.live_configs.contains_key(&key.session_id),
-        Scope::Tcp => app
-            .devices_ui
-            .mcp_tcp_sessions()
-            .iter()
-            .any(|(candidate, _)| *candidate == key),
-        Scope::Ble { rx, tx, mode } => app
-            .devices_ui
-            .mcp_ble_candidates(&app.service)
-            .iter()
-            .any(|c| c.key == key && c.rx == *rx && c.tx == *tx && c.mode == *mode),
-        Scope::Mqtt { rx, tx } => app.devices_ui.mcp_mqtt_candidates(&app.service).iter().any(
-            |(candidate, _, subscriptions, topic)| {
-                *candidate == key && subscriptions.contains(rx) && topic == tx
-            },
-        ),
+    let Some(client_state) = resident.clients.iter_mut().find(|c| c.id == client) else {
+        return failure("Client has no local grants");
     };
-    if !eligible {
+    let usable = |state: &RouteState| {
+        let Some(key) = state.binding else {
+            return false;
+        };
+        if !app
+            .service
+            .live_session(key)
+            .is_some_and(|v| v.state == TransportState::Open)
+        {
+            return false;
+        }
+        match &state.scope {
+            Scope::Uart => app.live_configs.contains_key(&key.session_id),
+            Scope::Tcp => app
+                .devices_ui
+                .mcp_tcp_sessions()
+                .iter()
+                .any(|(candidate, _)| *candidate == key),
+            Scope::Ble { rx, tx, mode } => app
+                .devices_ui
+                .mcp_ble_candidates(&app.service)
+                .iter()
+                .any(|c| c.key == key && c.rx == *rx && c.tx == *tx && c.mode == *mode),
+            Scope::Mqtt { rx, tx } => app.devices_ui.mcp_mqtt_candidates(&app.service).iter().any(
+                |(candidate, _, subscriptions, topic)| {
+                    *candidate == key && subscriptions.contains(rx) && topic == tx
+                },
+            ),
+        }
+    };
+    if method == "devices_list" {
+        if !args_object.is_empty() {
+            return failure("Invalid arguments");
+        }
+        let devices: Vec<_> = client_state
+            .devices
+            .iter()
+            .filter(|d| usable(&d.route))
+            .map(|d| json!({"device":d.id,"name":d.label,"transport":d.route.scope.domain()}))
+            .collect();
+        return output(json!({"devices":devices}));
+    }
+    let requested = match args_object.remove("device") {
+        Some(v) => match v
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id > 0)
+        {
+            Some(id) => Some(id),
+            None => return failure("Invalid device handle"),
+        },
+        None => None,
+    };
+    let Some(device) = select_device(&mut client_state.devices, requested) else {
+        return failure("Specify an authorized device from devices_list");
+    };
+    let state = &mut device.route;
+    if !usable(state) {
         return failure("Select a live session in Janus");
     }
     execute_bound(state, &mut app.service, client, method, args)
 }
 fn execute_bound(
-    state: &mut Resident,
+    state: &mut RouteState,
     service: &mut janus_services::AppService,
     client: ClientId,
     method: &str,
@@ -365,12 +549,7 @@ fn execute_bound(
     else {
         return failure("Device session closed");
     };
-    let domain = match state.scope {
-        Scope::Uart => "uart",
-        Scope::Tcp => "tcp",
-        Scope::Ble { .. } => "ble",
-        Scope::Mqtt { .. } => "mqtt",
-    };
+    let domain = state.scope.domain();
     let Some((prefix, method)) = method.split_once('_') else {
         return failure("Unknown tool");
     };
@@ -605,14 +784,15 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                 } else {
                                     false
                                 };
-                                if let Ok(mut auth) = auth.lock() {
+                                let trusted = auth.lock().is_ok_and(|mut auth| {
                                     if approved {
-                                        auth.approve(id, Instant::now());
+                                        auth.approve(id, Instant::now())
                                     } else {
                                         auth.revoke(id);
+                                        false
                                     }
-                                }
-                                let _ = this.update(cx, |app, _| {
+                                });
+                                let _ = this.update(cx, |app, cx| {
                                     if app
                                         .preferences
                                         .mcp_resident
@@ -620,7 +800,12 @@ fn start(app: &mut JanusApp, window: &mut gpui_kit::Window, cx: &mut Context<Jan
                                         .as_ref()
                                         .is_some_and(|current| Arc::ptr_eq(current, &auth))
                                     {
-                                        app.preferences.mcp_resident.trust_in_progress = false;
+                                        let resident = &mut app.preferences.mcp_resident;
+                                        resident.trust_in_progress = false;
+                                        if trusted {
+                                            resident.admit_client(id);
+                                        }
+                                        cx.notify();
                                     }
                                 });
                             })
@@ -744,7 +929,9 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 {
                     *auth = LocalAuth::default();
                     state.rpc = LocalRpc::default();
-                    state.requests.clear();
+                    state.clients.clear();
+                    state.editing = None;
+                    state.binding_cycle.fetch_add(1, Ordering::AcqRel);
                 }
                 cx.notify();
             })),
@@ -784,11 +971,38 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         );
     }
     root = root.child(capabilities);
+    let mut clients = div().flex().flex_wrap().gap(px(space::SM));
+    for client in &s.clients {
+        let id = client.id;
+        let tab = Button::new(("resident-mcp-client", client.number));
+        clients = clients.child(
+            regular_button(if s.editing == Some(id) {
+                tab.primary()
+            } else {
+                tab.outline()
+            })
+            .label(format!("{} {}", w("客户端", "Client"), client.number))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let resident = &mut app.preferences.mcp_resident;
+                if resident.clients.iter().any(|client| client.id == id) {
+                    resident.editing = Some(id);
+                    cx.notify();
+                }
+            })),
+        );
+    }
+    root = root.child(clients);
+    let Some(owner) = s.editing else {
+        return root;
+    };
     let mut ports = div().flex().flex_wrap().gap(px(space::SM));
     for port in context.connected_ports {
         let port = port.clone();
-        let selected =
-            matches!(s.scope, Scope::Uart) && s.bound_port.as_deref() == Some(port.as_str());
+        let selected = s.clients.iter().find(|c| c.id == owner).is_some_and(|c| {
+            c.devices
+                .iter()
+                .any(|d| matches!(d.route.scope, Scope::Uart) && d.label == port)
+        });
         ports = ports.child(
             regular_button({
                 let button = Button::new(format!("resident-mcp-port-{port}"));
@@ -818,9 +1032,12 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                     })
                     .collect::<Vec<_>>();
                 if let [key] = candidates.as_slice() {
-                    app.preferences
-                        .mcp_resident
-                        .bind(*key, port.clone(), Scope::Uart);
+                    app.preferences.mcp_resident.toggle_device(
+                        owner,
+                        *key,
+                        port.clone(),
+                        Scope::Uart,
+                    );
                     cx.notify();
                 }
             })),
@@ -828,7 +1045,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     }
     let mut tcp = div().flex().flex_wrap().gap(px(space::SM));
     for (key, label) in context.devices_ui.mcp_tcp_sessions() {
-        let selected = matches!(s.scope, Scope::Tcp) && s.binding == Some(key);
+        let selected = s.selected(owner, key, &Scope::Tcp);
         tcp = tcp.child(
             regular_button({
                 let b = Button::new(("resident-mcp-tcp", key.session_id));
@@ -847,9 +1064,12 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         .live_session(key)
                         .is_some_and(|session| session.state == TransportState::Open)
                 {
-                    app.preferences
-                        .mcp_resident
-                        .bind(key, label.clone(), Scope::Tcp);
+                    app.preferences.mcp_resident.toggle_device(
+                        owner,
+                        key,
+                        label.clone(),
+                        Scope::Tcp,
+                    );
                     cx.notify();
                 }
             })),
@@ -867,7 +1087,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             tx: candidate.tx,
             mode: candidate.mode,
         };
-        let selected = s.binding == Some(candidate.key) && s.scope == scope;
+        let selected = s.selected(owner, candidate.key, &scope);
         let mode = match candidate.mode {
             janus_services::ble::WriteMode::WithResponse => w("有响应", "With response"),
             janus_services::ble::WriteMode::WithoutResponse => w("无响应", "Without response"),
@@ -889,7 +1109,8 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         .mcp_ble_candidates(&app.service)
                         .contains(&candidate)
                 {
-                    app.preferences.mcp_resident.bind(
+                    app.preferences.mcp_resident.toggle_device(
+                        owner,
                         candidate.key,
                         candidate.label.clone(),
                         scope.clone(),
@@ -913,7 +1134,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             rx: rx.clone(),
             tx: tx.clone(),
         };
-        let selected = s.binding == Some(key) && s.scope == scope;
+        let selected = s.selected(owner, key, &scope);
         let text = format!("{label} · RX {rx} · TX {tx}");
         mqtt = mqtt.child(
             regular_button({
@@ -927,9 +1148,12 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         |(k, _, rxs, pub_topic)| *k == key && rxs.contains(&rx) && *pub_topic == tx,
                     )
                 {
-                    app.preferences
-                        .mcp_resident
-                        .bind(key, label.clone(), scope.clone());
+                    app.preferences.mcp_resident.toggle_device(
+                        owner,
+                        key,
+                        label.clone(),
+                        scope.clone(),
+                    );
                     cx.notify();
                 }
             })),
@@ -949,7 +1173,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
 mod tests {
     use super::*;
 
-    fn permitted() -> Resident {
+    fn permitted() -> Permissions {
         let mut r = Resident::default();
         for c in [
             Capability::Receive,
@@ -958,8 +1182,9 @@ mod tests {
         ] {
             r.set_capability(c, true);
         }
-        r
+        r.permissions
     }
+
     #[test]
     fn resident_catalog_is_closed_until_locally_enabled() {
         assert!(tools(Permissions::default()).as_array().unwrap().is_empty());
@@ -967,6 +1192,13 @@ mod tests {
         let epoch = r.binding_cycle.load(Ordering::Acquire);
         r.set_capability(Capability::Receive, true);
         let catalog = tools(r.permissions);
+        assert!(
+            catalog
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "devices_list")
+        );
         assert!(
             catalog
                 .as_array()
@@ -981,10 +1213,17 @@ mod tests {
                 .iter()
                 .any(|v| v["name"] == "tcp_send")
         );
-        r.recent.push_back(5);
+        let client = LocalAuth::default().issue(Instant::now()).unwrap().0;
+        r.admit_client(client);
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 1,
+        };
+        r.toggle_device(client, key, "fixture".into(), Scope::Tcp);
+        r.clients[0].devices[0].route.recent.push_back(5);
         r.set_capability(Capability::Receive, false);
-        assert!(r.recent.is_empty());
-        assert_eq!(epoch + 2, r.binding_cycle.load(Ordering::Acquire));
+        assert!(r.clients[0].devices[0].route.recent.is_empty());
+        assert_eq!(epoch + 3, r.binding_cycle.load(Ordering::Acquire));
         r.set_capability(Capability::SerialLines, true);
         assert!(r.permissions.allows("uart_poll"));
         assert!(!r.permissions.allows("tcp_poll"));
@@ -992,7 +1231,7 @@ mod tests {
         let mut service = janus_services::AppService::with_mode(ServiceMode::Hardware);
         assert_eq!(
             execute_bound(
-                &mut r,
+                &mut r.clients[0].devices[0].route,
                 &mut service,
                 client,
                 "tcp_send",
@@ -1005,14 +1244,98 @@ mod tests {
     }
 
     #[test]
+    fn device_handles_are_client_local_and_regrant_never_revives_a_handle() {
+        let mut auth = LocalAuth::default();
+        let a = auth.issue(Instant::now()).unwrap().0;
+        let b = auth.issue(Instant::now()).unwrap().0;
+        let mut resident = Resident {
+            permissions: permitted(),
+            ..Resident::default()
+        };
+        resident.admit_client(a);
+        resident.admit_client(b);
+        let first = SessionKey {
+            session_id: 1,
+            epoch: 8,
+        };
+        let second = SessionKey {
+            session_id: 2,
+            epoch: 4,
+        };
+        resident.toggle_device(a, first, "TCP A".into(), Scope::Tcp);
+        resident.toggle_device(a, second, "TCP B".into(), Scope::Tcp);
+        let one = resident.clients[0].devices[0].id;
+        let two = resident.clients[0].devices[1].id;
+        assert!(select_device(&mut resident.clients[0].devices, None).is_none());
+        assert!(select_device(&mut resident.clients[1].devices, Some(one)).is_none());
+        resident.editing = Some(b);
+        resident.toggle_device(a, second, "outdated UI".into(), Scope::Tcp);
+        assert_eq!(resident.clients[0].devices.len(), 2);
+        resident.toggle_device(b, second, "own TCP B".into(), Scope::Tcp);
+        assert!(select_device(&mut resident.clients[1].devices, Some(two)).is_none());
+        let three = select_device(&mut resident.clients[1].devices, None)
+            .unwrap()
+            .id;
+        assert_ne!(two, three);
+        let event = AppEvent::Transport {
+            session: second,
+            sequence: 1,
+            event: TransportEvent::Data {
+                packet: janus_services::Packet {
+                    timestamp: Instant::now(),
+                    direction: janus_core::Direction::Rx,
+                    route: janus_services::Route::Default,
+                    boundary: janus_services::Boundary::Stream,
+                    payload: b"safe".to_vec().into(),
+                    retain: false,
+                    mqtt_qos: None,
+                },
+                request_id: None,
+            },
+        };
+        resident.observe(&event);
+        assert!(resident.clients[0].devices[0].route.recent.is_empty());
+        assert_eq!(
+            resident.clients[0].devices[1]
+                .route
+                .recent
+                .make_contiguous(),
+            b"safe"
+        );
+        assert_eq!(
+            resident.clients[1].devices[0]
+                .route
+                .recent
+                .make_contiguous(),
+            b"safe"
+        );
+        resident.toggle_device(b, second, "own TCP B".into(), Scope::Tcp);
+        resident.toggle_device(b, second, "own TCP B".into(), Scope::Tcp);
+        assert!(select_device(&mut resident.clients[1].devices, Some(three)).is_none());
+        assert!(resident.clients[1].devices[0].route.recent.is_empty());
+        resident.observe(&AppEvent::Transport {
+            session: second,
+            sequence: 2,
+            event: TransportEvent::Closing,
+        });
+        assert_eq!(resident.clients[0].devices.len(), 1);
+        assert!(resident.clients[1].devices.is_empty());
+        assert_eq!(
+            select_device(&mut resident.clients[0].devices, None)
+                .unwrap()
+                .id,
+            one
+        );
+    }
+
+    #[test]
     fn uart_capture_is_bounded_and_follows_exact_session_epoch() {
-        let mut resident = permitted();
         let a = SessionKey {
             session_id: 90,
             epoch: 1,
         };
         let b = SessionKey { epoch: 2, ..a };
-        resident.bind(a, "COM9".into(), Scope::Uart);
+        let mut resident = RouteState::new(a, Scope::Uart, permitted());
         let packet = |session, direction, route, data: Vec<u8>| AppEvent::Transport {
             session,
             sequence: 1,
@@ -1043,17 +1366,12 @@ mod tests {
         resident.observe(&packet(a, Rx, Default, vec![5]));
         assert_eq!(resident.recent.len(), MAX_BYTES);
         assert_eq!(resident.recent.back(), Some(&5));
-        let previous_cycle = resident.binding_cycle.load(Ordering::Acquire);
         resident.observe(&AppEvent::Transport {
             session: a,
             sequence: 2,
             event: TransportEvent::Closing,
         });
         assert!(resident.binding.is_none() && resident.recent.is_empty());
-        assert_ne!(
-            resident.binding_cycle.load(Ordering::Acquire),
-            previous_cycle
-        );
     }
 
     #[cfg(windows)]
@@ -1075,8 +1393,7 @@ mod tests {
                 .unwrap();
             service.session_key(id).unwrap()
         });
-        let mut state = permitted();
-        state.bind(a, "COM9".into(), Scope::Uart);
+        let mut state = RouteState::new(a, Scope::Uart, permitted());
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
         let (other, _) = grants.issue(Instant::now()).unwrap();
@@ -1193,8 +1510,7 @@ mod tests {
             )
         };
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut state = permitted();
-        state.bind(key, "local test".into(), Scope::Tcp);
+        let mut state = RouteState::new(key, Scope::Tcp, permitted());
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
         let decode = |response: Value| {
@@ -1326,8 +1642,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let mut state = permitted();
-        state.bind(key, "RFC fixture".to_owned(), Scope::Tcp);
+        let mut state = RouteState::new(key, Scope::Tcp, permitted());
         let (client, _) = LocalAuth::default().issue(Instant::now()).unwrap();
         let decode = |value: Value| {
             assert_ne!(value["isError"], true, "{value}");
@@ -1401,7 +1716,6 @@ mod tests {
             service: 1,
             characteristic: 3,
         };
-        let mut resident = permitted();
         let ble = Scope::Ble {
             rx,
             tx,
@@ -1420,7 +1734,7 @@ mod tests {
                 Boundary::Message,
             ),
         ] {
-            resident.bind(key, "local test".into(), scope);
+            let mut resident = RouteState::new(key, scope, permitted());
             let event = |route, boundary, data: Vec<u8>| AppEvent::Transport {
                 session: key,
                 sequence: 1,
