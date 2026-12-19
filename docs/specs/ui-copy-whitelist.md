@@ -27,7 +27,7 @@
 
 ## 本轮确认的操作名
 
-- 硬件串口线路指示：CTS、DSR、DCD、RI、DTR、RTS；悬停及无障碍状态：输入 / Input、输出 / Output、有效 / Asserted、无效 / Deasserted、未知 / Unavailable。侧栏和参数弹窗的线路按钮仅显示 DTR、RTS、Break 和读取图标，切换状态以主题样式表示；悬停或辅助技术使用完整操作名称，包括读取线路状态 / Read line status。
+- 硬件串口线路指示：CTS、DSR、DCD、RI、DTR、RTS；悬停及无障碍状态：输入 / Input、输出 / Output、有效 / Asserted、无效 / Deasserted、未知 / Unavailable。侧栏收起时，收发栏提供参数 / Parameters 图标。侧栏和参数弹窗的线路按钮仅显示 DTR、RTS、Break 和读取图标，切换状态以主题样式表示；悬停或辅助技术使用完整操作名称，包括读取线路状态 / Read line status。
 
 - Settings: 保存并应用 / Save and apply; 仅本次应用 / Apply for this run; 可读性与动效 / Readability and motion。侧栏默认值 / Sidebar defaults、启动时主侧栏 / Main sidebar on startup、新设备会话侧栏 / Sidebar in new device sessions、收起 / Collapsed、展开 / Expanded；收发默认值可用按设备 / Transport default、发送格式 / Send format、字符编码 / Character encoding、对应的五种编码、ANSI/VT100 颜色 / ANSI/VT100 colors。
 - Plot: 打开 CSV / Open CSV; 查看当前图 / Show current plot.
