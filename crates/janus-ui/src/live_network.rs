@@ -8,6 +8,8 @@ mod history;
 pub(super) mod mqtt;
 #[path = "live_rfc2217.rs"]
 mod rfc2217;
+#[path = "live_rtt.rs"]
+mod rtt;
 #[path = "live_tcp_server.rs"]
 mod tcp_server;
 use super::*;
@@ -38,6 +40,7 @@ enum UiNotice {
     DeviceConnected,
     InvalidConnection,
     RttConnectionFailed,
+    RttUsbInvalid,
     CloseProfileTab,
     ProfileNameRequired,
     ProfileSaveFailed,
@@ -65,6 +68,10 @@ impl UiNotice {
             ),
             Self::ClientIdInUse => ("客户端 ID 已使用", "Client ID already in use"),
             Self::DeviceConnected => ("设备已连接", "Device already connected"),
+            Self::RttUsbInvalid => (
+                "请检查芯片、核、控制块和通道",
+                "Check chip, core, control block and channels",
+            ),
             Self::RttConnectionFailed => ("RTT 连接失败", "RTT connection failed"),
             Self::InvalidConnection => ("连接参数无效", "Invalid connection parameters"),
             Self::CloseProfileTab => (
@@ -247,6 +254,8 @@ pub(crate) struct Link {
     key: SessionKey,
     pub(super) rfc2217: bool,
     pub(super) rtt_bridge: bool,
+    pub(crate) rtt_read_only: bool,
+    pub(super) rtt_channels: Option<janus_services::rtt::Catalog>,
     pub(super) inline_selection: Option<(u64, u64)>,
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     mqtt_clean_session: bool,
@@ -400,6 +409,7 @@ pub(super) struct Network {
     history_writer: Option<history::Writer>,
     tcp_server: tcp_server::ServerUi,
     rtt_port: Option<Entity<InputState>>,
+    pub(super) rtt_usb: Option<rtt::Draft>,
     rfc_client: Option<rfc2217::Draft>,
     rfc_server: rfc2217::ServerUi,
 }
@@ -642,6 +652,8 @@ impl Link {
             key,
             rfc2217: false,
             rtt_bridge: false,
+            rtt_read_only: false,
+            rtt_channels: None,
             inline_selection: None,
             tcp_tab_endpoint: None,
             mqtt_clean_session: true,
@@ -1272,6 +1284,7 @@ impl JanusApp {
             net.history = Some(result.unwrap_or_default());
         }
         if k == "rtt" && !detached {
+            net.rtt_usb.get_or_insert_with(|| rtt::Draft::new(w, cx));
             net.rtt_port.get_or_insert_with(|| {
                 cx.new(|cx| InputState::new(w, cx).default_value(RTT_BRIDGE_PORT.to_string()))
             });
@@ -1806,7 +1819,18 @@ impl JanusApp {
             && !echo
             && !rtt_bridge
             && net.tcp_server.rfc_client_selected();
-        let rtt_endpoint = if rtt_bridge {
+        let rtt_usb = if rtt_bridge && net.rtt_usb.as_ref().is_some_and(|d| d.mode_usb) {
+            let Some(config) = net.rtt_usb.as_ref().and_then(|d| d.config(cx)) else {
+                net.errors.insert(route, UiNotice::RttUsbInvalid);
+                cx.notify();
+                return;
+            };
+            Some(config)
+        } else {
+            None
+        };
+        let rtt_read_only = rtt_usb.as_ref().is_some_and(|config| config.down.is_none());
+        let rtt_endpoint = if rtt_bridge && rtt_usb.is_none() {
             let Some(port) = &net.rtt_port else { return };
             match rtt_bridge_endpoint(&port.read(cx).value()) {
                 Ok(endpoint) => Some(endpoint),
@@ -1822,10 +1846,15 @@ impl JanusApp {
         let mut p = if rfc {
             let Some(d) = &net.rfc_client else { return };
             d.profile(cx)
-        } else if let Some(endpoint) = rtt_endpoint {
+        } else if rtt_bridge {
             let mut profile = Profile::sample("rtt", 0);
-            profile.host = endpoint.ip().to_string();
-            profile.port = endpoint.port().to_string();
+            if let Some(endpoint) = rtt_endpoint {
+                profile.host = endpoint.ip().to_string();
+                profile.port = endpoint.port().to_string();
+            } else {
+                profile.host.clear();
+                profile.port.clear();
+            }
             profile.client.clear();
             profile.auth = false;
             profile.tls = false;
@@ -1834,7 +1863,7 @@ impl JanusApp {
             let Some(editor) = editor else { return };
             editor.snapshot(cx)
         };
-        if rtt_bridge
+        if rtt_endpoint.is_some()
             && ui.mock.sessions.values().any(|session| {
                 session.online
                     && session.network.as_ref().is_some_and(|link| link.rtt_bridge)
@@ -1867,7 +1896,9 @@ impl JanusApp {
             cx.notify();
             return;
         }
-        let chosen = if let Some(endpoint) = rtt_endpoint {
+        let chosen = if let Some(config) = rtt_usb {
+            Ok(NetworkTarget::RttUsb(config))
+        } else if let Some(endpoint) = rtt_endpoint {
             Ok(NetworkTarget::RttBridge(endpoint))
         } else if rfc {
             rfc2217::target(&p).map_err(UiNotice::Raw)
@@ -1978,12 +2009,13 @@ impl JanusApp {
                 match ready.map_err(|e| e.to_string()).and_then(|prepared| {
                     let endpoint = prepared.endpoint.clone();
                     let peer_endpoint = prepared.peer_endpoint;
+                    let rtt_channels = prepared.rtt_channels.clone();
                     app.service
                         .attach_network(prepared)
-                        .map(|key| (key, endpoint, peer_endpoint))
+                        .map(|key| (key, endpoint, peer_endpoint, rtt_channels))
                         .map_err(|e| e.to_string())
                 }) {
-                    Ok((key, endpoint, peer_endpoint)) => {
+                    Ok((key, endpoint, peer_endpoint, rtt_channels)) => {
                         // The background open waited for Opened (after validated
                         // MQTT CONNACK). A subsequent remote close or reconnect
                         // can clear current readiness but cannot undo that success.
@@ -2021,6 +2053,8 @@ impl JanusApp {
                         link.profile_id = profile_id;
                         link.rfc2217 = rfc;
                         link.rtt_bridge = rtt_bridge;
+                        link.rtt_channels = rtt_channels;
+                        link.rtt_read_only = rtt_read_only;
                         link.mqtt_clean_session = mqtt_clean_session;
                         if let Some(version) = mqtt_version {
                             // Captured before dialing; successful Opened is exact to this protocol.
@@ -2246,6 +2280,7 @@ impl JanusApp {
             | Action::Scope
             | Action::Wrap
             | Action::Follow
+            | Action::TerminalScreen
             | Action::Latest
             | Action::Find
             | Action::Format(_)

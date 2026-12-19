@@ -345,10 +345,10 @@ impl Transport for TcpTransport {
     }
 
     fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
-        if !data.is_empty() {
-            if let Some(deadline) = self.rtt_tx_after.take() {
-                thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            }
+        if !data.is_empty()
+            && let Some(deadline) = self.rtt_tx_after.take()
+        {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
         }
         let mut state = self.state.lock();
         let writer = state.writer.as_mut().ok_or(TransportError::NotOpen)?;

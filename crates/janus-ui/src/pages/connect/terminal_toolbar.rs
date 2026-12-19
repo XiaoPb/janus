@@ -111,7 +111,7 @@ fn ansi_help(en: bool) -> &'static str {
 }
 
 fn title_switch_icon(session: &Session) -> IconId {
-    if session.kind == "uart" && !session.screen_visible() {
+    if session.screen_route().is_some() && !session.screen_visible() {
         IconId::Code
     } else {
         IconId::Terminal
@@ -129,6 +129,7 @@ fn title_icon_shows_actual_uart_mode_without_changing_other_transports() {
     assert_eq!(title_switch_icon(&uart), IconId::Terminal);
     uart.display_hex = true;
     assert_eq!(title_switch_icon(&uart), IconId::Code);
+    assert_eq!(title_switch_icon(&Session::new(2, "rtt", 0)), IconId::Code);
     for kind in ["ble", "tcp", "mqtt"] {
         assert_eq!(
             title_switch_icon(&Session::new(2, kind, 0)),
@@ -146,12 +147,12 @@ pub(super) fn title_switch(
 ) -> AnyElement {
     let glyph = Icon::new(title_switch_icon(s))
         .size(px(control::INLINE_ICON))
-        .text_color(rgb(if s.kind == "uart" && s.display_hex {
+        .text_color(rgb(if s.screen_route().is_some() && s.display_hex {
             t.ink_muted
         } else {
             t.accent
         }));
-    if s.kind != "uart" {
+    if s.screen_route().is_none() {
         return glyph.into_any_element();
     }
     let action = Action::TerminalScreen;

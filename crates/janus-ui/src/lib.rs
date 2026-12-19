@@ -940,7 +940,7 @@ impl JanusApp {
 
     pub fn goto(&mut self, route: Route) {
         if route != self.route {
-            self.retire_primary_uart_ime();
+            self.retire_primary_stream_ime();
         }
         if self.route == Route::Settings && route != Route::Settings {
             self.preferences.cancel_storage_picker();

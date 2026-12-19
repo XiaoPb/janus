@@ -171,7 +171,7 @@ impl JanusApp {
             return;
         }
         if !self.searching {
-            self.retire_primary_uart_ime();
+            self.retire_primary_stream_ime();
         }
         self.searching = !self.searching;
         if self.searching {
@@ -273,7 +273,7 @@ impl JanusApp {
 
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
         if self.route == Route::Uart && self.devices_ui.active_terminal_id("uart") != id {
-            self.retire_primary_uart_ime();
+            self.retire_primary_stream_ime();
         }
         self.dismiss_search_for_navigation();
         if self.route == Route::Tools {

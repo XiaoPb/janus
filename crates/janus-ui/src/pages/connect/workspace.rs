@@ -1102,7 +1102,7 @@ impl DeviceWorkspace {
             Action::Clear => s.clear(),
             Action::Display(hex) => s.display_hex = hex,
             Action::TerminalScreen => {
-                if s.kind == "uart" && !s.display_hex && s.panel.is_none() {
+                if s.screen_route().is_some() && !s.display_hex && s.panel.is_none() {
                     f.input_mode_revision = f.input_mode_revision.wrapping_add(1);
                     if s.screen.is_some() {
                         s.screen = None;
@@ -4095,6 +4095,9 @@ fn terminal(
         let row_height = px((typography.size * 1.4).ceil());
         let id = s.id;
         let epoch = s.epoch;
+        let Some(screen_route) = s.screen_route() else {
+            unreachable!("screen requires a stream terminal")
+        };
         let rendered = screen.grid_size();
         let observation = screen.observation.clone();
         let native_probe = ui.toolbar_probe.clone();
@@ -4110,19 +4113,15 @@ fn terminal(
                   cx| {
                 let handle = window.window_handle();
                 if *measured_window != handle
-                    || app.route != crate::Route::Uart
-                    || app.devices_ui.active_terminal_id("uart") != Some(id)
-                    || app.terminal_input_window(crate::Route::Uart, id) != Some((handle, None))
+                    || app.route != screen_route
+                    || app.devices_ui.active_terminal_id(screen_route.key()) != Some(id)
+                    || app.terminal_input_window(screen_route, id) != Some((handle, None))
                 {
                     return;
                 }
-                let Some(session) = app
-                    .devices_ui
-                    .mock
-                    .sessions
-                    .get_mut(&id)
-                    .filter(|s| s.kind == "uart" && s.epoch == epoch && s.screen_visible())
-                else {
+                let Some(session) = app.devices_ui.mock.sessions.get_mut(&id).filter(|s| {
+                    s.screen_route() == Some(screen_route) && s.epoch == epoch && s.screen_visible()
+                }) else {
                     return;
                 };
                 if let Some(screen) = session.screen.as_mut()
@@ -4219,7 +4218,7 @@ fn terminal(
         let menu_owner = cx.weak_entity();
         let screen_incarnation = screen.ime.clone();
         page = page.child(
-            body.id(("uart-terminal-input", id))
+            body.id(("stream-terminal-input", id))
                 .aria_label(terminal_screen::screen_label(en))
                 .track_focus(&f.screen_focus)
                 .focus(|style| style.border_color(rgb(terminal_surface::FOCUS_EDGE)))
@@ -4623,6 +4622,45 @@ fn terminal(
     } else {
         terminal
     };
+    let terminal = if let Some(catalog) = s
+        .network
+        .as_ref()
+        .and_then(|link| link.rtt_channels.as_ref())
+    {
+        let summary = |label, channels: &[janus_services::rtt::ChannelInfo]| {
+            let contents: Vec<_> = channels
+                .iter()
+                .map(
+                    |c| match c.name.as_deref().filter(|name| !name.is_empty()) {
+                        Some(name) => format!("{}: {} ({} B)", c.number, name, c.capacity),
+                        None => format!("{} ({} B)", c.number, c.capacity),
+                    },
+                )
+                .collect();
+            format!(
+                "{label}: {}",
+                if contents.is_empty() {
+                    "—".into()
+                } else {
+                    contents.join(", ")
+                }
+            )
+        };
+        col()
+            .size_full()
+            .child(div().flex_1().min_h_0().child(terminal))
+            .child(
+                line()
+                    .px(px(space::MD))
+                    .gap(px(space::MD))
+                    .flex_shrink_0()
+                    .child(text(summary("Up", &catalog.up), t.ink_muted).truncate())
+                    .child(text(summary("Down", &catalog.down), t.ink_muted).truncate()),
+            )
+            .into_any_element()
+    } else {
+        terminal
+    };
     session_with_panel(terminal, s, f, t, en, cx)
 }
 
@@ -4839,6 +4877,29 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         .as_ref()
         .map_or((None, true, None), |net| net.rtt_entry(en));
     let port_label = if en { "Port" } else { "端口" };
+    let usb = ui.network.as_ref().and_then(|net| net.rtt_usb.as_ref());
+    let use_usb = usb.is_some_and(|draft| draft.mode_usb);
+    let mode = |id, label, selected, want_usb| {
+        let button = crate::ui::regular_button(Button::new(id)).label(label);
+        let button = if selected { button.primary() } else { button };
+        button
+            .disabled(busy)
+            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                app.set_rtt_usb_mode(want_usb, cx)
+            }))
+    };
+    let bridge = mode(
+        "rtt-mode-bridge",
+        if en { "J-Link Bridge" } else { "J-Link 桥接" },
+        !use_usb,
+        false,
+    );
+    let direct = mode(
+        "rtt-mode-usb",
+        if en { "USB Direct" } else { "USB 直连" },
+        use_usb,
+        true,
+    );
     col()
         .size_full()
         .p(px(space::MD))
@@ -4859,7 +4920,12 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                         )
                         .child(text("RTT", t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD)),
                 )
-                .child(
+                .child(line().gap(px(space::SM)).child(bridge).child(direct))
+                .children(
+                    usb.filter(|draft| draft.mode_usb)
+                        .map(|draft| draft.page(busy, t, en, cx)),
+                )
+                .children((!use_usb).then(|| {
                     line()
                         .w_full()
                         .justify_between()
@@ -4883,8 +4949,8 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                                     app.connect_network(crate::Route::Rtt, false, cx)
                                 })),
-                        ),
-                )
+                        )
+                }))
                 .children(error.map(|error| text(error, t.danger))),
         )
         .into_any_element()
@@ -4940,23 +5006,28 @@ impl JanusApp {
     }
 
     fn screen_owner(&self, id: u64, epoch: u64, w: &Window) -> bool {
-        self.route == crate::Route::Uart
-            && !self.searching
-            && self.devices_ui.active_terminal_id("uart") == Some(id)
-            && self.terminal_input_window(crate::Route::Uart, id) == Some((w.window_handle(), None))
-            && self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
-                s.kind == "uart" && s.epoch == epoch && s.screen_visible() && s.panel.is_none()
+        self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+            s.screen_route().is_some_and(|route| {
+                self.route == route
+                    && !self.searching
+                    && self.devices_ui.active_terminal_id(route.key()) == Some(id)
+                    && self.terminal_input_window(route, id) == Some((w.window_handle(), None))
+                    && s.epoch == epoch
+                    && s.screen_visible()
+                    && s.panel.is_none()
             })
+        })
     }
 
-    pub(crate) fn retire_primary_uart_ime(&self) {
-        if self.route != crate::Route::Uart || self.in_session_window() {
+    pub(crate) fn retire_primary_stream_ime(&self) {
+        let route = self.route;
+        if !matches!(route, crate::Route::Uart | crate::Route::Rtt) || self.in_session_window() {
             return;
         }
-        let Some(id) = self.devices_ui.active_terminal_id("uart") else {
+        let Some(id) = self.devices_ui.active_terminal_id(route.key()) else {
             return;
         };
-        if self.session_windows.away(crate::Route::Uart, id) {
+        if self.session_windows.away(route, id) {
             return;
         }
         if let Some(screen) = self
@@ -4965,7 +5036,7 @@ impl JanusApp {
             .sessions
             .get(&id)
             .and_then(|s| s.screen.as_ref())
-            && let Some((window, None)) = self.terminal_input_window(crate::Route::Uart, id)
+            && let Some((window, None)) = self.terminal_input_window(route, id)
         {
             screen.ime.retire(window);
         }
@@ -4980,21 +5051,20 @@ impl JanusApp {
         incarnation: &terminal_ime::ImeState,
         w: &Window,
     ) -> bool {
-        let scoped = self.session_windows.away(crate::Route::Uart, id)
-            || (self.route == crate::Route::Uart
-                && !self.searching
-                && self.devices_ui.active_terminal_id("uart") == Some(id));
-        scoped
-            && self.terminal_input_window(crate::Route::Uart, id) == Some((w.window_handle(), None))
-            && self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
-                s.kind == "uart"
-                    && s.epoch == epoch
-                    && s.screen_visible()
-                    && s.panel.is_none()
-                    && s.screen
-                        .as_ref()
-                        .is_some_and(|screen| screen.ime.same_incarnation(incarnation))
-            })
+        self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+            s.screen_route().is_some_and(|route| {
+                let scoped = self.session_windows.away(route, id)
+                    || (self.route == route
+                        && !self.searching
+                        && self.devices_ui.active_terminal_id(route.key()) == Some(id));
+                scoped && self.terminal_input_window(route, id) == Some((w.window_handle(), None))
+            }) && s.epoch == epoch
+                && s.screen_visible()
+                && s.panel.is_none()
+                && s.screen
+                    .as_ref()
+                    .is_some_and(|screen| screen.ime.same_incarnation(incarnation))
+        })
     }
 
     fn screen_copy_text(
@@ -5100,7 +5170,16 @@ impl JanusApp {
         let s = self.devices_ui.mock.sessions.get_mut(&id).unwrap();
         match bytes {
             Ok(bytes) if s.hardware => {
-                if self.service.send(id, &bytes).is_err() {
+                let sent = self
+                    .service
+                    .session_key(id)
+                    .filter(|key| key.epoch == epoch)
+                    .is_some_and(|key| {
+                        self.service
+                            .send_request(key, janus_services::SendRequest::bytes(bytes))
+                            .is_ok()
+                    });
+                if !sent {
                     self.set_last_error(if self.language == Language::English {
                         "Write failed; draft preserved"
                     } else {

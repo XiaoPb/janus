@@ -6,6 +6,7 @@
 
 mod driver;
 pub mod mqtt;
+pub mod rtt;
 pub mod session;
 pub use session::Transport as SessionTransport;
 mod serial;

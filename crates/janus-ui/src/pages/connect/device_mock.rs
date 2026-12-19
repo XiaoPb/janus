@@ -346,6 +346,7 @@ impl Session {
     pub fn can_send(&self) -> bool {
         self.online
             && !self.disconnect_after_flush
+            && !self.network.as_ref().is_some_and(|link| link.rtt_read_only)
             && self.panel.is_none()
             && !(self.native_ble() && self.route == 3)
             && (!self.native_ble() || self.route > 0)
@@ -417,6 +418,14 @@ impl Session {
         let encoding = self.effective_encoding();
         if let Some(screen) = &mut self.screen {
             screen.feed(epoch, encoding, bytes);
+        }
+    }
+
+    pub(super) fn screen_route(&self) -> Option<crate::Route> {
+        match self.kind {
+            "uart" => Some(crate::Route::Uart),
+            "rtt" => Some(crate::Route::Rtt),
+            _ => None,
         }
     }
 
