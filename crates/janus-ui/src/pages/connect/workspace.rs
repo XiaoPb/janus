@@ -580,6 +580,31 @@ impl DeviceWorkspace {
 
     /// Snapshot real TCP streams. A listener tab is not itself a stream.
     /// The service validates the exact session generation again on dispatch.
+    pub(crate) fn mcp_rtt_sessions(
+        &self,
+        service: &janus_services::AppService,
+    ) -> Vec<(janus_services::SessionKey, String, bool)> {
+        self.mock
+            .sessions
+            .values()
+            .filter_map(|session| {
+                let link = session.network.as_ref()?;
+                let key = service.session_key(session.id)?;
+                (session.kind == "rtt"
+                    && session.hardware
+                    && session.online
+                    && session.epoch == key.epoch
+                    && service
+                        .live_session(key)
+                        .is_some_and(|live| live.state == janus_services::TransportState::Open)
+                    && service.stream_binding(key.session_id).is_ok_and(|binding| {
+                        binding.transport == janus_services::TransportType::Rtt
+                    }))
+                .then(|| (key, link.label.clone(), !link.rtt_read_only))
+            })
+            .collect()
+    }
+
     pub(crate) fn mcp_tcp_sessions(&self) -> Vec<(janus_services::SessionKey, String)> {
         self.mock
             .sessions
@@ -1602,6 +1627,23 @@ fn mcp_tcp_candidates_accept_rfc_and_exclude_rtt_listeners_and_stale_sessions() 
             )
         ]
     );
+}
+
+#[test]
+fn rtt_monitor_rows_do_not_mutate_the_primary_vt100_screen() {
+    let mut session = Session::new(2, "rtt", 0);
+    session.online = true;
+    session.screen = Some(Box::new(terminal_screen::TerminalScreen::new(
+        session.epoch,
+        session.effective_encoding(),
+    )));
+    session.ingest(session.epoch, false, b"main".to_vec(), 1, "stream".into());
+    session.ingest_rtt_monitor(b"aux".to_vec(), 2, "Up 3".into());
+    let screen = session.screen.as_ref().unwrap();
+    assert!(screen.smoke_starts_with("main"));
+    assert!(!screen.smoke_starts_with("mainaux"));
+    assert_eq!(session.lines.back().unwrap().route, "Up 3");
+    assert_eq!(session.lines.back().unwrap().data, b"aux");
 }
 
 #[test]

@@ -12,8 +12,11 @@ pub(crate) fn serial_identity(port: &str) -> DeviceIdentity {
     DeviceIdentity::Uart { port }
 }
 
-fn route_id(route: &Route) -> BindingRoute {
-    match route {
+fn route_id(route: &Route) -> Result<BindingRoute, String> {
+    Ok(match route {
+        Route::RttUp(_) => {
+            return Err("RTT monitor routes cannot be stored as automation bindings".into());
+        }
         Route::Default => BindingRoute::Default,
         Route::Topic(name) => BindingRoute::Topic { name: name.clone() },
         Route::Gatt {
@@ -23,7 +26,7 @@ fn route_id(route: &Route) -> BindingRoute {
             service: format!("{service:032x}"),
             characteristic: format!("{characteristic:032x}"),
         },
-    }
+    })
 }
 
 fn valid_topic(t: &str) -> bool {
@@ -120,8 +123,8 @@ impl AppService {
         }
         Ok(DeviceBinding {
             device,
-            tx: route_id(tx),
-            rx: route_id(rx),
+            tx: route_id(tx)?,
+            rx: route_id(rx)?,
         })
     }
 

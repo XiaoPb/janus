@@ -240,7 +240,7 @@ fn fields(obj: &Args, captures: bool) -> Option<Vec<LineField>> {
 
 fn routes_match(service: &AppService, state: &RouteState, binding: StreamBinding) -> bool {
     match &state.scope {
-        Scope::Uart | Scope::Tcp => true,
+        Scope::Uart | Scope::Tcp | Scope::Rtt { .. } => true,
         Scope::Ble { rx, tx, .. } => service.protocol_ble_paths(binding) == Some([*rx, *tx]),
         Scope::Mqtt { .. } => false,
     }

@@ -414,6 +414,13 @@ impl Session {
         );
         self.push_line(tx, data, time, route);
     }
+    pub(super) fn ingest_rtt_monitor(&mut self, data: Vec<u8>, time: u64, route: String) {
+        self.seq += 1;
+        self.rx += data.len() as u64;
+        self.rx_messages = self.rx_messages.saturating_add(1);
+        self.push_line(false, data, time, (route, None));
+    }
+
     fn ingest_screen(&mut self, epoch: u64, bytes: &[u8]) {
         let encoding = self.effective_encoding();
         if let Some(screen) = &mut self.screen {

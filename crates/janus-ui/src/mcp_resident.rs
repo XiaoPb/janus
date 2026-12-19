@@ -63,6 +63,9 @@ enum Scope {
     #[default]
     Uart,
     Tcp,
+    Rtt {
+        writable: bool,
+    },
     Ble {
         rx: janus_services::ble::Path,
         tx: janus_services::ble::Path,
@@ -78,6 +81,7 @@ impl Scope {
         match self {
             Self::Uart => "uart",
             Self::Tcp => "tcp",
+            Self::Rtt { .. } => "rtt",
             Self::Ble { .. } => "ble",
             Self::Mqtt { .. } => "mqtt",
         }
@@ -86,7 +90,7 @@ impl Scope {
     fn receive(&self, packet: &janus_services::Packet) -> bool {
         use janus_services::{Boundary, Route};
         match self {
-            Self::Uart | Self::Tcp => {
+            Self::Uart | Self::Tcp | Self::Rtt { .. } => {
                 packet.route == Route::Default && packet.boundary == Boundary::Stream
             }
             Self::Ble { rx, .. } => {
@@ -123,9 +127,9 @@ impl Permissions {
                 self.connections
             }
             "uart_status" | "uart_read" | "tcp_status" | "tcp_read" | "ble_status" | "ble_read"
-            | "mqtt_status" | "mqtt_read" => self.receive,
+            | "mqtt_status" | "mqtt_read" | "rtt_status" | "rtt_read" => self.receive,
             "uart_send" | "tcp_send" | "tcp_poll" | "ble_send" | "ble_poll" | "mqtt_send"
-            | "mqtt_poll" => self.send,
+            | "mqtt_poll" | "rtt_send" | "rtt_poll" => self.send,
             "uart_get_lines" | "uart_set_line" => self.serial_lines,
             "uart_poll" => self.send || self.serial_lines,
             _ => false,
@@ -225,10 +229,11 @@ enum Direct {
     Protocol,
     ProtocolQuery,
     Automation,
+    Rtt,
 }
 
 impl Direct {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::SerialDiscovery,
         Self::Uart,
         Self::BleDiscovery,
@@ -242,6 +247,7 @@ impl Direct {
         Self::Protocol,
         Self::ProtocolQuery,
         Self::Automation,
+        Self::Rtt,
     ];
 
     const fn bit(self) -> u16 {
@@ -276,6 +282,8 @@ impl Direct {
             (Self::ProtocolQuery, true) => "Send read-only protocol queries",
             (Self::Automation, false) => "运行设备自动化",
             (Self::Automation, true) => "Run device automation",
+            (Self::Rtt, false) => "访问已连接的 RTT",
+            (Self::Rtt, true) => "Access connected RTT sessions",
         }
     }
 
@@ -294,6 +302,7 @@ impl Direct {
             "ble_open" | "ble_characteristics" | "ble_inspect" | "ble_inspect_result" => Self::Ble,
             "tcp_open" | "rfc2217_open" => Self::Tcp,
             "mqtt_open" => Self::Mqtt,
+            "rtt_discover" | "rtt_attach" => Self::Rtt,
             _ => return None,
         })
     }
@@ -357,18 +366,24 @@ impl TrustedClient {
 
     fn reset_routes(&mut self, global: Permissions) {
         for device in &mut self.devices {
-            let direct = self.profiles.iter().any(|p| {
-                p.direct.is_some()
-                    && p.job
-                        .as_ref()
-                        .and_then(|job| job.handle)
-                        .is_some_and(|(id, _)| id == device.id)
-            });
-            device.route.reset_buffers(if direct {
+            let direct = matches!(device.route.scope, Scope::Rtt { .. })
+                || self.profiles.iter().any(|p| {
+                    p.direct.is_some()
+                        && p.job
+                            .as_ref()
+                            .and_then(|job| job.handle)
+                            .is_some_and(|(id, _)| id == device.id)
+                });
+            let mut effective = if direct {
                 Direct::route_permissions(self.direct, global)
             } else {
                 global
-            });
+            };
+            if let Scope::Rtt { writable } = device.route.scope {
+                effective.send &= writable;
+                effective.serial_lines = false;
+            }
+            device.route.reset_buffers(effective);
         }
     }
 }
@@ -544,7 +559,10 @@ impl Resident {
                 }
                 !drop
             });
-            client.devices.retain(|d| !retired.contains(&d.id));
+            client.devices.retain(|d| {
+                !retired.contains(&d.id)
+                    && !(direct == Direct::Rtt && matches!(d.route.scope, Scope::Rtt { .. }))
+            });
         }
         if was_on && direct == Direct::Receive {
             client.retire_direct_subscriptions();
@@ -830,6 +848,14 @@ fn tools_for(permissions: Permissions, direct: u16) -> Value {
         {"name":"uart_set_line","description":"Submit an explicit DTR or RTS change to the locally selected live UART session.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["line","level"],"properties":{"line":{"enum":["dtr","rts"]},"level":{"type":"boolean"}}}}
     ]).as_array().cloned().expect("array");
+    if permissions.connections && direct & Direct::Rtt.bit() != 0 {
+        definitions.extend([
+            json!({"name":"rtt_status","description":"Read counters for an authorized RTT session.","inputSchema":object()}),
+            json!({"name":"rtt_read","description":"Read buffered bytes from the primary Up channel.","inputSchema":object()}),
+            json!({"name":"rtt_send","description":"Send hex bytes to the authorized Down channel.","inputSchema":{"type":"object","additionalProperties":false,"required":["hex"],"properties":{"hex":{"type":"string","minLength":2,"maxLength":4096}}}}),
+            json!({"name":"rtt_poll","description":"Read completion for the caller's RTT send.","inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":1}}}}),
+        ]);
+    }
     for (prefix, name) in [("ble", "BLE"), ("mqtt", "MQTT")] {
         definitions.extend([
             json!({"name":format!("{prefix}_status"),"description":format!("Read the authorized {name} route's cached byte count."),"inputSchema":object()}),
@@ -893,6 +919,10 @@ fn direct_tools(mask: u16) -> Vec<Value> {
     };
     [
         tool("uart_discover", "Enumerate serial ports on this computer.", &[], json!({})),
+        tool("rtt_discover", "Find RTT sessions already opened by the local Janus operator; does not scan probes.", &[], json!({})),
+        tool("rtt_attach", "Authorize this client to use an existing RTT session from rtt_discover. The operator retains ownership.", &["session"], json!({
+            "session":number(1,9_007_199_254_740_991)
+        })),
         tool("uart_open", "Open one enumerated serial port using the supplied settings.", &["port"], json!({
             "port":string(),"baud_rate":number(1,4_000_000),"data_bits":number(5,8),
             "parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2)
@@ -1017,6 +1047,47 @@ fn execute_direct(
     let optional = |key, max| direct_string(args, key, Some(""), max);
     let allow_public = owner.direct & Direct::Public.bit() != 0;
     let target = match method {
+        "rtt_discover" if args.is_empty() => {
+            return output(
+                json!({"sessions": app.devices_ui.mcp_rtt_sessions(&app.service).into_iter().map(|(key, name, writable)| {
+                json!({"session": key.session_id, "name":name, "writable":writable})
+            }).collect::<Vec<_>>()}),
+            );
+        }
+        "rtt_attach" if args.len() == 1 => {
+            let Some(session) = args.get("session").and_then(Value::as_u64) else {
+                return failure("Choose an RTT session from rtt_discover");
+            };
+            let Some((key, label, writable)) = app
+                .devices_ui
+                .mcp_rtt_sessions(&app.service)
+                .into_iter()
+                .find(|(key, _, _)| key.session_id == session)
+            else {
+                return failure("RTT session unavailable");
+            };
+            if let Some(existing) = owner.devices.iter().find(|d| {
+                d.route.binding == Some(key) && matches!(d.route.scope, Scope::Rtt { .. })
+            }) {
+                return output(json!({"device":existing.id}));
+            }
+            if owner.devices.len() >= MAX_DEVICE_GRANTS_PER_CLIENT {
+                return failure("Device limit reached");
+            }
+            let Some(id) = resident.next_device.checked_add(1) else {
+                return failure("Device ID exhausted");
+            };
+            resident.next_device = id;
+            let mut effective = Direct::route_permissions(owner.direct, resident.permissions);
+            effective.send &= writable;
+            effective.serial_lines = false;
+            owner.devices.push(DeviceGrant {
+                id,
+                label,
+                route: RouteState::new(key, Scope::Rtt { writable }, effective),
+            });
+            return output(json!({"device":id}));
+        }
         "uart_discover" if args.is_empty() => {
             let Ok(ports) = app.service.scan_serial_checked() else {
                 return failure("Cannot enumerate serial ports");
@@ -1486,6 +1557,11 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         return execute_direct(app, client, group, method, args);
     }
     let resident = &mut app.preferences.mcp_resident;
+    if matches!(method, "rtt_status" | "rtt_read" | "rtt_send" | "rtt_poll")
+        && !resident.permissions.connections
+    {
+        return failure("RTT capability disabled");
+    }
     let is_protocol = protocol::handles(method);
     let is_automation = automation::handles(method);
     let is_mqtt_subscription = mqtt::handles(method);
@@ -1547,6 +1623,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         return failure("Client has no local grants");
     };
     let may_query = protocol::allows(resident.permissions, client_state.direct, "protocol_query");
+    let rtt_grants_enabled = resident.permissions.connections;
     let usable = |state: &RouteState| {
         let Some(key) = state.binding else {
             return false;
@@ -1580,6 +1657,15 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         }
         match &state.scope {
             Scope::Uart => app.live_configs.contains_key(&key.session_id),
+            Scope::Rtt { writable } => {
+                rtt_grants_enabled
+                    && client_state.direct & Direct::Rtt.bit() != 0
+                    && app
+                        .devices_ui
+                        .mcp_rtt_sessions(&app.service)
+                        .iter()
+                        .any(|(candidate, _, available)| *candidate == key && available == writable)
+            }
             Scope::Tcp => app
                 .devices_ui
                 .mcp_tcp_sessions()
@@ -1873,7 +1959,10 @@ fn execute_bound(
                 return failure("Invalid hex bytes");
             };
             let result = match &state.scope {
-                Scope::Uart | Scope::Tcp => service.send_request(key, SendRequest::bytes(bytes)),
+                Scope::Uart | Scope::Tcp | Scope::Rtt { writable: true } => {
+                    service.send_request(key, SendRequest::bytes(bytes))
+                }
+                Scope::Rtt { writable: false } => return failure("No RTT Down channel is enabled"),
                 Scope::Ble { tx, mode, .. } => service.execute_manual(
                     key,
                     Control::GattWrite(
@@ -2636,6 +2725,49 @@ mod tests {
     }
 
     #[test]
+    fn connected_rtt_mcp_tools_are_opt_in_and_monitor_bytes_are_excluded() {
+        let perms = Level::Advanced.permissions();
+        let enabled = tools_for(perms, Direct::Rtt.bit());
+        for name in [
+            "rtt_discover",
+            "rtt_attach",
+            "rtt_status",
+            "rtt_read",
+            "rtt_send",
+            "rtt_poll",
+        ] {
+            assert!(
+                enabled
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["name"] == name)
+            );
+            assert!(
+                !tools_for(perms, Direct::Tcp.bit())
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["name"] == name)
+            );
+        }
+        let mut packet = janus_services::Packet {
+            timestamp: Instant::now(),
+            direction: janus_core::Direction::Rx,
+            route: janus_services::Route::RttUp(1),
+            boundary: janus_services::Boundary::Stream,
+            payload: Arc::from(&b"test"[..]),
+            retain: false,
+            mqtt_qos: None,
+        };
+        let scope = Scope::Rtt { writable: false };
+        assert_eq!(scope.domain(), "rtt");
+        assert!(!scope.receive(&packet));
+        packet.route = janus_services::Route::Default;
+        assert!(scope.receive(&packet));
+    }
+
+    #[test]
     fn direct_permission_catalog_is_client_specific_and_default_closed() {
         let mut resident = Resident::default();
         resident.permissions = Level::Advanced.permissions();
@@ -3255,15 +3387,20 @@ mod tests {
 
     #[test]
     fn resident_dispatch_tcp_localhost() {
-        tcp_localhost_roundtrip(false);
+        stream_localhost_roundtrip(false, false);
     }
 
     #[test]
     fn resident_dispatch_accepted_peer_isolates_other_client() {
-        tcp_localhost_roundtrip(true);
+        stream_localhost_roundtrip(true, false);
     }
 
-    fn tcp_localhost_roundtrip(accepted: bool) {
+    #[test]
+    fn resident_dispatch_rtt_localhost_distinct_from_tcp_scope() {
+        stream_localhost_roundtrip(false, true);
+    }
+
+    fn stream_localhost_roundtrip(accepted: bool, rtt: bool) {
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
         let mut service = janus_services::AppService::with_mode(ServiceMode::Hardware);
@@ -3285,16 +3422,29 @@ mod tests {
             (key, peer, Some(other), Some(listener.id))
         } else {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
-            (
-                service.session_key(id).unwrap(),
-                listener.accept().unwrap().0,
-                None,
-                None,
-            )
+            let address = listener.local_addr().unwrap();
+            let key = if rtt {
+                service
+                    .attach_network(
+                        janus_services::NetworkTarget::RttBridge(address)
+                            .open()
+                            .unwrap(),
+                    )
+                    .unwrap()
+            } else {
+                let id = service.connect_tcp(address).unwrap();
+                service.session_key(id).unwrap()
+            };
+            (key, listener.accept().unwrap().0, None, None)
         };
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut state = RouteState::new(key, Scope::Tcp, permitted());
+        let scope = if rtt {
+            Scope::Rtt { writable: true }
+        } else {
+            Scope::Tcp
+        };
+        let prefix = scope.domain();
+        let mut state = RouteState::new(key, scope, permitted());
         let mut grants = LocalAuth::default();
         let (principal, _) = grants.issue(Instant::now()).unwrap();
         let decode = |response: Value| {
@@ -3311,11 +3461,23 @@ mod tests {
             )["isError"],
             true
         );
+        if rtt {
+            assert_eq!(
+                execute_bound(
+                    &mut state,
+                    &mut service,
+                    principal,
+                    "tcp_send",
+                    json!({"hex":"aabb"})
+                )["isError"],
+                true
+            );
+        }
         let request = decode(execute_bound(
             &mut state,
             &mut service,
             principal,
-            "tcp_send",
+            &format!("{prefix}_send"),
             json!({"hex":"ab01"}),
         ))["queued"]
             .as_u64()
@@ -3344,7 +3506,7 @@ mod tests {
                 &mut state,
                 &mut service,
                 principal,
-                "tcp_poll",
+                &format!("{prefix}_poll"),
                 json!({"id":request}),
             ))["status"]
                 .clone();
@@ -3359,7 +3521,7 @@ mod tests {
                 &mut state,
                 &mut service,
                 principal,
-                "tcp_read",
+                &format!("{prefix}_read"),
                 json!({})
             ))["hex"],
             "cafe"
@@ -3370,7 +3532,13 @@ mod tests {
             service.disconnect(key.session_id).unwrap();
         }
         assert_eq!(
-            execute_bound(&mut state, &mut service, principal, "tcp_read", json!({}))["isError"],
+            execute_bound(
+                &mut state,
+                &mut service,
+                principal,
+                &format!("{prefix}_read"),
+                json!({})
+            )["isError"],
             true
         );
     }

@@ -17,7 +17,12 @@ type Result<T> = std::result::Result<T, TransportError>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     Default,
-    Gatt { service: u128, characteristic: u128 },
+    /// Native RTT auxiliary Up stream; never admissible as a send target.
+    RttUp(u8),
+    Gatt {
+        service: u128,
+        characteristic: u128,
+    },
     Topic(String),
 }
 

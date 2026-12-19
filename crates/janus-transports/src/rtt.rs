@@ -76,6 +76,7 @@ pub struct Config {
     pub core: usize,
     pub location: Location,
     pub up: Option<u8>,
+    pub additional_up: Vec<u8>,
     pub down: Option<u8>,
 }
 
@@ -160,13 +161,14 @@ pub fn into_session(config: Config) -> (Session, Arc<OnceLock<Catalog>>) {
 struct Native<'a> {
     core: probe_rs::Core<'a>,
     rtt: Rtt,
-    up: Option<usize>,
+    up: Vec<(usize, Route)>,
+    next_up: usize,
     down: Option<usize>,
 }
 
 trait ChannelIo {
     fn can_write(&self) -> bool;
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+    fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)>;
     fn write(&mut self, buf: &[u8]) -> Result<usize>;
 }
 
@@ -174,13 +176,19 @@ impl ChannelIo for Native<'_> {
     fn can_write(&self) -> bool {
         self.down.is_some()
     }
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self.up {
-            Some(i) => self.rtt.up_channels()[i]
+    fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)> {
+        // Give each enabled ring one turn before consulting it again.
+        for _ in 0..self.up.len().min(4) {
+            let (index, route) = &self.up[self.next_up];
+            self.next_up = (self.next_up + 1) % self.up.len();
+            let n = self.rtt.up_channels()[*index]
                 .read(&mut self.core, buf)
-                .map_err(io_error),
-            None => Ok(0),
+                .map_err(io_error)?;
+            if n != 0 {
+                return Ok((route.clone(), n));
+            }
         }
+        Ok((Route::Default, 0))
     }
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         let i = self.down.ok_or(TransportError::Unsupported)?;
@@ -201,17 +209,39 @@ fn channel_index(channels: &[ChannelInfo], requested: Option<u8>) -> Result<Opti
         .transpose()
 }
 
+fn selected_ups(
+    channels: &[ChannelInfo],
+    primary: Option<u8>,
+    extra: &[u8],
+) -> Result<Vec<(usize, Route)>> {
+    let mut used = HashSet::new();
+    let mut result = Vec::new();
+    for (n, route) in primary
+        .into_iter()
+        .map(|n| (n, Route::Default))
+        .chain(extra.iter().copied().map(|n| (n, Route::RttUp(n))))
+    {
+        if !used.insert(n) {
+            return Err(invalid("duplicate RTT Up channel"));
+        }
+        let index =
+            channel_index(channels, Some(n))?.ok_or_else(|| invalid("missing Up channel"))?;
+        result.push((index, route));
+    }
+    Ok(result)
+}
+
 fn run(
     config: &Config,
     cache: &OnceLock<Catalog>,
     commands: flume::Receiver<Command>,
     out: Output,
 ) -> Result<()> {
-    if config.up.is_none() && config.down.is_none() {
+    if config.up.is_none() && config.additional_up.is_empty() && config.down.is_none() {
         return Err(invalid("at least one RTT channel is required"));
     }
     with_rtt(config, |core, rtt, catalog| {
-        let up = channel_index(&catalog.up, config.up)?;
+        let up = selected_ups(&catalog.up, config.up, &config.additional_up)?;
         let down = channel_index(&catalog.down, config.down)?;
         let _ = cache.set(catalog);
         out.opened();
@@ -220,6 +250,7 @@ fn run(
                 core,
                 rtt,
                 up,
+                next_up: 0,
                 down,
             },
             commands,
@@ -355,9 +386,9 @@ fn pump(io: &mut impl ChannelIo, commands: flume::Receiver<Command>, out: Output
                 }
             }
         }
-        let n = io.read(&mut buf)?;
+        let (route, n) = io.read(&mut buf)?;
         if n > 0 {
-            out.rx(Route::Default, buf[..n].to_vec(), false);
+            out.rx(route, buf[..n].to_vec(), false);
         } else if pending.is_some() {
             std::thread::sleep(IDLE);
         }
@@ -379,10 +410,10 @@ mod tests {
         fn can_write(&self) -> bool {
             self.writable
         }
-        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)> {
             let packet = self.inbound.take().unwrap_or_default();
             buf[..packet.len()].copy_from_slice(&packet);
-            Ok(packet.len())
+            Ok((Route::Default, packet.len()))
         }
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
             let n = buf.len().min(2);
@@ -483,6 +514,11 @@ mod tests {
         assert_eq!(channel_index(&channels, Some(4)).unwrap(), Some(1));
         assert!(channel_index(&channels, Some(0)).is_err());
         assert_eq!(channel_index(&channels, None).unwrap(), None);
+        assert_eq!(
+            selected_ups(&channels, Some(4), &[2]).unwrap(),
+            [(1, Route::Default), (0, Route::RttUp(2))]
+        );
+        assert!(selected_ups(&channels, Some(4), &[4]).is_err());
     }
 
     #[test]

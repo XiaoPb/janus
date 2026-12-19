@@ -15,6 +15,7 @@ pub(crate) struct Draft {
     core: Entity<InputState>,
     location: Entity<InputState>,
     up: Entity<InputState>,
+    extra_up: Entity<InputState>,
     down: Entity<InputState>,
 }
 
@@ -35,6 +36,7 @@ impl Draft {
             core: input("0"),
             location: input(""),
             up: input("0"),
+            extra_up: input(""),
             down: input(""),
         }
     }
@@ -50,6 +52,7 @@ impl Draft {
             core: self.core.read(cx).value().trim().parse().ok()?,
             location: parse_location(self.location.read(cx).value().trim())?,
             up: None,
+            additional_up: Vec::new(),
             down: None,
         })
     }
@@ -61,7 +64,10 @@ impl Draft {
         let mut target = self.target(cx)?;
         target.up = optional_channel(self.up.read(cx).value().trim())?;
         target.down = optional_channel(self.down.read(cx).value().trim())?;
-        (target.up.is_some() || target.down.is_some()).then_some(target)
+        let extra = self.extra_up.read(cx).value();
+        target.additional_up = parse_extra_up(extra.trim())?;
+        (target.up.is_some() || target.down.is_some() || !target.additional_up.is_empty())
+            .then_some(target)
     }
 
     fn channel_catalog(&self, cx: &Cx<'_>) -> Option<&Catalog> {
@@ -256,6 +262,13 @@ impl Draft {
                     .child(div().flex_1().min_w_0().child(down))
                     .child(inspect),
             )
+            .child(field(
+                w(
+                    "额外 Up 通道（逗号分隔）",
+                    "Additional Up channels (comma-separated)",
+                ),
+                &self.extra_up,
+            ))
             .child(
                 line().justify_end().gap(px(space::SM)).child(decode).child(
                     crate::ui::regular_button(Button::new("network-rtt-usb"))
@@ -273,6 +286,16 @@ impl Draft {
 
 fn same_target(a: &Config, b: &Config) -> bool {
     a.probe == b.probe && a.chip == b.chip && a.core == b.core && a.location == b.location
+}
+
+fn parse_extra_up(value: &str) -> Option<Vec<u8>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|number| number.trim().parse().ok())
+        .collect()
 }
 
 fn optional_channel(value: &str) -> Option<Option<u8>> {
@@ -478,5 +501,7 @@ mod tests {
         assert_eq!(optional_channel(""), Some(None));
         assert_eq!(optional_channel("2"), Some(Some(2)));
         assert_eq!(optional_channel("256"), None);
+        assert_eq!(parse_extra_up("1, 3"), Some(vec![1, 3]));
+        assert_eq!(parse_extra_up("1,,3"), None);
     }
 }

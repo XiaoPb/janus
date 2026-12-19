@@ -90,6 +90,21 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 
 Tool success is wrapped in MCP `content`; the text item contains JSON. A tool failure sets `isError` and returns an explanatory text item. Poll with the original client, handle and nonnegative integer request ID; receipts expire after 30 seconds and are bounded to 32 per route. Completion confirms local operation, not a device-level response.
 
+### Connected RTT sessions
+
+Enable **Access connected RTT sessions** for the client, and enable receive and/or send as needed. Open a local J-Link bridge or USB Direct session in Janus first. MCP does not scan or take over a USB probe, or open, close, or rebind this session on the operator’s behalf.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `rtt_discover` | `{}` | Live RTT sessions opened in Janus and their write availability. |
+| `rtt_attach` | `{session}` | This client's `device` handle, without reconnecting. |
+| `rtt_status` | `{device}` | Byte counters. |
+| `rtt_read` | `{device}` | Recent primary Up bytes after authorization, in HEX. |
+| `rtt_send` | `{device, hex}` | Queue a write to the selected Down channel; denied for read-only sessions. |
+| `rtt_poll` | `{device, id}` | Poll the write result; it is not a firmware acknowledgment. |
+
+Extra Up monitors do not feed the MCP primary-channel buffer. Closing the local session or revoking RTT access invalidates its handle. Ordinary TCP permissions do not grant RTT access.
+
 ### Advanced MQTT
 
 - On `mqtt_open`, use `subscription: {"qos":1}` with an exact `rx_topic` on MQTT 3.1.1 or 5. MQTT 5 also accepts `identifier` (1–268435455), `no_local`, `retain_as_published`, `retain_handling` (`always`, `new_only`, `never`), and up to 16 ordered `user_properties` entries of `{"name":"key","value":"value"}` (256 UTF-8 bytes per field; repeated names allowed).

@@ -980,6 +980,11 @@ impl DeviceWorkspace {
         let link = s.network.as_mut().unwrap();
         match event {
             TransportEvent::Data { packet, .. } => {
+                if let janus_services::Route::RttUp(n) = packet.route {
+                    let time = crate::pages::connect::wire_time(packet.timestamp);
+                    s.ingest_rtt_monitor(packet.payload.to_vec(), time, format!("Up {n}"));
+                    return true;
+                }
                 if packet.direction == Direction::Rx
                     && let Some(log) = &mut link.rtt_defmt
                 {
