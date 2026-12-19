@@ -15,6 +15,8 @@ use std::{
 
 pub enum NetworkTarget {
     Tcp(SocketAddr),
+    /// Raw channel 0 of an already running, local J-Link RTT bridge.
+    RttBridge(SocketAddr),
     TcpScoped {
         host: String,
         port: u16,
@@ -322,6 +324,13 @@ impl NetworkTarget {
                 rfc_probe = Some(connected_peer);
                 (session, TransportType::Tcp, probe.endpoint())
             }
+            Self::RttBridge(addr) => {
+                let bridge = TcpTransport::jlink_rtt_bridge(addr)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                let (session, probe) = bridge.into_session_with_peer();
+                peer_probe = Some(probe);
+                (session, TransportType::Rtt, addr.to_string())
+            }
             target => {
                 let tcp = match target {
                     Self::Tcp(addr) => TcpTransport::new(addr),
@@ -348,7 +357,7 @@ impl NetworkTarget {
         let peer_endpoint = rfc_probe
             .and_then(|probe| probe.get().copied())
             .or_else(|| peer_probe.and_then(|probe| probe.get().copied()));
-        let identity = if echo.is_some() || rfc {
+        let identity = if echo.is_some() || rfc || kind == TransportType::Rtt {
             None
         } else {
             mqtt.or_else(|| {
@@ -397,13 +406,17 @@ impl AppService {
             epoch: 1,
         };
         self.next_device_id += 1;
-        let mqtt = ready.kind == TransportType::Mqtt;
+        let stream_kind = match ready.kind {
+            TransportType::Mqtt => "mqtt",
+            TransportType::Rtt => "rtt",
+            _ => "tcp",
+        };
         self.devices.register_opened(key, ready.handle);
         self.connections.insert(
             key.session_id,
             Connection::Hardware {
                 generation: Arc::new(AtomicU64::new(0)),
-                stream: PlainStream::new(if mqtt { "mqtt" } else { "tcp" }, ready.started),
+                stream: PlainStream::new(stream_kind, ready.started),
             },
         );
         if let Some(identity) = ready.identity {

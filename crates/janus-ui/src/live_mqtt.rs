@@ -3075,6 +3075,7 @@ impl JanusApp {
         self.connect_network_source(
             Route::Mqtt,
             false,
+            false,
             None,
             Some(MqttConnect {
                 options,

@@ -51,6 +51,7 @@ impl AppService {
         let transport = match stream.source {
             "serial" => TransportType::Serial,
             "tcp" => TransportType::Tcp,
+            "rtt" => TransportType::Rtt,
             "ble" => TransportType::BleNative,
             _ => return Err(Error::InvalidConfiguration("unsupported stream".into())),
         };

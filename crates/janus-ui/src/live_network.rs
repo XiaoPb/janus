@@ -28,6 +28,7 @@ enum UiNotice {
     ClientIdInUse,
     DeviceConnected,
     InvalidConnection,
+    RttConnectionFailed,
     CloseProfileTab,
     ProfileNameRequired,
     ProfileSaveFailed,
@@ -55,6 +56,7 @@ impl UiNotice {
             ),
             Self::ClientIdInUse => ("客户端 ID 已使用", "Client ID already in use"),
             Self::DeviceConnected => ("设备已连接", "Device already connected"),
+            Self::RttConnectionFailed => ("RTT 连接失败", "RTT connection failed"),
             Self::InvalidConnection => ("连接参数无效", "Invalid connection parameters"),
             Self::CloseProfileTab => (
                 "请先关闭对应会话标签",
@@ -235,6 +237,7 @@ const BLE_RESULT_HEIGHT: f32 = 52.;
 pub(crate) struct Link {
     key: SessionKey,
     pub(super) rfc2217: bool,
+    pub(super) rtt_bridge: bool,
     pub(super) inline_selection: Option<(u64, u64)>,
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     mqtt_clean_session: bool,
@@ -628,6 +631,7 @@ impl Link {
         Self {
             key,
             rfc2217: false,
+            rtt_bridge: false,
             inline_selection: None,
             tcp_tab_endpoint: None,
             mqtt_clean_session: true,
@@ -1607,15 +1611,16 @@ impl JanusApp {
     }
 
     pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
-        self.connect_network_source(route, echo, None, None, cx)
+        self.connect_network_source(route, echo, false, None, None, cx)
     }
     pub(super) fn connect_tcp_sidebar(&mut self, id: u64, epoch: u64, cx: &mut Cx<'_>) {
-        self.connect_network_source(Route::Tcp, false, Some((id, epoch)), None, cx);
+        self.connect_network_source(Route::Tcp, false, false, Some((id, epoch)), None, cx);
     }
     fn connect_network_source(
         &mut self,
         route: Route,
         echo: bool,
+        rtt_bridge: bool,
         source: Option<(u64, u64)>,
         mqtt_options: Option<MqttConnect>,
         cx: &mut Cx<'_>,
@@ -1634,7 +1639,9 @@ impl JanusApp {
                                 && s.kind == "tcp"
                                 && s.epoch == epoch
                                 && s.panel.is_none()
-                                && s.network.as_ref().is_some_and(|link| !link.rfc2217)
+                                && s.network
+                                    .as_ref()
+                                    .is_some_and(|link| !link.rfc2217 && !link.rtt_bridge)
                         })
                         || !self.devices_ui.fields.get(&id).is_some_and(|f| {
                             f.sidebar
@@ -1776,13 +1783,31 @@ impl JanusApp {
         if net.busy.contains(&route) {
             return;
         }
-        let rfc = k == "tcp" && source.is_none() && !echo && net.tcp_server.rfc_client_selected();
+        let rfc = k == "tcp"
+            && source.is_none()
+            && !echo
+            && !rtt_bridge
+            && net.tcp_server.rfc_client_selected();
         let mut p = if rfc {
             let Some(d) = &net.rfc_client else { return };
             d.profile(cx)
         } else {
             e.snapshot(cx)
         };
+        if rtt_bridge {
+            if ui
+                .mock
+                .sessions
+                .values()
+                .any(|s| s.online && s.network.as_ref().is_some_and(|link| link.rtt_bridge))
+            {
+                net.errors.insert(route, UiNotice::DeviceConnected);
+                cx.notify();
+                return;
+            }
+            p.host = std::net::Ipv4Addr::LOCALHOST.to_string();
+            p.port = "19021".into();
+        }
         p.host = p.host.trim().to_owned();
         p.port = p.port.trim().to_owned();
         let ca = e.values.last().unwrap().1.read(cx).value().to_string();
@@ -1803,7 +1828,11 @@ impl JanusApp {
             cx.notify();
             return;
         }
-        let chosen = if rfc {
+        let chosen = if rtt_bridge {
+            Ok(NetworkTarget::RttBridge(
+                (std::net::Ipv4Addr::LOCALHOST, 19021).into(),
+            ))
+        } else if rfc {
             rfc2217::target(&p).map_err(UiNotice::Raw)
         } else {
             target(k, &p, &ca, echo)
@@ -1813,7 +1842,7 @@ impl JanusApp {
         let mqtt_recovery_enabled = mqtt_options
             .as_ref()
             .is_some_and(|connect| connect.recovery);
-        let history_entry = if echo || rfc {
+        let history_entry = if echo || rfc || rtt_bridge {
             None
         } else if let Ok(port) = p.port.parse() {
             let address = history::Client {
@@ -1945,6 +1974,8 @@ impl JanusApp {
                             profile_name
                                 .clone()
                                 .unwrap_or_else(|| format!("{} · {}", p.client, endpoint))
+                        } else if rtt_bridge {
+                            format!("RTT {endpoint}")
                         } else {
                             endpoint
                         };
@@ -1952,6 +1983,7 @@ impl JanusApp {
                         link.recording_alias = profile_name;
                         link.profile_id = profile_id;
                         link.rfc2217 = rfc;
+                        link.rtt_bridge = rtt_bridge;
                         link.mqtt_clean_session = mqtt_clean_session;
                         if let Some(version) = mqtt_version {
                             // Captured before dialing; successful Opened is exact to this protocol.
@@ -1968,6 +2000,7 @@ impl JanusApp {
                         TerminalStartup::from(app.preferences.applied()).apply(&mut s);
                         ui.mock.sessions.insert(id, s);
                         if ui.active_tab(k).is_none()
+                            || (rtt_bridge && app.route == Route::Tcp)
                             || (app.route == route
                                 && source.is_some_and(|(source_id, _)| {
                                     ui.active_tab(k) == Some(source_id)
@@ -1985,6 +2018,8 @@ impl JanusApp {
                         ));
                         if rfc {
                             net.tcp_server.rfc_failure = Some(false);
+                        } else if rtt_bridge {
+                            net.errors.insert(route, UiNotice::RttConnectionFailed);
                         } else if let Some((id, epoch)) = source {
                             if let Some(s) =
                                 ui.mock.sessions.get_mut(&id).filter(|s| s.epoch == epoch)
@@ -2553,15 +2588,24 @@ impl Network {
                 );
             }
             if k == "tcp" {
-                footer = footer.child(
-                    crate::ui::regular_button(Button::new("network-echo"))
-                        .label(w("本机回显测试", "Local echo test"))
-                        .disabled(busy)
-                        .on_click(crate::JanusApp::window_listener(
-                            cx,
-                            move |app, _, _, cx| app.connect_network(route, true, cx),
-                        )),
-                );
+                footer = footer
+                    .child(
+                        crate::ui::regular_button(Button::new("network-echo"))
+                            .label(w("本机回显测试", "Local echo test"))
+                            .disabled(busy)
+                            .on_click(crate::JanusApp::window_listener(
+                                cx,
+                                move |app, _, _, cx| app.connect_network(route, true, cx),
+                            )),
+                    )
+                    .child(
+                        crate::ui::regular_button(Button::new("network-rtt-bridge"))
+                            .label(w("连接 RTT", "Connect RTT"))
+                            .disabled(busy)
+                            .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
+                                app.connect_network_source(Route::Tcp, false, true, None, None, cx)
+                            })),
+                    );
             }
         }
         footer = footer.child(div().flex_1()).child(text(

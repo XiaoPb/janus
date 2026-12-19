@@ -87,6 +87,8 @@ pub struct TcpTransport {
     reader: Option<JoinHandle<()>>,
     incoming: Option<TcpStream>,
     server_peer: bool,
+    rtt_tx_after: Option<Instant>,
+    rtt_bridge: bool,
     dial_scope: Option<crate::DialScope>,
 }
 
@@ -98,6 +100,18 @@ impl TcpTransport {
             ));
         }
         Ok(Self::for_endpoint(Endpoint::Address(addr)))
+    }
+
+    /// Open the existing J-Link RTT TCP bridge on numeric loopback only.
+    pub fn jlink_rtt_bridge(addr: SocketAddr) -> Result<Self, TransportError> {
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(TransportError::InvalidConfiguration(
+                "J-Link RTT bridge requires a numeric loopback address".into(),
+            ));
+        }
+        let mut transport = Self::new(addr)?;
+        transport.rtt_bridge = true;
+        Ok(transport)
     }
 
     /// Accept an IPv4/IPv6 address or DNS host. DNS and I/O are deferred to open.
@@ -147,6 +161,8 @@ impl TcpTransport {
             reader: None,
             incoming: None,
             server_peer: false,
+            rtt_tx_after: None,
+            rtt_bridge: false,
             dial_scope: None,
         }
     }
@@ -293,6 +309,10 @@ impl TcpTransport {
         } else {
             self.connect_peer().map_err(fail)?
         };
+        // Keep application bytes outside SEGGER’s initial configuration window.
+        self.rtt_tx_after = self
+            .rtt_bridge
+            .then(|| Instant::now() + Duration::from_millis(125));
         writer.set_nodelay(true).map_err(fail)?;
         writer.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
         writer
@@ -325,6 +345,11 @@ impl Transport for TcpTransport {
     }
 
     fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if !data.is_empty() {
+            if let Some(deadline) = self.rtt_tx_after.take() {
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
         let mut state = self.state.lock();
         let writer = state.writer.as_mut().ok_or(TransportError::NotOpen)?;
         if data.is_empty() {

@@ -594,7 +594,7 @@ impl DeviceWorkspace {
             .filter_map(|s| {
                 let link = s.network.as_ref()?;
                 let key = link.session_key();
-                if key.session_id != s.id || key.epoch != s.epoch {
+                if link.rtt_bridge || key.session_id != s.id || key.epoch != s.epoch {
                     return None;
                 }
                 let label = if s.hidden_tcp_peer {
@@ -999,8 +999,11 @@ impl DeviceWorkspace {
         self.fields.insert(
             id,
             Fields {
-                tcp_next: (fixture.hardware && k == "tcp" && !fixture.hidden_tcp_peer)
-                    .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
+                tcp_next: (fixture.hardware
+                    && k == "tcp"
+                    && !fixture.hidden_tcp_peer
+                    && !fixture.network.as_ref().is_some_and(|link| link.rtt_bridge))
+                .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
                 sidebar: session_sidebar::Sidebar::initial(fixture.initial_sidebar_open),
                 capture: None,
                 repeat_open: false,
@@ -1545,6 +1548,9 @@ fn tcp_tab_label(s: &Session, language: Language) -> String {
             return format!("Server {endpoint}");
         }
         if let Some(link) = &s.network {
+            if link.rtt_bridge {
+                return link.label.clone();
+            }
             return if let Some(endpoint) = link.tcp_tab_endpoint {
                 format!("Client {endpoint}")
             } else {
@@ -1556,9 +1562,9 @@ fn tcp_tab_label(s: &Session, language: Language) -> String {
 }
 
 #[test]
-fn mcp_tcp_candidates_accept_rfc_and_exclude_listeners_or_stale_sessions() {
+fn mcp_tcp_candidates_accept_rfc_and_exclude_rtt_listeners_and_stale_sessions() {
     let mut ui = DeviceWorkspace::default();
-    for id in 1..=7 {
+    for id in 1..=8 {
         let mut session = Session::new(id, if id == 7 { "uart" } else { "tcp" }, 0);
         session.epoch = 12;
         session.hardware = true;
@@ -1573,6 +1579,7 @@ fn mcp_tcp_candidates_accept_rfc_and_exclude_listeners_or_stale_sessions() {
         };
         let mut link = network::Link::new(key, "127.0.0.1:9000".into());
         link.rfc2217 = id == 5;
+        link.rtt_bridge = id == 8;
         session.network = Some(link);
         ui.mock.sessions.insert(id, session);
     }

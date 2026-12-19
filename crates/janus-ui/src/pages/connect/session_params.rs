@@ -321,6 +321,7 @@ pub(super) fn sidebar(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx
             .child(gatt.fields(en, false, t, false));
     }
     if s.kind == "tcp"
+        && !s.network.as_ref().is_some_and(|link| link.rtt_bridge)
         && let Some(editor) = &f.tcp_next
     {
         let labels = [
