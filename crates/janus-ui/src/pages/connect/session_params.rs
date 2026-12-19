@@ -194,7 +194,6 @@ fn line_controls(
     let id = s.id;
     let epoch = if inline { s.epoch } else { s.config_epoch };
     let busy = state.pending.is_some() || f.tools.serial_pending.is_some();
-    let mut controls = line();
     let l = |zh, english| if en { english } else { zh };
     let labels = [
         l("开启 DTR", "Assert DTR"),
@@ -211,25 +210,58 @@ fn line_controls(
         Rts(!state.outputs[1]),
         Break(!state.outputs[2]),
     ];
-    for (index, command) in requests.into_iter().map(Some).chain([None]).enumerate() {
-        let label = if index == 3 {
-            l("读取线路状态", "Read line status")
-        } else if state.outputs[index] {
-            clear[index]
-        } else {
-            labels[index]
-        };
-        controls = controls.child(
-            crate::ui::regular_button(Button::new(format!("uart-line-{id}-{index}")))
-                .label(label)
+    let mut buttons = requests
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        .enumerate()
+        .map(|(index, command)| {
+            let label = if index == 3 {
+                l("读取线路状态", "Read line status")
+            } else if state.outputs[index] {
+                clear[index]
+            } else {
+                labels[index]
+            };
+            let caption = if inline && index == 3 {
+                l("读取状态", "Read lines")
+            } else {
+                label
+            };
+            let button = crate::ui::regular_button(Button::new(format!("uart-line-{id}-{index}")))
+                .label(caption)
                 .disabled(busy)
                 .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                     app.uart_line_action(id, epoch, inline, command, w);
                     cx.notify();
-                })),
-        );
-    }
-    let mut body = col().child(controls);
+                }));
+            if inline {
+                button
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(space::XS))
+                    .accessibility_label(label)
+                    .tooltip(label)
+            } else {
+                button
+            }
+        });
+    let mut body = if inline {
+        let row = || {
+            div()
+                .flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap(px(space::SM))
+        };
+        col()
+            .min_w_0()
+            .child(row().children(buttons.by_ref().take(2)))
+            .child(row().children(buttons))
+    } else {
+        col().child(line().children(buttons))
+    };
     if state.failed {
         body = body.child(text(
             l("串口线路操作失败", "Serial line operation failed"),
