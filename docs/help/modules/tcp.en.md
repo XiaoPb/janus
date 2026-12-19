@@ -11,8 +11,6 @@ On **TCP → New connection**, choose a mode on the left, configure it on the ri
 
 Successful endpoints can be reused. The list distinguishes the transport and actual address; the same port on another IP is not the same listener. An accepted peer's ephemeral port can change and is not a stable automation identity.
 
-**J-Link RTT bridge:** Start an RTT-enabled debug session in your local IDE or J-Link tool. In **TCP → TCP client**, select **Connect RTT**. Janus opens an RTT tab for default channel 0 at `127.0.0.1:19021`. Text and HEX use the same byte stream; you do not need to send anything to view logs. Closing the RTT tab does not stop the IDE's debug session. Do not run a second RTT reader on the same channel.
-
 ## Loopback exercise and byte boundaries
 
 1. Start a raw TCP server on `127.0.0.1:0`. If the actual port displayed is `49152`, connect the client to `127.0.0.1:49152` (substitute the actual number).

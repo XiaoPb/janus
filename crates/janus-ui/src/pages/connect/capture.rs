@@ -68,7 +68,7 @@ fn terminal_stamp(at: jiff::Zoned) -> String {
 }
 
 fn terminal_dir(kind: &str, folder: &str) -> Option<PathBuf> {
-    if !matches!(kind, "uart" | "ble" | "tcp" | "mqtt") {
+    if !matches!(kind, "uart" | "ble" | "tcp" | "rtt" | "mqtt") {
         return None;
     }
     Some(
@@ -201,7 +201,7 @@ impl Capture {
                                 .map_or((None, None), |link| link.advertised_ble_identity());
                             ble_label(name, mac)
                         }
-                        "tcp" | "mqtt" => {
+                        "tcp" | "rtt" | "mqtt" => {
                             endpoint_label(&session.profile.host, &session.profile.port, self.kind)
                         }
                         _ => safe_label(&self.port, 64),

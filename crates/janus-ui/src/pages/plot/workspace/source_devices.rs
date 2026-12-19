@@ -49,7 +49,8 @@ impl Source {
         let kind = match self.binding.transport {
             TransportType::Serial => return app.live_configs.get(&id).map(|c| c.port_name.clone()),
             TransportType::BleNative | TransportType::BleAt => "ble",
-            TransportType::Tcp | TransportType::Rtt => "tcp",
+            TransportType::Tcp => "tcp",
+            TransportType::Rtt => "rtt",
             TransportType::Mqtt => "mqtt",
             TransportType::CsvReplay => return None,
         };

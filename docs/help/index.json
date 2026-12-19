@@ -213,6 +213,39 @@
           ]
         },
         {
+          "id": "rtt.guide",
+          "titles": {
+            "zh-CN": "RTT",
+            "en": "RTT"
+          },
+          "zh-CN": "help/modules/rtt.md",
+          "en": "help/modules/rtt.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "入口与操作",
+                "en": "Open and use"
+              }
+            },
+            {
+              "id": "channel-and-byte-stream",
+              "headings": {
+                "zh-CN": "通道与字节流",
+                "en": "Channel and byte stream"
+              }
+            },
+            {
+              "id": "limits",
+              "headings": {
+                "zh-CN": "注意事项",
+                "en": "Things to know"
+              }
+            }
+          ],
+          "screenshots": []
+        },
+        {
           "id": "rfc2217.guide",
           "titles": {
             "zh-CN": "RFC 2217",

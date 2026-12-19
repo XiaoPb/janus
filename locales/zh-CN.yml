@@ -158,6 +158,7 @@ module_home: 主页
 module_uart: 串口
 module_ble: BLE
 module_tcp: TCP
+module_rtt: RTT
 module_mqtt: MQTT
 module_protocols: 设备协议
 module_plot: 绘图
@@ -166,6 +167,7 @@ module_settings: 设置
 start_uart: 连接串口
 start_ble: 扫描与连接
 start_tcp: 新建连接
+start_rtt: 新建连接
 start_mqtt: 连接代理
 start_plot: 打开数据源
 

@@ -1605,6 +1605,36 @@ fn mcp_tcp_candidates_accept_rfc_and_exclude_rtt_listeners_and_stale_sessions() 
 }
 
 #[test]
+fn rtt_and_tcp_keep_separate_tab_routes() {
+    let mut ui = DeviceWorkspace::default();
+    let mut rtt = Session::new(2, "rtt", 0);
+    let key = janus_services::SessionKey {
+        session_id: 2,
+        epoch: 1,
+    };
+    let mut link = network::Link::new(key, "RTT 127.0.0.1:19021".into());
+    link.rtt_bridge = true;
+    rtt.network = Some(link);
+    ui.mock.sessions.insert(1, Session::new(1, "tcp", 0));
+    ui.mock.sessions.insert(2, rtt);
+    ui.select_tab("tcp", Some(1));
+    ui.select_tab("rtt", Some(2));
+    assert_eq!(ui.active_terminal_id("tcp"), Some(1));
+    assert_eq!(ui.active_terminal_id("rtt"), Some(2));
+    assert_eq!(
+        ui.tabs("rtt", Language::English),
+        vec![(2, "RTT 127.0.0.1:19021".into())]
+    );
+    assert_eq!(
+        ui.tabs("tcp", Language::English)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+}
+
+#[test]
 fn tcp_titles_label_roles_without_changing_session_names() {
     let mut server = Session::new(1, "tcp", 0);
     server.listener_name = Some("[::1]:9000".into());
@@ -4759,6 +4789,7 @@ fn render_workspace_inner(
         "uart" => "uart",
         "ble" => "ble",
         "tcp" => "tcp",
+        "rtt" => "rtt",
         "mqtt" => "mqtt",
         _ => return text("未知介质", t.danger).into_any_element(),
     };
@@ -4792,10 +4823,61 @@ fn render_workspace_inner(
             cx,
         );
     }
+    if k == "rtt" {
+        return rtt_landing(ui, &t, language == Language::English, cx);
+    }
     if k == "mqtt" && ui.network.is_some() {
         return network::mqtt::landing(ui, &t, language == Language::English, cx);
     }
     landing(ui, k, &t, language == Language::English, None, cx)
+}
+
+fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let button = if en { "Connect RTT" } else { "连接 RTT" };
+    let (busy, error) = ui
+        .network
+        .as_ref()
+        .map_or((true, None), |net| net.rtt_entry(en));
+    col()
+        .size_full()
+        .p(px(space::MD))
+        .child(
+            col()
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .rounded(crate::ui::design::corner::LG)
+                .gap(px(space::FORM_GAP))
+                .p(px(space::LG))
+                .child(
+                    line()
+                        .child(
+                            Icon::new(IconId::Terminal)
+                                .size(px(control::INLINE_ICON))
+                                .text_color(rgb(t.accent)),
+                        )
+                        .child(text("RTT", t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD)),
+                )
+                .child(
+                    line()
+                        .w_full()
+                        .justify_between()
+                        .child(text(
+                            format!("J-Link · {}", network::RTT_BRIDGE_ENDPOINT),
+                            t.ink,
+                        ))
+                        .child(
+                            crate::ui::regular_button(Button::new("network-rtt-bridge"))
+                                .label(button)
+                                .disabled(busy)
+                                .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
+                                    app.connect_network(crate::Route::Rtt, false, cx)
+                                })),
+                        ),
+                )
+                .children(error.map(|error| text(error, t.danger))),
+        )
+        .into_any_element()
 }
 
 fn screen_ime_hooks(

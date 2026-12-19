@@ -131,7 +131,7 @@ impl JanusApp {
         }
     }
     pub(super) fn live_status(&self) -> String {
-        if matches!(self.route, Route::Ble | Route::Tcp | Route::Mqtt) {
+        if self.network_route() {
             return self.network_status();
         }
         if self.route == Route::Uart

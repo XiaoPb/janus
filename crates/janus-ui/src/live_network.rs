@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
+pub(super) const RTT_BRIDGE_ENDPOINT: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 19021);
 // Store the reason, never a label formatted in the locale of the triggering event.
 #[derive(Debug)]
 enum UiNotice {
@@ -678,7 +680,7 @@ impl Link {
                 let gatt = self.gatt_session.as_ref()?;
                 gatt.tx.filter(|p| gatt.writable(*p))?.into()
             }
-            "tcp" => janus_services::Route::Default,
+            "tcp" | "rtt" => janus_services::Route::Default,
             "mqtt" if !self.mqtt_recovering && exact(topic) && !topic.trim().is_empty() => {
                 janus_services::Route::Topic(topic.to_owned())
             }
@@ -1034,7 +1036,10 @@ fn mqtt_footer(s: &Session, en: bool) -> String {
 
 impl JanusApp {
     pub(crate) fn network_route(&self) -> bool {
-        matches!(self.route, Route::Ble | Route::Tcp | Route::Mqtt)
+        matches!(
+            self.route,
+            Route::Ble | Route::Tcp | Route::Rtt | Route::Mqtt
+        )
     }
     pub(crate) fn network_status(&self) -> String {
         let k = self.route.key();
@@ -1334,7 +1339,7 @@ impl JanusApp {
             }
         }
         ui.search_language = Some(self.language);
-        if k != "ble" && !detached {
+        if matches!(k, "tcp" | "mqtt") && !detached {
             ui.editors.entry((k, 0)).or_insert_with(|| {
                 let editor = editor(k, w, cx);
                 if k == "tcp"
@@ -1611,21 +1616,21 @@ impl JanusApp {
     }
 
     pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
-        self.connect_network_source(route, echo, false, None, None, cx)
+        self.connect_network_source(route, echo, None, None, cx)
     }
     pub(super) fn connect_tcp_sidebar(&mut self, id: u64, epoch: u64, cx: &mut Cx<'_>) {
-        self.connect_network_source(Route::Tcp, false, false, Some((id, epoch)), None, cx);
+        self.connect_network_source(Route::Tcp, false, Some((id, epoch)), None, cx);
     }
     fn connect_network_source(
         &mut self,
         route: Route,
         echo: bool,
-        rtt_bridge: bool,
         source: Option<(u64, u64)>,
         mqtt_options: Option<MqttConnect>,
         cx: &mut Cx<'_>,
     ) {
         let k = route.key();
+        let rtt_bridge = route == Route::Rtt;
         if self.is_mock()
             || self.route != route
             || self.searching
@@ -1777,7 +1782,7 @@ impl JanusApp {
             Some((id, _)) => ui.fields.get(&id).and_then(|f| f.tcp_next.as_ref()),
             None => ui.editors.get(&(k, 0)),
         };
-        let (Some(net), Some(e)) = (&mut ui.network, editor) else {
+        let Some(net) = &mut ui.network else {
             return;
         };
         if net.busy.contains(&route) {
@@ -1791,8 +1796,17 @@ impl JanusApp {
         let mut p = if rfc {
             let Some(d) = &net.rfc_client else { return };
             d.profile(cx)
+        } else if rtt_bridge {
+            let mut profile = Profile::sample("rtt", 0);
+            profile.host = RTT_BRIDGE_ENDPOINT.ip().to_string();
+            profile.port = RTT_BRIDGE_ENDPOINT.port().to_string();
+            profile.client.clear();
+            profile.auth = false;
+            profile.tls = false;
+            profile
         } else {
-            e.snapshot(cx)
+            let Some(editor) = editor else { return };
+            editor.snapshot(cx)
         };
         if rtt_bridge {
             if ui
@@ -1805,12 +1819,12 @@ impl JanusApp {
                 cx.notify();
                 return;
             }
-            p.host = std::net::Ipv4Addr::LOCALHOST.to_string();
-            p.port = "19021".into();
         }
         p.host = p.host.trim().to_owned();
         p.port = p.port.trim().to_owned();
-        let ca = e.values.last().unwrap().1.read(cx).value().to_string();
+        let ca = editor
+            .and_then(|e| e.values.last())
+            .map_or_else(String::new, |(_, state)| state.read(cx).value().to_string());
         net.errors.remove(&route);
         let mqtt_websocket_path = mqtt_options.as_ref().and_then(|c| c.websocket_path.clone());
         if k == "mqtt"
@@ -1829,9 +1843,7 @@ impl JanusApp {
             return;
         }
         let chosen = if rtt_bridge {
-            Ok(NetworkTarget::RttBridge(
-                (std::net::Ipv4Addr::LOCALHOST, 19021).into(),
-            ))
+            Ok(NetworkTarget::RttBridge(RTT_BRIDGE_ENDPOINT.into()))
         } else if rfc {
             rfc2217::target(&p).map_err(UiNotice::Raw)
         } else {
@@ -2000,7 +2012,7 @@ impl JanusApp {
                         TerminalStartup::from(app.preferences.applied()).apply(&mut s);
                         ui.mock.sessions.insert(id, s);
                         if ui.active_tab(k).is_none()
-                            || (rtt_bridge && app.route == Route::Tcp)
+                            || (rtt_bridge && app.route == Route::Rtt)
                             || (app.route == route
                                 && source.is_some_and(|(source_id, _)| {
                                     ui.active_tab(k) == Some(source_id)
@@ -2417,6 +2429,15 @@ impl Network {
         devices.get(self.scan.selected?).cloned()
     }
 
+    pub(super) fn rtt_entry(&self, en: bool) -> (bool, Option<String>) {
+        (
+            self.busy.contains(&Route::Rtt),
+            self.errors
+                .get(&Route::Rtt)
+                .map(|error| error.localized(en).to_owned()),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn landing(
         &self,
@@ -2588,24 +2609,15 @@ impl Network {
                 );
             }
             if k == "tcp" {
-                footer = footer
-                    .child(
-                        crate::ui::regular_button(Button::new("network-echo"))
-                            .label(w("本机回显测试", "Local echo test"))
-                            .disabled(busy)
-                            .on_click(crate::JanusApp::window_listener(
-                                cx,
-                                move |app, _, _, cx| app.connect_network(route, true, cx),
-                            )),
-                    )
-                    .child(
-                        crate::ui::regular_button(Button::new("network-rtt-bridge"))
-                            .label(w("连接 RTT", "Connect RTT"))
-                            .disabled(busy)
-                            .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
-                                app.connect_network_source(Route::Tcp, false, true, None, None, cx)
-                            })),
-                    );
+                footer = footer.child(
+                    crate::ui::regular_button(Button::new("network-echo"))
+                        .label(w("本机回显测试", "Local echo test"))
+                        .disabled(busy)
+                        .on_click(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, _, _, cx| app.connect_network(route, true, cx),
+                        )),
+                );
             }
         }
         footer = footer.child(div().flex_1()).child(text(

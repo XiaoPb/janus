@@ -21,7 +21,7 @@ impl JanusApp {
         let title = route.title(self.language);
         let status = match route {
             Route::Home => {
-                let count = ["uart", "ble", "tcp", "mqtt"]
+                let count = ["uart", "ble", "tcp", "rtt", "mqtt"]
                     .into_iter()
                     .map(|kind| self.devices_ui.online_count(kind))
                     .sum::<usize>();
@@ -325,7 +325,7 @@ impl JanusApp {
 
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
-            Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
+            Route::Uart | Route::Ble | Route::Tcp | Route::Rtt | Route::Mqtt => {
                 return self.render_device_workspace(t, cx);
             }
             Route::Protocols if !self.is_mock() => {

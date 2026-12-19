@@ -543,6 +543,7 @@ mod search_tests {
             Route::Uart,
             Route::Ble,
             Route::Tcp,
+            Route::Rtt,
             Route::Mqtt,
             Route::Protocols,
             Route::Plot,
@@ -552,13 +553,13 @@ mod search_tests {
         .map(|route| tab_search_hit(route, 9, "shared".into(), Some("设备".into())))
         .collect();
         let hits = lookup("设备", entries);
-        assert_eq!(hits.len(), 7);
+        assert_eq!(hits.len(), 8);
         assert_eq!(
             hits.iter()
                 .map(|e| e.target.element_id())
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            7
+            8
         );
     }
 }

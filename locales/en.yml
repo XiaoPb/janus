@@ -158,6 +158,7 @@ module_home: Home
 module_uart: Serial
 module_ble: BLE
 module_tcp: TCP
+module_rtt: RTT
 module_mqtt: MQTT
 module_protocols: Protocols
 module_plot: Plot
@@ -166,6 +167,7 @@ module_settings: Settings
 start_uart: Connect serial
 start_ble: Scan and connect
 start_tcp: New connection
+start_rtt: New connection
 start_mqtt: Connect broker
 start_plot: Open dataset
 

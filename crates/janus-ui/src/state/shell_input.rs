@@ -108,7 +108,7 @@ pub(crate) struct ShellInput {
     pub shell: FocusHandle,
     pub tab: FocusHandle,
     pub toggle: FocusHandle,
-    pub modules: [FocusHandle; 9],
+    pub modules: [FocusHandle; Route::ALL.len()],
     pub rail_list: ScrollHandle,
     pub instance_list: ScrollHandle,
     pub hint: Option<Route>,

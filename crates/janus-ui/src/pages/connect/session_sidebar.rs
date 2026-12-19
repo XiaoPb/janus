@@ -9,7 +9,7 @@ const COLLAPSE_SLOP: f32 = space::XL;
 const DIVIDER: f32 = space::SM;
 
 pub(super) fn supported(kind: &str) -> bool {
-    matches!(kind, "uart" | "ble" | "tcp")
+    matches!(kind, "uart" | "ble" | "tcp" | "rtt")
 }
 
 #[derive(Clone, Copy, Debug)]
