@@ -723,10 +723,11 @@ pub(super) fn render(
         .gap(px(space::XS))
         .min_w_0()
         .max_w_full();
-    // The splitter is the sole entry to inline connection parameters.
-    // MQTT retains its existing protocol-specific workspace controls.
-    let has_legacy_dialog = !session_sidebar::supported(s.kind);
-    let count = TRACKS + OPTIONS;
+    // A collapsed hardware UART still needs access to the line controls.
+    // Preserve its Waveform action; the expanded layout has inline parameters.
+    let uses_device_sidebar = session_sidebar::supported(s.kind);
+    let uart_parameters = s.hardware && s.online && s.kind == "uart";
+    let count = TRACKS + OPTIONS + usize::from(uart_parameters);
     let waveform = || {
         let label = if en { "Waveform" } else { "波形" };
         let trigger = Button::new(("terminal-waveform", s.id))
@@ -766,12 +767,17 @@ pub(super) fn render(
                                     .flatten()
                             }),
                     )
-                    .children(actions.into_iter().enumerate().map(|(index, button)| {
-                        if !has_legacy_dialog && index == 5 {
-                            waveform()
+                    .children(actions.into_iter().enumerate().flat_map(|(index, button)| {
+                        if uses_device_sidebar && index == 5 {
+                            [
+                                uart_parameters.then(|| button.into_any_element()),
+                                Some(waveform()),
+                            ]
                         } else {
-                            button.into_any_element()
+                            [Some(button.into_any_element()), None]
                         }
+                        .into_iter()
+                        .flatten()
                     })),
             ),
     );
