@@ -230,9 +230,6 @@ fn line_controls(
                     app.uart_line_action(id, epoch, inline, command, w);
                     cx.notify();
                 }));
-            if !inline {
-                return button.label(label);
-            }
             let button = button
                 .flex_1()
                 .min_w_0()
@@ -250,17 +247,15 @@ fn line_controls(
                 button.child(Icon::new(IconId::Retry).size(px(control::INLINE_ICON)))
             }
         });
-    let mut body = col().child(if inline {
+    let mut body = col().child(
         div()
             .flex()
             .w_full()
             .min_w_0()
             .items_center()
             .gap(px(space::XS))
-            .children(buttons)
-    } else {
-        line().children(buttons)
-    });
+            .children(buttons),
+    );
     if state.failed {
         body = body.child(text(
             l("串口线路操作失败", "Serial line operation failed"),
