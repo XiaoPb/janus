@@ -1087,6 +1087,25 @@ fn mqtt_footer(s: &Session, en: bool) -> String {
     status_config::message_summary(snapshot.cached_rx, snapshot.total_rx, en)
 }
 
+fn network_status_label(session: &Session) -> &str {
+    match (session.kind, session.online) {
+        (_, false) | ("ble", _) => session.name(),
+        ("mqtt", _) => &session.profile.client,
+        ("rtt", _) => "RTT",
+        _ => "TCP",
+    }
+}
+
+#[test]
+fn rtt_footer_uses_rtt_instead_of_the_underlying_tcp_socket() {
+    let mut rtt = Session::new(1, "rtt", 0);
+    rtt.online = true;
+    assert_eq!(network_status_label(&rtt), "RTT");
+    let mut tcp = Session::new(2, "tcp", 0);
+    tcp.online = true;
+    assert_eq!(network_status_label(&tcp), "TCP");
+}
+
 impl JanusApp {
     pub(crate) fn network_route(&self) -> bool {
         matches!(
@@ -1202,13 +1221,7 @@ impl JanusApp {
         };
         format!(
             "{} · {state}{mqtt_present}{mqtt_expiry}{}{}{}    {}    TX {} B",
-            if !s.online || k == "ble" {
-                s.name()
-            } else if k == "mqtt" {
-                &s.profile.client
-            } else {
-                "TCP"
-            },
+            network_status_label(s),
             if rfc {
                 format!(
                     " · RFC 2217 · {} · {}",
