@@ -4834,10 +4834,11 @@ fn render_workspace_inner(
 
 fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let button = if en { "Connect RTT" } else { "连接 RTT" };
-    let (busy, error) = ui
+    let (port, busy, error) = ui
         .network
         .as_ref()
-        .map_or((true, None), |net| net.rtt_entry(en));
+        .map_or((None, true, None), |net| net.rtt_entry(en));
+    let port_label = if en { "Port" } else { "端口" };
     col()
         .size_full()
         .p(px(space::MD))
@@ -4862,14 +4863,23 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                     line()
                         .w_full()
                         .justify_between()
-                        .child(text(
-                            format!("J-Link · {}", network::RTT_BRIDGE_ENDPOINT),
-                            t.ink,
-                        ))
+                        .child(text("J-Link · 127.0.0.1", t.ink))
+                        .children(port.map(|port| {
+                            line()
+                                .gap(px(space::SM))
+                                .child(text(port_label, t.ink_muted))
+                                .child(
+                                    div().w(px(control::COMFORTABLE * 2.)).child(
+                                        crate::ui::regular_input(port)
+                                            .aria_label(port_label)
+                                            .disabled(busy),
+                                    ),
+                                )
+                        }))
                         .child(
                             crate::ui::regular_button(Button::new("network-rtt-bridge"))
                                 .label(button)
-                                .disabled(busy)
+                                .disabled(busy || port.is_none())
                                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                                     app.connect_network(crate::Route::Rtt, false, cx)
                                 })),

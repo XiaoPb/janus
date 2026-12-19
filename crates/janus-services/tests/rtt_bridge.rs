@@ -112,3 +112,57 @@ fn bridge_rejects_non_loopback_and_zero_port_before_dialing() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{addr}: {error}");
     }
 }
+
+#[test]
+fn independent_bridge_ports_keep_sources_separate() {
+    let make_peer = |sample| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket.write_all(&[sample]).unwrap();
+            let mut reply = [0];
+            socket.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [sample + 10]);
+        });
+        (addr, peer)
+    };
+    let mut app = AppService::new();
+    let events = app.subscribe(EventFilter::all().event_kind(AppEventKind::Transport));
+    let fixtures = [1, 2].map(|sample| {
+        let (addr, peer) = make_peer(sample);
+        let key = app
+            .attach_network(NetworkTarget::RttBridge(addr).open().unwrap())
+            .unwrap();
+        (key, sample, peer)
+    });
+    assert_ne!(fixtures[0].0, fixtures[1].0);
+    let app = app.into_background().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut seen = std::collections::HashSet::new();
+    while seen.len() < fixtures.len() {
+        if let AppEvent::Transport {
+            session,
+            event: TransportEvent::Data { packet, .. },
+            ..
+        } = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            && packet.direction == Direction::Rx
+        {
+            let (_, sample, _) = fixtures.iter().find(|(key, _, _)| *key == session).unwrap();
+            assert_eq!(packet.payload.as_ref(), &[*sample]);
+            assert!(seen.insert(session));
+            app.lock()
+                .unwrap()
+                .send_request(session, SendRequest::bytes(vec![*sample + 10]))
+                .unwrap();
+        }
+    }
+    for (_, _, peer) in fixtures {
+        peer.join().unwrap();
+    }
+}

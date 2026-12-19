@@ -18,8 +18,15 @@ use std::sync::Arc;
 pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
-pub(super) const RTT_BRIDGE_ENDPOINT: std::net::SocketAddrV4 =
-    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 19021);
+const RTT_BRIDGE_PORT: u16 = 19021;
+
+fn rtt_bridge_endpoint(port: &str) -> Result<std::net::SocketAddr, UiNotice> {
+    let port = port
+        .trim()
+        .parse::<std::num::NonZeroU16>()
+        .map_err(|_| UiNotice::PortRange)?;
+    Ok((std::net::Ipv4Addr::LOCALHOST, port.get()).into())
+}
 // Store the reason, never a label formatted in the locale of the triggering event.
 #[derive(Debug)]
 enum UiNotice {
@@ -392,6 +399,7 @@ pub(super) struct Network {
     history_error: bool,
     history_writer: Option<history::Writer>,
     tcp_server: tcp_server::ServerUi,
+    rtt_port: Option<Entity<InputState>>,
     rfc_client: Option<rfc2217::Draft>,
     rfc_server: rfc2217::ServerUi,
 }
@@ -1263,6 +1271,11 @@ impl JanusApp {
             net.history_error = result.is_err();
             net.history = Some(result.unwrap_or_default());
         }
+        if k == "rtt" && !detached {
+            net.rtt_port.get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(w, cx).default_value(RTT_BRIDGE_PORT.to_string()))
+            });
+        }
         if k == "tcp" && !detached {
             net.tcp_server.ensure(
                 net.history
@@ -1793,13 +1806,26 @@ impl JanusApp {
             && !echo
             && !rtt_bridge
             && net.tcp_server.rfc_client_selected();
+        let rtt_endpoint = if rtt_bridge {
+            let Some(port) = &net.rtt_port else { return };
+            match rtt_bridge_endpoint(&port.read(cx).value()) {
+                Ok(endpoint) => Some(endpoint),
+                Err(error) => {
+                    net.errors.insert(route, error);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let mut p = if rfc {
             let Some(d) = &net.rfc_client else { return };
             d.profile(cx)
-        } else if rtt_bridge {
+        } else if let Some(endpoint) = rtt_endpoint {
             let mut profile = Profile::sample("rtt", 0);
-            profile.host = RTT_BRIDGE_ENDPOINT.ip().to_string();
-            profile.port = RTT_BRIDGE_ENDPOINT.port().to_string();
+            profile.host = endpoint.ip().to_string();
+            profile.port = endpoint.port().to_string();
             profile.client.clear();
             profile.auth = false;
             profile.tls = false;
@@ -1808,17 +1834,16 @@ impl JanusApp {
             let Some(editor) = editor else { return };
             editor.snapshot(cx)
         };
-        if rtt_bridge {
-            if ui
-                .mock
-                .sessions
-                .values()
-                .any(|s| s.online && s.network.as_ref().is_some_and(|link| link.rtt_bridge))
-            {
-                net.errors.insert(route, UiNotice::DeviceConnected);
-                cx.notify();
-                return;
-            }
+        if rtt_bridge
+            && ui.mock.sessions.values().any(|session| {
+                session.online
+                    && session.network.as_ref().is_some_and(|link| link.rtt_bridge)
+                    && session.profile.port == p.port
+            })
+        {
+            net.errors.insert(route, UiNotice::DeviceConnected);
+            cx.notify();
+            return;
         }
         p.host = p.host.trim().to_owned();
         p.port = p.port.trim().to_owned();
@@ -1842,8 +1867,8 @@ impl JanusApp {
             cx.notify();
             return;
         }
-        let chosen = if rtt_bridge {
-            Ok(NetworkTarget::RttBridge(RTT_BRIDGE_ENDPOINT.into()))
+        let chosen = if let Some(endpoint) = rtt_endpoint {
+            Ok(NetworkTarget::RttBridge(endpoint))
         } else if rfc {
             rfc2217::target(&p).map_err(UiNotice::Raw)
         } else {
@@ -2429,8 +2454,12 @@ impl Network {
         devices.get(self.scan.selected?).cloned()
     }
 
-    pub(super) fn rtt_entry(&self, en: bool) -> (bool, Option<String>) {
+    pub(super) fn rtt_entry(
+        &self,
+        en: bool,
+    ) -> (Option<&Entity<InputState>>, bool, Option<String>) {
         (
+            self.rtt_port.as_ref(),
             self.busy.contains(&Route::Rtt),
             self.errors
                 .get(&Route::Rtt)
@@ -3262,6 +3291,33 @@ mod tests {
             "broker.emqx.io"
         );
     }
+    #[test]
+    fn rtt_bridge_accepts_custom_port_but_not_host_or_invalid_port() {
+        assert_eq!(
+            rtt_bridge_endpoint(" 29800 ").unwrap().to_string(),
+            "127.0.0.1:29800"
+        );
+        assert_eq!(
+            rtt_bridge_endpoint(&RTT_BRIDGE_PORT.to_string())
+                .unwrap()
+                .port(),
+            19021
+        );
+        for input in [
+            "",
+            "0",
+            "65536",
+            "-1",
+            "127.0.0.1:19021",
+            "example.com:1234",
+        ] {
+            assert!(
+                matches!(rtt_bridge_endpoint(input), Err(UiNotice::PortRange)),
+                "{input}"
+            );
+        }
+    }
+
     #[test]
     fn configuration_is_inert_and_accepts_tcp_hostnames_and_remote_addresses() {
         let mut p = defaults("tcp");
