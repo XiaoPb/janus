@@ -3786,6 +3786,11 @@ fn terminal(
 ) -> AnyElement {
     let ui = host.ui;
     let supported = session_sidebar::supported(s.kind);
+    let decoded = s
+        .network
+        .as_ref()
+        .filter(|link| link.show_rtt_defmt && !s.display_hex && !s.screen_visible())
+        .and_then(|link| link.rtt_defmt.as_ref());
     let width = f.sidebar.visible_width(ui.workspace_width);
     let expanded = supported && width.is_some();
     let probe = ui.composer_probe.as_ref();
@@ -3826,7 +3831,42 @@ fn terminal(
                 ),
         );
     let mut bar = bar.child(div().flex_1());
-    if !expanded {
+    if !s.screen_visible()
+        && !s.display_hex
+        && let Some(link) = s.network.as_ref().filter(|link| link.rtt_defmt.is_some())
+    {
+        let (id, epoch) = (s.id, s.epoch);
+        let decode = crate::ui::regular_button(Button::new(("rtt-defmt-view", id))).label("defmt");
+        let decode = if link.show_rtt_defmt {
+            decode.primary()
+        } else {
+            decode.ghost()
+        };
+        bar = bar.child(decode.on_click(JanusApp::window_listener(
+            cx,
+            move |app, _, window, cx| {
+                app.with_session_window(window, cx, |app, _, cx| {
+                    if app.route == crate::Route::Rtt
+                        && app.devices_ui.active_terminal_id("rtt") == Some(id)
+                        && let Some(s) = app
+                            .devices_ui
+                            .mock
+                            .sessions
+                            .get_mut(&id)
+                            .filter(|s| s.epoch == epoch)
+                        && let Some(link) =
+                            s.network.as_mut().filter(|link| link.rtt_defmt.is_some())
+                    {
+                        link.show_rtt_defmt = !link.show_rtt_defmt;
+                        cx.notify();
+                    }
+                });
+            },
+        )));
+    }
+    if decoded.is_some() {
+        bar = bar.child(tool(Action::Connection, "断开", !s.online, cx));
+    } else if !expanded {
         bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
     }
     let card = || {
@@ -4299,6 +4339,26 @@ fn terminal(
                     )
                 })
                 .occlude(true),
+        );
+    } else if let Some(log) = decoded {
+        page = page.child(
+            col()
+                .id(("rtt-defmt-log", s.id))
+                .flex_1()
+                .min_h(px(min_height))
+                .overflow_y_scroll()
+                .p(px(space::MD))
+                .font_family(typography.family.clone())
+                .text_size(px(typography.size))
+                .children(
+                    log.lines()
+                        .rev()
+                        .take(200)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|row| text(row.to_owned(), t.ink)),
+                ),
         );
     } else {
         page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(min_height)));

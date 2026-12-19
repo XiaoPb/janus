@@ -166,3 +166,37 @@ fn independent_bridge_ports_keep_sources_separate() {
         peer.join().unwrap();
     }
 }
+
+#[test]
+fn rtt_bridge_feeds_the_standard_waveform_binding() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut app = AppService::new();
+    let ready = NetworkTarget::RttBridge(listener.local_addr().unwrap())
+        .open()
+        .unwrap();
+    let key = app.attach_network(ready).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let route = app
+        .bind_protocol(
+            app.stream_binding(key.session_id).unwrap(),
+            "wave-text",
+            1,
+            None,
+        )
+        .unwrap();
+    peer.write_all(b"a:2,b:").unwrap();
+    peer.write_all(b"3\rb:4\r\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.protocol_summary(route).unwrap().records < 2 {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let snapshot = app.protocol_snapshot(route, 0).unwrap();
+    assert_eq!(
+        snapshot.records[0].fields,
+        [("a".into(), 2.), ("b".into(), 3.)]
+    );
+    assert_eq!(snapshot.records[1].fields, [("b".into(), 4.)]);
+    app.disconnect(key.session_id).unwrap();
+}

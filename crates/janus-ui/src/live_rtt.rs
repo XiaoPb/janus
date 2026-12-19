@@ -4,6 +4,7 @@ use janus_services::rtt::{Catalog, Config, Location, ProbeChoice, ProbeId};
 
 pub(crate) struct Draft {
     pub mode_usb: bool,
+    pub defmt: bool,
     scanning: bool,
     scanned: bool,
     reading_channels: bool,
@@ -23,6 +24,7 @@ impl Draft {
             |value: &'static str| cx.new(|cx| InputState::new(w, cx).default_value(value));
         Self {
             mode_usb: false,
+            defmt: false,
             scanning: false,
             scanned: false,
             reading_channels: false,
@@ -188,6 +190,22 @@ impl Draft {
         let down = self
             .channel_select(down_label, false, en, cx)
             .unwrap_or_else(|| field(down_label, &self.down));
+        let decode = crate::ui::regular_button(Button::new("rtt-defmt-config")).label("defmt");
+        let decode = if self.defmt { decode.primary() } else { decode };
+        let decode =
+            decode
+                .disabled(busy)
+                .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
+                    if let Some(net) = app.devices_ui.network.as_mut()
+                        && !net.busy.contains(&Route::Rtt)
+                        && let Some(draft) = net.rtt_usb.as_mut()
+                        && draft.mode_usb
+                        && !draft.reading_channels
+                    {
+                        draft.defmt = !draft.defmt;
+                        cx.notify();
+                    }
+                }));
         let inspect = crate::ui::regular_button(Button::new("rtt-read-channels"))
             .label(w("读取通道", "Read channels"))
             .disabled(busy || self.scanning || self.probe.is_none())
@@ -239,7 +257,7 @@ impl Draft {
                     .child(inspect),
             )
             .child(
-                line().justify_end().child(
+                line().justify_end().gap(px(space::SM)).child(decode).child(
                     crate::ui::regular_button(Button::new("network-rtt-usb"))
                         .primary()
                         .label(w("连接 RTT", "Connect RTT"))

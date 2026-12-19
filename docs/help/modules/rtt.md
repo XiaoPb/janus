@@ -19,6 +19,14 @@
 4. 点击 **连接 RTT** 开启独立会话。每个探针同时只由一个 Janus USB 会话使用，一次选择一条 Up 和一条 Down；更换通道时先断开，再从新建连接重新选择。通道列表不会读取 Up 缓冲区中的数据。
 5. Windows 的 J-Link USB 直连需要兼容的 WinUSB 接口；不想更换驱动时仍可用本机桥接。Linux 可能需要 udev 权限，macOS 按 probe-rs 的探针要求准备。[探针准备说明](https://probe.rs/docs/getting-started/probe-setup/)
 
+## defmt 日志
+
+在 USB 直连中选择与固件匹配的 ELF 和 Up 通道，连接前开启 **defmt**。收发页的 **defmt** 按钮可在解码日志与原始收发之间切换。支持 ELF 声明的 raw、rzCOBS 编码。原始字节仍用于录制和协议解析；raw 中途缺字节时需重新连接恢复，rzCOBS 会等待下一帧边界。
+
+## Lua 自动化
+
+已连接的 RTT 会话可以在 Lua 页面手动授权，作为当前设备或附加设备。它在 Lua 中的传输类型是 `rtt`，使用通用字节收发与协议 API。只读 USB 会话不要勾选写入。RTT 没有跨重启的自动化设备绑定，Lua 不会主动打开探针。
+
 ## 注意事项
 
 - 有 ANSI/VT100 输出时，可通过收发标题旁的图标切换终端。USB 会话未选 Down 时只显示内容，不发送键盘输入。

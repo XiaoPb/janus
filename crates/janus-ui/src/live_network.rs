@@ -10,6 +10,8 @@ pub(super) mod mqtt;
 mod rfc2217;
 #[path = "live_rtt.rs"]
 mod rtt;
+#[path = "live_rtt_defmt.rs"]
+mod rtt_defmt;
 #[path = "live_tcp_server.rs"]
 mod tcp_server;
 use super::*;
@@ -41,6 +43,7 @@ enum UiNotice {
     InvalidConnection,
     RttConnectionFailed,
     RttUsbInvalid,
+    RttDefmtElf,
     CloseProfileTab,
     ProfileNameRequired,
     ProfileSaveFailed,
@@ -68,6 +71,10 @@ impl UiNotice {
             ),
             Self::ClientIdInUse => ("客户端 ID 已使用", "Client ID already in use"),
             Self::DeviceConnected => ("设备已连接", "Device already connected"),
+            Self::RttDefmtElf => (
+                "defmt 需选择 Up 通道及匹配的 ELF",
+                "defmt requires an Up channel and a matching ELF",
+            ),
             Self::RttUsbInvalid => (
                 "请检查芯片、核、控制块和通道",
                 "Check chip, core, control block and channels",
@@ -256,6 +263,8 @@ pub(crate) struct Link {
     pub(super) rtt_bridge: bool,
     pub(crate) rtt_read_only: bool,
     pub(super) rtt_channels: Option<janus_services::rtt::Catalog>,
+    pub(super) rtt_defmt: Option<rtt_defmt::Log>,
+    pub(super) show_rtt_defmt: bool,
     pub(super) inline_selection: Option<(u64, u64)>,
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     mqtt_clean_session: bool,
@@ -654,6 +663,8 @@ impl Link {
             rtt_bridge: false,
             rtt_read_only: false,
             rtt_channels: None,
+            rtt_defmt: None,
+            show_rtt_defmt: false,
             inline_selection: None,
             tcp_tab_endpoint: None,
             mqtt_clean_session: true,
@@ -898,6 +909,18 @@ impl DeviceWorkspace {
         Ok(hold)
     }
 
+    pub(crate) fn rtt_automation_write_allowed(&self, key: SessionKey) -> bool {
+        self.mock.sessions.get(&key.session_id).is_some_and(|s| {
+            s.kind == "rtt"
+                && s.hardware
+                && s.online
+                && s.epoch == key.epoch
+                && s.network
+                    .as_ref()
+                    .is_some_and(|link| link.key == key && !link.rtt_read_only)
+        })
+    }
+
     pub(crate) fn automation_routes(
         &self,
         key: SessionKey,
@@ -957,6 +980,11 @@ impl DeviceWorkspace {
         let link = s.network.as_mut().unwrap();
         match event {
             TransportEvent::Data { packet, .. } => {
+                if packet.direction == Direction::Rx
+                    && let Some(log) = &mut link.rtt_defmt
+                {
+                    log.feed(&packet.payload);
+                }
                 let path = janus_services::ble::Path::from_route(&packet.route);
                 if packet.direction == Direction::Rx
                     && link
@@ -1830,6 +1858,22 @@ impl JanusApp {
             None
         };
         let rtt_read_only = rtt_usb.as_ref().is_some_and(|config| config.down.is_none());
+        let rtt_defmt = if let Some(config) = &rtt_usb
+            && net.rtt_usb.as_ref().is_some_and(|draft| draft.defmt)
+        {
+            match &config.location {
+                janus_services::rtt::Location::Elf(path) if config.up.is_some() => {
+                    Some(path.clone())
+                }
+                _ => {
+                    net.errors.insert(route, UiNotice::RttDefmtElf);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let rtt_endpoint = if rtt_bridge && rtt_usb.is_none() {
             let Some(port) = &net.rtt_port else { return };
             match rtt_bridge_endpoint(&port.read(cx).value()) {
@@ -1998,24 +2042,32 @@ impl JanusApp {
         net.busy.insert(route);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let ready = cx
+            let (ready, failed_defmt) = cx
                 .background_executor()
-                .spawn(async move { target.open() })
+                .spawn(async move {
+                    let decoder = rtt_defmt.as_deref().map(rtt_defmt::Log::open).transpose();
+                    let failed_defmt = decoder.is_err();
+                    let ready = decoder
+                        .and_then(|decoder| target.open().map(|prepared| (prepared, decoder)));
+                    (ready, failed_defmt)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let ui = &mut app.devices_ui;
                 let Some(net) = &mut ui.network else { return };
                 net.busy.remove(&route);
-                match ready.map_err(|e| e.to_string()).and_then(|prepared| {
-                    let endpoint = prepared.endpoint.clone();
-                    let peer_endpoint = prepared.peer_endpoint;
-                    let rtt_channels = prepared.rtt_channels.clone();
-                    app.service
-                        .attach_network(prepared)
-                        .map(|key| (key, endpoint, peer_endpoint, rtt_channels))
-                        .map_err(|e| e.to_string())
-                }) {
-                    Ok((key, endpoint, peer_endpoint, rtt_channels)) => {
+                match ready
+                    .map_err(|e| e.to_string())
+                    .and_then(|(prepared, decoder)| {
+                        let endpoint = prepared.endpoint.clone();
+                        let peer_endpoint = prepared.peer_endpoint;
+                        let rtt_channels = prepared.rtt_channels.clone();
+                        app.service
+                            .attach_network(prepared)
+                            .map(|key| (key, endpoint, peer_endpoint, rtt_channels, decoder))
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok((key, endpoint, peer_endpoint, rtt_channels, decoder)) => {
                         // The background open waited for Opened (after validated
                         // MQTT CONNACK). A subsequent remote close or reconnect
                         // can clear current readiness but cannot undo that success.
@@ -2055,6 +2107,8 @@ impl JanusApp {
                         link.rtt_bridge = rtt_bridge;
                         link.rtt_channels = rtt_channels;
                         link.rtt_read_only = rtt_read_only;
+                        link.show_rtt_defmt = decoder.is_some();
+                        link.rtt_defmt = decoder;
                         link.mqtt_clean_session = mqtt_clean_session;
                         if let Some(version) = mqtt_version {
                             // Captured before dialing; successful Opened is exact to this protocol.
@@ -2090,7 +2144,14 @@ impl JanusApp {
                         if rfc {
                             net.tcp_server.rfc_failure = Some(false);
                         } else if rtt_bridge {
-                            net.errors.insert(route, UiNotice::RttConnectionFailed);
+                            net.errors.insert(
+                                route,
+                                if failed_defmt {
+                                    UiNotice::RttDefmtElf
+                                } else {
+                                    UiNotice::RttConnectionFailed
+                                },
+                            );
                         } else if let Some((id, epoch)) = source {
                             if let Some(s) =
                                 ui.mock.sessions.get_mut(&id).filter(|s| s.epoch == epoch)

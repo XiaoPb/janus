@@ -19,6 +19,14 @@
 4. Click **Connect RTT** to open a dedicated session. Janus uses one native session per probe, with one selected Up and one selected Down channel. To change channels, disconnect and return to **New connection**. Reading the channel list does not consume Up data.
 5. J-Link USB Direct on Windows requires a compatible WinUSB interface; use the local bridge to keep the existing driver. Linux may need udev permissions. Follow the [probe setup instructions](https://probe.rs/docs/getting-started/probe-setup/) for each platform.
 
+## defmt logs
+
+In USB Direct, choose the firmware’s matching ELF and an Up channel, then enable **defmt** before connecting. Use **defmt** in the session to switch between decoded logs and raw I/O. The decoder supports raw and rzCOBS encodings declared by the ELF. Recording and other parsers still receive the original bytes. If raw decoding loses synchronization, reconnect; rzCOBS can recover at the next frame boundary.
+
+## Lua automation
+
+Grant access to an already connected RTT session on the Lua page, as the current device or an additional device. Lua reports its transport as `rtt`; use the generic byte and protocol APIs. Do not grant write access to a read-only USB session. RTT has no persistent automation device binding, and Lua does not open probes.
+
 ## Things to know
 
 - For ANSI/VT100 output, use the icon next to the receive/transmit title to switch to the terminal. A USB session without a Down channel displays output without sending keystrokes.
