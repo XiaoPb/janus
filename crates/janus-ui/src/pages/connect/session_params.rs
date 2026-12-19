@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::Selectable;
 use janus_services::{
     ConnectParams, Parity, RequestId, SerialLineControl, SerialLineStatus, SessionKey,
     TransportEvent,
@@ -210,58 +211,56 @@ fn line_controls(
         Rts(!state.outputs[1]),
         Break(!state.outputs[2]),
     ];
-    let mut buttons = requests
+    let short = ["DTR", "RTS", "Break"];
+    let buttons = requests
         .into_iter()
         .map(Some)
         .chain([None])
         .enumerate()
         .map(|(index, command)| {
-            let label = if index == 3 {
-                l("读取线路状态", "Read line status")
-            } else if state.outputs[index] {
-                clear[index]
-            } else {
-                labels[index]
-            };
-            let caption = if inline && index == 3 {
-                l("读取状态", "Read lines")
-            } else {
-                label
+            let pressed = state.outputs.get(index).copied();
+            let label = match pressed {
+                Some(true) => clear[index],
+                Some(false) => labels[index],
+                None => l("读取线路状态", "Read line status"),
             };
             let button = crate::ui::regular_button(Button::new(format!("uart-line-{id}-{index}")))
-                .label(caption)
                 .disabled(busy)
                 .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                     app.uart_line_action(id, epoch, inline, command, w);
                     cx.notify();
                 }));
-            if inline {
-                button
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(space::XS))
-                    .accessibility_label(label)
-                    .tooltip(label)
+            if !inline {
+                return button.label(label);
+            }
+            let button = button
+                .flex_1()
+                .min_w_0()
+                .p_0()
+                .accessibility_label(label)
+                .tooltip(label);
+            if let Some(active) = pressed {
+                button.selected(active).toggled(active).child(
+                    div()
+                        .text_xs()
+                        .when(active && !busy, |label| label.text_color(rgb(t.accent)))
+                        .child(short[index]),
+                )
             } else {
-                button
+                button.child(Icon::new(IconId::Retry).size(px(control::INLINE_ICON)))
             }
         });
-    let mut body = if inline {
-        let row = || {
-            div()
-                .flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap(px(space::SM))
-        };
-        col()
+    let mut body = col().child(if inline {
+        div()
+            .flex()
+            .w_full()
             .min_w_0()
-            .child(row().children(buttons.by_ref().take(2)))
-            .child(row().children(buttons))
+            .items_center()
+            .gap(px(space::XS))
+            .children(buttons)
     } else {
-        col().child(line().children(buttons))
-    };
+        line().children(buttons)
+    });
     if state.failed {
         body = body.child(text(
             l("串口线路操作失败", "Serial line operation failed"),
