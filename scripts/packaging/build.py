@@ -163,9 +163,11 @@ def windows(tmp):
     staged = stage_executables(source, sign)
     licenses(source)
     examples = stage_lua_examples(source)
+    (source / "janus-delivery-kind").write_bytes(b"portable\n")
     archive = OUT / f"{STEM}-portable.zip"
     shutil.make_archive(str(archive.with_suffix("")), "zip", tmp, "Janus")
-    expect_zip_files(archive, [path.relative_to(tmp).as_posix() for path in [*staged, *examples]])
+    expect_zip_files(archive, [path.relative_to(tmp).as_posix() for path in [*staged, *examples, source / "janus-delivery-kind"]])
+    (source / "janus-delivery-kind").write_bytes(b"setup\n")
     installer = OUT / f"{STEM}-setup.exe"
     subprocess.run(["makensis", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
                     *(["/DWITH_LUA"] if with_lua() else []), f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
@@ -175,6 +177,7 @@ def windows(tmp):
     artifacts = [archive, installer]
     if expanded_formats():
         from windows_msi import build_msi
+        (source / "janus-delivery-kind").write_bytes(b"msi\n")
         msi = OUT / f"{STEM}.msi"
         build_msi(source, msi, VERSION, with_lua())
         if sign:

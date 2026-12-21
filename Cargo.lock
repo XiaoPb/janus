@@ -4339,11 +4339,13 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "unicode-width 0.2.3",
  "vte",
  "windows 0.62.2",
+ "zip",
 ]
 
 [[package]]

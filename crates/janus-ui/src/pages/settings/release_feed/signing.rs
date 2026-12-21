@@ -98,7 +98,7 @@ pub(super) fn verify(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pages::settings::release_feed::{ASSET_ROOT, TAG_ROOT};
     use serde_json::json;
@@ -107,14 +107,14 @@ mod tests {
     const STEM: &str = "janus-1.1.0-windows-x86_64";
     // Generated and verified by Minisign 0.12 with a disposable test key.
     // The corresponding private key is not retained.
-    const KEY: &str = "RWQHHts98br025W+0B3jeIXNkx4I92VVCnYLMggFTF2AcI6wTuAo+d3Q";
+    pub(crate) const KEY: &str = "RWQHHts98br025W+0B3jeIXNkx4I92VVCnYLMggFTF2AcI6wTuAo+d3Q";
     const OTHER_KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-    const SIGNATURE: &[u8] = b"untrusted comment: signature from minisign secret key\n\
+    pub(crate) const SIGNATURE: &[u8] = b"untrusted comment: signature from minisign secret key\n\
 RUQHHts98br026SS+PaQSERKPCs4XWW5itcar2P1YsEWVwvjrf8wgHCE/J6vxVq0wBAtYgerjp0iDK/qFTVrpE5dv9dcTnLpPAY=\n\
 trusted comment: test fixture only\n\
 8LjIh0iKacyJ1brIY9iYVrFNqdMOJRiVSkBl3AqSca42vmfvkMn8k+7Tm85yp/GLz5kOj1qio0Kx+tvOXYa+Dw==\n";
 
-    fn manifest() -> Vec<u8> {
+    pub(crate) fn manifest() -> Vec<u8> {
         [
             ("ab", "-portable.zip"),
             ("cd", "-setup.exe"),

@@ -353,6 +353,14 @@ pub struct DeviceWorkspace {
     toolbar_probe: Option<terminal_toolbar::Probe>,
 }
 impl DeviceWorkspace {
+    #[cfg(windows)]
+    pub(crate) fn busy_for_restart(&self) -> bool {
+        !self.requests.is_empty()
+            || self
+                .network
+                .as_ref()
+                .is_some_and(|net| net.busy_for_restart())
+    }
     // A landing is a draft, never an open request. Only replace an untouched
     // draft when applied defaults change. Recent profiles and edits stay per target.
     fn sync_landing_editor(

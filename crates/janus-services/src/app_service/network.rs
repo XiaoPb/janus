@@ -492,6 +492,18 @@ pub(super) struct TcpListeners {
 }
 
 #[test]
+fn listener_without_session_blocks_restart_until_stopped() {
+    let mut app = AppService::with_mode(ServiceMode::Hardware);
+    assert!(app.idle_for_restart());
+    let listener = app
+        .start_tcp_listener("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    assert!(!app.idle_for_restart());
+    app.stop_tcp_listener(listener.id).unwrap();
+    assert!(app.idle_for_restart());
+}
+
+#[test]
 fn duplicate_listener_reports_address_in_use() {
     let mut app = AppService::with_mode(ServiceMode::Hardware);
     let first = app
@@ -955,6 +967,18 @@ fn rfc_server_io(e: io::Error) -> Error {
 }
 
 impl AppService {
+    /// Include pending transport handles and listener-only sessions, not merely
+    /// connected tabs visible to the UI.
+    pub fn idle_for_restart(&self) -> bool {
+        self.connections.is_empty()
+            && self.devices.connected_ids().is_empty()
+            && self.mqtt_sessions.is_empty()
+            && self.recordings.values().all(|r| r.done())
+            && self.csv_monitors.values().all(|m| m.finished())
+            && self.tcp_listeners.listeners.is_empty()
+            && self.rfc2217_servers.servers.is_empty()
+            && !self.automation.any_active()
+    }
     pub(super) fn ensure_serial_not_bridged(&self, path: &str) -> Result<(), Error> {
         if self.rfc2217_servers.servers.is_empty() {
             return Ok(());

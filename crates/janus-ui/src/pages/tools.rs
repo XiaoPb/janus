@@ -123,6 +123,21 @@ pub(crate) struct SearchTool {
 pub(crate) struct ToolCursor(Tool, usize);
 
 impl Toolbox {
+    #[cfg(windows)]
+    pub(crate) fn busy_for_restart(&self, cx: &App) -> bool {
+        self.record_selecting
+            || self.ota.busy(Ota)
+            || self.ota.busy(Goodix)
+            || self.factory.busy_for_restart()
+            || self
+                .automation
+                .as_ref()
+                .is_some_and(|ws| ws.busy_for_restart(cx))
+            || self
+                .automation_drafts
+                .values()
+                .any(|ws| ws.busy_for_restart(cx))
+    }
     pub(crate) fn catalog_visible(&self, hardware: bool) -> bool {
         matches!(self.active, Catalog | DeviceCatalog)
             || (hardware

@@ -235,6 +235,10 @@ impl Editor {
     pub(super) fn reset_grant(&mut self) {
         self.grant = Grant::default();
     }
+    #[cfg(windows)]
+    pub(super) fn busy_for_restart(&self, lib: &Library, cx: &App) -> bool {
+        self.cancel.is_some() || self.is_dirty(lib, cx)
+    }
     pub(super) fn is_dirty(&self, lib: &Library, cx: &App) -> bool {
         let n = self.name.read(cx).value();
         let s = self.source.read(cx).value();

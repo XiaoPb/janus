@@ -1,4 +1,4 @@
-//! User-facing update checks; package download and installation are separate.
+//! User-facing signed release check, background download and explicit restart.
 use super::release_feed::{self, Channel, Check};
 use super::visual::word;
 use super::*;
@@ -16,11 +16,36 @@ pub(super) struct State {
     checked_at: Option<jiff::Zoned>,
     result: Option<Result<Check, release_feed::FeedError>>,
     save_failed: bool,
+    #[cfg(windows)]
+    download: Download,
+    #[cfg(windows)]
+    restart_blocked: bool,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+enum Download {
+    #[default]
+    Idle,
+    Fetching(std::sync::Arc<std::sync::Mutex<(u64, u64)>>),
+    Ready(Box<crate::update_install::Ready>),
+    Preparing,
+    Failed,
 }
 
 impl State {
-    fn due(&self, now: Instant) -> bool {
+    fn can_check(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(
+            self.download,
+            Download::Fetching(_) | Download::Ready(_) | Download::Preparing
+        ) {
+            return false;
+        }
         !self.in_flight
+    }
+    fn due(&self, now: Instant) -> bool {
+        self.can_check()
             && self
                 .last_started
                 .is_none_or(|last| now.saturating_duration_since(last) >= CHECK_INTERVAL)
@@ -31,10 +56,22 @@ impl State {
         self.last_started = None;
         self.checked_at = None;
         self.result = None;
+        #[cfg(windows)]
+        {
+            self.download = Download::Idle;
+            self.restart_blocked = false;
+        }
     }
 }
 
 fn set_options(p: &mut Preferences, channel: Option<Channel>, auto: bool) {
+    #[cfg(windows)]
+    if matches!(
+        p.updates.download,
+        Download::Preparing | Download::Fetching(_)
+    ) {
+        return;
+    }
     if !crate::windows_delivery::current().github_checks() {
         return;
     }
@@ -82,7 +119,7 @@ fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     if !crate::windows_delivery::current().github_checks()
         || app.is_mock()
         || app.preferences.memory_only
-        || app.preferences.updates.in_flight
+        || !app.preferences.updates.can_check()
     {
         return;
     }
@@ -106,6 +143,154 @@ fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
             if state.generation == generation {
                 state.checked_at = Some(janus_core::time::local_now());
                 state.result = Some(outcome);
+                #[cfg(windows)]
+                {
+                    state.download = Download::Idle;
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+#[cfg(windows)]
+fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    use std::sync::{Arc, Mutex};
+    if app.is_mock() || app.preferences.memory_only {
+        return;
+    }
+    let Some(kind) = crate::update_install::current_kind() else {
+        return;
+    };
+    let Some(Ok(Check::Available { tag, .. })) = &app.preferences.updates.result else {
+        return;
+    };
+    let Ok(version) = semver::Version::parse(tag.trim_start_matches('v')) else {
+        return;
+    };
+    if !kind.supports(&version)
+        || !matches!(
+            app.preferences.updates.download,
+            Download::Idle | Download::Failed
+        )
+    {
+        return;
+    }
+    let tag = tag.clone();
+    let channel = app
+        .preferences
+        .applied()
+        .update_channel
+        .unwrap_or(Channel::Stable);
+    let state = &mut app.preferences.updates;
+    let generation = state.generation;
+    let progress = Arc::new(Mutex::new((0, 0)));
+    state.restart_blocked = false;
+    state.download = Download::Fetching(progress.clone());
+    cx.notify();
+    cx.spawn(async move |entity, cx| {
+        let result = cx
+            .background_spawn(async move {
+                crate::update_install::download(channel, &tag, kind, |done, total| {
+                    if let Ok(mut p) = progress.lock() {
+                        *p = (done, total);
+                    }
+                })
+            })
+            .await;
+        let _ = entity.update(cx, |app, cx| {
+            let state = &mut app.preferences.updates;
+            if state.generation == generation && matches!(state.download, Download::Fetching(_)) {
+                state.download = match result {
+                    Ok(ready) => Download::Ready(Box::new(ready)),
+                    Err(_) => Download::Failed,
+                };
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+    cx.spawn(async move |entity, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let active = entity
+                .update(cx, |app, cx| {
+                    let state = &app.preferences.updates;
+                    let active = state.generation == generation
+                        && matches!(state.download, Download::Fetching(_));
+                    if active {
+                        cx.notify();
+                    }
+                    active
+                })
+                .unwrap_or(false);
+            if !active {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(windows)]
+fn safe_to_restart(app: &JanusApp, cx: &App) -> bool {
+    #[cfg(feature = "mcp-local-dev")]
+    if app.preferences.mcp_local.enabled() {
+        return false;
+    }
+    !app.is_mock()
+        && !app.preferences.memory_only
+        && app.preferences.state.applied == app.preferences.state.draft
+        && !app.preferences.storage_picker_pending
+        && !app.preferences.mcp_resident.busy_for_restart()
+        && app.service.idle_for_restart()
+        && !app.devices_ui.busy_for_restart()
+        && !app.toolbox.busy_for_restart(cx)
+}
+
+#[cfg(windows)]
+fn start_restart(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    if !safe_to_restart(app, cx) {
+        if matches!(app.preferences.updates.download, Download::Ready(_)) {
+            app.preferences.updates.restart_blocked = true;
+            cx.notify();
+        }
+        return;
+    }
+    let state = &mut app.preferences.updates;
+    if !matches!(state.download, Download::Ready(_)) {
+        return;
+    }
+    let Download::Ready(ready) = std::mem::replace(&mut state.download, Download::Preparing) else {
+        unreachable!()
+    };
+    state.restart_blocked = false;
+    let generation = state.generation;
+    cx.notify();
+    cx.spawn(async move |entity, cx| {
+        let outcome = cx.background_spawn(async move { ready.prepare() }).await;
+        let _ = entity.update(cx, |app, cx| {
+            let safe = safe_to_restart(app, cx);
+            let state = &mut app.preferences.updates;
+            if state.generation != generation || !matches!(state.download, Download::Preparing) {
+                return;
+            }
+            // No async work between the second safety check, GO and the quit.
+            match outcome {
+                Ok(launch) if safe => {
+                    if launch.commit().is_ok() {
+                        cx.quit();
+                    } else {
+                        state.download = Download::Failed;
+                    }
+                }
+                _ => {
+                    state.download = Download::Failed;
+                    state.restart_blocked = !safe;
+                }
             }
             cx.notify();
         });
@@ -136,7 +321,7 @@ pub(super) fn panel(
     let check = regular_button(Button::new("update-check"))
         .label(check_label)
         .outline()
-        .disabled(state.in_flight)
+        .disabled(!state.can_check())
         .on_click(cx.listener(|app, _, _, cx| start_check(app, cx)));
     let mut actions = div()
         .max_w_full()
@@ -155,6 +340,49 @@ pub(super) fn panel(
                     .outline()
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             );
+            #[cfg(windows)]
+            if let Some(kind) = crate::update_install::visible_kind()
+                && semver::Version::parse(tag.trim_start_matches('v'))
+                    .is_ok_and(|version| kind.supports(&version))
+            {
+                match &state.download {
+                    Download::Idle | Download::Failed => {
+                        actions = actions.child(
+                            regular_button(Button::new("update-download"))
+                                .label(format!(
+                                    "{} ({})",
+                                    w("下载更新", "Download update"),
+                                    match kind {
+                                        release_feed::Kind::Portable => "ZIP",
+                                        release_feed::Kind::Setup => "EXE",
+                                        release_feed::Kind::Msi => "MSI",
+                                    }
+                                ))
+                                .outline()
+                                .on_click(cx.listener(|app, _, _, cx| start_download(app, cx))),
+                        );
+                    }
+                    Download::Ready(_) => {
+                        actions = actions.child(
+                            regular_button(Button::new("update-discard"))
+                                .label(w("取消更新", "Discard update"))
+                                .outline()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.preferences.updates.download = Download::Idle;
+                                    app.preferences.updates.restart_blocked = false;
+                                    cx.notify();
+                                })),
+                        );
+                        actions = actions.child(
+                            regular_button(Button::new("update-restart"))
+                                .label(w("重启更新", "Restart to update"))
+                                .outline()
+                                .on_click(cx.listener(|app, _, _, cx| start_restart(app, cx))),
+                        );
+                    }
+                    _ => {}
+                }
+            }
             Some(format!("{} {tag}", w("有新版本", "Update available:")))
         }
         Some(Ok(Check::Current)) => Some(w("已是最新版本", "You're up to date").to_owned()),
@@ -216,6 +444,33 @@ pub(super) fn panel(
                 )
                 .child(actions.child(check)),
         )
+        .children({
+            #[cfg(windows)]
+            {
+                let status = match &state.download {
+                    Download::Fetching(progress) => {
+                        let (done, total) = progress.lock().map(|p| *p).unwrap_or_default();
+                        let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                        Some(format!("{} {percent}%", w("正在下载","Downloading")))
+                    }
+                    Download::Ready(_) => Some(w("更新已验证","Update verified").to_owned()),
+                    Download::Preparing => Some(w("正在准备更新","Preparing update").to_owned()),
+                    Download::Failed => Some(w("更新处理失败","Could not prepare update").to_owned()),
+                    _ => None,
+                };
+                status.map(|value| note(t,value).whitespace_normal())
+            }
+            #[cfg(not(windows))]
+            { None::<Div> }
+        })
+        .children({
+            #[cfg(windows)]
+            {
+                state.restart_blocked.then(|| note(t,w("重启前请断开设备、停止任务和 MCP，并保存草稿。","Disconnect devices, stop tasks and MCP, and save drafts before restarting.")).whitespace_normal())
+            }
+            #[cfg(not(windows))]
+            { None::<Div> }
+        })
         .children(state.checked_at.as_ref().map(|time| {
             note(
                 t,

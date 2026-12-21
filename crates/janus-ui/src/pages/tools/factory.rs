@@ -59,6 +59,10 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    #[cfg(windows)]
+    pub(super) fn busy_for_restart(&self) -> bool {
+        self.pending || self.active.is_some()
+    }
     pub(super) fn close(&mut self) {
         self.cancel();
         let generation = self.generation.wrapping_add(1);

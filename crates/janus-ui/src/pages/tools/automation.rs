@@ -414,6 +414,13 @@ impl std::ops::DerefMut for Workspace {
     }
 }
 impl Workspace {
+    #[cfg(windows)]
+    pub(super) fn busy_for_restart(&self, cx: &App) -> bool {
+        let busy = |draft: &device_state::Draft| {
+            draft.dirty || draft.lua.busy_for_restart(&self.library, cx)
+        };
+        busy(&self.editor) || self.drafts.any(busy)
+    }
     fn init(
         w: &mut Window,
         cx: &mut Ctx<'_>,

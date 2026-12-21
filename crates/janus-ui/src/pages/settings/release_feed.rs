@@ -1,6 +1,10 @@
-//! Bounded, read-only release discovery and signed checksum validation. No executable downloads.
+//! Bounded release discovery, signed checksum validation and verified package downloads.
+#[cfg(windows)]
+mod download;
 mod signing;
 use crate::windows_delivery::{self, Delivery};
+#[cfg(windows)]
+pub(crate) use download::{Kind, VerifiedPackage, download};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, Uri, body::Bytes};
 use hyper_rustls::HttpsConnector;
@@ -42,6 +46,8 @@ pub(crate) enum FeedError {
     Invalid,
     TooLarge,
     UnverifiableRelease,
+    #[cfg(windows)]
+    Local,
 }
 
 impl std::fmt::Display for FeedError {
@@ -72,15 +78,36 @@ fn check_for_delivery(delivery: Delivery, channel: Channel) -> Result<Check, Fee
 }
 
 async fn fetch(channel: Channel) -> Result<Check, FeedError> {
+    let client = client()?;
+    let (check, _) = fetch_verified(&client, channel).await?;
+    Ok(check)
+}
+
+fn client() -> Result<HttpsClient, FeedError> {
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_native_roots()
         .map_err(|_| FeedError::Network)?
         .https_only()
         .enable_http1()
         .build();
-    let client = Client::builder(TokioExecutor::new()).build(https);
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
+
+struct VerifiedRelease {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    candidate: signing::Candidate,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    manifest: Bytes,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    signature: Bytes,
+}
+
+async fn fetch_verified(
+    client: &HttpsClient,
+    channel: Channel,
+) -> Result<(Check, Option<VerifiedRelease>), FeedError> {
     let feed = request(
-        &client,
+        client,
         API.parse().map_err(|_| FeedError::Invalid)?,
         "application/vnd.github+json",
     )
@@ -100,12 +127,20 @@ async fn fetch(channel: Channel) -> Result<Check, FeedError> {
             return Err(FeedError::UnverifiableRelease);
         }
         let (manifest, signature) = tokio::try_join!(
-            fetch_release_document(&client, &candidate.manifest, signing::MAX_MANIFEST_BYTES),
-            fetch_release_document(&client, &candidate.signature, signing::MAX_SIGNATURE_BYTES),
+            fetch_release_document(client, &candidate.manifest, signing::MAX_MANIFEST_BYTES),
+            fetch_release_document(client, &candidate.signature, signing::MAX_SIGNATURE_BYTES),
         )?;
         signing::verify(key, &candidate.packages, &manifest, &signature)?;
+        return Ok((
+            check,
+            Some(VerifiedRelease {
+                candidate,
+                manifest,
+                signature,
+            }),
+        ));
     }
-    Ok(check)
+    Ok((check, None))
 }
 
 type HttpsClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
@@ -154,11 +189,10 @@ fn redirect_target(location: &str) -> Result<Uri, FeedError> {
     Ok(target)
 }
 
-async fn fetch_release_document(
+async fn asset_response(
     client: &HttpsClient,
     document: &AdvertisedPackage,
-    limit: usize,
-) -> Result<Bytes, FeedError> {
+) -> Result<hyper::Response<hyper::body::Incoming>, FeedError> {
     let url: Uri = document.url.parse().map_err(|_| FeedError::Invalid)?;
     let mut response = request(client, url, "application/octet-stream").await?;
     // The exact canonical download URL was selected above. Follow at most one
@@ -173,6 +207,15 @@ async fn fetch_release_document(
         response = request(client, target, "application/octet-stream").await?;
     }
     validate_status(response.status().as_u16())?;
+    Ok(response)
+}
+
+async fn fetch_release_document(
+    client: &HttpsClient,
+    document: &AdvertisedPackage,
+    limit: usize,
+) -> Result<Bytes, FeedError> {
+    let response = asset_response(client, document).await?;
     let bytes = bounded_body(response, limit).await?;
     if u64::try_from(bytes.len()).ok() != Some(document.bytes) {
         return Err(FeedError::UnverifiableRelease);
@@ -233,7 +276,7 @@ const PACKAGE_MATRIX: [PackageMatrixRow; 3] = [
 ];
 
 /// GitHub metadata only, not a publisher signature or verified package.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct AdvertisedPackage {
     id: u64,
     name: String,

@@ -390,6 +390,18 @@ pub(super) struct Network {
     rfc_client: Option<rfc2217::Draft>,
     rfc_server: rfc2217::ServerUi,
 }
+impl Network {
+    #[cfg(windows)]
+    pub(super) fn busy_for_restart(&self) -> bool {
+        self.scan.busy
+            || !self.busy.is_empty()
+            || self.ca_pick.is_some()
+            || self
+                .lua_ble_reservations
+                .iter()
+                .any(|(_, lease)| lease.strong_count() != 0)
+    }
+}
 #[path = "tcp_address.rs"]
 mod tcp_address;
 

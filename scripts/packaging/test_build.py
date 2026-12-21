@@ -82,6 +82,7 @@ class Packaging(unittest.TestCase):
                     expected.append(tmp / "Janus" / self.worker.name)
                 self.assertEqual(signed, [*expected, installer])
                 with zipfile.ZipFile(archive) as files:
+                    self.assertEqual(files.read("Janus/janus-delivery-kind"), b"portable\n")
                     self.assertEqual("Janus/Lua-LICENSE" in files.namelist(), enabled)
                     self.assertEqual("Janus/" + self.worker.name in files.namelist(), enabled)
                     examples = {name for name in files.namelist()
@@ -100,6 +101,7 @@ class Packaging(unittest.TestCase):
         build.stage_executables(source)
         build.licenses(source)
         build.stage_lua_examples(source)
+        (source / "janus-delivery-kind").write_bytes(b"msi\n")
         with patch.object(windows_msi, "wix_tool", side_effect=lambda name: name), \
                 patch.object(windows_msi.subprocess, "run") as wix, \
                 patch.object(windows_msi, "verify_payload"):

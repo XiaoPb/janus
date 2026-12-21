@@ -32,7 +32,7 @@ def wix_tool(name):
 
 
 def payload_files(source, with_lua):
-    paths = [Path(name) for name in ("janus-ui.exe", "LICENSE", "Tabler-LICENSE", "Lucide-LICENSE", "Minisign-Verify-LICENSE")]
+    paths = [Path(name) for name in ("janus-ui.exe", "LICENSE", "Tabler-LICENSE", "Lucide-LICENSE", "Minisign-Verify-LICENSE", "janus-delivery-kind")]
     if with_lua:
         paths.extend(Path(name) for name in ("janus-automation-lua.exe", "Lua-LICENSE"))
     scripts = source / "scripts/lua"

@@ -23,6 +23,8 @@ pub mod state;
 pub mod theme;
 pub mod title_bar;
 pub mod ui;
+#[cfg(windows)]
+mod update_install;
 mod windows_delivery;
 
 rust_i18n::i18n!("../../locales", fallback = "en");
@@ -1542,6 +1544,10 @@ fn start_frame_timing() {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    if update_install::entry() {
+        return;
+    }
     let fixture_driver = fixture_driver_allowed(
         &std::env::args_os().skip(1).collect::<Vec<_>>(),
         cfg!(debug_assertions)

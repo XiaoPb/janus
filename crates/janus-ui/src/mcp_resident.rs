@@ -395,6 +395,10 @@ pub(crate) struct Resident {
 }
 impl Resident {
     #[cfg(windows)]
+    pub(crate) fn busy_for_restart(&self) -> bool {
+        self.enabled || self.shutdown.is_some() || self.trust_in_progress
+    }
+    #[cfg(windows)]
     pub(crate) fn running(&self) -> bool {
         self.enabled && self.grants.is_some()
     }

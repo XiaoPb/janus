@@ -33,6 +33,7 @@ UninstPage instfiles
 Section
   SetOutPath "$INSTDIR"
   File "${SOURCE}\janus-ui.exe"
+  File "${SOURCE}\janus-delivery-kind"
 !ifdef WITH_LUA
   File "${SOURCE}\janus-automation-lua.exe"
   File "${SOURCE}\Lua-LICENSE"
@@ -61,6 +62,7 @@ SectionEnd
 Section "Uninstall"
   Delete "$SMPROGRAMS\Janus.lnk"
   Delete "$INSTDIR\janus-ui.exe"
+  Delete "$INSTDIR\janus-delivery-kind"
   Delete "$INSTDIR\janus-automation-lua.exe"
   Delete "$INSTDIR\Lua-LICENSE"
   Delete "$INSTDIR\LICENSE"

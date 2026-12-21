@@ -156,6 +156,9 @@ impl Manager {
     fn timer_next_wake(&self) -> Option<Instant> {
         self.runs.values().filter_map(Run::timer_wake).min()
     }
+    pub(crate) fn any_active(&self) -> bool {
+        self.runs.values().any(|run| run.snap.active())
+    }
     pub(crate) fn active(&self, key: SessionKey) -> bool {
         self.runs.get(&key).is_some_and(|r| r.snap.active())
     }

@@ -21,7 +21,7 @@ mod feedback;
 mod folder_open;
 mod preferences;
 mod recipes;
-mod release_feed;
+pub(crate) mod release_feed;
 mod sharing;
 mod shortcuts;
 mod storage;
