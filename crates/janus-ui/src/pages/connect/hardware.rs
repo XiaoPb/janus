@@ -717,59 +717,62 @@ impl JanusApp {
         let list = connected_uart(&self.devices, &self.live_configs).map(|device| {
             let id = device.device_id;
             let port_name = device.port_name.clone();
-            crate::ui::regular_button(Button::new(("uart-connected-device", id)))
-                .ghost()
-                .w_full()
-                .tooltip(port_name.clone())
-                .accessibility_label(port_name.clone())
-                .child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(space::SM))
-                        .child(
-                            Icon::new(IconId::Uart)
-                                .size(px(control::INLINE_ICON))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(text(port_name.clone(), t.ink).truncate()),
-                        )
-                        .child(
-                            Icon::new(IconId::Right)
-                                .size(px(control::INLINE_ICON))
-                                .flex_shrink_0(),
-                        ),
-                )
-                .on_click(crate::JanusApp::window_listener(
-                    cx,
-                    move |app, _, w, cx| {
-                        if app.is_mock()
-                            || app.route != crate::Route::Uart
-                            || app.live_tab.is_some()
-                            || !connected_uart(&app.devices, &app.live_configs)
-                                .any(|entry| entry.device_id == id && entry.port_name == port_name)
-                        {
-                            return;
-                        }
-                        let target = app.session_action_window(crate::Route::Uart, id);
-                        if target == w.window_handle() {
-                            app.focus_tab(Some(id), w, cx);
-                            cx.notify();
-                        } else if app.layout_probe.is_none() {
-                            cx.defer(move |cx| {
-                                let _ = target.update(cx, |_, window, _| window.activate_window());
-                            });
-                        }
-                    },
-                ))
+            crate::ui::full_bleed_row(
+                crate::ui::regular_button(Button::new(("uart-connected-device", id))).ghost(),
+                space::LG,
+            )
+            .tooltip(port_name.clone())
+            .accessibility_label(port_name.clone())
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .px(px(space::LG))
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .child(
+                        Icon::new(IconId::Uart)
+                            .size(px(control::INLINE_ICON))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(port_name.clone(), t.ink).truncate()),
+                    )
+                    .child(
+                        Icon::new(IconId::Right)
+                            .size(px(control::INLINE_ICON))
+                            .flex_shrink_0(),
+                    ),
+            )
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, w, cx| {
+                    if app.is_mock()
+                        || app.route != crate::Route::Uart
+                        || app.live_tab.is_some()
+                        || !connected_uart(&app.devices, &app.live_configs)
+                            .any(|entry| entry.device_id == id && entry.port_name == port_name)
+                    {
+                        return;
+                    }
+                    let target = app.session_action_window(crate::Route::Uart, id);
+                    if target == w.window_handle() {
+                        app.focus_tab(Some(id), w, cx);
+                        cx.notify();
+                    } else if app.layout_probe.is_none() {
+                        cx.defer(move |cx| {
+                            let _ = target.update(cx, |_, window, _| window.activate_window());
+                        });
+                    }
+                },
+            ))
         });
         let mut connected = card()
+            .overflow_hidden()
             .gap(px(space::SM))
             .child(section_title(
                 if en {

@@ -310,8 +310,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     }
     // Reuse one keyboard-accessible list row for MRU and common actions.
     let row = |id: String, glyph: IconId, name: String, detail: String| {
-        div()
-            .id(id)
+        crate::ui::full_bleed_row(div().id(id), space::LG)
+            .relative()
             .role(Role::Button)
             .tab_index(0)
             .aria_label(if detail.is_empty() {
@@ -324,10 +324,22 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .flex()
             .items_center()
             .gap(px(space::MD))
-            .px(px(space::XS))
+            .px(px(space::LG + space::XS))
             .h(px(if roomy { RECENT_ROW_ROOMY } else { RECENT_ROW }))
             .border_b_1()
-            .border_color(rgb(t.line))
+            // Keep the original inset divider while only the row highlight
+            // extends to the card border. The transparent border preserves
+            // the original content height and vertical alignment.
+            .border_color(gpui_kit::transparent_black())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(space::LG))
+                    .right(px(space::LG))
+                    .bottom(px(-space::HAIRLINE))
+                    .h(px(space::HAIRLINE))
+                    .bg(rgb(t.line)),
+            )
             .hover(move |s| s.bg(rgb(t.surface_hover)))
             .focus(move |s| s.bg(rgb(t.accent_soft)))
             .child(
@@ -367,8 +379,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     };
     let grid = Grid::new(area - 2. * space::MD, Columns::Twelve);
     let split = grid.fits(&[(7, 330.), (5, SIDE_MIN)]);
-    let mut recent =
-        section(word("最近使用", "Recently used")).w(px(grid.span(if split { 7 } else { 12 })));
+    let mut recent = section(word("最近使用", "Recently used"))
+        .overflow_hidden()
+        .w(px(grid.span(if split { 7 } else { 12 })));
     if no_recents && (app.is_mock() || count == 0) {
         recent = recent.child(
             div()
@@ -437,6 +450,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         recent = recent.child(div().flex_1()).child(sessions);
     }
     let mut shortcuts = section(word("常用功能", "Quick access"))
+        .overflow_hidden()
         .w(px(grid.span(if split { 5 } else { 12 })))
         .flex_shrink_0();
     for (route, glyph, name) in [

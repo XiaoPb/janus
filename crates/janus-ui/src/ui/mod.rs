@@ -21,6 +21,185 @@ pub(crate) fn regular_button(
     button.with_size(Size::Medium).h(px(design::control::FORM))
 }
 
+/// Extend the existing full-row background to the inner border of its padded
+/// card without changing vertical size. The caller restores the same positive
+/// inset on the content (not independent controls). Never apply to individual
+/// action buttons, navigation tiles, or cards themselves.
+pub(crate) fn full_bleed_row<E: Styled>(row: E, card_inset: f32) -> E {
+    row.w_auto()
+        .self_stretch()
+        .mx(px(-card_inset))
+        .rounded_none()
+}
+
+#[cfg(all(test, feature = "fixture-driver"))]
+#[gpui_kit::test]
+fn full_bleed_geometry_keeps_child_locations_and_scroll_viewport_height(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{
+        Bounds, Context, InteractiveElement, Pixels, Render, StatefulInteractiveElement, Window,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    const MARKER: u32 = 0x157ec3;
+    #[derive(Default)]
+    struct Observation {
+        rows: Vec<Bounds<Pixels>>,
+        reference: Vec<Bounds<Pixels>>,
+        bleed: Vec<Bounds<Pixels>>,
+        card: Vec<Bounds<Pixels>>,
+    }
+    struct Probe {
+        inset: f32,
+        width: f32,
+        scroll: bool,
+        facts: Rc<RefCell<Observation>>,
+    }
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let facts = self.facts.clone();
+            let children = |row: gpui_kit::Div| {
+                row.flex()
+                    .items_center()
+                    .gap(px(design::space::SM))
+                    .h(px(32.))
+                    .child(div().w(px(18.)).h(px(18.)))
+                    .child(div().flex_1().min_w_0().h(px(14.)))
+                    .child(div().w(px(12.)).h(px(12.)))
+            };
+            let reference = children(div().w_full().px(px(design::space::XS)))
+                .on_children_prepainted({
+                    let facts = facts.clone();
+                    move |boxes, _, _| facts.borrow_mut().reference = boxes.to_vec()
+                });
+            let bleed =
+                children(full_bleed_row(div(), self.inset).px(px(self.inset + design::space::XS)))
+                    .on_children_prepainted({
+                        let facts = facts.clone();
+                        move |boxes, _, _| facts.borrow_mut().bleed = boxes.to_vec()
+                    })
+                    .id("full-bleed-geometry-row")
+                    .hover(|s| s.bg(rgb(MARKER)));
+            let list = div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .min_h_0()
+                .flex_1()
+                .gap(px(design::space::XS))
+                .child(reference)
+                .child(bleed)
+                .on_children_prepainted({
+                    let facts = facts.clone();
+                    move |boxes, _, _| facts.borrow_mut().rows = boxes.to_vec()
+                });
+            let outer = if self.scroll {
+                full_bleed_row(list, self.inset)
+                    .px(px(self.inset))
+                    .id("geometry-scroll")
+                    .overflow_y_scroll()
+                    .into_any_element()
+            } else {
+                list.into_any_element()
+            };
+            div()
+                .w(px(self.width))
+                .h(px(160.))
+                .border_1()
+                .border_color(rgb(0xbababa))
+                .p(px(self.inset))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(div().h(px(20.)).w_full())
+                .child(outer)
+                .on_children_prepainted(move |boxes, _, _| facts.borrow_mut().card = boxes.to_vec())
+        }
+    }
+    let facts = Rc::new(RefCell::new(Observation::default()));
+    cx.update(|cx| gpui_kit::init(cx));
+    let (view, cx) = cx.add_window_view(|_, _| Probe {
+        inset: design::space::MD,
+        width: 420.,
+        scroll: false,
+        facts: facts.clone(),
+    });
+    for inset in [design::space::MD, design::space::LG] {
+        for width in [420., 680.] {
+            let mut reference_viewport = None;
+            for scroll in [false, true] {
+                view.update(cx, |p, cx| {
+                    p.inset = inset;
+                    p.width = width;
+                    p.scroll = scroll;
+                    cx.notify();
+                });
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let marker: gpui_kit::Background = rgb(MARKER).into();
+                    assert!(
+                        !window
+                            .painted_quads()
+                            .iter()
+                            .any(|q| q.background == marker),
+                        "an unselected row must not gain background paint"
+                    );
+                });
+                let target;
+                {
+                    let facts = facts.borrow();
+                    let reference = facts.rows[0];
+                    let bleed = facts.rows[1];
+                    let heading = facts.card[0];
+                    let viewport = facts.card[1];
+                    if let Some((top, height)) = reference_viewport {
+                        assert_eq!(
+                            (viewport.top(), viewport.size.height),
+                            (top, height),
+                            "scroll viewport vertical geometry changed"
+                        );
+                    } else {
+                        reference_viewport = Some((viewport.top(), viewport.size.height));
+                    }
+                    assert_eq!(reference.left(), heading.left(), "group heading alignment");
+                    assert_eq!(reference.size.width, heading.size.width);
+                    assert_eq!(bleed.left(), reference.left() - px(inset));
+                    assert_eq!(bleed.right(), reference.right() + px(inset));
+                    assert_eq!(bleed.size.height, reference.size.height);
+                    assert_eq!(facts.reference.len(), facts.bleed.len());
+                    for (before, after) in facts.reference.iter().zip(&facts.bleed) {
+                        assert_eq!(before.left(), after.left(), "content x changed");
+                        assert_eq!(before.size, after.size, "content sizes changed");
+                        assert_eq!(
+                            before.top() - reference.top(),
+                            after.top() - bleed.top(),
+                            "content vertical offset changed"
+                        );
+                    }
+                    target = bleed.center();
+                }
+                cx.simulate_mouse_move(target, None, Default::default());
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let marker: gpui_kit::Background = rgb(MARKER).into();
+                    let quad = window
+                        .painted_quads()
+                        .into_iter()
+                        .find(|q| q.background == marker)
+                        .expect("hover background is painted");
+                    let row = facts.borrow().rows[1];
+                    let scale = window.scale_factor();
+                    assert!(
+                        (quad.bounds.size.width.0 / scale - f32::from(row.size.width)).abs() <= 1.,
+                        "highlight width"
+                    );
+                });
+                cx.simulate_mouse_move(gpui_kit::point(px(0.), px(0.)), None, Default::default());
+            }
+        }
+    }
+}
+
 /// GPUI Select retains its delegate, keyboard navigation and native popup.
 pub(crate) fn select_surface<E: Styled>(select: E, fill: Option<gpui_kit::Rgba>) -> E {
     if let Some(fill) = fill {

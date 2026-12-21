@@ -1018,7 +1018,14 @@ pub(in super::super) fn landing(
             pane(t).w_full().h(px(NARROW_PROFILE_RAIL_HEIGHT))
         };
         let q = value(&b.query, cx).to_lowercase();
-        let mut list = stack().id("mqtt-saved").flex_1().overflow_y_scroll();
+        // The scroll viewport itself must include the card inset: GPUI masks
+        // both horizontal edges of a vertical scroll viewport. Restore the
+        // inset for group headings and give each full-row button its own
+        // compensating inner inset. No scrollbar or scroll-height changes.
+        let mut list = crate::ui::full_bleed_row(stack().id("mqtt-saved"), space::MD)
+            .px(px(space::MD))
+            .flex_1()
+            .overflow_y_scroll();
         let connected: Vec<_> = ui
             .mock
             .sessions
@@ -1041,19 +1048,30 @@ pub(in super::super) fn landing(
             let key = link.key;
             let label = link.label.clone();
             list = list.child(
-                crate::ui::regular_button(Button::new(("mqtt-active", key.session_id)))
-                    .ghost()
-                    .w_full()
-                    .tooltip(label.clone())
-                    .child(
-                        Icon::new(IconId::Connection)
-                            .size(px(control::INLINE_ICON))
-                            .text_color(rgb(t.ok)),
-                    )
-                    .child(text(label, t.ink).truncate())
-                    .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
-                        app.focus_connected_mqtt(key, w, cx)
-                    })),
+                crate::ui::full_bleed_row(
+                    crate::ui::regular_button(Button::new(("mqtt-active", key.session_id))).ghost(),
+                    space::MD,
+                )
+                .tooltip(label.clone())
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_center()
+                        .px(px(space::MD))
+                        .gap_2()
+                        .child(
+                            Icon::new(IconId::Connection)
+                                .size(px(control::INLINE_ICON))
+                                .text_color(rgb(t.ok)),
+                        )
+                        .child(text(label, t.ink).truncate()),
+                )
+                .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                    app.focus_connected_mqtt(key, w, cx)
+                })),
             );
         }
         let mut sorted = b
@@ -1089,28 +1107,39 @@ pub(in super::super) fn landing(
                 );
             }
             list = list.child(
-                crate::ui::regular_button(Button::new(format!("broker-{id}")))
-                    .ghost()
-                    .w_full()
-                    .disabled(busy)
-                    .child(
-                        text(
-                            p.name.clone(),
-                            if b.selected.as_ref() == Some(&p.id) {
-                                t.accent
-                            } else {
-                                t.ink
-                            },
-                        )
-                        .truncate(),
-                    )
-                    .on_click(crate::JanusApp::window_listener(cx, move |a, _, w, cx| {
-                        a.broker_edit(Edit::Open(id.clone()), w, cx)
-                    })),
+                crate::ui::full_bleed_row(
+                    crate::ui::regular_button(Button::new(format!("broker-{id}"))).ghost(),
+                    space::MD,
+                )
+                .disabled(busy)
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_center()
+                        .px(px(space::MD))
+                        .child(
+                            text(
+                                p.name.clone(),
+                                if b.selected.as_ref() == Some(&p.id) {
+                                    t.accent
+                                } else {
+                                    t.ink
+                                },
+                            )
+                            .truncate(),
+                        ),
+                )
+                .on_click(crate::JanusApp::window_listener(cx, move |a, _, w, cx| {
+                    a.broker_edit(Edit::Open(id.clone()), w, cx)
+                })),
             );
         }
         body = body.child(
             rail.flex_shrink_0()
+                .overflow_hidden()
                 .child(
                     text(l("连接管理", "Connections"), t.ink)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD),

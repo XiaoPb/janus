@@ -1181,11 +1181,9 @@ fn about_expander(
     title: &'static str,
     expanded: bool,
 ) -> Button {
-    regular_button(Button::new(id))
-        .ghost()
+    crate::ui::full_bleed_row(regular_button(Button::new(id)).ghost(), space::MD)
         // Match field() rows instead of inheriting the button content inset.
         .px_0()
-        .w_full()
         .min_h(px(
             metrics::FIELD_CONTENT + 2. * t.density.padding(metrics::FIELD_PAD)
         ))
@@ -1195,6 +1193,7 @@ fn about_expander(
         .child(
             div()
                 .w_full()
+                .px(px(space::MD))
                 .flex()
                 .items_center()
                 .gap(px(space::SM))
@@ -1305,7 +1304,7 @@ pub(super) fn about(
         );
     }
     let github_updates = crate::windows_delivery::current().github_checks();
-    let info = group(&t).when(github_updates, |card| {
+    let info = group(&t).overflow_hidden().when(github_updates, |card| {
         card.child(
             about_expander(
                 t,
@@ -1314,6 +1313,8 @@ pub(super) fn about(
                 w("更新", "Updates"),
                 p.update_info,
             )
+            .rounded_tl(crate::ui::design::corner::LG - px(space::HAIRLINE))
+            .rounded_tr(crate::ui::design::corner::LG - px(space::HAIRLINE))
             .on_click(cx.listener(|app, _, _, cx| {
                 app.preferences.update_info = !app.preferences.update_info;
                 cx.notify()
@@ -1331,6 +1332,10 @@ pub(super) fn about(
             w("核心组件", "Core components"),
             p.component_info,
         )
+        .when(!github_updates, |row| {
+            row.rounded_tl(crate::ui::design::corner::LG - px(space::HAIRLINE))
+                .rounded_tr(crate::ui::design::corner::LG - px(space::HAIRLINE))
+        })
         .on_click(cx.listener(|app, _, _, cx| {
             app.preferences.component_info = !app.preferences.component_info;
             cx.notify();
@@ -1386,6 +1391,10 @@ pub(super) fn about(
                 w("反馈问题", "Feedback"),
                 p.summary,
             )
+            .when(!p.summary, |row| {
+                row.rounded_bl(crate::ui::design::corner::LG - px(space::HAIRLINE))
+                    .rounded_br(crate::ui::design::corner::LG - px(space::HAIRLINE))
+            })
             .track_focus(&focus)
             .on_click(cx.listener(move |app, _, window, cx| {
                 app.preferences.toggle_diagnostics();
@@ -1695,6 +1704,82 @@ mod about_row_tests {
             cx.read_from_clipboard().unwrap().text().as_deref(),
             Some(long.as_str())
         );
+    }
+
+    #[test]
+    fn about_expander_highlight_reaches_card_edges_without_moving_content() {
+        use super::{px, space};
+        for expanded in [false, true] {
+            let mut row = about_expander(
+                Tokens::LIGHT,
+                "highlight-test",
+                IconId::Info,
+                "Updates",
+                expanded,
+            );
+            let mut expected = div().w_auto().mx(px(-space::MD)).px_0();
+            assert_eq!(row.style().margin.left, expected.style().margin.left);
+            assert_eq!(row.style().margin.right, expected.style().margin.right);
+            assert_eq!(row.style().size.width, expected.style().size.width);
+        }
+    }
+
+    #[cfg(feature = "fixture-driver")]
+    #[gpui_kit::test]
+    fn about_expanders_fill_real_card_width_and_keep_row_height(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Bounds, Context, ParentElement, Pixels, Render, Window, px};
+        use std::{cell::RefCell, rc::Rc};
+        struct Probe(Rc<RefCell<Vec<Bounds<Pixels>>>>);
+        impl Render for Probe {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                let t = Tokens::LIGHT;
+                let bounds = self.0.clone();
+                super::group(&t)
+                    .w(px(420.))
+                    .overflow_hidden()
+                    .child(super::about_expander(
+                        t,
+                        "actual-expander-update",
+                        IconId::Export,
+                        "Updates",
+                        false,
+                    ))
+                    .child(super::about_expander(
+                        t,
+                        "actual-expander-components",
+                        IconId::Code,
+                        "Core components",
+                        true,
+                    ))
+                    .child(super::field(&t, IconId::Info, "Help", "", div().w(px(24.))))
+                    .child(super::about_expander(
+                        t,
+                        "actual-expander-feedback",
+                        IconId::Info,
+                        "Feedback",
+                        false,
+                    ))
+                    .on_children_prepainted(move |children, _, _| {
+                        *bounds.borrow_mut() = children.to_vec()
+                    })
+            }
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let bounds = Rc::new(RefCell::new(Vec::new()));
+        let (_view, cx) = cx.add_window_view(|_, _| Probe(bounds.clone()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let measured = bounds.borrow().clone();
+        assert_eq!(measured.len(), 4);
+        let standard = measured[2];
+        for row in [measured[0], measured[1], measured[3]] {
+            assert_eq!(row.left(), standard.left() - px(super::space::MD));
+            assert_eq!(row.right(), standard.right() + px(super::space::MD));
+            assert_eq!(row.size.height, standard.size.height);
+        }
     }
 
     #[test]
