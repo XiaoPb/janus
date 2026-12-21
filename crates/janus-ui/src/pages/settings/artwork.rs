@@ -7,6 +7,9 @@ use std::{path::PathBuf, sync::Arc};
 #[serde(deny_unknown_fields)]
 pub struct Selection {
     path: PathBuf,
+    /// A user-selected preset is also available to conventional materials.
+    #[serde(default)]
+    explicit: bool,
     pub opacity: u8,
     #[serde(default = "default_blur")]
     pub blur: u8,
@@ -18,11 +21,26 @@ pub struct Selection {
 pub(super) fn default_selection() -> Option<Selection> {
     Some(Selection {
         path: PathBuf::from(backdrop::BUILTIN_ARTWORK),
+        explicit: false,
         opacity: 100,
         blur: default_blur(),
         mix: default_mix(),
         rim: default_rim(),
     })
+}
+impl Selection {
+    fn visible_in(&self, material: usize) -> bool {
+        // The legacy default ID was implicit and only appeared with Glass.
+        // All other pre-existing paths were explicit user choices.
+        material == 4
+            || self.explicit
+            || self.path != std::path::Path::new(backdrop::BUILTIN_ARTWORK)
+    }
+}
+fn explicit_default_selection() -> Selection {
+    let mut selected = default_selection().expect("built-in selection");
+    selected.explicit = true;
+    selected
 }
 fn default_blur() -> u8 {
     backdrop::DEFAULT_BLUR
@@ -129,6 +147,7 @@ impl Preferences {
         self.state.applied.material = 4;
         self.state.applied.artwork = Some(Selection {
             path: path.clone(),
+            explicit: true,
             opacity: 100,
             blur: default_blur(),
             mix: default_mix(),
@@ -214,9 +233,7 @@ impl Preferences {
     pub(crate) fn has_artwork(&self, route: Route) -> bool {
         let v = self.appearance_for(route);
         !v.contrast
-            && v.artwork
-                .as_ref()
-                .is_some_and(|s| !backdrop::is_builtin(&s.path) || v.material == 4)
+            && v.artwork.as_ref().is_some_and(|s| s.visible_in(v.material))
             && self.image_for(v).is_some()
     }
     pub(crate) fn workspace_body(
@@ -254,12 +271,12 @@ impl Preferences {
     }
 }
 pub(super) fn restore_default(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
-    let selected = default_selection().expect("built-in selection");
-    load_selection(app, selected, cx);
+    load_selection(app, explicit_default_selection(), cx);
 }
 fn preset_selection(old: Option<&Selection>, preset: &backdrop::Preset) -> Selection {
     let mut selection = old.cloned().unwrap_or_else(|| default_selection().unwrap());
     selection.path = PathBuf::from(preset.path);
+    selection.explicit = true;
     selection
 }
 fn select_preset(app: &mut JanusApp, index: usize, cx: &mut Context<JanusApp>) {
@@ -376,6 +393,7 @@ fn choose(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
                     let rim = a.as_ref().map_or(default_rim(), |s| s.rim);
                     *a = Some(Selection {
                         path: asset.0.clone(),
+                        explicit: true,
                         opacity,
                         blur: sigma,
                         mix,
@@ -456,7 +474,9 @@ fn preset_gallery(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusAp
         let mut pair = div().flex().flex_1().min_w(px(210.)).gap(px(space::SM));
         for index in first..first + 2 {
             let preset = &backdrop::PRESETS[index];
-            let active = selected.is_some_and(|s| s.path == std::path::Path::new(preset.path));
+            let active = selected.is_some_and(|s| {
+                s.visible_in(p.state.draft.material) && s.path == std::path::Path::new(preset.path)
+            });
             let title = preset.title(en);
             pair = pair.child(
                 div()
@@ -529,7 +549,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
         regular_button(Button::new("art-default"))
             .outline()
             .label(w("恢复默认图", "Restore default image"))
-            .disabled(p.artwork.pending || s == default_selection().as_ref())
+            .disabled(p.artwork.pending || s == Some(&explicit_default_selection()))
             .on_click(cx.listener(|app, _, _, cx| restore_default(app, cx))),
     );
     if s.is_some() || p.artwork.pending {
@@ -580,7 +600,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
             .text_color(rgb(t.warn)),
         );
     }
-    if let Some(s) = s {
+    if let Some(s) = s.filter(|s| s.visible_in(p.state.draft.material)) {
         let opacity = s.opacity;
         if !backdrop::is_builtin(&s.path)
             && let Some(image) = image
@@ -827,10 +847,34 @@ mod tests {
             assert_eq!(restored.artwork, Some(selected));
         }
         let selected = super::preset_selection(None, &super::backdrop::PRESETS[0]);
-        assert_eq!(Some(selected), super::default_selection());
+        assert_eq!(selected, super::explicit_default_selection());
     }
     #[test]
-    fn built_in_layer_only_visible_in_glass_and_can_be_cleared() {
+    fn explicit_presets_work_in_every_material_and_legacy_default_stays_implicit() {
+        let implicit = super::default_selection().unwrap();
+        let mut legacy = serde_json::to_value(&implicit).unwrap();
+        legacy.as_object_mut().unwrap().remove("explicit");
+        let restored: Selection = serde_json::from_value(legacy.clone()).unwrap();
+        for material in 0..crate::theme::material::PICKER.len() {
+            assert_eq!(restored.visible_in(material), material == 4);
+        }
+        // Legacy non-default built-ins could only have been selected by the user.
+        legacy["path"] = serde_json::json!(super::backdrop::PRESETS[1].path);
+        let selected_legacy: Selection = serde_json::from_value(legacy).unwrap();
+        assert!(selected_legacy.visible_in(0));
+        for preset in &super::backdrop::PRESETS {
+            let chosen = super::preset_selection(Some(&implicit), preset);
+            let chosen: Selection =
+                serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+            assert!(chosen.explicit);
+            for material in 0..crate::theme::material::PICKER.len() {
+                assert!(chosen.visible_in(material));
+            }
+        }
+        assert!(super::explicit_default_selection().visible_in(0));
+    }
+    #[test]
+    fn implicit_glass_default_and_explicit_artwork_render_in_correct_materials() {
         let mut p = Preferences::default();
         let selection = super::default_selection().unwrap();
         let image = std::sync::Arc::new(super::RenderImage::new(vec![image::Frame::new(
@@ -853,6 +897,15 @@ mod tests {
         assert!(!p.has_artwork(Route::Home));
         p.state.applied.material = 4;
         assert!(p.glass_active(Route::Home));
+        p.state.applied.artwork.as_mut().unwrap().explicit = true;
+        for material in 0..crate::theme::material::PICKER.len() {
+            p.state.applied.material = material;
+            assert!(p.has_artwork(Route::Home));
+            assert_eq!(p.glass_active(Route::Home), material == 4);
+        }
+        p.state.applied.contrast = true;
+        assert!(!p.has_artwork(Route::Home));
+        p.state.applied.contrast = false;
         p.state.applied.artwork = None;
         assert!(!p.glass_active(Route::Home));
     }
@@ -909,6 +962,7 @@ mod tests {
         p.state.draft.material = 4;
         p.state.draft.artwork = Some(Selection {
             path,
+            explicit: true,
             opacity: 50,
             blur: default_blur(),
             mix: default_mix(),
@@ -941,6 +995,7 @@ mod tests {
         p.state.draft.artwork = None;
         let selection = Selection {
             path: PathBuf::from("sample.png"),
+            explicit: true,
             opacity: 20,
             blur: default_blur(),
             mix: default_mix(),
