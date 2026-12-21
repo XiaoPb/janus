@@ -63,6 +63,48 @@
   </tr>
 </table>
 
+## 更多工具实操示例
+
+<details><summary>CRC 校验</summary>
+
+![CRC 校验](../screens/tools/images/tools-crc.jpg)
+
+ASCII 123456789 的 CRC-16/MODBUS 为 0x4B37；低字节在前为 37 4B。
+
+</details>
+
+<details><summary>波特率计算</summary>
+
+![波特率计算](../screens/tools/images/tools-baud.jpg)
+
+48 MHz，分频 417，过采样 1，目标 115200 baud；实际 115107.91 baud，偏差 -0.08%。
+
+</details>
+
+<details><summary>计时器</summary>
+
+![计时器](../screens/tools/images/tools-timer.jpg)
+
+启动后计时递增，可暂停和清零。
+
+</details>
+
+<details><summary>文本编解码</summary>
+
+![文本编解码](../screens/tools/images/tools-encoding.jpg)
+
+输入 Janus Device Debug，查看 HEX、Base64 和二进制。
+
+</details>
+
+<details><summary>命令库与序列</summary>
+
+![命令库与序列](../screens/automation/images/automation-sequence.jpg)
+
+选择本地命令 PING 并核对格式及编码；图示为编辑状态，未执行序列。
+
+</details>
+
 ## 使用说明
 
 图示为当前 Windows 实际界面：串口与 TCP 使用本地回环；BLE 展示真实扫描（第三方名称和地址已遮盖），MQTT 使用隔离本地代理完成订阅、接收和发布；绘图使用示例 CSV。Lua 是离线预览，产测是合成夹具演练，OTA 是配置准备，均不代表硬件验收或实际固件写入。

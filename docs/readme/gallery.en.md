@@ -63,6 +63,48 @@
   </tr>
 </table>
 
+## More tool examples
+
+<details><summary>CRC checksum</summary>
+
+![CRC checksum](../screens/tools/images/tools-crc-en.jpg)
+
+ASCII 123456789 produces CRC-16/MODBUS 0x4B37; low byte first is 37 4B.
+
+</details>
+
+<details><summary>Baud rate calculator</summary>
+
+![Baud rate calculator](../screens/tools/images/tools-baud-en.jpg)
+
+48 MHz, divider 417, oversampling 1, target 115200 baud; actual 115107.91 baud, error -0.08%.
+
+</details>
+
+<details><summary>Stopwatch</summary>
+
+![Stopwatch](../screens/tools/images/tools-timer-en.jpg)
+
+Start the stopwatch, then pause or reset.
+
+</details>
+
+<details><summary>Text encoding</summary>
+
+![Text encoding](../screens/tools/images/tools-encoding-en.jpg)
+
+Enter Janus Device Debug to inspect HEX, Base64, and binary.
+
+</details>
+
+<details><summary>Command library and sequence</summary>
+
+![Command library and sequence](../screens/automation/images/automation-sequence-en.jpg)
+
+Select the local PING command and check format and encoding; the editor is shown without executing the sequence.
+
+</details>
+
 ## Examples
 
 The screenshots show the current Windows UI. Serial and TCP use local loopback. BLE shows a live scan (third-party names and addresses are masked). MQTT uses an isolated local broker to subscribe, receive, and publish. Charts use sample CSV data. Lua shows offline preview, production testing uses a synthetic fixture, and OTA illustrates preparation; none implies hardware acceptance or a completed flash write.
