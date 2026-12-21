@@ -51,6 +51,35 @@ fn navigation_selection_has_no_resting_outline() {
     }
 }
 
+fn update_dot_position(compact: bool) -> (f32, f32) {
+    let top = if compact {
+        space::XS
+    } else {
+        (shell::RAIL_ITEM_HEIGHT - space::SM) / 2.
+    };
+    (top, space::SM)
+}
+
+fn update_dot(compact: bool, t: Tokens) -> Div {
+    let (top, right) = update_dot_position(compact);
+    div()
+        .absolute()
+        .top(px(top))
+        .right(px(right))
+        .size(px(space::SM))
+        .rounded(crate::ui::design::corner::FULL)
+        .bg(rgb(t.danger))
+}
+
+#[::core::prelude::v1::test]
+fn update_dot_has_top_right_compact_and_center_right_expanded_positions() {
+    assert_eq!(update_dot_position(true), (space::XS, space::SM));
+    assert_eq!(
+        update_dot_position(false),
+        ((shell::RAIL_ITEM_HEIGHT - space::SM) / 2., space::SM)
+    );
+}
+
 pub fn item(
     route: Route,
     app: &JanusApp,
@@ -60,6 +89,8 @@ pub fn item(
 ) -> AnyElement {
     let name = route.title(app.language);
     let active = route == app.route;
+    let update_ready =
+        route == Route::Settings && crate::pages::settings::restart_update_available(app);
     let tint = match route {
         Route::Uart => t.ok,
         Route::Tcp | Route::Settings => t.ink_muted,
@@ -97,15 +128,32 @@ pub fn item(
         .text_color(rgb(t.ink))
         .role(Role::Tab)
         .aria_selected(active)
-        .aria_label(name.clone())
+        .aria_label(if update_ready {
+            format!(
+                "{name}, {}",
+                if app.language == janus_services::Language::English {
+                    "Update ready"
+                } else {
+                    "更新已就绪"
+                }
+            )
+        } else {
+            name.to_string()
+        })
         .track_focus(app.input.module(route))
         .tab_index(0)
         .tab_stop(!app.shell_locked())
         .focus_visible(move |s| s.border_2().border_color(rgb(t.focus_ring())))
         .on_click(cx.listener(move |this, _, _, cx| {
             if !this.shell_locked() {
-                this.goto(route);
-                cx.notify()
+                if route == Route::Settings
+                    && crate::pages::settings::restart_update_available(this)
+                {
+                    crate::pages::settings::open_update(this, cx);
+                } else {
+                    this.goto(route);
+                    cx.notify()
+                }
             }
         }))
         .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
@@ -119,8 +167,14 @@ pub fn item(
                 cx.notify();
                 cx.stop_propagation();
             } else if matches!(e.keystroke.key.as_str(), "enter" | "space") && !e.is_held {
-                this.goto(route);
-                cx.notify();
+                if route == Route::Settings
+                    && crate::pages::settings::restart_update_available(this)
+                {
+                    crate::pages::settings::open_update(this, cx);
+                } else {
+                    this.goto(route);
+                    cx.notify();
+                }
                 cx.stop_propagation();
             }
         }))
@@ -152,6 +206,9 @@ pub fn item(
         el = el.justify_center();
     } else {
         el = el.px(px(RAIL_PAD)).child(name);
+    }
+    if update_ready {
+        el = el.child(update_dot(compact, t));
     }
     el.into_any_element()
 }

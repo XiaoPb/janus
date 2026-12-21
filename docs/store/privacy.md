@@ -1,6 +1,6 @@
 # Janus 隐私政策
 
-[English](privacy.en.md) · 生效日期：2026 年 12 月 18 日
+[English](privacy.en.md) · 生效日期：2026 年 12 月 21 日
 
 本政策适用于 Janus 桌面应用。Janus 是本地设备调试工具，无须创建 Janus 账号，不内置广告、使用情况分析遥测或自动崩溃报告上传。本政策不替代操作系统、Microsoft Store、GitHub、邮件服务、第三方设备、Broker 或 AI 客户端的隐私说明。
 
@@ -18,7 +18,7 @@
 ## 哪些操作涉及第三方
 
 - **设备和连接端点**：在你选择连接、发送时，所选设备、TCP 对端或 MQTT Broker 会接收建立连接所需的信息及你发送的数据；你启动的自动化也可按其规则收发。所选服务器或其他参与方可能有自己的处理与留存规则。
-- **更新和网页**：支持 GitHub 检查的发行版本默认关闭自动检查；手动检查或启用自动检查后，Janus 会向 GitHub Releases 查询版本。Microsoft Store 发行版由商店管理更新，不发起这类查询。Janus 不在更新查询中附带调试负载、应用日志或 MQTT 凭据，也不要求 GitHub 登录。打开项目、发布页或隐私链接时，浏览器会向网站发出常规网页请求，网站可能获知 IP 等访问元数据。参见 [GitHub 隐私声明](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)。
+- **更新和网页**：同意当前隐私政策后，支持 GitHub 更新的版本默认定期检查发布，可在设置中关闭。支持的 Windows 安装方式默认在后台下载经验证的安装包，可单独关闭自动下载，或选择自动线路、直连 GitHub、自定义 HTTPS 线路。自动线路优先直连 GitHub，传输失败时可尝试 gh-proxy.com、hk.gh-proxy.org、gh-proxy.org 三个第三方线路。第三方独立获取公开安装包 URL 及 IP 等常规连接元数据；Janus 更新器不会向其发送设备数据、日志、凭据或本地配置。发布元数据与签名清单始终直连 GitHub，下载包使用前进行完整性校验；不会未经用户点击而自动重启安装。Microsoft Store 版由商店管理更新，不发起此类 GitHub 查询。Janus 不要求 GitHub 登录。打开项目、发布页或隐私链接时，浏览器发出常规网页请求，站点可能获知连接元数据。参见 [GitHub 隐私声明](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)。
 - **反馈**：诊断摘要在本机预览、复制或保存。打开 GitHub 反馈表单不会自动附带摘要或提交内容。只有你主动提交问题或发送邮件时，相关内容才交给 GitHub、邮件服务和收件人；公开 Issue 的内容可能被其他人查看。你主动发送的资料用于回复、复现和处理问题；提交前请删除凭据、设备标识、地址、主题、个人路径与敏感负载。
 - **Microsoft Store 发行**：网页登录、获取和安装应用等 Store 相关活动由 Microsoft 处理；参见 [Microsoft 隐私声明](https://privacy.microsoft.com/zh-cn/privacystatement)。
 

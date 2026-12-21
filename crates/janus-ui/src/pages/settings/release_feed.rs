@@ -4,7 +4,7 @@ mod download;
 mod signing;
 use crate::windows_delivery::{self, Delivery};
 #[cfg(windows)]
-pub(crate) use download::{Kind, VerifiedPackage, download};
+pub(crate) use download::{DownloadCancel, DownloadRoute, Kind, VerifiedPackage, download};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, Uri, body::Bytes};
 use hyper_rustls::HttpsConnector;
@@ -48,6 +48,8 @@ pub(crate) enum FeedError {
     UnverifiableRelease,
     #[cfg(windows)]
     Local,
+    #[cfg(windows)]
+    Cancelled,
 }
 
 impl std::fmt::Display for FeedError {

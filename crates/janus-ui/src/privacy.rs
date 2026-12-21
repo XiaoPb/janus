@@ -35,7 +35,7 @@ use crate::{
 };
 
 // Bump only when a revised privacy policy needs a fresh acceptance.
-const POLICY_VERSION: &[u8] = b"2026-12-18.1\n";
+const POLICY_VERSION: &[u8] = b"2026-12-21.1\n";
 const RECEIPT: &str = "privacy-acceptance";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -428,6 +428,15 @@ mod tests {
             assert!(policy.matches("\n## ").count() >= 4);
             assert!(policy.contains("lzh175603@163.com"));
         }
+    }
+
+    #[test]
+    fn previous_policy_requires_fresh_acceptance_before_network_use() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(RECEIPT), b"2026-12-18.1\n").unwrap();
+        assert!(!accepted_at(dir.path()));
+        save_at(dir.path()).unwrap();
+        assert!(accepted_at(dir.path()));
     }
 
     #[test]

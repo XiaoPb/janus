@@ -140,3 +140,5 @@
 - Update package variants: ZIP / EXE / MSI; 取消更新 / Discard update.
 
 - 下载线路 / Download route; 直连 GitHub / Direct GitHub; 请输入 HTTPS 下载前缀或留空。 / Enter an HTTPS download prefix or leave it empty.; www.gh-proxy.org 使用官方 gh-proxy.org 下载端点。 / www.gh-proxy.org uses the official gh-proxy.org download endpoint.
+
+- 自动下载 / Automatically download; 自动选择 / Automatic; 取消下载 / Cancel download; 正在取消 / Cancelling; 更新已就绪 / Update ready (accessible settings label).

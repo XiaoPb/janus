@@ -424,6 +424,25 @@ fn disclosure_body(t: &Tokens) -> Div {
 
 pub(crate) use updates::check_if_due;
 
+pub(crate) fn restart_update_available(app: &JanusApp) -> bool {
+    app.preferences.updates.restart_available()
+}
+
+pub(crate) fn open_update(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    app.goto(Route::Settings);
+    select(app, About, cx);
+    app.preferences.update_info = true;
+    app.preferences.about_scroll.scroll_to_item(0);
+    cx.notify();
+}
+
+#[cfg(windows)]
+pub(super) fn update_progress_visible(app: &JanusApp) -> bool {
+    app.route == Route::Settings
+        && app.preferences.state.section == About
+        && app.preferences.update_info
+}
+
 fn choice(
     id: &'static str,
     title: &'static str,
@@ -738,6 +757,12 @@ pub fn render(
                 l(section.label_key())
             }),
     );
+    #[cfg(windows)]
+    if section == About && prefs.updates.restart_available() {
+        // The fixed page header is outside the scrolling About content, so
+        // this explicit restart action is reachable even with long disclosures.
+        head = head.child(updates::quick_restart_button(locale, cx));
+    }
     let editable = !matches!(section, About | Shortcuts | Mcp);
     if editable {
         head = head.child(

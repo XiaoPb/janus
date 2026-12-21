@@ -70,18 +70,36 @@ Debian packages remain managed by the package manager, never replace /usr/bin
 behind dpkg's back or automatically elevate. Validate these adapters on their
 native systems before advertising Restart to update there.
 
-### Optional package download routes
+### Automatic checks, downloads and package routes
 
-The Windows About/Update field defaults to empty (direct HTTPS). An explicit
-public HTTPS prefix is appended only in front of the already authorized canonical
-installer URL, with no credentials, query or fragment; the exact www.gh-proxy.org
-preset resolves to the service's documented gh-proxy.org asset endpoint. Other
-optional routes are https://gh-proxy.com/ and https://hk.gh-proxy.org/; these
-third-party services have no guaranteed availability or speed across regions.
-The canonical asset name, expected byte length and signed SHA-256 remain intact.
-Release discovery, manifests and Minisign signatures are fetched directly from
-GitHub; redirects remain restricted to the known HTTPS GitHub release CDN.
-A route cannot authorize a package, downgrade, or bypass an invalid signature.
-A failed route must be cleared or changed by the user, never retried via another
-proxy automatically. No proxy setting is applied to device transports, local
-files, GitHub credentials or MCP traffic.
+Once the current privacy policy is accepted, release checks default to enabled
+and run at hourly intervals. Recognized Windows channels also default to
+automatic background downloads; either preference can be explicitly disabled.
+Each release has at most one automatic download attempt per interval unless
+a new release becomes available. Cancelling/discarding suppresses further
+automatic downloads of that tag for the current session. A verified package
+raises a Settings gear red dot and opens the About update panel on click.
+Restart is still a separate deliberate action and the live-operation guard
+remains mandatory. No background installer or system reboot is triggered.
+
+Automatic routing first attempts the canonical HTTPS package URL. On a
+transport failure, timeout or HTTP failure, it tries at most one attempt on
+each of gh-proxy.com, hk.gh-proxy.org and gh-proxy.org. Explicit direct or
+custom routing uses just that one endpoint, with no fallback. The displayed
+www.gh-proxy.org preset resolves to canonical gh-proxy.org. Individual
+transfers have a 30-second first-response/idle-progress deadline and a bounded
+total duration. If an alternate route remains, an automatic attempt may
+switch after a full 60-second window below 32 KiB/s and more than 1 MiB
+remaining. Explicit and final-route transfers are not subject to this speed
+threshold. There is no automatic retry on invalid redirects, integrity
+failure, cancellation or local file error. Each attempt streams to the private
+temporary file, discards partial bytes before trying the next route, and
+validates the unchanged publisher-signed file name, length and SHA-256.
+
+Public proxies are third-party services without a guarantee of availability
+or speed, and receive ordinary connection metadata and the public package URL.
+Release discovery, manifests and Minisign signatures always come directly
+from GitHub. No route is applied to device transports, local files,
+credentials or MCP. Store-managed editions never check GitHub; macOS/Linux
+continue signed release checks and manual download until a native installer
+adapter is independently validated.
