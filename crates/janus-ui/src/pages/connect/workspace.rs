@@ -3779,10 +3779,15 @@ fn terminal(
 ) -> AnyElement {
     let ui = host.ui;
     use crate::theme::glass::Layer;
-    let glass = host
-        .app
-        .map(|app| app.preferences.glass_style(app.route, *t))
-        .unwrap_or_default();
+    // Use this window's existing scoped wallpaper, including its Cover bounds.
+    let glass = crate::theme::glass::current()
+        .filter(|glass| glass.component_transparency > 0)
+        .or_else(|| {
+            host.app
+                .map(|app| app.preferences.glass_style(app.route, *t))
+        })
+        .unwrap_or_default()
+        .for_session();
     let supported = session_sidebar::supported(s.kind);
     let width = f.sidebar.visible_width(ui.workspace_width);
     let expanded = supported && width.is_some();
@@ -3828,6 +3833,7 @@ fn terminal(
         bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
     }
     let card = || {
+        let projection = glass.session_projection(*t, Layer::Panel, crate::ui::design::corner::LG);
         col()
             .gap_0()
             .rounded(crate::ui::design::corner::LG)
@@ -3837,6 +3843,8 @@ fn terminal(
             .when(glass.translucent(), |el| {
                 glass.decorate(el, *t, Layer::Panel, crate::ui::design::corner::LG)
             })
+            .when(projection.is_some(), |el| el.relative())
+            .children(projection)
     };
     // Budget the composer before the log. A zero flex basis keeps intrinsic
     // Textarea measurements from forcing the send row outside the shell.
@@ -4181,6 +4189,9 @@ fn terminal(
         let pointer_move = pointer.clone();
         let pointer_up = pointer.clone();
         let pointer_out = pointer.clone();
+        let terminal_projection =
+            glass.session_projection(*t, Layer::Terminal, crate::ui::design::corner::LG);
+        let viewport_child = usize::from(terminal_projection.is_some());
         let body = screen
             .render_viewport(
                 typography.family.clone(),
@@ -4190,9 +4201,10 @@ fn terminal(
                 (f.screen_focus.clone(), screen_ime_hooks(s, screen, cx)),
                 native_probe.clone(),
                 glass.fill(*t, Layer::Terminal),
+                terminal_projection,
             )
             .on_children_prepainted(move |bounds, window, cx| {
-                let Some(content) = bounds.first() else {
+                let Some(content) = bounds.get(viewport_child) else {
                     return;
                 };
                 let Some(grid) = terminal_screen::GridSize::fit(content.size, column, row_height)
@@ -4591,6 +4603,12 @@ fn terminal(
                     .when(glass.translucent(), |el| {
                         glass.decorate(el, *t, Layer::Panel, crate::ui::design::corner::LG)
                     })
+                    .relative()
+                    .children(glass.session_projection(
+                        *t,
+                        Layer::Panel,
+                        crate::ui::design::corner::LG,
+                    ))
                     .children(inline_before)
                     .child(
                         div()
@@ -4598,9 +4616,20 @@ fn terminal(
                             .min_w(px(DRAFT_MIN_WIDTH))
                             .capture_key_down(keyboard)
                             .relative()
+                            .children(glass.session_projection(
+                                *t,
+                                Layer::Input,
+                                crate::ui::design::corner::MD,
+                            ))
                             .child(
                                 glass
                                     .style(Textarea::new(&f.draft), *t, Layer::Input)
+                                    .when(
+                                        glass
+                                            .session_projection_opacity(*t, Layer::Input)
+                                            .is_some(),
+                                        |el| el.bg(gpui_kit::rgba(0)),
+                                    )
                                     .small()
                                     .font_family(typography.family)
                                     .text_size(px(typography.size))

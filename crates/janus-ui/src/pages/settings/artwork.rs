@@ -277,6 +277,10 @@ impl Preferences {
                             texture: texture.clone(),
                             recipe: crate::theme::glass::Recipe::new(root, opacity)
                                 .with_texture_upper(bounds[1]),
+                            bounds,
+                            requested_opacity: backdrop::opacity(s.opacity),
+                            cover_viewport: Default::default(),
+                            session_projection: false,
                         }
                     })
             });
@@ -310,12 +314,23 @@ impl Preferences {
         if glass.translucent() {
             // Preserve the ordinary material's opaque frame, and paint a
             // contrast-budgeted image only inside its workspace.
-            return body.relative().children(glass.wallpaper()).child(
-                div()
-                    .size_full()
-                    .bg(glass.fill(t, crate::theme::glass::Layer::Workspace))
-                    .child(content),
-            );
+            let device_projection = route
+                .is_device()
+                .then(|| glass.session_projection_opacity(t, crate::theme::glass::Layer::Workspace))
+                .flatten();
+            return body
+                .relative()
+                .children(glass.wallpaper_at(device_projection))
+                .child(
+                    div()
+                        .size_full()
+                        .bg(if device_projection.is_some() {
+                            gpui_kit::rgba(0)
+                        } else {
+                            glass.fill(t, crate::theme::glass::Layer::Workspace)
+                        })
+                        .child(content),
+                );
         }
         let Some(image) = self.image_for(v).filter(|_| self.has_artwork(route)) else {
             return body.child(content);

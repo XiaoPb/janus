@@ -1078,7 +1078,7 @@ impl Render for SessionView {
                                 }
                             },
                         ))
-                        .children(glass.wallpaper())
+                        .children(glass.enabled.then(|| glass.wallpaper()).flatten())
                         .child(caption)
                         .child(
                             div()

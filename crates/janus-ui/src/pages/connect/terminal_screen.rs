@@ -589,6 +589,7 @@ impl TerminalScreen {
         input: (FocusHandle, super::terminal_ime::Hooks),
         probe: Option<super::terminal_toolbar::Probe>,
         background: gpui_kit::Rgba,
+        wallpaper: Option<Div>,
     ) -> Div {
         let screen = &self.screen;
         let col = screen.col.min(screen.size.columns - 1);
@@ -697,6 +698,7 @@ impl TerminalScreen {
             .bg(background)
             .border_1()
             .border_color(rgb(palette::EDGE))
+            .children(wallpaper)
             .child(content)
     }
 }

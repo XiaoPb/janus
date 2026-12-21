@@ -1,10 +1,14 @@
 //! Shared, application-local glass material layers. Paint surfaces, never text.
 use crate::ui::{Tokens, luminance, mix_rgb};
 use gpui_kit::{
-    BoxShadow, Div, ObjectFit, ParentElement, Pixels, RenderImage, Rgba, Styled, StyledImage, div,
-    img, px, rgba,
+    Bounds, BoxShadow, Div, ObjectFit, ParentElement, Pixels, RenderImage, Rgba, Styled,
+    StyledImage, canvas, div, img, px, rgb, rgba,
 };
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 mod curved;
 pub(crate) use curved::Recipe;
 
@@ -13,6 +17,10 @@ pub(crate) use curved::Recipe;
 pub(crate) struct Refraction {
     pub(crate) texture: Arc<RenderImage>,
     pub(crate) recipe: curved::Recipe,
+    pub(crate) bounds: [u32; 2],
+    pub(crate) requested_opacity: f32,
+    pub(crate) cover_viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) session_projection: bool,
 }
 
 #[derive(Clone, Default)]
@@ -99,9 +107,103 @@ pub(crate) fn close_window(id: gpui_kit::WindowId) {
     curved::close_window(id);
 }
 impl Glass {
+    pub(crate) fn for_session(mut self) -> Self {
+        if let Some(source) = &mut self.refraction {
+            source.session_projection = true;
+        }
+        self
+    }
     pub(crate) fn translucent(&self) -> bool {
         self.enabled || self.component_transparency > 0
     }
+    // Bound the final image contribution, not the opacity of every ancestor.
+    fn session_exposure(&self, _t: Tokens, layer: Layer) -> f32 {
+        let maximum = match layer {
+            Layer::Workspace | Layer::Panel => 0.45,
+            Layer::Log => 0.40,
+            Layer::Input => 0.35,
+            Layer::Terminal => 0.25,
+            _ => 0.,
+        };
+        maximum * f32::from(self.component_transparency.min(100)) / 100.
+    }
+    fn session_base(t: Tokens, layer: Layer) -> u32 {
+        match layer {
+            Layer::Workspace => t.status_surface(),
+            Layer::Log => t.background,
+            Layer::Terminal => crate::ui::design::terminal_surface::BACKGROUND,
+            _ => t.surface,
+        }
+    }
+    fn terminal_projection_limit(upper: u32) -> f32 {
+        let base = (crate::ui::design::terminal_surface::BACKGROUND & 255) as f32;
+        let brightest = [upper & 255, (upper >> 8) & 255, (upper >> 16) & 255]
+            .into_iter()
+            .max()
+            .unwrap_or(0) as f32;
+        if brightest <= 38. {
+            1.
+        } else {
+            (38. - base) / (brightest - base)
+        }
+    }
+    pub(crate) fn session_projection_opacity(&self, t: Tokens, layer: Layer) -> Option<f32> {
+        let source = self.refraction.as_ref()?;
+        let target = self.session_exposure(t, layer) * source.requested_opacity;
+        if target <= 0. {
+            return None;
+        }
+        let cap = if layer == Layer::Terminal {
+            Self::terminal_projection_limit(source.bounds[1])
+        } else {
+            crate::theme::backdrop::glass_opacity(
+                (target * 100.).ceil() as u8,
+                t,
+                [Self::session_base(t, layer); 2],
+                source.bounds,
+            )
+        };
+        Some(target.min(cap))
+    }
+    /// Clip the same GPU image at its window-local Cover coordinates. Use an
+    /// opaque tinted base so ancestor alpha never attenuates the image twice.
+    /// The canvas alone receives opacity; foreground controls remain opaque.
+    pub(crate) fn session_projection(
+        &self,
+        t: Tokens,
+        layer: Layer,
+        radius: Pixels,
+    ) -> Option<Div> {
+        let opacity = self.session_projection_opacity(t, layer)?;
+        let source = self.refraction.as_ref()?;
+        let viewport = source.cover_viewport.clone();
+        let texture = source.texture.clone();
+        Some(
+            div()
+                .absolute()
+                .inset(px(1.))
+                .rounded(radius)
+                .overflow_hidden()
+                .bg(rgb(Self::session_base(t, layer)))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let Some(root) = viewport.get() else {
+                                return;
+                            };
+                            let cover = ObjectFit::Cover.get_bounds(root, texture.size(0));
+                            let _ =
+                                window.paint_image(bounds, cover, radius.into(), texture, 0, false);
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .opacity(opacity),
+                ),
+        )
+    }
+
     fn adjusted_alpha(&self, legacy: u32, glass_floor: u32, ordinary_floor: u32) -> u32 {
         let (start, end) = if self.enabled {
             (legacy, glass_floor)
@@ -126,6 +228,22 @@ impl Glass {
     }
     fn rim_source(&self, t: Tokens, layer: Layer) -> Option<Refraction> {
         let source = self.refraction.as_ref()?;
+        if source.session_projection
+            && self.session_projection_opacity(t, layer).is_some()
+            && matches!(layer, Layer::Log | Layer::Input | Layer::Terminal)
+        {
+            let projected_parent = if layer == Layer::Terminal {
+                layer
+            } else {
+                Layer::Panel
+            };
+            let mut src = source.clone();
+            src.recipe = src.recipe.projected_surface(
+                Self::session_base(t, projected_parent),
+                self.session_projection_opacity(t, projected_parent)?,
+            );
+            return Some(src);
+        }
         if layer == Layer::Terminal {
             let mut src = self.with_parent(t, Layer::Panel).refraction?;
             src.recipe.push(self.fill(t, Layer::Terminal));
@@ -146,7 +264,11 @@ impl Glass {
     }
     /// Paint the exact same cached texture and effective opacity sampled by the rim.
     pub(crate) fn wallpaper(&self) -> Option<Div> {
+        self.wallpaper_at(None)
+    }
+    pub(crate) fn wallpaper_at(&self, opacity: Option<f32>) -> Option<Div> {
         let source = self.refraction.as_ref()?;
+        let viewport = source.cover_viewport.clone();
         Some(
             div()
                 .absolute()
@@ -154,12 +276,20 @@ impl Glass {
                 .size_full()
                 .overflow_hidden()
                 .child(
+                    canvas(
+                        move |bounds, _, _| viewport.set(Some(bounds)),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
                     img(source.texture.clone())
                         .absolute()
                         .inset_0()
                         .size_full()
                         .object_fit(ObjectFit::Cover)
-                        .opacity(source.recipe.opacity()),
+                        .opacity(opacity.unwrap_or_else(|| source.recipe.opacity())),
                 ),
         )
     }
@@ -443,6 +573,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn session_exposure_is_not_repeated_surface_alpha() {
+        let glass = Glass {
+            component_transparency: 65,
+            ..Default::default()
+        };
+        let log = glass.session_exposure(Tokens::LIGHT, Layer::Log);
+        let input = glass.session_exposure(Tokens::LIGHT, Layer::Input);
+        assert!((log - 0.26).abs() < 0.001, "record exposure {log}");
+        assert!((input - 0.2275).abs() < 0.001, "composer exposure {input}");
+    }
+    #[test]
+    fn session_projection_is_monotonic_bounded_and_contrast_safe() {
+        use crate::ui::{contrast, design::terminal_surface as terminal};
+        let frame = image::Frame::new(image::RgbaImage::new(1, 1));
+        let source = Refraction {
+            texture: Arc::new(RenderImage::new(vec![frame])),
+            recipe: Recipe::new([0xffffff; 2], 0.4),
+            bounds: [0, 0xffffff],
+            requested_opacity: 1.,
+            cover_viewport: Default::default(),
+            session_projection: true,
+        };
+        for t in [Tokens::LIGHT, Tokens::DARK, Tokens::DARK_GRAY] {
+            for enabled in [false, true] {
+                let mut previous = [0.; 5];
+                for percent in [0, 35, 65, 100] {
+                    let glass = Glass {
+                        enabled,
+                        component_transparency: percent,
+                        refraction: Some(source.clone()),
+                        ..Default::default()
+                    };
+                    for (index, layer) in [
+                        Layer::Workspace,
+                        Layer::Panel,
+                        Layer::Log,
+                        Layer::Input,
+                        Layer::Terminal,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let alpha = glass.session_projection_opacity(t, layer);
+                        if percent == 0 {
+                            assert!(alpha.is_none());
+                            continue;
+                        }
+                        let alpha = alpha.expect("artwork is loaded");
+                        assert!(alpha >= previous[index]);
+                        assert!(alpha <= glass.session_exposure(t, layer));
+                        let base = Glass::session_base(t, layer);
+                        if layer == Layer::Terminal {
+                            let lightest = mix_rgb(base, 0xffffff, (alpha * 100.).floor() as u32);
+                            assert!(contrast(0x9ca3af, lightest) >= 4.5);
+                            assert!(contrast(terminal::EDGE, lightest) >= 3.);
+                            assert!(contrast(terminal::INK, lightest) >= 4.5);
+                            if percent == 65 {
+                                assert!(alpha >= 0.1, "terminal must expose real texture");
+                            }
+                        }
+                        previous[index] = alpha;
+                    }
+                }
+            }
+        }
+        let no_art = Glass {
+            component_transparency: 100,
+            ..Default::default()
+        };
+        assert!(
+            no_art
+                .session_projection_opacity(Tokens::LIGHT, Layer::Log)
+                .is_none()
+        );
+        assert_eq!(Glass::terminal_projection_limit(0x202020), 1.);
+    }
     #[test]
     fn distinct_layers_and_highlight_are_bounded() {
         for t in [Tokens::LIGHT, Tokens::DARK] {

@@ -71,6 +71,9 @@ impl Recipe {
     pub(crate) fn opacity(self) -> f32 {
         f32::from(self.opacity) / 255.
     }
+    pub(crate) fn projected_surface(self, base: u32, opacity: f32) -> Self {
+        Self::new([base; 2], opacity).with_texture_upper(self.texture_upper)
+    }
     pub(crate) fn has_parent(&self) -> bool {
         self.count != 0
     }
@@ -306,7 +309,9 @@ fn paint(
     radius: Pixels,
     highlight: u32,
 ) {
-    let Refraction { texture, recipe } = source;
+    let Refraction {
+        texture, recipe, ..
+    } = source;
     let dpi = window.scale_factor();
     let pixel = |p: Pixels| (f32::from(p) * dpi).round() as i32;
     let viewport = window.viewport_size();

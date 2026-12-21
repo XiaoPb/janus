@@ -423,12 +423,23 @@ impl LiveLog {
                         MouseButton::Left,
                         crate::JanusApp::window_listener(cx, release),
                     )
+                    .children(glass.session_projection(
+                        t,
+                        crate::theme::glass::Layer::Log,
+                        crate::ui::design::corner::MD,
+                    ))
                     .child(
                         glass
                             .style(
                                 Textarea::new(&self.editor),
                                 t,
                                 crate::theme::glass::Layer::Log,
+                            )
+                            .when(
+                                glass
+                                    .session_projection_opacity(t, crate::theme::glass::Layer::Log)
+                                    .is_some(),
+                                |el| el.bg(gpui_kit::rgba(0)),
                             )
                             .readonly(true)
                             .aria_label(if en {
