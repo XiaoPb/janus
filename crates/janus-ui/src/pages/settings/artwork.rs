@@ -254,13 +254,34 @@ impl Preferences {
     }
 }
 pub(super) fn restore_default(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
-    let p = &mut app.preferences;
     let selected = default_selection().expect("built-in selection");
-    p.artwork.cancel();
+    load_selection(app, selected, cx);
+}
+fn preset_selection(old: Option<&Selection>, preset: &backdrop::Preset) -> Selection {
+    let mut selection = old.cloned().unwrap_or_else(|| default_selection().unwrap());
+    selection.path = PathBuf::from(preset.path);
+    selection
+}
+fn select_preset(app: &mut JanusApp, index: usize, cx: &mut Context<JanusApp>) {
+    let p = &app.preferences;
+    if p.artwork.pending {
+        return;
+    }
+    let selected = preset_selection(p.state.draft.artwork.as_ref(), &backdrop::PRESETS[index]);
+    if p.state.draft.artwork.as_ref() != Some(&selected) {
+        load_selection(app, selected, cx);
+    }
+}
+fn load_selection(app: &mut JanusApp, selected: Selection, cx: &mut Context<JanusApp>) {
+    let p = &mut app.preferences;
+    p.artwork.generation += 1;
+    p.artwork.failed = false;
     if p.artwork.applied.as_ref().is_some_and(|a| {
         a.0 == selected.path && a.1.sigma == selected.blur && a.1.mix == selected.mix
     }) {
+        p.artwork.cancel();
         p.state.draft.artwork = Some(selected);
+        p.state.note = None;
         cx.notify();
         return;
     }
@@ -427,6 +448,65 @@ fn change_filter(app: &mut JanusApp, sigma: u8, mix: u8, cx: &mut Context<JanusA
     })
     .detach();
 }
+fn preset_gallery(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
+    let selected = p.state.draft.artwork.as_ref();
+    let mut gallery = div().flex().flex_wrap().gap(px(space::SM)).w_full();
+    // Wrap whole pairs, so the grid is either four columns or two-by-two.
+    for first in [0, 2] {
+        let mut pair = div().flex().flex_1().min_w(px(210.)).gap(px(space::SM));
+        for index in first..first + 2 {
+            let preset = &backdrop::PRESETS[index];
+            let active = selected.is_some_and(|s| s.path == std::path::Path::new(preset.path));
+            let title = preset.title(en);
+            pair = pair.child(
+                div()
+                    .id(("art-preset", index))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(space::XXS))
+                    .p(px(space::XS))
+                    .rounded(crate::ui::design::corner::MD)
+                    .border_2()
+                    .border_color(rgb(if active { t.accent } else { t.line }))
+                    .role(Role::RadioButton)
+                    .aria_selected(active)
+                    .aria_label(title)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(t.surface_hover)))
+                    .focus(move |s| s.border_color(rgb(t.ink)))
+                    .child(
+                        img(preset.preview())
+                            .object_fit(ObjectFit::Cover)
+                            .w_full()
+                            .h(px(72.))
+                            .rounded(crate::ui::design::corner::SM),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(if active { t.accent } else { t.ink }))
+                            .text_center()
+                            .truncate()
+                            .child(title),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| select_preset(app, index, cx)))
+                    .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+                        if !e.is_held
+                            && e.keystroke.modifiers == Modifiers::default()
+                            && matches!(e.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            select_preset(app, index, cx);
+                            cx.stop_propagation();
+                        }
+                    })),
+            );
+        }
+        gallery = gallery.child(pair);
+    }
+    gallery
+}
 #[inline(never)]
 pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| visual::word(en, z, e);
@@ -473,16 +553,14 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
         controls,
     )
     .border_b(px(0.));
-    if s.is_none() && !p.artwork.pending && !p.artwork.failed {
-        return heading;
-    }
     let mut body = div()
         .flex()
         .flex_col()
         .min_w_0()
         .flex_1()
         .gap(px(space::SM))
-        .pb(px(space::SM));
+        .pb(px(space::SM))
+        .child(preset_gallery(p, en, t, cx));
     if p.artwork.pending {
         body = body.child(
             div()
@@ -504,32 +582,31 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
     }
     if let Some(s) = s {
         let opacity = s.opacity;
-        if let Some(image) = image {
-            body =
-                body.child(
-                    div()
-                        .flex()
-                        .gap(px(space::SM))
-                        .items_center()
-                        .child(
-                            img(image)
-                                .object_fit(ObjectFit::Cover)
-                                .w(px(metrics::ART_WIDTH))
-                                .h(px(metrics::ART_HEIGHT))
-                                .opacity(backdrop::opacity(opacity)),
-                        )
-                        .child(div().min_w_0().truncate().child(
-                            if backdrop::is_builtin(&s.path) {
-                                w("内置默认图", "Built-in default image").to_owned()
-                            } else {
-                                s.path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned()
-                            },
-                        )),
-                );
+        if !backdrop::is_builtin(&s.path)
+            && let Some(image) = image
+        {
+            body = body.child(
+                div()
+                    .flex()
+                    .gap(px(space::SM))
+                    .items_center()
+                    .child(
+                        img(image)
+                            .object_fit(ObjectFit::Cover)
+                            .w(px(metrics::ART_WIDTH))
+                            .h(px(metrics::ART_HEIGHT))
+                            .opacity(backdrop::opacity(opacity)),
+                    )
+                    .child(
+                        div().min_w_0().truncate().child(
+                            s.path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    ),
+            );
         }
         let step = |up: bool, cx: &mut Context<JanusApp>| {
             change(
@@ -728,6 +805,29 @@ mod tests {
         let roundtrip: Values =
             serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(roundtrip.artwork, custom.artwork);
+    }
+    #[test]
+    fn preset_switch_preserves_parameters_and_roundtrips_each_path() {
+        let mut v = super::Values::default();
+        let mut old = super::default_selection().unwrap();
+        old.opacity = 70;
+        old.mix = 20;
+        old.blur = 16;
+        old.rim = 90;
+        for preset in &super::backdrop::PRESETS {
+            let selected = super::preset_selection(Some(&old), preset);
+            assert_eq!(selected.path, PathBuf::from(preset.path));
+            assert_eq!(
+                (selected.opacity, selected.mix, selected.blur, selected.rim),
+                (70, 20, 16, 90)
+            );
+            v.artwork = Some(selected.clone());
+            let restored: super::Values =
+                serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+            assert_eq!(restored.artwork, Some(selected));
+        }
+        let selected = super::preset_selection(None, &super::backdrop::PRESETS[0]);
+        assert_eq!(Some(selected), super::default_selection());
     }
     #[test]
     fn built_in_layer_only_visible_in_glass_and_can_be_cleared() {

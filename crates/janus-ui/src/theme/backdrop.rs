@@ -14,10 +14,62 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EDGE: u32 = 8192;
 const MAX_PIXELS: u64 = 12_000_000;
 pub const DEFAULT_OPACITY: u8 = 20;
+// Preserve the first preset's old stable path for saved preferences.
 pub(crate) const BUILTIN_ARTWORK: &str = "janus:default-glass";
-const BUILTIN_IMAGE: &[u8] = include_bytes!("../../../../assets/backgrounds/default-glass.jpg");
+
+pub(crate) struct Preset {
+    pub path: &'static str,
+    pub zh: &'static str,
+    pub en: &'static str,
+    bytes: &'static [u8],
+    thumbnail: &'static [u8],
+    preview: std::sync::OnceLock<Arc<gpui_kit::Image>>,
+}
+impl Preset {
+    pub fn title(&self, english: bool) -> &'static str {
+        if english { self.en } else { self.zh }
+    }
+
+    // Encoded thumbnail only: GPUI caches its small decoded texture independently.
+    pub fn preview(&self) -> Arc<gpui_kit::Image> {
+        self.preview
+            .get_or_init(|| {
+                Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Jpeg,
+                    self.thumbnail.to_vec(),
+                ))
+            })
+            .clone()
+    }
+}
+macro_rules! preset {
+    ($path:expr, $zh:literal, $en:literal, $file:literal) => {
+        Preset {
+            path: $path,
+            zh: $zh,
+            en: $en,
+            bytes: include_bytes!(concat!("../../../../assets/backgrounds/", $file, ".jpg")),
+            thumbnail: include_bytes!(concat!(
+                "../../../../assets/backgrounds/",
+                $file,
+                "-thumb.jpg"
+            )),
+            preview: std::sync::OnceLock::new(),
+        }
+    };
+}
+pub(crate) static PRESETS: [Preset; 4] = [
+    preset!(BUILTIN_ARTWORK, "浅蓝", "Something Blue", "rem-01-powder"),
+    preset!("janus:rem-blush", "樱粉", "Love in Bloom", "rem-02-blush"),
+    preset!("janus:rem-ink", "深蓝", "After Midnight", "rem-03-ink"),
+    preset!("janus:rem-butter", "奶黄", "First Dance", "rem-04-butter"),
+];
+
+pub(crate) fn builtin(path: &Path) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| path == Path::new(p.path))
+}
 pub(crate) fn is_builtin(path: &Path) -> bool {
-    path == Path::new(BUILTIN_ARTWORK)
+    builtin(path).is_some()
 }
 
 pub fn opacity(percent: u8) -> f32 {
@@ -169,8 +221,8 @@ pub fn glass_opacity(percent: u8, t: crate::ui::Tokens, stops: [u32; 2], bounds:
 }
 
 pub fn load(path: &Path, sigma: u8, mix: u8) -> Result<ArtworkImages> {
-    if is_builtin(path) {
-        return load_bytes(BUILTIN_IMAGE, sigma, mix);
+    if let Some(preset) = builtin(path) {
+        return load_bytes(preset.bytes, sigma, mix);
     }
     check_path(path)?;
     for parent in path
@@ -382,8 +434,30 @@ mod tests {
         let a = load(Path::new(BUILTIN_ARTWORK), DEFAULT_BLUR, DEFAULT_MIX).unwrap();
         assert_eq!((a.sigma, a.mix), (DEFAULT_BLUR, DEFAULT_MIX));
         assert!(a.blurred.width() > 1 && a.blurred.height() > 1);
-        assert!(BUILTIN_IMAGE.len() < MAX_BYTES as usize);
+        assert!(PRESETS[0].bytes.len() < MAX_BYTES as usize);
         assert!(!is_builtin(Path::new("janus:other")));
+    }
+    #[test]
+    fn all_presets_are_distinct_and_have_bounded_cached_previews() {
+        let mut ids = std::collections::HashSet::new();
+        let mut fingerprints = std::collections::HashSet::new();
+        for p in &PRESETS {
+            assert!(ids.insert(p.path));
+            assert!(fingerprints.insert(p.bytes));
+            assert!(p.bytes.len() < 2 * 1024 * 1024);
+            let preview = decode(p.thumbnail).unwrap();
+            assert_eq!(preview.dimensions(), (256, 144));
+            assert!(Arc::ptr_eq(&p.preview(), &p.preview()));
+            let artwork = load(Path::new(p.path), DEFAULT_BLUR, DEFAULT_MIX).unwrap();
+            assert_eq!(artwork.blurred.dimensions(), (1920, 1080));
+            assert_eq!(artwork.sigma, DEFAULT_BLUR);
+            assert_eq!(artwork.mix, DEFAULT_MIX);
+        }
+        assert_eq!(
+            builtin(Path::new(BUILTIN_ARTWORK)).unwrap().en,
+            "Something Blue"
+        );
+        assert!(!is_builtin(Path::new("janus:unknown")));
     }
     #[test]
     fn retone_reuses_original_and_blur_cache() {
