@@ -95,3 +95,11 @@
 - 绘图主路径和 Y 轴刻度必须共用同一数值投影；不能只用三行均布文字冒充五条实际网格线。缩略轴拖动时先预览，松开才更新撤销历史；侧向缩放与有限缓存更新不得改写原始时间、录制或手动频率。
 
 - GitHub 签名发布只把固定公钥注入编译；受保护签名任务完成后由独立发布任务重新验签并逐包核对 SHA-256。私钥与口令不进仓库、编译环境、日志或产物；可信更新不得回退到仅校验未签名哈希。历史未签名例外按已批准的精确标签保留，Store/MSIX 签名和更新链独立。
+
+- RTT USB throughput: probe-rs J-Link may default to 400 kHz; configure the requested interface rate before RTT and make channel-catalog identity include it. J-Link SWD requires normal attachment first to select its hardware interface, then public DAP speed control; unsupported rates must not be silently reduced. Do not put a command-queue timeout on every productive ring read. Keep bounded idle waits, fair channel rotation, command/close checks, and explicit write deadlines. Compare measured FAST/NORMAL target counter deltas and stream sequence gaps; a vendor DLL benchmark is not Janus acceptance. Physical benchmarking stays ignored by default and requires explicitly approved probe serial and fixture.
+
+- Measured nRF54L15 DK Windows RTT: probe-rs 4 MHz request rejected before and after physical SWD attachment; 1 MHz sustained 30.064 s and 2 MHz sustained 30.030 s dual 500 Hz with zero gap/drop/skip deltas, while 400 kHz still dropped data. The SEGGER DLL reported 2 MHz after requesting 4 MHz, so its earlier high-rate result was not 4 MHz. Distinguish requested clock from probe-reported clock and a vendor DLL request from actual Janus acceptance.
+
+- Auto RTT SWD rate: on J-Link, bounded monotonic search via public post-attach DAP set_speed (16 attempts at most; only UnsupportedSpeed narrows) and start at half detected/max-capped rate, then validate two read-only static catalogs. Only explicit recoverable transport/read failures permit lower-rate retry. Never consume RTT rings for rate negotiation, mask permission/configuration/malformed errors, or silently downgrade manual values. Other probes use bounded conservative defaults and never claim a detected max.
+
+- Auto physical repeatability: the test J-Link OB reported max 2000 kHz, Auto selected 1000 twice; two fresh 30-second connections matched host/target counts for 60084 total waveform/binary frames with no new drops/gaps/skips. Manual 2000 succeeded; manual 4000 rejected without sending.
