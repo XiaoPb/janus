@@ -587,6 +587,7 @@ impl TerminalScreen {
         line_height: Pixels,
         input: (FocusHandle, super::terminal_ime::Hooks),
         probe: Option<super::terminal_toolbar::Probe>,
+        background: gpui_kit::Rgba,
     ) -> Div {
         let screen = &self.screen;
         let col = screen.col.min(screen.size.columns - 1);
@@ -692,7 +693,7 @@ impl TerminalScreen {
             .relative()
             .overflow_hidden()
             .rounded(corner::LG)
-            .bg(rgb(palette::BACKGROUND))
+            .bg(background)
             .border_1()
             .border_color(rgb(palette::EDGE))
             .child(content)
@@ -813,6 +814,15 @@ mod tests {
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
         assert!(contrast(palette::BACKGROUND, palette::INK) >= 4.5);
+        for max in [0., 38., 70., 128., 255.] {
+            let alpha = crate::theme::glass::Glass::terminal_alpha(max) as f32 / 255.;
+            let visible = (12. * alpha + max * (1. - alpha)).round() as u32 * 0x010101;
+            assert!(contrast(visible, palette::EDGE) >= 3.);
+            assert!(contrast(visible, palette::INK) >= 4.5);
+            for index in 0..16 {
+                assert!(contrast(visible, terminal_ansi::indexed(index, true)) >= 4.5);
+            }
+        }
         for index in 0..16 {
             assert!(contrast(palette::BACKGROUND, terminal_ansi::indexed(index, true)) >= 4.5);
         }

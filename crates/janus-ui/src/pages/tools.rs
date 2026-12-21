@@ -586,7 +586,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             area,
             context.service.settings().font_size(),
             &context.preferences.applied().toolbox_order,
-            context.preferences.glass_style(crate::Route::Tools),
+            context.preferences.glass_style(crate::Route::Tools, *t),
             cx,
         );
     }

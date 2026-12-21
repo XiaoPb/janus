@@ -149,51 +149,32 @@ impl Preferences {
         v.material == 4 && self.has_artwork(route)
     }
 
-    pub(crate) fn glass_wallpaper(&self, route: Route, t: Tokens, coat: Tokens) -> Option<Div> {
-        if !self.glass_active(route) {
-            return None;
+    pub(crate) fn glass_style(&self, route: Route, t: Tokens) -> crate::theme::glass::Glass {
+        if let Some(scoped) = crate::theme::glass::current() {
+            return scoped;
         }
         let v = self.appearance_for(route);
-        let selected = v.artwork.as_ref()?;
-        let draft = std::ptr::eq(v, &self.state.draft);
-        let asset = self
-            .artwork
-            .picked
-            .iter()
-            .filter(|_| draft)
-            .chain(&self.artwork.applied)
-            .find(|a| {
-                a.0 == selected.path && a.1.sigma == selected.blur && a.1.mix == selected.mix
-            })?;
-        let dark = crate::ui::luminance(t.ink) > 0.5;
-        let (texture, bounds) = if dark {
-            (&asset.1.dark, asset.1.dark_bounds)
-        } else {
-            (&asset.1.light, asset.1.light_bounds)
-        };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .size_full()
-                .overflow_hidden()
-                .child(
-                    img(texture.clone())
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(backdrop::glass_opacity(
-                            selected.opacity,
-                            t,
-                            crate::theme::material::glass_stops(&coat, v.opacity),
-                            bounds,
-                        )),
-                ),
+        let coat = v.tinted_shell(t);
+        let material = self
+            .backdrop
+            .current(v.material, v.contrast)
+            .with_tint(v.tinted_material(), v.opacity);
+        let shell = material.shell_tokens(coat);
+        self.glass_style_at(
+            route,
+            shell,
+            coat,
+            crate::theme::material::glass_stops(&coat, v.opacity),
         )
     }
-
-    pub(crate) fn glass_style(&self, route: Route) -> crate::theme::glass::Glass {
+    /// Child roots are solid; still use precisely the wallpaper's contrast budget.
+    pub(crate) fn glass_style_at(
+        &self,
+        route: Route,
+        t: Tokens,
+        coat: Tokens,
+        root: [u32; 2],
+    ) -> crate::theme::glass::Glass {
         let v = self.appearance_for(route);
         let selected = v.artwork.as_ref();
         let enabled = self.glass_active(route);
@@ -205,9 +186,23 @@ impl Preferences {
                 .filter(|_| draft)
                 .chain(&self.artwork.applied)
                 .find(|a| a.0 == s.path && a.1.sigma == s.blur && a.1.mix == s.mix)
-                .map(|asset| crate::theme::glass::Refraction {
-                    original: asset.1.original.clone(),
-                    opacity: s.opacity,
+                .map(|asset| {
+                    let (texture, bounds) = if crate::ui::luminance(t.ink) > 0.5 {
+                        (&asset.1.dark, asset.1.dark_bounds)
+                    } else {
+                        (&asset.1.light, asset.1.light_bounds)
+                    };
+                    let opacity = backdrop::glass_opacity(
+                        s.opacity,
+                        t,
+                        crate::theme::material::glass_stops(&coat, v.opacity),
+                        bounds,
+                    );
+                    crate::theme::glass::Refraction {
+                        texture: texture.clone(),
+                        recipe: crate::theme::glass::Recipe::new(root, opacity)
+                            .with_texture_upper(bounds[1]),
+                    }
                 })
         });
         crate::theme::glass::Glass {

@@ -1,4 +1,4 @@
-//! Toolbox-only curved bevel. Eight non-overlapping perimeter tiles share one
+//! Layer-aware curved bevel. Eight non-overlapping perimeter tiles share one
 //! rounded-rectangle signed distance field; image pixels are sampled off-thread.
 use gpui_kit::{
     App, Bounds, Div, ObjectFit, ParentElement, Pixels, RenderImage, Styled, Window, WindowId,
@@ -15,6 +15,84 @@ const MAX_ENTRIES: usize = 64;
 const MAX_PIXELS: u32 = 100_000;
 const MAX_PENDING: usize = 16;
 const SETTLE: Duration = Duration::from_millis(90);
+/// Reconstruct the visible application base and known ancestor fills only.
+/// No framebuffer readback; opacity/mix/blur use the same cached image as root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Recipe {
+    stops: [u32; 2],
+    opacity: u8,
+    texture_upper: u32,
+    layers: [u32; 3],
+    count: usize,
+}
+impl Recipe {
+    pub(crate) fn new(stops: [u32; 2], opacity: f32) -> Self {
+        Self {
+            stops,
+            opacity: (opacity.clamp(0., 1.) * 255.).round() as u8,
+            texture_upper: 0xffffff,
+            layers: [0; 3],
+            count: 0,
+        }
+    }
+    pub(crate) fn push(&mut self, fill: gpui_kit::Rgba) {
+        if self.count < self.layers.len() {
+            let ch = |c: f32| (c.clamp(0., 1.) * 255.).round() as u32;
+            self.layers[self.count] =
+                ch(fill.r) << 24 | ch(fill.g) << 16 | ch(fill.b) << 8 | ch(fill.a);
+            self.count += 1;
+        }
+    }
+    pub(crate) fn with_texture_upper(mut self, upper: u32) -> Self {
+        self.texture_upper = upper;
+        self
+    }
+    /// Conservative upper channel across the visible parent material.
+    pub(crate) fn max_channel(self) -> f32 {
+        let texel = std::array::from_fn(|i| {
+            if i == 3 {
+                255.
+            } else {
+                ((self.texture_upper >> (i * 8)) & 255) as f32
+            }
+        });
+        [[0., 100.], [100., 0.]]
+            .into_iter()
+            .flat_map(|p| {
+                [
+                    self.rgb_at(texel, p, [100, 100]),
+                    self.rgb_at([0.; 4], p, [100, 100]),
+                ]
+            })
+            .flatten()
+            .fold(0., f32::max)
+    }
+    pub(crate) fn opacity(self) -> f32 {
+        f32::from(self.opacity) / 255.
+    }
+    pub(crate) fn has_parent(&self) -> bool {
+        self.count != 0
+    }
+    fn rgb_at(self, texel: [f32; 4], p: [f32; 2], viewport: [i32; 2]) -> [f32; 3] {
+        // 32-degree shell gradient. A uniform child root uses equal stops.
+        let theta = 32_f32.to_radians();
+        let (dx, dy) = (theta.sin(), theta.cos());
+        let (w, h) = (viewport[0].max(1) as f32, viewport[1].max(1) as f32);
+        let u = ((p[0] * dx + (h - p[1]) * dy) / (w * dx + h * dy)).clamp(0., 1.);
+        let channel = |c: u32, i: usize| ((c >> (i * 8)) & 255) as f32;
+        let amount = texel[3] / 255. * f32::from(self.opacity) / 255.;
+        std::array::from_fn(|i| {
+            let root = channel(self.stops[0], i) * (1. - u) + channel(self.stops[1], i) * u;
+            let mut out = root * (1. - amount) + texel[i] * amount;
+            for fill in &self.layers[..self.count] {
+                let a = (*fill & 255) as f32 / 255.;
+                let rgb = *fill >> 8;
+                out = out * (1. - a) + channel(rgb, i) * a;
+            }
+            out
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     image: usize,
@@ -23,8 +101,7 @@ struct Key {
     dpi: u32,
     radius: u32,
     highlight: u32,
-    surface: u32,
-    dark: bool,
+    recipe: Recipe,
 }
 struct Tile {
     rect: [u32; 4],
@@ -164,8 +241,8 @@ fn build(key: Key, source: &RenderImage) -> Vec<Tile> {
                     let shift = (11. + 9. * n[1].abs()) * dpi * fade;
                     let sx = (ox as f32 + p[0] + n[0] * shift - bx) * scale_x - 0.5;
                     let sy = (oy as f32 + p[1] + n[1] * shift - by) * scale_y - 0.5;
-                    // Sample the existing original image at a low radius, not
-                    // the heavily frosted and desaturated card background.
+                    // Sample the same tinted/frosted image that is actually seen.
+                    // Compose the previous layers at the refracted coordinate.
                     let dx = 1.2 * dpi * scale_x;
                     let dy = 1.2 * dpi * scale_y;
                     let taps = [
@@ -176,19 +253,35 @@ fn build(key: Key, source: &RenderImage) -> Vec<Tile> {
                     ];
                     let s: [f32; 4] =
                         std::array::from_fn(|i| taps.iter().map(|v| v[i]).sum::<f32>() * 0.25);
-                    let reflect = (0.08 + 0.16 * orientation) * (-inward / (0.75 * dpi)).exp();
-                    let alpha = coverage * fade * (0.62 + 0.38 * orientation) * (s[3] / 255.);
+                    let narrow_reflect =
+                        (0.08 + 0.16 * orientation) * (-inward / (0.75 * dpi)).exp();
+                    let alpha = coverage * fade * (0.62 + 0.38 * orientation) * 0.9;
+                    let parent = key.recipe.rgb_at(
+                        s,
+                        [
+                            ox as f32 + p[0] + n[0] * shift,
+                            oy as f32 + p[1] + n[1] * shift,
+                        ],
+                        key.viewport,
+                    );
+                    // The local parent drives the hue. A directional, smoothly
+                    // fading shoulder restores optical depth when the already
+                    // blurred source has little spatial contrast; no raw image
+                    // or opaque white parallel border is introduced.
+                    let parent_luma =
+                        (0.0722 * parent[0] + 0.7152 * parent[1] + 0.2126 * parent[2]) / 255.;
+                    let facing = (0.5 - 0.35 * n[1] - 0.15 * n[0]).clamp(0., 1.);
+                    let shoulder = (1. - u).powf(1.7) * orientation;
+                    let shade =
+                        shoulder * (0.04 + 0.24 * parent_luma) * (0.45 + 0.55 * (1. - facing));
+                    let reflect = (narrow_reflect
+                        + shoulder * (0.10 + 0.12 * facing) * (1. - parent_luma))
+                        .min(0.45);
                     let out = std::array::from_fn(|i| {
                         if i == 3 {
                             (alpha * 255.).round() as u8
                         } else {
-                            let base = ((key.surface >> (8 * i)) & 255) as f32;
-                            let colored = if key.dark {
-                                s[i] * 0.62 + base * 0.12
-                            } else {
-                                s[i] * 0.62 + base * 0.38
-                            };
-                            (colored * (1. - reflect) + light[i] * reflect)
+                            (parent[i] * (1. - shade) * (1. - reflect) + light[i] * reflect)
                                 .round()
                                 .clamp(0., 255.) as u8
                         }
@@ -211,8 +304,7 @@ fn paint(
     texture: Arc<RenderImage>,
     radius: Pixels,
     highlight: u32,
-    surface: u32,
-    dark: bool,
+    recipe: Recipe,
 ) {
     let dpi = window.scale_factor();
     let pixel = |p: Pixels| (f32::from(p) * dpi).round() as i32;
@@ -229,8 +321,7 @@ fn paint(
         dpi: dpi.to_bits(),
         radius: f32::from(radius).to_bits(),
         highlight,
-        surface,
-        dark,
+        recipe,
     };
     let slot = (window.window_handle().window_id(), slot);
     let (ready, start) = CACHE.with_borrow_mut(|cache| {
@@ -343,8 +434,7 @@ pub(super) fn overlay(
     texture: Arc<RenderImage>,
     radius: Pixels,
     highlight: u32,
-    surface: u32,
-    dark: bool,
+    recipe: Recipe,
     strength: f32,
 ) -> Div {
     div()
@@ -364,8 +454,7 @@ pub(super) fn overlay(
                         texture.clone(),
                         radius,
                         highlight,
-                        surface,
-                        dark,
+                        recipe,
                     )
                 },
             )
@@ -375,6 +464,25 @@ pub(super) fn overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recipe_composes_actual_parent_bgra_and_transparency() {
+        let mut r = Recipe::new([0x102030; 2], 1.);
+        assert_eq!(
+            r.rgb_at([100., 120., 140., 255.], [0., 0.], [100, 100]),
+            [100., 120., 140.]
+        );
+        r.push(gpui_kit::rgba(0x20304080));
+        let first = r.rgb_at([100., 120., 140., 255.], [0., 0.], [100, 100]);
+        assert!((first[0] - 82.).abs() < 1.);
+        r.push(gpui_kit::rgba(0x334455ff));
+        assert_eq!(
+            r.rgb_at([0., 0., 0., 255.], [0., 0.], [100, 100]),
+            [85., 68., 51.]
+        );
+        assert_eq!(r.rgb_at([255.; 4], [0., 0.], [100, 100]), [85., 68., 51.]);
+        let r = Recipe::new([0x102030; 2], 0.);
+        assert_eq!(r.rgb_at([255.; 4], [0., 0.], [100, 100]), [48., 32., 16.]);
+    }
     #[test]
     fn continuous_corner_and_axial_normals() {
         let (d, n) = geometry([20., 0.], 100., 60., 8.);
@@ -391,6 +499,66 @@ mod tests {
         assert!((n[1] + 0.7071).abs() < 0.001);
     }
     #[test]
+    fn colour_stripe_bends_outward_then_returns_to_parent_colour() {
+        // Upper strip is red, lower blue (BGRA, same as GPUI RenderImage).
+        let image = RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_fn(
+            100,
+            100,
+            |_, y| {
+                image::Rgba(if y < 10 {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
+                })
+            },
+        ))]);
+        let mut key = Key {
+            image: image.id.0,
+            rect: [20, 20, 60, 60],
+            viewport: [100, 100],
+            dpi: 1f32.to_bits(),
+            radius: 16f32.to_bits(),
+            highlight: 0x808080,
+            recipe: Recipe::new([0x101010; 2], 1.),
+        };
+        let tiles = build(key, &image);
+        let top = &tiles[0];
+        let data = top.image.as_bytes(0).unwrap();
+        let w = top.rect[2] as usize;
+        let pixel = |x: usize, y: usize| &data[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        assert!(
+            pixel(10, 0)[2] > pixel(10, 0)[0],
+            "outward displacement reaches red source strip"
+        );
+        assert!(
+            pixel(10, 6)[0] > pixel(10, 6)[2],
+            "inner taper returns blue"
+        );
+        key.recipe.push(gpui_kit::rgba(0x405060ff));
+        let covered = build(key, &image);
+        let data = covered[0].image.as_bytes(0).unwrap();
+        assert!(
+            (i32::from(data[10 * 4]) - 96).abs() < 32,
+            "opaque parent hides source stripe"
+        );
+        let all_white = RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_pixel(
+            100,
+            100,
+            image::Rgba([255; 4]),
+        ))]);
+        key = Key {
+            image: all_white.id.0,
+            recipe: Recipe::new([0xffffff; 2], 1.),
+            ..key
+        };
+        let white = build(key, &all_white);
+        let px = white[0].image.as_bytes(0).unwrap();
+        assert!(
+            (i32::from(px[10 * 4]) - i32::from(px[10 * 4 + 2])).abs() <= 1,
+            "100% mixed source cannot reintroduce raw wallpaper chroma"
+        );
+    }
+    #[test]
     fn tiles_are_bounded_and_tapered() {
         let image = RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_pixel(
             32,
@@ -404,8 +572,7 @@ mod tests {
             dpi: 1f32.to_bits(),
             radius: 8f32.to_bits(),
             highlight: 0xffffff,
-            surface: 0x222222,
-            dark: true,
+            recipe: Recipe::new([0x222222; 2], 1.),
         };
         let tiles = build(key, &image);
         assert_eq!(tiles.len(), 8);

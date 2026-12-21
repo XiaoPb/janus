@@ -1,14 +1,18 @@
 //! Shared, application-local glass material layers. Paint surfaces, never text.
 use crate::ui::{Tokens, luminance, mix_rgb};
-use gpui_kit::{BoxShadow, Div, ParentElement, Pixels, RenderImage, Rgba, Styled, px, rgba};
+use gpui_kit::{
+    BoxShadow, Div, ObjectFit, ParentElement, Pixels, RenderImage, Rgba, Styled, StyledImage, div,
+    img, px, rgba,
+};
 use std::{cell::RefCell, sync::Arc};
 mod curved;
+pub(crate) use curved::Recipe;
 
 /// Source is the existing decoded application-local image, never a screen capture.
 #[derive(Clone)]
 pub(crate) struct Refraction {
-    pub(crate) original: Arc<RenderImage>,
-    pub(crate) opacity: u8,
+    pub(crate) texture: Arc<RenderImage>,
+    pub(crate) recipe: curved::Recipe,
 }
 
 #[derive(Clone, Default)]
@@ -26,6 +30,7 @@ pub(crate) enum Layer {
     Preview,
     Dialog,
     Chart,
+    Terminal,
 }
 struct Scope {
     glass: Glass,
@@ -53,6 +58,9 @@ fn next_scoped_slot() -> Option<usize> {
         scope.next += 1;
         Some(slot)
     })
+}
+pub(crate) fn current() -> Option<Glass> {
+    SCOPE.with_borrow(|scope| scope.as_ref().map(|s| s.glass.clone()))
 }
 fn scoped_glass() -> Glass {
     SCOPE.with_borrow(|scope| scope.as_ref().map(|s| s.glass.clone()).unwrap_or_default())
@@ -93,6 +101,55 @@ pub(crate) fn close_window(id: gpui_kit::WindowId) {
     curved::close_window(id);
 }
 impl Glass {
+    /// Add an explicitly painted ancestor surface. The recipe is a bounded
+    /// colour stack, not a capture of arbitrary siblings or their text.
+    pub(crate) fn with_parent(&self, t: Tokens, layer: Layer) -> Self {
+        let mut next = self.clone();
+        if let Some(source) = &mut next.refraction {
+            let fill = self.fill(t, layer);
+            source.recipe.push(fill);
+        }
+        next
+    }
+    fn rim_source(&self, t: Tokens, layer: Layer) -> Option<Refraction> {
+        let source = self.refraction.as_ref()?;
+        if layer == Layer::Terminal {
+            let mut src = self.with_parent(t, Layer::Panel).refraction?;
+            src.recipe.push(self.fill(t, Layer::Terminal));
+            return Some(src);
+        }
+        // Content controls over a grouped workspace panel. Title/search chrome
+        // has no workspace parent and must sample the root directly.
+        if source.recipe.has_parent()
+            && matches!(
+                layer,
+                Layer::Log | Layer::Input | Layer::Preview | Layer::Chart
+            )
+        {
+            self.with_parent(t, Layer::Panel).refraction
+        } else {
+            Some(source.clone())
+        }
+    }
+    /// Paint the exact same cached texture and effective opacity sampled by the rim.
+    pub(crate) fn wallpaper(&self) -> Option<Div> {
+        let source = self.refraction.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    img(source.texture.clone())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(source.recipe.opacity()),
+                ),
+        )
+    }
     pub(crate) fn retire_disabled(&self, window: &mut gpui_kit::Window) {
         if !self.enabled || self.rim == 0 {
             curved::clear_disabled(window);
@@ -118,6 +175,17 @@ impl Glass {
         render()
     }
 
+    pub(crate) fn terminal_alpha(max_parent: f32) -> u32 {
+        // Target maximum neutral background around #262626: the existing
+        // terminal edge still exceeds 3:1 and regular ANSI inks exceed 4.5:1.
+        let base = (crate::ui::design::terminal_surface::BACKGROUND & 255) as f32;
+        let needed = if max_parent > 38. {
+            ((max_parent - 38.) / (max_parent - base) * 255.).ceil()
+        } else {
+            0.
+        };
+        (needed as u32).clamp(140, 228)
+    }
     pub(crate) fn fill(&self, t: Tokens, layer: Layer) -> Rgba {
         let (base, alpha) = match layer {
             Layer::Workspace => (t.status_surface(), 32),
@@ -127,6 +195,17 @@ impl Glass {
             Layer::Preview => (t.background, 116),
             Layer::Dialog => (t.surface, 220),
             Layer::Chart => (t.surface, 210),
+            Layer::Terminal => {
+                let max = self
+                    .with_parent(t, Layer::Panel)
+                    .refraction
+                    .as_ref()
+                    .map_or(255., |s| s.recipe.max_channel());
+                (
+                    crate::ui::design::terminal_surface::BACKGROUND,
+                    Self::terminal_alpha(max),
+                )
+            }
         };
         rgba((base << 8) | if self.enabled { alpha } else { 255 })
     }
@@ -151,7 +230,10 @@ impl Glass {
             t.ink
         };
         let color = |rgb: u32, alpha: u32| rgba((rgb << 8) | (alpha * strength / 100)).into();
-        let input = matches!(layer, Layer::Log | Layer::Input | Layer::Preview);
+        let input = matches!(
+            layer,
+            Layer::Log | Layer::Input | Layer::Preview | Layer::Terminal
+        );
         // A barely visible cast shadow provides depth; the actual rim below is
         // separately sampled from the background, not fabricated with glow.
         vec![
@@ -194,17 +276,15 @@ impl Glass {
         }
         let mut element = self.style(el, t, layer).relative().rounded(radius);
         if self.rim > 0 {
-            if let Some(source) = &self.refraction {
-                let texture = source.original.clone();
-                let strength =
-                    f32::from(self.rim.min(100)) / 100. * f32::from(source.opacity.min(100)) / 100.;
+            if let Some(source) = self.rim_source(t, layer) {
+                let texture = source.texture.clone();
+                let strength = f32::from(self.rim.min(100)) / 100.;
                 element = element.child(curved::overlay(
                     slot,
                     texture,
                     radius,
                     Self::highlight(t),
-                    t.surface,
-                    luminance(t.ink) > 0.5,
+                    source.recipe,
                     strength,
                 ));
             }
@@ -213,21 +293,29 @@ impl Glass {
     }
     /// Overlay is absolute and drawn only on narrow edges. The parent owns its
     /// normal hitbox and layout; only cache misses allocate perimeter buffers.
-    pub(crate) fn edge_layer(&self, t: Tokens, radius: Pixels, scale: f32) -> Option<Div> {
-        let source = self.refraction.as_ref()?;
+    pub(crate) fn edge_layer(
+        &self,
+        t: Tokens,
+        layer: Layer,
+        radius: Pixels,
+        scale: f32,
+    ) -> Option<Div> {
+        let source = self.rim_source(t, layer)?;
         if !self.enabled || self.rim == 0 {
             return None;
         }
-        let strength =
-            f32::from(self.rim.min(100)) / 100. * f32::from(source.opacity.min(100)) / 100. * scale;
+        let strength = f32::from(self.rim.min(100)) / 100. * scale;
         if let Some(slot) = next_scoped_slot() {
             return Some(curved::overlay(
                 slot,
-                source.original.clone(),
+                source.texture.clone(),
                 radius,
-                Self::highlight(t),
-                t.surface,
-                luminance(t.ink) > 0.5,
+                Self::highlight(if layer == Layer::Terminal {
+                    Tokens::DARK
+                } else {
+                    t
+                }),
+                source.recipe,
                 strength,
             ));
         }

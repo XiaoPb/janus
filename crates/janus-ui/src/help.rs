@@ -874,21 +874,20 @@ impl Render for HelpView {
                 render_child(app, word(en, "帮助", "Help").into(), tokens, window, cx)
             })
             .ok();
-        let (glass, wallpaper) = self
+        let glass = self
             .owner
             .read_with(cx, |app, _| {
-                (
-                    app.preferences.glass_style(crate::Route::Settings),
-                    app.preferences.glass_wallpaper(
-                        crate::Route::Settings,
-                        tokens,
-                        app.preferences
-                            .appearance_for(crate::Route::Settings)
-                            .tinted_shell(tokens),
-                    ),
+                app.preferences.glass_style_at(
+                    crate::Route::Settings,
+                    tokens,
+                    app.preferences
+                        .appearance_for(crate::Route::Settings)
+                        .tinted_shell(tokens),
+                    [tokens.status_surface(); 2],
                 )
             })
             .unwrap_or_default();
+        let wallpaper = glass.wallpaper();
         glass.retire_disabled(window);
         let content = div()
             .flex_1()
@@ -925,13 +924,15 @@ impl Render for HelpView {
                             .p(px(space::MD))
                             .bg(rgb(tokens.surface))
                             .when(glass.enabled, |el| {
-                                glass.decorate_curved(
-                                    el,
-                                    tokens,
-                                    crate::theme::glass::Layer::Dialog,
-                                    px(12.),
-                                    99_500,
-                                )
+                                glass
+                                    .with_parent(tokens, crate::theme::glass::Layer::Workspace)
+                                    .decorate_curved(
+                                        el,
+                                        tokens,
+                                        crate::theme::glass::Layer::Dialog,
+                                        px(12.),
+                                        99_500,
+                                    )
                             })
                             .child(
                                 div()

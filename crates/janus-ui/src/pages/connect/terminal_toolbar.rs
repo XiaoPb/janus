@@ -59,6 +59,8 @@ pub(super) struct ToolbarMeasurement {
     timestamp: Option<FocusHandle>,
     title_switch: Option<NativeBox>,
     terminal_viewport: Option<NativeBox>,
+    terminal_frame: Option<NativeBox>,
+    terminal_parent: Option<NativeBox>,
     terminal_cursor: Option<NativeBox>,
 }
 pub(super) type Probe = std::rc::Rc<std::cell::RefCell<ToolbarMeasurement>>;
@@ -69,6 +71,16 @@ pub(super) fn probe_terminal_viewport(probe: Option<&Probe>, viewport: NativeBox
     }
 }
 
+pub(super) fn probe_terminal_frame(probe: Option<&Probe>, frame: NativeBox) {
+    if let Some(probe) = probe {
+        probe.borrow_mut().terminal_frame = Some(frame);
+    }
+}
+pub(super) fn probe_terminal_parent(probe: Option<&Probe>, parent: NativeBox) {
+    if let Some(probe) = probe {
+        probe.borrow_mut().terminal_parent = Some(parent);
+    }
+}
 pub(super) fn probe_terminal_cursor(probe: Option<&Probe>, cursor: Option<NativeBox>) {
     if let Some(probe) = probe {
         probe.borrow_mut().terminal_cursor = cursor;
@@ -1177,6 +1189,19 @@ impl DeviceWorkspace {
                         .borrow()
                         .terminal_viewport
                         .expect("painted VT100 viewport");
+                    {
+                        let m = probe.borrow();
+                        let parent = m.terminal_parent.expect("terminal parent header extent");
+                        let frame = m.terminal_frame.expect("terminal frame extent");
+                        assert!(
+                            (f32::from(frame.left() - parent.left()) - space::SM).abs() <= 1.,
+                            "VT100 left inset"
+                        );
+                        assert!(
+                            (f32::from(parent.right() - frame.right()) - space::SM).abs() <= 1.,
+                            "VT100 right inset"
+                        );
+                    }
                     let before = app.read(cx).devices_ui.mock.sessions[&id].tx;
                     click(
                         gpui_kit::point(

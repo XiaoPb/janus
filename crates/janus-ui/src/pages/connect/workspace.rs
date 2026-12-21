@@ -3781,7 +3781,7 @@ fn terminal(
     use crate::theme::glass::Layer;
     let glass = host
         .app
-        .map(|app| app.preferences.glass_style(app.route))
+        .map(|app| app.preferences.glass_style(app.route, *t))
         .unwrap_or_default();
     let supported = session_sidebar::supported(s.kind);
     let width = f.sidebar.visible_width(ui.workspace_width);
@@ -4189,6 +4189,7 @@ fn terminal(
                 row_height,
                 (f.screen_focus.clone(), screen_ime_hooks(s, screen, cx)),
                 native_probe.clone(),
+                glass.fill(*t, Layer::Terminal),
             )
             .on_children_prepainted(move |bounds, window, cx| {
                 let Some(content) = bounds.first() else {
@@ -4219,89 +4220,131 @@ fn terminal(
         use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
         let menu_owner = cx.weak_entity();
         let screen_incarnation = screen.ime.clone();
-        page = page.child(
-            body.id(("uart-terminal-input", id))
-                .aria_label(terminal_screen::screen_label(en))
-                .track_focus(&f.screen_focus)
-                .focus(|style| style.border_color(rgb(terminal_surface::FOCUS_EDGE)))
-                .on_mouse_down(gpui_kit::MouseButton::Left, move |event, w, cx| {
-                    pointer(
-                        &(
-                            terminal_screen::SelectGesture::Begin(event.click_count),
-                            event.position,
-                        ),
-                        w,
-                        cx,
-                    )
-                })
-                .on_mouse_move(move |event, w, cx| {
-                    if event.pressed_button == Some(gpui_kit::MouseButton::Left) {
-                        pointer_move(
-                            &(terminal_screen::SelectGesture::Extend, event.position),
-                            w,
-                            cx,
-                        );
-                    }
-                })
-                .on_mouse_up(gpui_kit::MouseButton::Left, move |event, w, cx| {
-                    pointer_up(
-                        &(terminal_screen::SelectGesture::End, event.position),
-                        w,
-                        cx,
-                    )
-                })
-                .on_mouse_up_out(gpui_kit::MouseButton::Left, move |event, w, cx| {
-                    pointer_out(
-                        &(terminal_screen::SelectGesture::End, event.position),
-                        w,
-                        cx,
-                    )
-                })
-                .capture_key_down(cx.listener(move |app, event: &KeyDownEvent, w, cx| {
-                    app.with_session_window(w, cx, |app, w, cx| {
-                        app.screen_key(id, epoch, &event.keystroke, w, cx)
-                    });
-                }))
-                .context_menu(move |menu, window, cx| {
-                    let Some(owner) = menu_owner.upgrade() else {
-                        return menu;
-                    };
-                    let Some(text) =
-                        owner
-                            .read(cx)
-                            .screen_copy_text(id, epoch, &screen_incarnation, window)
-                    else {
-                        return menu;
-                    };
-                    let owner = owner.downgrade();
-                    let origin = window.window_handle();
-                    let incarnation = screen_incarnation.clone();
-                    menu.item(
-                        PopupMenuItem::new(if en { "Copy" } else { "复制" }).on_click(
-                            move |_, window, cx| {
-                                if window.window_handle() != origin {
-                                    return;
-                                }
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.with_session_window(window, cx, |app, window, cx| {
-                                        if app.screen_owner(id, epoch, window)
-                                            && app
-                                                .screen_copy_text(id, epoch, &incarnation, window)
-                                                .as_ref()
-                                                == Some(&text)
-                                        {
-                                            cx.write_to_clipboard(
-                                                gpui_kit::ClipboardItem::new_string(text.clone()),
-                                            );
+        let parent_probe = ui.toolbar_probe.clone();
+        let frame_probe = ui.toolbar_probe.clone();
+        page = page
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(first) = bounds.first() {
+                    terminal_toolbar::probe_terminal_parent(parent_probe.as_ref(), *first);
+                }
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .px(px(space::SM))
+                    .pb(px(space::SM))
+                    .child(
+                        body.children(glass.edge_layer(
+                            *t,
+                            Layer::Terminal,
+                            crate::ui::design::corner::LG,
+                            0.8,
+                        ))
+                        .id(("uart-terminal-input", id))
+                        .aria_label(terminal_screen::screen_label(en))
+                        .track_focus(&f.screen_focus)
+                        .focus(|style| style.border_color(rgb(terminal_surface::FOCUS_EDGE)))
+                        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, w, cx| {
+                            pointer(
+                                &(
+                                    terminal_screen::SelectGesture::Begin(event.click_count),
+                                    event.position,
+                                ),
+                                w,
+                                cx,
+                            )
+                        })
+                        .on_mouse_move(move |event, w, cx| {
+                            if event.pressed_button == Some(gpui_kit::MouseButton::Left) {
+                                pointer_move(
+                                    &(terminal_screen::SelectGesture::Extend, event.position),
+                                    w,
+                                    cx,
+                                );
+                            }
+                        })
+                        .on_mouse_up(gpui_kit::MouseButton::Left, move |event, w, cx| {
+                            pointer_up(
+                                &(terminal_screen::SelectGesture::End, event.position),
+                                w,
+                                cx,
+                            )
+                        })
+                        .on_mouse_up_out(gpui_kit::MouseButton::Left, move |event, w, cx| {
+                            pointer_out(
+                                &(terminal_screen::SelectGesture::End, event.position),
+                                w,
+                                cx,
+                            )
+                        })
+                        .capture_key_down(cx.listener(move |app, event: &KeyDownEvent, w, cx| {
+                            app.with_session_window(w, cx, |app, w, cx| {
+                                app.screen_key(id, epoch, &event.keystroke, w, cx)
+                            });
+                        }))
+                        .context_menu(move |menu, window, cx| {
+                            let Some(owner) = menu_owner.upgrade() else {
+                                return menu;
+                            };
+                            let Some(text) = owner.read(cx).screen_copy_text(
+                                id,
+                                epoch,
+                                &screen_incarnation,
+                                window,
+                            ) else {
+                                return menu;
+                            };
+                            let owner = owner.downgrade();
+                            let origin = window.window_handle();
+                            let incarnation = screen_incarnation.clone();
+                            menu.item(
+                                PopupMenuItem::new(if en { "Copy" } else { "复制" }).on_click(
+                                    move |_, window, cx| {
+                                        if window.window_handle() != origin {
+                                            return;
                                         }
-                                    });
-                                });
-                            },
-                        ),
+                                        let _ = owner.update(cx, |app, cx| {
+                                            app.with_session_window(
+                                                window,
+                                                cx,
+                                                |app, window, cx| {
+                                                    if app.screen_owner(id, epoch, window)
+                                                        && app
+                                                            .screen_copy_text(
+                                                                id,
+                                                                epoch,
+                                                                &incarnation,
+                                                                window,
+                                                            )
+                                                            .as_ref()
+                                                            == Some(&text)
+                                                    {
+                                                        cx.write_to_clipboard(
+                                                            gpui_kit::ClipboardItem::new_string(
+                                                                text.clone(),
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    },
+                                ),
+                            )
+                        })
+                        .occlude(true),
                     )
-                })
-                .occlude(true),
-        );
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(frame) = bounds.first() {
+                            terminal_toolbar::probe_terminal_frame(frame_probe.as_ref(), *frame);
+                        }
+                    }),
+            );
     } else {
         page = page.child(
             f.log
@@ -4570,7 +4613,12 @@ fn terminal(
                                         "发送草稿：Enter 发送，Shift+Enter 换行"
                                     }),
                             )
-                            .children(glass.edge_layer(*t, crate::ui::design::corner::MD, 0.55)),
+                            .children(glass.edge_layer(
+                                *t,
+                                Layer::Input,
+                                crate::ui::design::corner::MD,
+                                0.55,
+                            )),
                     )
                     .children(inline_after)
                     .child(
@@ -4818,7 +4866,7 @@ fn render_workspace_inner(
                     clock: janus_core::time::DisplayClock::new(p.utc, p.twelve, p.millis),
                 },
                 panel_grid(ui.workspace_width, "mqtt"),
-                preferences.glass_style(crate::Route::Mqtt),
+                preferences.glass_style(crate::Route::Mqtt, t),
                 host.app
                     .map(|app| app.session_action_window(crate::Route::Mqtt, id)),
                 cx,

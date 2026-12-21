@@ -318,8 +318,8 @@ impl JanusApp {
         t: ui::Tokens,
         window: &Window,
         cx: &mut Context<Self>,
+        glass: crate::theme::glass::Glass,
     ) -> AnyElement {
-        let glass = self.preferences.glass_style(self.route);
         glass.scope(t, self.route as usize, || {
             self.workspace_content(t, window, cx)
         })
@@ -565,7 +565,12 @@ impl JanusApp {
             prefs.contrast,
         );
         let glass_workspace = self.preferences.glass_active(self.route);
-        let glass = self.preferences.glass_style(self.route);
+        let glass = self.preferences.glass_style_at(
+            self.route,
+            shell,
+            coat,
+            crate::theme::material::glass_stops(&coat, prefs.opacity),
+        );
         glass.retire_disabled(window);
         div()
             .relative()
@@ -633,7 +638,7 @@ impl JanusApp {
                     this.shell_key(e, window, cx)
                 }
             }))
-            .children(self.preferences.glass_wallpaper(self.route, shell, coat))
+            .children(glass.wallpaper())
             .child(glass.scope(shell, 91, || {
                 components::title_bar::render(self, shell, window, cx)
             }))
@@ -660,9 +665,7 @@ impl JanusApp {
                             .border(px(FRAME_STROKE))
                             .border_color(rgb(material.frame(&t)))
                             .bg(if glass_workspace {
-                                self.preferences
-                                    .glass_style(self.route)
-                                    .fill(t, crate::theme::glass::Layer::Workspace)
+                                glass.fill(t, crate::theme::glass::Layer::Workspace)
                             } else {
                                 rgb(t.status_surface())
                             })
@@ -670,7 +673,12 @@ impl JanusApp {
                                 self.route,
                                 self.toolbox.record_picker_open(),
                                 t,
-                                self.workspace(t, window, cx),
+                                self.workspace(
+                                    t,
+                                    window,
+                                    cx,
+                                    glass.with_parent(t, crate::theme::glass::Layer::Workspace),
+                                ),
                             ))
                             .child(self.workspace_status(t, window))
                             .children(self.searching.then(|| self.search_backdrop(t, cx))),

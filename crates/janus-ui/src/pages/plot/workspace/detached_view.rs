@@ -57,7 +57,14 @@ impl Render for DetachedView {
                         window.set_window_title(&title);
                         self.native_title = title.clone();
                     }
-                    let glass = app.preferences.glass_style(crate::Route::Plot);
+                    let glass = app.preferences.glass_style_at(
+                        crate::Route::Plot,
+                        t,
+                        app.preferences
+                            .appearance_for(crate::Route::Plot)
+                            .tinted_shell(t),
+                        [t.status_surface(); 2],
+                    );
                     glass.retire_disabled(window);
                     div()
                         .id("detached-plot")
@@ -73,24 +80,24 @@ impl Render for DetachedView {
                                 .to_owned(),
                         )
                         .text_size(px(app.visual_font_size() as f32))
-                        .children(
-                            app.preferences.glass_wallpaper(
-                                crate::Route::Plot,
-                                t,
-                                app.preferences
-                                    .appearance_for(crate::Route::Plot)
-                                    .tinted_shell(t),
-                            ),
-                        )
+                        .children(glass.wallpaper())
                         .child(render_child(app, title, t, window, cx))
-                        .child(app.preferences.workspace_body(
-                            crate::Route::Plot,
-                            false,
-                            t,
-                            glass.scope(t, crate::Route::Plot as usize, || {
-                                app.render_plot_page(t, cx)
-                            }),
-                        ))
+                        .child(
+                            app.preferences
+                                .workspace_body(
+                                    crate::Route::Plot,
+                                    false,
+                                    t,
+                                    glass
+                                        .with_parent(t, crate::theme::glass::Layer::Workspace)
+                                        .scope(t, crate::Route::Plot as usize, || {
+                                            app.render_plot_page(t, cx)
+                                        }),
+                                )
+                                .when(glass.enabled, |el| {
+                                    el.bg(glass.fill(t, crate::theme::glass::Layer::Workspace))
+                                }),
+                        )
                         .child(
                             div()
                                 .id("session-status")

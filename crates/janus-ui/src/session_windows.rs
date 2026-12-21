@@ -1042,7 +1042,12 @@ impl Render for SessionView {
                         window.set_window_title(title.as_ref());
                         *native_title = title.clone();
                     }
-                    let glass = app.preferences.glass_style(tab.0);
+                    let glass = app.preferences.glass_style_at(
+                        tab.0,
+                        t,
+                        app.preferences.appearance_for(tab.0).tinted_shell(t),
+                        [t.status_surface(); 2],
+                    );
                     glass.retire_disabled(window);
                     let caption =
                         crate::components::title_bar::render_child(app, title, t, window, cx);
@@ -1073,11 +1078,7 @@ impl Render for SessionView {
                                 }
                             },
                         ))
-                        .children(app.preferences.glass_wallpaper(
-                            tab.0,
-                            t,
-                            app.preferences.appearance_for(tab.0).tinted_shell(t),
-                        ))
+                        .children(glass.wallpaper())
                         .child(caption)
                         .child(
                             div()
@@ -1090,11 +1091,19 @@ impl Render for SessionView {
                                 .rounded(px(FRAME_RADIUS))
                                 .border(px(FRAME_STROKE))
                                 .border_color(rgb(t.line))
+                                .when(glass.enabled, |el| {
+                                    el.bg(glass.fill(t, crate::theme::glass::Layer::Workspace))
+                                })
                                 .child(app.preferences.workspace_body(
                                     tab.0,
                                     false,
                                     t,
-                                    app.workspace(t, window, cx),
+                                    app.workspace(
+                                        t,
+                                        window,
+                                        cx,
+                                        glass.with_parent(t, crate::theme::glass::Layer::Workspace),
+                                    ),
                                 ))
                                 .child(app.workspace_status(t, window)),
                         )

@@ -42,7 +42,7 @@ fn shortcut_columns(inner: f32, en: bool, font: u8, count: usize) -> usize {
 pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> AnyElement {
     let en = app.language == Language::English;
     let t = app.ui_tokens();
-    let glass = app.preferences.glass_style(Route::Home);
+    let glass = app.preferences.glass_style(Route::Home, t);
     use crate::theme::glass::Layer;
     let area = super::workspace_width(app, window);
     let wide = area >= WIDE_AREA;

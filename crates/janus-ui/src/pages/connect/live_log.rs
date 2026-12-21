@@ -441,7 +441,12 @@ impl LiveLog {
                             .line_height(px(log_line_height(typography)))
                             .h(gpui_kit::relative(1.)),
                     )
-                    .children(glass.edge_layer(t, crate::ui::design::corner::MD, 0.75)),
+                    .children(glass.edge_layer(
+                        t,
+                        crate::theme::glass::Layer::Log,
+                        crate::ui::design::corner::MD,
+                        0.75,
+                    )),
             )
     }
 }

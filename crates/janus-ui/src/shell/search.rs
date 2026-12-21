@@ -313,8 +313,8 @@ impl JanusApp {
         let geometry = self.search_geometry(window);
         let locked = self.shell_locked();
         let label = self.search_label();
-        let glass = self.preferences.glass_style(self.route);
         let tokens = self.ui_tokens();
+        let glass = self.preferences.glass_style(self.route, tokens);
         let selected = self.searching;
         div()
             .id("title-search")
@@ -333,7 +333,12 @@ impl JanusApp {
                     } else {
                         gpui_kit::rgba((tokens.control_border() << 8) | 160)
                     })
-                    .children(glass.edge_layer(tokens, px(8.), 0.85))
+                    .children(glass.edge_layer(
+                        tokens,
+                        crate::theme::glass::Layer::Input,
+                        px(8.),
+                        0.85,
+                    ))
             })
             .occlude()
             .aria_keyshortcuts("Control+K")
