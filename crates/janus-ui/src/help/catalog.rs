@@ -96,21 +96,37 @@ fn image_asset(id: &str) -> Option<&'static ImageAsset> {
     }
     embedded!(
         ("automation", 1027., 721.),
+        ("automation-log", 1027., 721.),
+        ("automation-reply", 1027., 721.),
         ("ble", 1027., 721.),
         ("factory", 1027., 721.),
+        ("help-reader", 1027., 673.),
         ("lua", 1027., 721.),
+        ("mcp", 1027., 721.),
         ("mqtt", 1027., 721.),
-        ("ota-goodix", 1027., 721.),
+        ("mqtt-connect", 1027., 721.),
+        ("mqtt-subscribe", 1027., 721.),
         ("ota", 1027., 721.),
+        ("ota-goodix", 1027., 721.),
         ("plot", 1027., 721.),
+        ("plot-analysis", 1027., 721.),
+        ("plot-csv-preview", 1027., 721.),
+        ("plot-import", 1027., 721.),
+        ("plot-source", 1027., 721.),
+        ("privacy", 1027., 721.),
         ("protocols", 1027., 721.),
         ("rfc2217", 1027., 721.),
         ("settings", 1027., 721.),
+        ("settings-dark", 1027., 721.),
+        ("settings-opacity", 1027., 721.),
         ("tcp", 1027., 721.),
+        ("tcp-connect", 1027., 721.),
         ("tools", 1027., 721.),
+        ("tools-converter", 1027., 721.),
         ("uart", 1027., 721.),
+        ("uart-connect", 1027., 721.),
         ("uart-vt100", 1027., 721.),
-        ("updates", 679., 293.),
+        ("updates", 1027., 721.),
         ("workspace", 1027., 721.),
     )
 }
@@ -541,7 +557,7 @@ mod tests {
             // A data-only reference should not duplicate the guide screenshot.
             assert_eq!(
                 p.screenshots.is_empty(),
-                matches!(p.id.as_str(), "protocol-tests.guide" | "mcp-tools"),
+                p.id == "protocol-tests.guide",
                 "{}",
                 p.id
             );
