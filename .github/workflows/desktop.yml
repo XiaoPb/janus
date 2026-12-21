@@ -149,6 +149,28 @@ jobs:
       - name: Build optional Lua worker
         if: env.JANUS_WITH_LUA == 'true'
         run: cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
+      - name: Reclaim macOS packaging runner build intermediates
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Before releasing Cargo intermediates:"
+          df -h . "$RUNNER_TEMP"
+          du -sh target/release
+          test -s target/release/janus-ui
+          if [[ "$JANUS_WITH_LUA" == "true" ]]; then
+            test -s target/release/janus-automation-lua
+          fi
+          # All Cargo builds are complete. Keep the exact linked executables;
+          # these runner-local directories are not needed by the packager.
+          rm -rf -- target/release/deps target/release/build target/release/incremental
+          test -s target/release/janus-ui
+          if [[ "$JANUS_WITH_LUA" == "true" ]]; then
+            test -s target/release/janus-automation-lua
+          fi
+          echo "After releasing Cargo intermediates:"
+          du -sh target/release
+          df -h . "$RUNNER_TEMP"
       - run: python scripts/packaging/test_build.py
       - run: python scripts/packaging/build.py
         env:

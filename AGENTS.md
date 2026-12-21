@@ -101,3 +101,5 @@
 - Glass material: construct each route in a window-local render scope, use shared Card/group surfaces and fill-only neutral controls/list rows; continuous rounded SDF rims sample the visible frosted in-app background plus the known parent-layer colour recipe via Cover coordinates. Perimeter cache is bounded, debounced, and retires closed/disabled windows; preserve graph/ANSI/VT100 semantic colors and native/consent readability.
 
 - Glass 边缘使用实际已模糊、混色的根背景纹理和有效 alpha、已知父层配方；不要直接从原始壁纸采样而与已显示背景脱节，也不要读取桌面或渲染树像素。父层与配方要进入边缘缓存键。
+
+- macOS DMG packaging: the tests and package builds use separate runners. Keep the exact release executables and optional Lua worker before disposing of the Cargo intermediates on the packaging runner. Record free space before/after cleanup and explicit DMG capacity/free space; verify and mount the resulting DMG, verify the signed app and Applications shortcut. Never infer a host disk exhaustion from hdiutil ENOSPC without filesystem diagnostics.

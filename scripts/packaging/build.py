@@ -183,13 +183,44 @@ def windows(tmp):
     return tuple(artifacts)
 
 
+def dmg_capacity_mib(source):
+    """Conservative image capacity; never follow the Applications shortcut."""
+    payload = 0
+    entries = 1
+    for folder, dirs, files in os.walk(source, followlinks=False):
+        entries += len(dirs) + len(files)
+        for name in files:
+            payload += (Path(folder) / name).lstat().st_size
+    # Account for incompressible data, allocation rounding, directory metadata,
+    # and filesystem/journal overhead instead of hdiutil's automatic estimate.
+    mib = 1024 * 1024
+    required = (payload * 5 + 3) // 4 + entries * 16 * 1024 + 64 * mib
+    return max(128, (required + mib - 1) // mib)
+
+
+def report_dmg_space(source, image, capacity_mib):
+    print(f"DMG requested volume capacity: {capacity_mib} MiB", flush=True)
+    for label, path in (("source", source), ("output", image.parent),
+                        ("temporary", Path(tempfile.gettempdir()))):
+        usage = shutil.disk_usage(path)
+        print(f"DMG {label} filesystem free: {usage.free // (1024 * 1024)} MiB "
+              f"(total: {usage.total // (1024 * 1024)} MiB)", flush=True)
+
+
 def macos_dmg(tmp, app):
     source = tmp / "dmg-source"
     source.mkdir()
     run("ditto", app, source / app.name)
     (source / "Applications").symlink_to("/Applications")
     image = OUT / f"{STEM}.dmg"
-    run("hdiutil", "create", "-ov", "-format", "UDZO", "-volname", "Janus", "-srcfolder", source, image)
+    capacity = dmg_capacity_mib(source)
+    report_dmg_space(source, image, capacity)
+    try:
+        run("hdiutil", "create", "-ov", "-format", "UDZO", "-volname", "Janus",
+            "-size", f"{capacity}m", "-srcfolder", source, image)
+    except subprocess.CalledProcessError:
+        report_dmg_space(source, image, capacity)
+        raise
     run("hdiutil", "verify", image)
     mount = tmp / "dmg-mount"
     mount.mkdir()

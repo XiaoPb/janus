@@ -30,6 +30,42 @@ class Packaging(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, JANUS_WITH_LUA="true",
                                      JANUS_EXPANDED_PACKAGES="false"))
 
+    def test_dmg_capacity_includes_payload_and_filesystem_headroom(self):
+        source = self.root / "image-source"
+        source.mkdir()
+        (source / "nested").mkdir()
+        with (source / "nested" / "binary").open("wb") as f:
+            f.truncate(200 * 1024 * 1024)
+        size = build.dmg_capacity_mib(source)
+        self.assertGreaterEqual(size, 314)
+        for i in range(100):
+            (source / str(i)).touch()
+        self.assertGreater(build.dmg_capacity_mib(source), size)
+
+    def test_dmg_passes_explicit_capacity_and_checks_mounted_payload(self):
+        tmp = self.root / "dmg"
+        tmp.mkdir()
+        app = tmp / "Janus.app"
+        app.mkdir()
+        calls = []
+
+        def native_tool(*cmd, cwd=None):
+            calls.append(cmd)
+            if cmd[0] == "ditto":
+                cmd[2].mkdir()
+                (cmd[2] / "binary").write_bytes(b"binary")
+            return ""
+
+        with patch.object(build, "run", side_effect=native_tool), \
+                patch.object(Path, "symlink_to"), \
+                patch.object(Path, "readlink", return_value=Path("/Applications")):
+            build.macos_dmg(tmp, app)
+        create = next(cmd for cmd in calls if cmd[:2] == ("hdiutil", "create"))
+        self.assertEqual(create[create.index("-size") + 1], "128m")
+        self.assertTrue(any(cmd[:2] == ("hdiutil", "verify") for cmd in calls))
+        self.assertTrue(any(cmd[:2] == ("codesign", "--verify") for cmd in calls))
+        self.assertEqual(calls[-1][:2], ("hdiutil", "detach"))
+
     def test_windows_packages(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
