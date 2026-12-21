@@ -278,6 +278,12 @@ pub(super) fn field(
     desc: &'static str,
     control: impl IntoElement,
 ) -> Div {
+    field_frame(t)
+        .child(copy(t, id, title, desc))
+        .child(control)
+}
+
+fn field_frame(t: &Tokens) -> Div {
     div()
         .flex()
         .items_center()
@@ -290,8 +296,6 @@ pub(super) fn field(
         .py(px(t.density.padding(metrics::FIELD_PAD)))
         .border_b_1()
         .border_color(rgba((t.ink_muted << 8) | DIVIDER_ALPHA))
-        .child(copy(t, id, title, desc))
-        .child(control)
 }
 // Draw one miniature Janus window. The System tile clips two equal-size
 // windows instead of shrinking two illustrations into half the available width.
@@ -1402,26 +1406,120 @@ pub(super) fn about(
         info,
     )
 }
+fn path_line(t: &Tokens, path: String) -> Div {
+    note(t, path).min_w_0().flex_1().truncate()
+}
+
+// A long path may have no breakable spaces. Add visual line breaks only to
+// the tooltip; the original string is always used for display and copying.
+fn path_tooltip_text(path: &str) -> String {
+    const MAX_CHARS: usize = 48;
+    let mut text = String::with_capacity(path.len());
+    let mut columns = 0;
+    for ch in path.chars() {
+        if columns >= MAX_CHARS {
+            text.push('\n');
+            columns = 0;
+        }
+        text.push(ch);
+        columns += 1;
+    }
+    text
+}
+
+pub(crate) fn path_readout(
+    t: &Tokens,
+    id: &str,
+    path: Option<String>,
+    en: bool,
+    right: bool,
+) -> Div {
+    use gpui_kit::component::tooltip::Tooltip;
+    let mut row = div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(px(space::XS));
+    if let Some(path) = path {
+        let copy_label = word(en, "复制路径", "Copy path");
+        let full = path.clone();
+        row = row
+            .child(
+                path_line(t, path.clone())
+                    .when(right, |value| value.text_right())
+                    .id(format!("{id}-value"))
+                    .tooltip(move |window, cx| {
+                        let max = (window.viewport_size().width - px(2. * space::LG))
+                            .max(px(control::FORM * 3.));
+                        Tooltip::new(path_tooltip_text(&full))
+                            .max_w(max.min(px(metrics::SELECT_WIDTH * 2.)))
+                            .build(window, cx)
+                    }),
+            )
+            .child(
+                regular_button(Button::new(format!("{id}-copy")))
+                    .ghost()
+                    .w(px(control::FORM))
+                    .min_w(px(control::FORM))
+                    .flex_shrink_0()
+                    .px_0()
+                    .accessibility_label(copy_label)
+                    .tooltip(copy_label)
+                    .child(glyph(IconId::Copy, t.ink_muted))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                    }),
+            );
+    } else {
+        row = row.child(path_line(t, "—".into()).when(right, |value| value.text_right()));
+    }
+    row
+}
+
+fn path_title(t: &Tokens, id: IconId, title: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(space::SM))
+        .child(glyph(id, t.ink_muted))
+        .child(caption(title).whitespace_nowrap())
+}
+
+// Like field(), but the label is protected from intrinsic path text width.
+pub(super) fn path_field(
+    t: &Tokens,
+    icon: IconId,
+    title: &'static str,
+    _desc: &'static str,
+    value: impl IntoElement,
+) -> Div {
+    field_frame(t)
+        .child(path_title(t, icon, title))
+        .child(value)
+}
+
 #[inline(never)]
 pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
     let w = |z, e| word(locale == "en", z, e);
     let l = |k| labels(locale, k);
 
     let mut fields = group(&t)
-        .child(field(
+        .child(path_field(
             &t,
             IconId::Save,
             l("prefs_settings_file"),
             "",
-            storage::location()
-                .ok()
-                .map(|path| {
-                    note(&t, path.display().to_string())
-                        .whitespace_normal()
-                        .min_w_0()
-                        .max_w_full()
-                })
-                .unwrap_or_else(div),
+            path_readout(
+                &t,
+                "about-settings-path",
+                storage::location()
+                    .ok()
+                    .map(|path| path.display().to_string()),
+                locale == "en",
+                true,
+            ),
         ))
         .child(field(
             &t,
@@ -1494,6 +1592,110 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
 mod about_row_tests {
     use super::{IconId, Tokens, about_expander, field};
     use gpui_kit::{Styled, div};
+
+    #[test]
+    fn long_path_value_is_a_shrinkable_single_line_not_intrinsic_width() {
+        let path = format!("C:/{}preferences-v1.json", "long folder/".repeat(30));
+        let mut value = super::path_line(&Tokens::LIGHT, path);
+        let mut expected = div().min_w_0().flex_1().truncate();
+        assert_eq!(
+            value.text_style().white_space,
+            expected.text_style().white_space
+        );
+        assert_eq!(
+            value.text_style().text_overflow,
+            expected.text_style().text_overflow
+        );
+        assert_eq!(value.style().flex_grow, expected.style().flex_grow);
+        assert_eq!(value.style().flex_shrink, expected.style().flex_shrink);
+    }
+
+    #[test]
+    fn path_titles_and_tooltip_keep_original_content() {
+        let mut label = super::path_title(&Tokens::LIGHT, IconId::Save, "Settings file");
+        assert_eq!(label.style().flex_shrink, Some(0.));
+        let original = format!("C:/测试/{}/preferences-v1.json", "条件folder".repeat(40));
+        let tooltip = super::path_tooltip_text(&original);
+        assert_eq!(tooltip.replace('\n', ""), original);
+        assert!(tooltip.lines().all(|line| line.chars().count() <= 48));
+        assert_eq!(super::path_tooltip_text("C:/short.json"), "C:/short.json");
+    }
+
+    #[cfg(feature = "fixture-driver")]
+    #[gpui_kit::test]
+    fn path_row_actual_geometry_and_clipboard(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::{Bounds, Context, ParentElement, Pixels, Render, Window, div, px};
+        use std::{cell::RefCell, rc::Rc};
+        struct Probe {
+            width: f32,
+            title: &'static str,
+            path: String,
+            bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+        }
+        impl Render for Probe {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                let bounds = self.bounds.clone();
+                let t = Tokens::LIGHT;
+                div().w(px(self.width)).child(
+                    super::path_field(
+                        &t,
+                        IconId::Save,
+                        self.title,
+                        "",
+                        super::path_readout(&t, "probe-path", Some(self.path.clone()), true, true),
+                    )
+                    .on_children_prepainted(move |children, _, _| {
+                        *bounds.borrow_mut() = children.to_vec()
+                    }),
+                )
+            }
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let bounds = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| Probe {
+            width: 420.,
+            title: "Settings file",
+            path: "C:/short.json".into(),
+            bounds: bounds.clone(),
+        });
+        let long = format!("C:/测试/{}/preferences-v1.json", "long folder/".repeat(30));
+        for width in [420., 680.] {
+            for title in ["Settings file", "设置文件"] {
+                view.update(cx, |p, cx| {
+                    p.width = width;
+                    p.title = title;
+                    p.path = "C:/short.json".into();
+                    cx.notify();
+                });
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let short = bounds.borrow().clone();
+                view.update(cx, |p, cx| {
+                    p.path = long.clone();
+                    cx.notify();
+                });
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let large = bounds.borrow().clone();
+                assert_eq!(short.len(), 2);
+                assert_eq!(large.len(), 2);
+                assert_eq!(short[0], large[0], "path length changed title bounds");
+                assert_eq!(short[1], large[1], "path length changed value bounds");
+                assert!(large[0].right() <= large[1].left());
+                assert!(large[1].right() - large[0].left() <= px(width));
+            }
+        }
+        cx.update(|window, cx| {
+            window.click("probe-path-copy", cx);
+        });
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(long.as_str())
+        );
+    }
 
     #[test]
     fn expander_uses_the_same_content_inset_as_a_field() {

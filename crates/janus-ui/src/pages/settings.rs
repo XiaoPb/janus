@@ -423,6 +423,7 @@ fn disclosure_body(t: &Tokens) -> Div {
 }
 
 pub(crate) use updates::check_if_due;
+pub(crate) use visual::path_readout;
 
 pub(crate) fn restart_update_available(app: &JanusApp) -> bool {
     app.preferences.updates.restart_available()
@@ -1212,7 +1213,7 @@ pub fn render(
         }),
         Storage => render_section(|| {
             let current_root = v.displayed_folder();
-            body.push(visual::field(
+            body.push(visual::path_field(
                 t,
                 IconId::OpenFolder,
                 w("存储根目录", "Storage root"),
@@ -1220,18 +1221,17 @@ pub fn render(
                 div()
                     .id("storage-root-path")
                     .flex()
+                    .flex_1()
                     .items_center()
                     .gap(px(space::SM))
                     .min_w_0()
-                    .max_w(relative(0.55))
-                    .tooltip({
-                        let path = current_root.clone();
-                        move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(path.clone())
-                                .build(window, cx)
-                        }
-                    })
-                    .child(div().min_w_0().truncate().child(current_root))
+                    .child(path_readout(
+                        t,
+                        "storage-root",
+                        Some(current_root),
+                        locale == "en",
+                        true,
+                    ))
                     .child(
                         regular_button(Button::new("path"))
                             .label(w("选择", "Choose"))
@@ -1268,22 +1268,11 @@ pub fn render(
                 let mut value = div()
                     .id(format!("derived-storage-path-{id}"))
                     .flex()
+                    .flex_1()
                     .items_center()
                     .gap(px(space::SM))
                     .min_w_0()
-                    .max_w(relative(0.55))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(display.as_deref().unwrap_or("—").to_owned()),
-                    );
-                if let Some(display) = display {
-                    value = value.tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(display.clone())
-                            .build(window, cx)
-                    });
-                }
+                    .child(path_readout(t, id, display, locale == "en", true));
                 {
                     let label = w("打开", "Open");
                     let expected_root = v.path.clone();
@@ -1331,7 +1320,13 @@ pub fn render(
                 } else {
                     ""
                 };
-                body.push(visual::field(t, IconId::OpenFolder, title, warning, value));
+                body.push(visual::path_field(
+                    t,
+                    IconId::OpenFolder,
+                    title,
+                    warning,
+                    value,
+                ));
             }
             use crate::runtime_log::Level;
             let levels = Level::ALL.map(|level| level.label());

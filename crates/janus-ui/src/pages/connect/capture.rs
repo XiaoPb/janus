@@ -292,7 +292,16 @@ impl Capture {
             },
         ));
         if let Some(path) = self.segment.as_ref().or(self.directory.as_ref()) {
-            info = info.child(text(path.display().to_string(), t.ink_muted));
+            info = info.child(
+                crate::pages::settings::path_readout(
+                    t,
+                    &format!("capture-path-{}", self.port),
+                    Some(path.display().to_string()),
+                    en,
+                    false,
+                )
+                .w_full(),
+            );
         } else {
             info = info.child(text(
                 if en {
