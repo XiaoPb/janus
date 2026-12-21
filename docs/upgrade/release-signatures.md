@@ -26,7 +26,7 @@ Janus 构建时固定公钥。检查更新时先校验整个平台清单签名�
 ### 密钥保管
 
 - `JANUS_UPDATE_MINISIGN_PUBLIC_KEY` 是公开的 GitHub Actions 仓库变量。签名版构建通过 `JANUS_REQUIRE_SIGNED_UPDATES=true` 要求存在有效公钥，并将公钥编译进应用；私钥不进入编译环境。
-- 加密私钥 `JANUS_MINISIGN_SECRET_KEY` 和口令 `JANUS_MINISIGN_PASSWORD` 分开存为 GitHub Actions 的 `release-minisign` 环境 Secret。该环境仅接受发布标签，并需要仓库维护者批准；仅签名任务可读。不要将私钥、密码、备份或恢复材料加入 Git、构建产物、日志或发布附件。
+- 加密私钥 `JANUS_MINISIGN_SECRET_KEY` 和口令 `JANUS_MINISIGN_PASSWORD` 分开存为 GitHub Actions 的 `release-minisign` 环境 Secret。该环境仅接受 `v*` 发布标签。自 v0.3.0 发布完成后，发布检查与打包通过后自动签名，不再需要逐次人工审批；仅签名任务可读。不要将私钥、密码、备份或恢复材料加入 Git、构建产物、日志或发布附件。
 - 本机离线备份放在仓库外。轮换前先规划旧版信任迁移：已发布客户端不会因为仓库变量改变就信任新公钥；不应把改变量当作完整轮换。
 
 ## English
@@ -39,7 +39,7 @@ Starting with v0.3.0, Windows, macOS, and Linux GitHub releases use one **Ed2551
 
 Janus pins the release public key at build time. Its update check verifies the platform manifest against the published asset digests. On recognized Windows x64 portable, per-user NSIS Setup EXE and per-user MSI deliveries, Download update streams only the matching package and verifies its exact SHA-256. Restart to update repeats verification and waits for the old application process. Disconnect devices, stop recording, OTA, automation and MCP, and save drafts first. There is no automatic restart. The portable replacement keeps recovery copies of managed program files and preserves user scripts. Native installers handle their own package registration; MSI will not prompt a computer reboot automatically. macOS/Linux, unknown installation types, and sideloaded MSIX retain the signed release link/manual upgrade path. Microsoft Store manages Store MSIX updates. Verify browser downloads manually. Minisign does not confer SmartScreen or Gatekeeper trust.
 
-Only the public key is injected at build time. Keep the encrypted private key, passphrase, and recovery material outside Git, build artifacts, logs, and public Releases. In Actions, the key and passphrase live in the release-tag-only, reviewer-protected `release-minisign` environment. Existing binaries do not learn a rotated key merely because a repository variable changed.
+Only the public key is injected at build time. Keep the encrypted private key, passphrase, and recovery material outside Git, build artifacts, logs, and public Releases. In Actions, the key and passphrase stay in the `release-minisign` environment, restricted to `v*` tags. Starting after v0.3.0, successful release checks and packaging trigger signing automatically without per-release approval. Existing binaries do not learn a rotated key merely because a repository variable changed.
 
 ## Restart update implementation and next platform adapters
 
