@@ -274,7 +274,7 @@ fn render_panel(
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
-        .when(spec.glass.enabled, |el| {
+        .when(spec.glass.translucent(), |el| {
             spec.glass.decorate(
                 el,
                 *t,

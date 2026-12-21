@@ -165,3 +165,7 @@ Glass 模式下「第一层背景可见度」复用已有的图片不透明度 5
 玻璃边缘从窗口实际绘制的浅/深混色、模糊背景缓存采样，使用与根背景相同的有效 alpha。根底色（主窗口渐变、独立窗口单色）和已知工作区/父面板颜色按 alpha 合成后，通过圆角 SDF 的连续法线偏移、衰减、局部亮度驱动的柔和明暗肩部与窄反光绘制。采用语义父层配方而非截取渲染树、桌面或兄弟内容；混色 100% 时不会重新引入原壁纸颜色。密集行保持轻量填充，变更配方或几何才更新边缘缓存。
 
 VT100 屏幕与普通收发框使用同一左右/底部留白，并以实际文字视口测量网格。在 Glass 下默认底板使用自适应深色玻璃涂层，最亮背景也保持终端文字和边框对比度；字符色、选择、光标不使用透明度。非 Glass 仍保持既有不透明深色终端。
+
+### Component transparency
+
+An independent appearance preference adjusts additional surface transparency (0–100%, default 0 preserves the material baseline). It is effective only with loaded visible artwork and normal contrast. The existing Glass layer fills and optical recipe remain independent; conventional materials interpolate only background fills and use the cached original image contrast budget. Dialogs/charts keep higher opacity than cards, terminals retain the contrast-protected dark fill. No element-subtree opacity is introduced.

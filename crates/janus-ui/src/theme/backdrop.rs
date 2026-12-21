@@ -112,6 +112,7 @@ fn check_path(path: &Path) -> Result<()> {
 #[derive(Clone)]
 pub struct ArtworkImages {
     pub original: Arc<RenderImage>,
+    pub original_bounds: [u32; 2],
     pub(crate) blurred: Arc<image::RgbaImage>,
     pub light: Arc<RenderImage>,
     pub dark: Arc<RenderImage>,
@@ -256,9 +257,11 @@ pub fn load(path: &Path, sigma: u8, mix: u8) -> Result<ArtworkImages> {
 }
 fn load_bytes(bytes: &[u8], sigma: u8, mix: u8) -> Result<ArtworkImages> {
     let pixels = decode(bytes)?;
+    let original_bounds = rgb_bounds(&pixels);
     let blurred = Arc::new(frost(&pixels, sigma));
     Ok(tone_assets(
         Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+        original_bounds,
         blurred,
         sigma,
         mix,
@@ -268,12 +271,19 @@ fn load_bytes(bytes: &[u8], sigma: u8, mix: u8) -> Result<ArtworkImages> {
 impl ArtworkImages {
     /// Tint edits reuse the bounded blur and original edge texture; no decoding or blur.
     pub(crate) fn retone(&self, mix: u8) -> Self {
-        tone_assets(self.original.clone(), self.blurred.clone(), self.sigma, mix)
+        tone_assets(
+            self.original.clone(),
+            self.original_bounds,
+            self.blurred.clone(),
+            self.sigma,
+            mix,
+        )
     }
 }
 
 fn tone_assets(
     original: Arc<RenderImage>,
+    original_bounds: [u32; 2],
     blurred: Arc<image::RgbaImage>,
     sigma: u8,
     mix: u8,
@@ -284,6 +294,7 @@ fn tone_assets(
     let dark_bounds = rgb_bounds(&dark);
     ArtworkImages {
         original,
+        original_bounds,
         blurred,
         light: Arc::new(RenderImage::new(vec![image::Frame::new(light)])),
         dark: Arc::new(RenderImage::new(vec![image::Frame::new(dark)])),
@@ -464,7 +475,7 @@ mod tests {
         let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([20, 80, 140, 255]));
         let original = Arc::new(RenderImage::new(vec![image::Frame::new(pixels.clone())]));
         let blurred = Arc::new(pixels);
-        let cached = tone_assets(original, blurred, 8, 50);
+        let cached = tone_assets(original, rgb_bounds(&blurred), blurred, 8, 50);
         let updated = cached.retone(0);
         assert!(Arc::ptr_eq(&cached.original, &updated.original));
         assert!(Arc::ptr_eq(&cached.blurred, &updated.blurred));

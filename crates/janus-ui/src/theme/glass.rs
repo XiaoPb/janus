@@ -17,7 +17,9 @@ pub(crate) struct Refraction {
 
 #[derive(Clone, Default)]
 pub(crate) struct Glass {
+    /// Glass optics, not ordinary translucent fill.
     pub(crate) enabled: bool,
+    pub(crate) component_transparency: u8,
     pub(crate) rim: u8,
     pub(crate) refraction: Option<Refraction>,
 }
@@ -79,11 +81,7 @@ pub(crate) fn surface<E: Styled + ParentElement>(el: E, t: Tokens, layer: Layer)
 /// Small/scrolling surfaces retain their foreground and have no texture tasks.
 pub(crate) fn fill(t: Tokens, base: u32, layer: Layer) -> Rgba {
     let glass = scoped_glass();
-    let alpha = if glass.enabled {
-        (glass.fill(t, layer).a * 255.).round() as u32
-    } else {
-        255
-    };
+    let alpha = (glass.fill(t, layer).a * 255.).round() as u32;
     rgba((base << 8) | alpha)
 }
 pub(crate) fn active() -> bool {
@@ -93,7 +91,7 @@ pub(crate) fn input_fill() -> Option<Rgba> {
     SCOPE.with_borrow(|s| {
         let s = s.as_ref()?;
         s.glass
-            .enabled
+            .translucent()
             .then(|| s.glass.fill(s.tokens, Layer::Input))
     })
 }
@@ -101,6 +99,21 @@ pub(crate) fn close_window(id: gpui_kit::WindowId) {
     curved::close_window(id);
 }
 impl Glass {
+    pub(crate) fn translucent(&self) -> bool {
+        self.enabled || self.component_transparency > 0
+    }
+    fn adjusted_alpha(&self, legacy: u32, glass_floor: u32, ordinary_floor: u32) -> u32 {
+        let (start, end) = if self.enabled {
+            (legacy, glass_floor)
+        } else {
+            (255, ordinary_floor)
+        };
+        let extra = u32::from(self.component_transparency.min(100));
+        start - ((start - end) * extra + 50) / 100
+    }
+    pub(crate) fn bubble_alpha(&self) -> u32 {
+        self.adjusted_alpha(180, 140, 150)
+    }
     /// Add an explicitly painted ancestor surface. The recipe is a bounded
     /// colour stack, not a capture of arbitrary siblings or their text.
     pub(crate) fn with_parent(&self, t: Tokens, layer: Layer) -> Self {
@@ -207,7 +220,18 @@ impl Glass {
                 )
             }
         };
-        rgba((base << 8) | if self.enabled { alpha } else { 255 })
+        let (glass_floor, ordinary_floor) = match layer {
+            Layer::Workspace => (0, 32),
+            Layer::Panel => (44, 82),
+            Layer::Log => (65, 108),
+            Layer::Input => (96, 138),
+            Layer::Preview => (75, 116),
+            Layer::Dialog => (190, 220),
+            Layer::Chart => (175, 210),
+            // Never reduce the existing contrast-protected terminal alpha.
+            Layer::Terminal => (alpha, alpha),
+        };
+        rgba((base << 8) | self.adjusted_alpha(alpha, glass_floor, ordinary_floor))
     }
     fn highlight(t: Tokens) -> u32 {
         if luminance(t.ink) > 0.5 {
@@ -249,7 +273,7 @@ impl Glass {
         radius: Pixels,
     ) -> E {
         if !self.enabled {
-            return el;
+            return self.style(el, t, layer);
         }
         let radius = if layer == Layer::Panel {
             radius.max(px(16.))
@@ -272,7 +296,7 @@ impl Glass {
         slot: usize,
     ) -> E {
         if !self.enabled {
-            return el;
+            return self.style(el, t, layer);
         }
         let mut element = self.style(el, t, layer).relative().rounded(radius);
         if self.rim > 0
@@ -319,10 +343,14 @@ impl Glass {
         None
     }
     /// Call only on surface elements, never on a text subtree opacity.
-    /// Non-glass leaves the original styling exactly intact.
+    /// Ordinary materials only paint the shared fill, with no optical styling.
     pub(crate) fn style<E: Styled>(&self, element: E, t: Tokens, layer: Layer) -> E {
         if !self.enabled {
-            return element;
+            return if self.translucent() {
+                element.bg(self.fill(t, layer))
+            } else {
+                element
+            };
         }
         element
             .bg(self.fill(t, layer))
@@ -357,10 +385,70 @@ mod tests {
         assert!(!active());
     }
     #[test]
+    fn component_transparency_preserves_legacy_and_layer_order_without_optics() {
+        let layers = [
+            Layer::Workspace,
+            Layer::Panel,
+            Layer::Log,
+            Layer::Input,
+            Layer::Preview,
+            Layer::Dialog,
+            Layer::Chart,
+            Layer::Terminal,
+        ];
+        for t in [Tokens::LIGHT, Tokens::DARK, Tokens::DARK_GRAY] {
+            for enabled in [false, true] {
+                let baseline = Glass {
+                    enabled,
+                    ..Default::default()
+                };
+                let mut previous = layers.map(|l| baseline.fill(t, l).a);
+                for component_transparency in (5..=100).step_by(5) {
+                    let glass = Glass {
+                        enabled,
+                        component_transparency,
+                        rim: 100,
+                        ..Default::default()
+                    };
+                    let current = layers.map(|l| glass.fill(t, l).a);
+                    for (old, new) in previous.iter().zip(current) {
+                        assert!(new <= *old);
+                    }
+                    assert!(current[..4].windows(2).all(|p| p[0] < p[1]));
+                    assert!(current[5] > current[4] && current[6] > current[4]);
+                    assert!(
+                        current[7] >= 228. / 255. - 0.001,
+                        "brightest possible parent"
+                    );
+                    if !enabled {
+                        assert!(glass.shadows(t, Layer::Panel).is_empty());
+                        glass.scope(t, 0, || {
+                            assert!(!active(), "ordinary material must not get glass optics");
+                            assert!(input_fill().unwrap().a < 1.);
+                            assert!(next_scoped_slot().is_none());
+                            for semantic in [t.accent_soft, t.surface_hover, t.background] {
+                                let actual = fill(t, semantic, Layer::Input);
+                                let expected = rgba((semantic << 8) | 255);
+                                assert_eq!(
+                                    (actual.r, actual.g, actual.b),
+                                    (expected.r, expected.g, expected.b)
+                                );
+                            }
+                        });
+                    }
+                    previous = current;
+                }
+                assert!(previous[1] < baseline.fill(t, Layer::Panel).a);
+            }
+        }
+    }
+
+    #[test]
     fn distinct_layers_and_highlight_are_bounded() {
         for t in [Tokens::LIGHT, Tokens::DARK] {
             let glass = Glass {
                 enabled: true,
+                component_transparency: 0,
                 rim: 100,
                 refraction: None,
             };
@@ -374,6 +462,7 @@ mod tests {
             assert!(
                 Glass {
                     enabled: true,
+                    component_transparency: 0,
                     rim: 0,
                     refraction: None,
                 }

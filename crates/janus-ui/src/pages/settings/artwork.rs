@@ -58,6 +58,8 @@ pub(super) struct Cache {
     pub(super) picked: Option<Asset>,
     generation: u64,
     pub pending: bool,
+    component_slider:
+        std::cell::RefCell<Option<(u8, Entity<gpui_kit::component::slider::SliderState>)>>,
     failed: bool,
 }
 impl Cache {
@@ -197,35 +199,50 @@ impl Preferences {
         let v = self.appearance_for(route);
         let selected = v.artwork.as_ref();
         let enabled = self.glass_active(route);
+        let component_transparency = if self.has_artwork(route) {
+            v.component_transparency
+        } else {
+            0
+        };
         let draft = std::ptr::eq(v, &self.state.draft);
-        let refraction = selected.filter(|_| enabled).and_then(|s| {
-            self.artwork
-                .picked
-                .iter()
-                .filter(|_| draft)
-                .chain(&self.artwork.applied)
-                .find(|a| a.0 == s.path && a.1.sigma == s.blur && a.1.mix == s.mix)
-                .map(|asset| {
-                    let (texture, bounds) = if crate::ui::luminance(t.ink) > 0.5 {
-                        (&asset.1.dark, asset.1.dark_bounds)
-                    } else {
-                        (&asset.1.light, asset.1.light_bounds)
-                    };
-                    let opacity = backdrop::glass_opacity(
-                        s.opacity,
-                        t,
-                        crate::theme::material::glass_stops(&coat, v.opacity),
-                        bounds,
-                    );
-                    crate::theme::glass::Refraction {
-                        texture: texture.clone(),
-                        recipe: crate::theme::glass::Recipe::new(root, opacity)
-                            .with_texture_upper(bounds[1]),
-                    }
-                })
-        });
+        let refraction = selected
+            .filter(|_| enabled || component_transparency > 0)
+            .and_then(|s| {
+                self.artwork
+                    .picked
+                    .iter()
+                    .filter(|_| draft)
+                    .chain(&self.artwork.applied)
+                    .find(|a| a.0 == s.path && a.1.sigma == s.blur && a.1.mix == s.mix)
+                    .map(|asset| {
+                        let (texture, bounds) = if !enabled {
+                            (&asset.1.original, asset.1.original_bounds)
+                        } else if crate::ui::luminance(t.ink) > 0.5 {
+                            (&asset.1.dark, asset.1.dark_bounds)
+                        } else {
+                            (&asset.1.light, asset.1.light_bounds)
+                        };
+                        let root = if enabled {
+                            root
+                        } else {
+                            [t.status_surface(); 2]
+                        };
+                        let stops = if enabled {
+                            crate::theme::material::glass_stops(&coat, v.opacity)
+                        } else {
+                            root
+                        };
+                        let opacity = backdrop::glass_opacity(s.opacity, t, stops, bounds);
+                        crate::theme::glass::Refraction {
+                            texture: texture.clone(),
+                            recipe: crate::theme::glass::Recipe::new(root, opacity)
+                                .with_texture_upper(bounds[1]),
+                        }
+                    })
+            });
         crate::theme::glass::Glass {
             enabled,
+            component_transparency,
             rim: selected.map_or(default_rim(), |s| s.rim),
             refraction,
         }
@@ -240,6 +257,7 @@ impl Preferences {
         &self,
         route: Route,
         record_picker: bool,
+        glass: &crate::theme::glass::Glass,
         t: Tokens,
         content: AnyElement,
     ) -> Div {
@@ -248,6 +266,16 @@ impl Preferences {
         if self.glass_active(route) {
             // A single cached image lives behind this window; page surfaces are layered.
             return body.child(content);
+        }
+        if glass.translucent() {
+            // Preserve the ordinary material's opaque frame, and paint a
+            // contrast-budgeted image only inside its workspace.
+            return body.relative().children(glass.wallpaper()).child(
+                div()
+                    .size_full()
+                    .bg(glass.fill(t, crate::theme::glass::Layer::Workspace))
+                    .child(content),
+            );
         }
         let Some(image) = self.image_for(v).filter(|_| self.has_artwork(route)) else {
             return body.child(content);
@@ -527,6 +555,77 @@ fn preset_gallery(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusAp
     }
     gallery
 }
+fn component_transparency_row(
+    p: &Preferences,
+    en: bool,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+    let value = p.state.draft.component_transparency;
+    let disabled = p.artwork.pending || !p.has_artwork(Route::Settings);
+    let mut slot = p.artwork.component_slider.borrow_mut();
+    if !slot.as_ref().is_some_and(|(draft, _)| *draft == value) {
+        let state = cx.new(|_| SliderState::new().step(5.).default_value(f32::from(value)));
+        cx.subscribe(&state, |app, source, event: &SliderEvent, cx| {
+            let current = app
+                .preferences
+                .artwork
+                .component_slider
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, slider)| slider == &source);
+            if current
+                && app.preferences.has_artwork(Route::Settings)
+                && !app.preferences.artwork.pending
+                && let SliderEvent::Change(SliderValue::Single(value)) = event
+            {
+                let value = value.round().clamp(0., 100.) as u8;
+                app.preferences.state.draft.component_transparency = value;
+                if let Some((draft, _)) = app
+                    .preferences
+                    .artwork
+                    .component_slider
+                    .borrow_mut()
+                    .as_mut()
+                {
+                    *draft = value;
+                }
+                app.preferences.state.note = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        *slot = Some((value, state));
+    }
+    let label = visual::word(en, "组件透明度", "Component transparency");
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::SM))
+        .child(note(&t, label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .child(
+                    Slider::new(&slot.as_ref().expect("initialized slider").1)
+                        .accessibility_label(label)
+                        .disabled(disabled)
+                        .w(px(metrics::SELECT_WIDTH)),
+                )
+                .child(
+                    div()
+                        .w(px(metrics::NUMERIC_WIDTH))
+                        .text_right()
+                        .child(format!("{value}%")),
+                ),
+        )
+}
+
 #[inline(never)]
 pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| visual::word(en, z, e);
@@ -580,7 +679,8 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
         .flex_1()
         .gap(px(space::SM))
         .pb(px(space::SM))
-        .child(preset_gallery(p, en, t, cx));
+        .child(preset_gallery(p, en, t, cx))
+        .child(component_transparency_row(p, en, t, cx));
     if p.artwork.pending {
         body = body.child(
             div()
@@ -884,6 +984,7 @@ mod tests {
             selection.path.clone(),
             super::backdrop::ArtworkImages {
                 original: image.clone(),
+                original_bounds: [0, 0xffffff],
                 blurred: std::sync::Arc::new(image::RgbaImage::new(1, 1)),
                 light: image.clone(),
                 dark: image,
@@ -909,6 +1010,67 @@ mod tests {
         p.state.applied.artwork = None;
         assert!(!p.glass_active(Route::Home));
     }
+    #[test]
+    fn component_transparency_migrates_validates_and_roundtrips_with_appearance() {
+        let mut p = Preferences::default();
+        let original = p.state.applied.clone();
+        let mut json = serde_json::to_value(&original).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("component_transparency");
+        let migrated: super::Values = serde_json::from_value(json).unwrap();
+        assert_eq!(migrated.component_transparency, 0);
+        p.state.draft.component_transparency = 65;
+        assert!(p.state.dirty(Appearance));
+        p.commit(None).unwrap();
+        let restored: super::Values =
+            serde_json::from_value(serde_json::to_value(&p.state.applied).unwrap()).unwrap();
+        assert_eq!(restored.component_transparency, 65);
+        assert_eq!(restored.artwork, original.artwork);
+        p.state.draft.component_transparency = 101;
+        assert!(p.state.draft.validate(Appearance).is_err());
+    }
+
+    #[test]
+    fn component_transparency_requires_cached_visible_artwork_in_all_materials() {
+        let mut p = Preferences::default();
+        let pth = p.state.applied.artwork.as_ref().unwrap().path.clone();
+        let image = super::backdrop::load(&pth, default_blur(), default_mix()).unwrap();
+        p.artwork.applied = Some((pth, image));
+        p.state.applied.artwork.as_mut().unwrap().explicit = true;
+        for t in [super::Tokens::LIGHT, super::Tokens::DARK] {
+            for material in 0..crate::theme::material::PICKER.len() {
+                p.state.applied.material = material;
+                p.state.applied.contrast = false;
+                p.state.applied.component_transparency = 0;
+                let base = p.glass_style(Route::Home, t);
+                assert_eq!(base.enabled, material == 4);
+                assert_eq!(base.translucent(), material == 4);
+                p.state.applied.component_transparency = 100;
+                let glass = p.glass_style(Route::Home, t);
+                assert_eq!(glass.enabled, material == 4);
+                assert!(glass.translucent());
+                assert!(glass.wallpaper().is_some());
+                assert!(
+                    glass.refraction.as_ref().unwrap().recipe.opacity() > 0.0,
+                    "the selected preset must produce visible wallpaper"
+                );
+                assert!(
+                    glass.fill(t, crate::theme::glass::Layer::Panel).a
+                        < base.fill(t, crate::theme::glass::Layer::Panel).a
+                );
+                p.state.applied.contrast = true;
+                assert!(!p.glass_style(Route::Home, t).translucent());
+            }
+        }
+        p.state.applied.contrast = false;
+        p.state.applied.artwork = None;
+        assert!(
+            !p.glass_style(Route::Home, super::Tokens::LIGHT)
+                .translucent()
+        );
+    }
+
     #[test]
     fn older_background_preferences_get_default_blur_and_highlight() {
         let old: Selection = serde_json::from_str(r#"{"path":"old.png","opacity":20}"#).unwrap();
@@ -950,6 +1112,7 @@ mod tests {
             path.clone(),
             super::backdrop::ArtworkImages {
                 original: image.clone(),
+                original_bounds: [0, 0xffffff],
                 blurred: std::sync::Arc::new(image::RgbaImage::new(1, 1)),
                 light: image.clone(),
                 dark: image,

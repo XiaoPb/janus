@@ -103,3 +103,5 @@
 - Glass 边缘使用实际已模糊、混色的根背景纹理和有效 alpha、已知父层配方；不要直接从原始壁纸采样而与已显示背景脱节，也不要读取桌面或渲染树像素。父层与配方要进入边缘缓存键。
 
 - macOS DMG packaging: the tests and package builds use separate runners. Keep the exact release executables and optional Lua worker before disposing of the Cargo intermediates on the packaging runner. Record free space before/after cleanup and explicit DMG capacity/free space; verify and mount the resulting DMG, verify the signed app and Applications shortcut. Never infer a host disk exhaustion from hdiutil ENOSPC without filesystem diagnostics.
+
+- Component transparency is independent of wallpaper brightness and material optics. Preserve the original 0% defaults, apply alpha only to surface fills (never whole element opacity), retain the layer depth and terminal contrast, and disable the control when artwork is absent or high contrast is enabled. Verify ordinary and Glass materials separately in both themes.

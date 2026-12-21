@@ -567,7 +567,7 @@ impl JanusApp {
         let glass_workspace = self.preferences.glass_active(self.route);
         let glass = self.preferences.glass_style_at(
             self.route,
-            shell,
+            if glass_workspace { shell } else { t },
             coat,
             crate::theme::material::glass_stops(&coat, prefs.opacity),
         );
@@ -638,7 +638,11 @@ impl JanusApp {
                     this.shell_key(e, window, cx)
                 }
             }))
-            .children(glass.wallpaper())
+            .children(if glass.enabled {
+                glass.wallpaper()
+            } else {
+                None
+            })
             .child(glass.scope(shell, 91, || {
                 components::title_bar::render(self, shell, window, cx)
             }))
@@ -672,6 +676,7 @@ impl JanusApp {
                             .child(self.preferences.workspace_body(
                                 self.route,
                                 self.toolbox.record_picker_open(),
+                                &glass,
                                 t,
                                 self.workspace(
                                     t,

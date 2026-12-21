@@ -3834,7 +3834,7 @@ fn terminal(
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
-            .when(glass.enabled, |el| {
+            .when(glass.translucent(), |el| {
                 glass.decorate(el, *t, Layer::Panel, crate::ui::design::corner::LG)
             })
     };
@@ -4588,7 +4588,7 @@ fn terminal(
                     .border_1()
                     .border_color(rgb(t.line))
                     .rounded(crate::ui::design::corner::LG)
-                    .when(glass.enabled, |el| {
+                    .when(glass.translucent(), |el| {
                         glass.decorate(el, *t, Layer::Panel, crate::ui::design::corner::LG)
                     })
                     .children(inline_before)

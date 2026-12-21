@@ -1097,6 +1097,7 @@ impl Render for SessionView {
                                 .child(app.preferences.workspace_body(
                                     tab.0,
                                     false,
+                                    &glass,
                                     t,
                                     app.workspace(
                                         t,

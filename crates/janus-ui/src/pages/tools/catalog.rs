@@ -80,7 +80,7 @@ fn title_line(
                 .size(px(control::FORM))
                 .rounded(crate::ui::design::corner::LG)
                 .bg(rgb(t.background))
-                .when(glass.enabled, |el| {
+                .when(glass.translucent(), |el| {
                     glass.style(el, t, crate::theme::glass::Layer::Preview)
                 })
                 .flex()
@@ -236,7 +236,7 @@ fn tile(
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
-        .when(glass.enabled, |el| {
+        .when(glass.translucent(), |el| {
             glass.decorate_curved(
                 el,
                 t,
@@ -307,7 +307,7 @@ fn tile(
                 .justify_between()
                 .rounded(crate::ui::design::corner::MD)
                 .bg(rgb(t.background))
-                .when(glass.enabled, |el| {
+                .when(glass.translucent(), |el| {
                     glass.style(el, t, crate::theme::glass::Layer::Preview)
                 })
                 .h(px(EXAMPLE_HEIGHT))
@@ -349,7 +349,7 @@ fn gateway(
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
-        .when(glass.enabled, |el| {
+        .when(glass.translucent(), |el| {
             glass.decorate_curved(el, t, crate::theme::glass::Layer::Panel, px(16.), 9999)
         })
         .child(

@@ -67,7 +67,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
-            .when(glass.enabled, |el| {
+            .when(glass.translucent(), |el| {
                 glass.decorate(el, t, Layer::Panel, crate::ui::design::corner::LG)
             })
             .p(px(space::LG))
@@ -145,7 +145,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
-        .when(glass.enabled, |el| {
+        .when(glass.translucent(), |el| {
             glass.decorate(el, t, Layer::Panel, crate::ui::design::corner::LG)
         })
         .p(px(welcome_pad))

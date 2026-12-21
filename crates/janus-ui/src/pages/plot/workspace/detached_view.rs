@@ -87,6 +87,7 @@ impl Render for DetachedView {
                                 .workspace_body(
                                     crate::Route::Plot,
                                     false,
+                                    &glass,
                                     t,
                                     glass
                                         .with_parent(t, crate::theme::glass::Layer::Workspace)

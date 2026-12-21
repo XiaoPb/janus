@@ -898,7 +898,7 @@ impl Render for HelpView {
             .flex_col()
             .gap(px(space::SM))
             .p(px(space::LG))
-            .bg(if glass.enabled {
+            .bg(if glass.translucent() {
                 glass.fill(tokens, crate::theme::glass::Layer::Workspace)
             } else {
                 rgb(tokens.background)
@@ -923,7 +923,7 @@ impl Render for HelpView {
                             .flex_col()
                             .p(px(space::MD))
                             .bg(rgb(tokens.surface))
-                            .when(glass.enabled, |el| {
+                            .when(glass.translucent(), |el| {
                                 glass
                                     .with_parent(tokens, crate::theme::glass::Layer::Workspace)
                                     .decorate_curved(
@@ -950,7 +950,7 @@ impl Render for HelpView {
             );
         div()
             .id("janus-help-window")
-            .when(glass.enabled, |el| {
+            .when(glass.translucent(), |el| {
                 el.relative().bg(rgb(tokens.status_surface()))
             })
             .track_focus(&self.focus)

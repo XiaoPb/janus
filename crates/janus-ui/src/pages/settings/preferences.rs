@@ -118,6 +118,9 @@ pub struct Values {
     pub(super) legacy_mqtt_bubbles: (),
     #[serde(default = "super::artwork::default_selection")]
     pub artwork: Option<super::artwork::Selection>,
+    /// Extra component transparency, relative to the selected material.
+    #[serde(default)]
+    pub component_transparency: u8,
     // Absent in earlier v1 snapshots and bundled recipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint: Option<Tint>,
@@ -219,6 +222,7 @@ impl Default for Values {
             custom_background: None,
             legacy_mqtt_bubbles: (),
             artwork: super::artwork::default_selection(),
+            component_transparency: 0,
             tint: None,
             density: ListDensity::Standard,
             interface_font: None,
@@ -333,6 +337,7 @@ impl Values {
                 custom_accent,
                 custom_background,
                 artwork,
+                component_transparency,
                 tint,
                 density,
                 interface_font,
@@ -378,6 +383,7 @@ impl Values {
                     || self.theme >= 3
                     || self.material >= crate::theme::material::PICKER.len()
                     || self.opacity > 100
+                    || self.component_transparency > 100
                     || self.artwork.as_ref().is_some_and(|a| {
                         !(5..=100).contains(&a.opacity)
                             || !(4..=48).contains(&a.blur)

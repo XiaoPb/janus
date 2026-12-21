@@ -2130,7 +2130,7 @@ fn stream(
         .flex_1()
         .min_h_0()
         .overflow_hidden()
-        .when(glass.enabled, |el| {
+        .when(glass.translucent(), |el| {
             glass.decorate(
                 el.rounded(crate::ui::design::corner::LG)
                     .border_1()
@@ -2245,7 +2245,7 @@ fn stream(
     }
     wrap = wrap.child(header);
     let ink = t.ink;
-    let glass_enabled = glass.enabled;
+    let bubble_alpha = glass.bubble_alpha();
     let tokens = *t;
     let receive_format = v.receive_format;
     let large_bodies = v.large_bodies.clone();
@@ -2282,9 +2282,7 @@ fn stream(
                 .content(
                     BubbleContent::new()
                         .relative()
-                        .bg(gpui_kit::rgba(
-                            (fill << 8) | if glass_enabled { 180 } else { 255 },
-                        ))
+                        .bg(gpui_kit::rgba((fill << 8) | bubble_alpha))
                         .rounded(crate::ui::design::corner::LG)
                         .border_color(rgb(tokens.line))
                         .children(stripes[index].map(|stripe| {
@@ -2484,7 +2482,7 @@ pub(in super::super) fn session(
             owner,
             cx,
         );
-        body = body.child(rail.when(glass.enabled, |el| {
+        body = body.child(rail.when(glass.translucent(), |el| {
             glass.decorate(
                 el.rounded(crate::ui::design::corner::LG)
                     .border_1()
