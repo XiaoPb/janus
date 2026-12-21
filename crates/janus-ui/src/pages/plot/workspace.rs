@@ -2638,11 +2638,25 @@ fn csv_file_button(en: bool, reselect: bool, cx: &mut Cx<'_>) -> Button {
     if reselect { button } else { button.outline() }
 }
 
+fn csv_source_label(en: bool) -> &'static str {
+    if en {
+        "Select a local CSV file"
+    } else {
+        "选择本地CSV文件"
+    }
+}
+
 fn csv_source_card(t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     card(t).child(
         row()
             .w_full()
-            .justify_end()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(csv_source_label(en)),
+            )
             .child(csv_file_button(en, false, cx).primary()),
     )
 }
@@ -5523,6 +5537,15 @@ mod csv_tab_tests {
         assert_eq!(csv_field_spans(200.), [12; 4]);
         assert_eq!(csv_field_spans(400.), [6; 4]);
         assert_eq!(csv_field_spans(800.), [3, 3, 2, 4]);
+    }
+
+    #[test]
+    fn csv_source_label_is_visible_in_both_languages() {
+        assert_eq!(csv_source_label(false), "选择本地CSV文件");
+        assert_eq!(csv_source_label(true), "Select a local CSV file");
+        let whitelist = include_str!("../../../../../docs/specs/ui-copy-whitelist.md");
+        assert!(whitelist.contains(csv_source_label(false)));
+        assert!(whitelist.contains(csv_source_label(true)));
     }
 
     #[test]
