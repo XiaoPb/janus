@@ -1042,18 +1042,21 @@ impl Render for SessionView {
                         window.set_window_title(title.as_ref());
                         *native_title = title.clone();
                     }
-                    let glass = app.preferences.glass_style_at(
-                        tab.0,
-                        t,
-                        app.preferences.appearance_for(tab.0).tinted_shell(t),
-                        [t.status_surface(); 2],
-                    );
+                    let glass = app
+                        .preferences
+                        .glass_style_at(tab.0, t, [t.status_surface(); 2]);
                     glass.retire_disabled(window);
-                    let caption =
-                        crate::components::title_bar::render_child(app, title, t, window, cx);
+                    let caption = crate::components::title_bar::render_child(
+                        app,
+                        title,
+                        t,
+                        glass.has_wallpaper(),
+                        window,
+                        cx,
+                    );
                     div()
                         .id("detached-session")
-                        .when(glass.enabled, |el| el.relative())
+                        .when(glass.has_wallpaper(), |el| el.relative())
                         .track_focus(&fallback)
                         .size_full()
                         .flex()
@@ -1078,7 +1081,7 @@ impl Render for SessionView {
                                 }
                             },
                         ))
-                        .children(glass.enabled.then(|| glass.wallpaper()).flatten())
+                        .children(glass.wallpaper())
                         .child(caption)
                         .child(
                             div()
@@ -1091,21 +1094,15 @@ impl Render for SessionView {
                                 .rounded(px(FRAME_RADIUS))
                                 .border(px(FRAME_STROKE))
                                 .border_color(rgb(t.line))
-                                .when(glass.enabled, |el| {
-                                    el.bg(glass.fill(t, crate::theme::glass::Layer::Workspace))
+                                .when(glass.has_wallpaper(), |el| {
+                                    el.bg(glass.workspace_fill(t, t.status_surface()))
                                 })
-                                .child(app.preferences.workspace_body(
-                                    tab.0,
-                                    false,
-                                    &glass,
+                                .child(app.preferences.workspace_body(app.workspace(
                                     t,
-                                    app.workspace(
-                                        t,
-                                        window,
-                                        cx,
-                                        glass.with_parent(t, crate::theme::glass::Layer::Workspace),
-                                    ),
-                                ))
+                                    window,
+                                    cx,
+                                    glass.with_parent(t, crate::theme::glass::Layer::Workspace),
+                                )))
                                 .child(app.workspace_status(t, window)),
                         )
                         .into_any_element()

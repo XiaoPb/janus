@@ -867,26 +867,30 @@ impl Render for HelpView {
                     .child(div().text_sm().child(shot.alt.get(en).to_owned())),
             )
         });
-        let caption = self
-            .owner
-            .update(cx, |app, cx| {
-                let en = app.language == janus_services::Language::English;
-                render_child(app, word(en, "帮助", "Help").into(), tokens, window, cx)
-            })
-            .ok();
         let glass = self
             .owner
             .read_with(cx, |app, _| {
                 app.preferences.glass_style_at(
                     crate::Route::Settings,
                     tokens,
-                    app.preferences
-                        .appearance_for(crate::Route::Settings)
-                        .tinted_shell(tokens),
                     [tokens.status_surface(); 2],
                 )
             })
             .unwrap_or_default();
+        let caption = self
+            .owner
+            .update(cx, |app, cx| {
+                let en = app.language == janus_services::Language::English;
+                render_child(
+                    app,
+                    word(en, "帮助", "Help").into(),
+                    tokens,
+                    glass.has_wallpaper(),
+                    window,
+                    cx,
+                )
+            })
+            .ok();
         let wallpaper = glass.wallpaper();
         glass.retire_disabled(window);
         let content = div()
@@ -898,11 +902,7 @@ impl Render for HelpView {
             .flex_col()
             .gap(px(space::SM))
             .p(px(space::LG))
-            .bg(if glass.translucent() {
-                glass.fill(tokens, crate::theme::glass::Layer::Workspace)
-            } else {
-                rgb(tokens.background)
-            })
+            .bg(glass.workspace_fill(tokens, tokens.background))
             .text_color(rgb(tokens.ink))
             .child(toolbar)
             .children(narrow_results)
@@ -950,7 +950,7 @@ impl Render for HelpView {
             );
         div()
             .id("janus-help-window")
-            .when(glass.translucent(), |el| {
+            .when(glass.has_wallpaper(), |el| {
                 el.relative().bg(rgb(tokens.status_surface()))
             })
             .track_focus(&self.focus)

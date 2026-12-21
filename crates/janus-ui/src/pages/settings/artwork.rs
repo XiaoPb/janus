@@ -224,8 +224,7 @@ impl Preferences {
         self.glass_style_at(
             route,
             shell,
-            coat,
-            crate::theme::material::glass_stops(&coat, v.opacity),
+            material.wordmark_backgrounds(&coat, v.opacity),
         )
     }
     /// Child roots are solid; still use precisely the wallpaper's contrast budget.
@@ -233,57 +232,47 @@ impl Preferences {
         &self,
         route: Route,
         t: Tokens,
-        coat: Tokens,
         root: [u32; 2],
     ) -> crate::theme::glass::Glass {
         let v = self.appearance_for(route);
         let selected = v.artwork.as_ref();
+        let has_artwork = self.has_artwork(route);
         let enabled = self.glass_active(route);
-        let component_transparency = if self.has_artwork(route) {
+        let component_transparency = if has_artwork {
             v.component_transparency
         } else {
             0
         };
         let draft = std::ptr::eq(v, &self.state.draft);
-        let refraction = selected
-            .filter(|_| enabled || component_transparency > 0)
-            .and_then(|s| {
-                self.artwork
-                    .picked
-                    .iter()
-                    .filter(|_| draft)
-                    .chain(&self.artwork.applied)
-                    .find(|a| a.0 == s.path && a.1.sigma == s.blur && a.1.mix == s.mix)
-                    .map(|asset| {
-                        let (texture, bounds) = if !enabled {
-                            (&asset.1.original, asset.1.original_bounds)
-                        } else if crate::ui::luminance(t.ink) > 0.5 {
-                            (&asset.1.dark, asset.1.dark_bounds)
-                        } else {
-                            (&asset.1.light, asset.1.light_bounds)
-                        };
-                        let root = if enabled {
-                            root
-                        } else {
-                            [t.status_surface(); 2]
-                        };
-                        let stops = if enabled {
-                            crate::theme::material::glass_stops(&coat, v.opacity)
-                        } else {
-                            root
-                        };
-                        let opacity = backdrop::glass_opacity(s.opacity, t, stops, bounds);
-                        crate::theme::glass::Refraction {
-                            texture: texture.clone(),
-                            recipe: crate::theme::glass::Recipe::new(root, opacity)
-                                .with_texture_upper(bounds[1]),
-                            bounds,
-                            requested_opacity: backdrop::opacity(s.opacity),
-                            cover_viewport: Default::default(),
-                            session_projection: false,
-                        }
-                    })
-            });
+        let refraction = selected.filter(|_| has_artwork).and_then(|s| {
+            self.artwork
+                .picked
+                .iter()
+                .filter(|_| draft)
+                .chain(&self.artwork.applied)
+                .find(|a| a.0 == s.path && a.1.sigma == s.blur && a.1.mix == s.mix)
+                .map(|asset| {
+                    let (texture, bounds) = if !enabled {
+                        (&asset.1.original, asset.1.original_bounds)
+                    } else if crate::ui::luminance(t.ink) > 0.5 {
+                        (&asset.1.dark, asset.1.dark_bounds)
+                    } else {
+                        (&asset.1.light, asset.1.light_bounds)
+                    };
+                    // The caller supplies the existing material's actual
+                    // nominal shell range (or the child's solid root).
+                    let opacity = backdrop::glass_opacity(s.opacity, t, root, bounds);
+                    crate::theme::glass::Refraction {
+                        texture: texture.clone(),
+                        recipe: crate::theme::glass::Recipe::new(root, opacity)
+                            .with_texture_upper(bounds[1]),
+                        bounds,
+                        requested_opacity: backdrop::opacity(s.opacity),
+                        cover_viewport: Default::default(),
+                        session_projection: false,
+                    }
+                })
+        });
         crate::theme::glass::Glass {
             enabled,
             component_transparency,
@@ -297,60 +286,9 @@ impl Preferences {
             && v.artwork.as_ref().is_some_and(|s| s.visible_in(v.material))
             && self.image_for(v).is_some()
     }
-    pub(crate) fn workspace_body(
-        &self,
-        route: Route,
-        record_picker: bool,
-        glass: &crate::theme::glass::Glass,
-        t: Tokens,
-        content: AnyElement,
-    ) -> Div {
-        let body = div().flex_1().min_h_0().overflow_hidden();
-        let v = self.appearance_for(route);
-        if self.glass_active(route) {
-            // A single cached image lives behind this window; page surfaces are layered.
-            return body.child(content);
-        }
-        if glass.translucent() {
-            // Preserve the ordinary material's opaque frame, and paint a
-            // contrast-budgeted image only inside its workspace.
-            let device_projection = route
-                .is_device()
-                .then(|| glass.session_projection_opacity(t, crate::theme::glass::Layer::Workspace))
-                .flatten();
-            return body
-                .relative()
-                .children(glass.wallpaper_at(device_projection))
-                .child(
-                    div()
-                        .size_full()
-                        .bg(if device_projection.is_some() {
-                            gpui_kit::rgba(0)
-                        } else {
-                            glass.fill(t, crate::theme::glass::Layer::Workspace)
-                        })
-                        .child(content),
-                );
-        }
-        let Some(image) = self.image_for(v).filter(|_| self.has_artwork(route)) else {
-            return body.child(content);
-        };
-        let opacity = backdrop::opacity(v.artwork.as_ref().unwrap().opacity);
-        let layer = img(image)
-            .rounded(px(crate::state::navigation::FRAME_RADIUS))
-            .object_fit(ObjectFit::Cover)
-            .absolute()
-            .inset_0()
-            .size_full()
-            .opacity(opacity);
-        let body = body.relative().child(layer);
-        // Home cards have opaque surfaces. Elsewhere protect the entire reading area.
-        if route == Route::Home && !record_picker {
-            body.child(content)
-        } else {
-            body.py(px(space::XS))
-                .child(div().size_full().bg(rgb(t.status_surface())).child(content))
-        }
+    /// The outer window owns the sole Cover image. This wrapper only owns layout.
+    pub(crate) fn workspace_body(&self, content: AnyElement) -> Div {
+        div().flex_1().min_h_0().overflow_hidden().child(content)
     }
 }
 pub(super) fn restore_default(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
@@ -1122,6 +1060,16 @@ mod tests {
                 let base = p.glass_style(Route::Home, t);
                 assert_eq!(base.enabled, material == 4);
                 assert_eq!(base.translucent(), material == 4);
+                assert!(
+                    base.wallpaper().is_some(),
+                    "loaded explicit wallpaper covers the window at 0% for material {material}"
+                );
+                assert!(base.has_wallpaper());
+                assert!(base.workspace_fill(t, t.status_surface()).a < 1.);
+                assert!(base.refraction.as_ref().unwrap().recipe.opacity() > 0.);
+                if material != 4 {
+                    assert_eq!(base.fill(t, crate::theme::glass::Layer::Panel).a, 1.);
+                }
                 p.state.applied.component_transparency = 100;
                 let glass = p.glass_style(Route::Home, t);
                 assert_eq!(glass.enabled, material == 4);
@@ -1136,14 +1084,23 @@ mod tests {
                         < base.fill(t, crate::theme::glass::Layer::Panel).a
                 );
                 p.state.applied.contrast = true;
-                assert!(!p.glass_style(Route::Home, t).translucent());
+                let protected = p.glass_style(Route::Home, t);
+                assert!(!protected.translucent());
+                assert!(!protected.has_wallpaper());
+                assert_eq!(
+                    protected.workspace_fill(t, t.status_surface()),
+                    gpui_kit::rgb(t.status_surface())
+                );
             }
         }
         p.state.applied.contrast = false;
         p.state.applied.artwork = None;
-        assert!(
-            !p.glass_style(Route::Home, super::Tokens::LIGHT)
-                .translucent()
+        let no_image = p.glass_style(Route::Home, super::Tokens::LIGHT);
+        assert!(!no_image.translucent());
+        assert!(no_image.wallpaper().is_none());
+        assert_eq!(
+            no_image.workspace_fill(super::Tokens::LIGHT, super::Tokens::LIGHT.status_surface()),
+            gpui_kit::rgb(super::Tokens::LIGHT.status_surface())
         );
     }
 
@@ -1208,6 +1165,16 @@ mod tests {
             rim: default_rim(),
         });
         assert!(p.has_artwork(Route::Settings));
+        p.state.draft.material = 0;
+        assert!(
+            p.glass_style(Route::Settings, super::Tokens::LIGHT)
+                .has_wallpaper()
+        );
+        assert!(
+            !p.glass_style(Route::Home, super::Tokens::LIGHT)
+                .has_wallpaper()
+        );
+        p.state.draft.material = 4;
         p.state.draft.artwork.as_mut().unwrap().mix = 10;
         assert!(p.image_for(&p.state.draft).is_none());
         p.state.draft.artwork.as_mut().unwrap().mix = default_mix();

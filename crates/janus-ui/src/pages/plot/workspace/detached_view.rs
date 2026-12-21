@@ -60,15 +60,12 @@ impl Render for DetachedView {
                     let glass = app.preferences.glass_style_at(
                         crate::Route::Plot,
                         t,
-                        app.preferences
-                            .appearance_for(crate::Route::Plot)
-                            .tinted_shell(t),
                         [t.status_surface(); 2],
                     );
                     glass.retire_disabled(window);
                     div()
                         .id("detached-plot")
-                        .when(glass.enabled, |el| el.relative())
+                        .when(glass.has_wallpaper(), |el| el.relative())
                         .size_full()
                         .flex()
                         .flex_col()
@@ -81,22 +78,25 @@ impl Render for DetachedView {
                         )
                         .text_size(px(app.visual_font_size() as f32))
                         .children(glass.wallpaper())
-                        .child(render_child(app, title, t, window, cx))
+                        .child(render_child(
+                            app,
+                            title,
+                            t,
+                            glass.has_wallpaper(),
+                            window,
+                            cx,
+                        ))
                         .child(
                             app.preferences
                                 .workspace_body(
-                                    crate::Route::Plot,
-                                    false,
-                                    &glass,
-                                    t,
                                     glass
                                         .with_parent(t, crate::theme::glass::Layer::Workspace)
                                         .scope(t, crate::Route::Plot as usize, || {
                                             app.render_plot_page(t, cx)
                                         }),
                                 )
-                                .when(glass.enabled, |el| {
-                                    el.bg(glass.fill(t, crate::theme::glass::Layer::Workspace))
+                                .when(glass.has_wallpaper(), |el| {
+                                    el.bg(glass.workspace_fill(t, t.status_surface()))
                                 }),
                         )
                         .child(

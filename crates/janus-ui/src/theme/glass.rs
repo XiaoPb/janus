@@ -116,6 +116,23 @@ impl Glass {
     pub(crate) fn translucent(&self) -> bool {
         self.enabled || self.component_transparency > 0
     }
+    /// Artwork and optical Glass are independent; artwork remains visible at 0%.
+    pub(crate) fn has_wallpaper(&self) -> bool {
+        self.refraction.is_some()
+    }
+    /// The root still paints its original OS/application material. A selected
+    /// wallpaper only changes this structural reading-plane wash; component
+    /// fills keep their independent slider and optical material semantics.
+    pub(crate) fn workspace_fill(&self, t: Tokens, legacy: u32) -> Rgba {
+        if !self.has_wallpaper() {
+            return rgb(legacy);
+        }
+        if self.enabled {
+            return self.fill(t, Layer::Workspace);
+        }
+        let alpha = 32 - (32 * u32::from(self.component_transparency.min(100)) + 50) / 100;
+        rgba((legacy << 8) | alpha)
+    }
     // Bound the final image contribution, not the opacity of every ancestor.
     fn session_exposure(&self, _t: Tokens, layer: Layer) -> f32 {
         let maximum = match layer {
@@ -231,7 +248,11 @@ impl Glass {
     pub(crate) fn with_parent(&self, t: Tokens, layer: Layer) -> Self {
         let mut next = self.clone();
         if let Some(source) = &mut next.refraction {
-            let fill = self.fill(t, layer);
+            let fill = if layer == Layer::Workspace {
+                self.workspace_fill(t, t.status_surface())
+            } else {
+                self.fill(t, layer)
+            };
             source.recipe.push(fill);
         }
         next
@@ -274,9 +295,6 @@ impl Glass {
     }
     /// Paint the exact same cached texture and effective opacity sampled by the rim.
     pub(crate) fn wallpaper(&self) -> Option<Div> {
-        self.wallpaper_at(None)
-    }
-    pub(crate) fn wallpaper_at(&self, opacity: Option<f32>) -> Option<Div> {
         let source = self.refraction.as_ref()?;
         let viewport = source.cover_viewport.clone();
         Some(
@@ -299,7 +317,7 @@ impl Glass {
                         .inset_0()
                         .size_full()
                         .object_fit(ObjectFit::Cover)
-                        .opacity(opacity.unwrap_or_else(|| source.recipe.opacity())),
+                        .opacity(source.recipe.opacity()),
                 ),
         )
     }

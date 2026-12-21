@@ -81,6 +81,7 @@ pub(crate) fn render_child(
     app: &JanusApp,
     title: SharedString,
     t: Tokens,
+    has_wallpaper: bool,
     window: &Window,
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
@@ -170,7 +171,11 @@ pub(crate) fn render_child(
         .w_full()
         .h(px(TITLE_ROW))
         .flex_shrink_0()
-        .bg(rgb(t.status_surface()))
+        .bg(if has_wallpaper {
+            rgba(0)
+        } else {
+            rgb(t.status_surface())
+        })
         .text_color(rgb(t.ink))
         .when(cfg!(target_os = "windows"), |row| {
             row.window_control_area(WindowControlArea::Drag)
