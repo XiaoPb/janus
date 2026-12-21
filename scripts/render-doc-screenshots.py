@@ -35,9 +35,11 @@ FEATURES = {
 }
 REQUIRED = tuple(FEATURES)[:18]
 CANVAS = (1920, 1080)
-ACCENT = (104, 207, 237)
-WHITE = (225, 237, 250)
-MUTED = (170, 191, 211)
+ACCENT = (40, 112, 163)
+WHITE = (46, 63, 77)  # Primary text on light artwork
+MUTED = (84, 101, 117)
+BACKGROUND_START = (238, 246, 252)
+BACKGROUND_END = (250, 242, 245)
 
 
 def capture_path(directory: Path, stem: str) -> Path | None:
@@ -72,18 +74,16 @@ def font_path(explicit: Path | None, bold: bool) -> Path:
 
 
 def background() -> Image.Image:
-    """Generate a subdued navy gradient outside the captured UI."""
+    """Generate a soft blue-white to blush gradient outside the captured UI."""
     small = Image.new("RGB", (480, 270))
     pixels = small.load()
     for y in range(small.height):
         for x in range(small.width):
             u, v = x / (small.width - 1), y / (small.height - 1)
-            glow = max(0.0, 1.0 - (u * u + v * v) ** 0.5)
-            rose = max(0.0, (u + v) * 0.5 - 0.65)
-            pixels[x, y] = (
-                round(13 + 20 * glow + 22 * rose),
-                round(22 + 47 * glow + 2 * rose),
-                round(36 + 66 * glow + 30 * rose),
+            fraction = 0.6 * u + 0.4 * v
+            pixels[x, y] = tuple(
+                round(a * (1 - fraction) + b * fraction)
+                for a, b in zip(BACKGROUND_START, BACKGROUND_END)
             )
     return small.resize(CANVAS, Image.Resampling.BICUBIC)
 
