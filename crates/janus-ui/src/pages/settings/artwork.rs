@@ -165,6 +165,46 @@ impl Preferences {
         self.artwork.applied = Some((path, images));
     }
 
+    /// Native Mock smoke only: load a bundled preset and render a live, enabled
+    /// slider without reading or writing the owner's preferences.
+    pub(crate) fn smoke_component_transparency_prepare(&mut self) {
+        assert!(self.memory_only);
+        assert!(self.stage_material(0, false, false));
+        let mut selected = default_selection().expect("bundled artwork");
+        selected.explicit = true;
+        self.artwork.applied = Some((
+            selected.path.clone(),
+            backdrop::load(&selected.path, selected.blur, selected.mix).expect("bundled artwork"),
+        ));
+        self.artwork.pending = false;
+        self.state.applied.artwork = Some(selected.clone());
+        self.state.draft.artwork = Some(selected);
+        self.state.applied.component_transparency = 0;
+        self.state.draft.component_transparency = 0;
+    }
+
+    pub(crate) fn smoke_component_transparency_slider(
+        &self,
+    ) -> Entity<gpui_kit::component::slider::SliderState> {
+        assert!(self.memory_only && self.has_artwork(Route::Settings));
+        self.artwork
+            .component_slider
+            .borrow()
+            .as_ref()
+            .expect("rendered component slider")
+            .1
+            .clone()
+    }
+
+    pub(crate) fn smoke_component_transparency_verify(&mut self) {
+        assert!(self.memory_only);
+        assert_eq!(self.state.draft.component_transparency, 65);
+        assert_eq!(self.state.applied.component_transparency, 0);
+        self.commit(None).expect("apply isolated artwork");
+        assert_eq!(self.state.applied.component_transparency, 65);
+        assert!(self.glass_style(Route::Home, Tokens::LIGHT).translucent());
+    }
+
     pub(crate) fn glass_active(&self, route: Route) -> bool {
         let v = self.appearance_for(route);
         v.material == 4 && self.has_artwork(route)
@@ -1027,6 +1067,27 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&p.state.applied).unwrap()).unwrap();
         assert_eq!(restored.component_transparency, 65);
         assert_eq!(restored.artwork, original.artwork);
+        // Exercise the same disk-backed commit/restore path as Save, using an
+        // isolated profile rather than touching the user's actual preferences.
+        let dir = std::env::temp_dir().join(format!(
+            "janus-component-transparency-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        p.state.draft.component_transparency = 80;
+        p.commit(Some(Ok(path.clone()))).unwrap();
+        let reopened = Preferences::restore(super::super::storage::read(&path));
+        assert_eq!(reopened.state.applied.component_transparency, 80);
+        assert_eq!(reopened.state.draft.component_transparency, 80);
+        assert_eq!(reopened.state.applied.artwork, original.artwork);
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
         p.state.draft.component_transparency = 101;
         assert!(p.state.draft.validate(Appearance).is_err());
     }

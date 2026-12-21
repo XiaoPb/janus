@@ -2200,7 +2200,13 @@ pub fn run() {
                                 }
                             }
                         }
-                        assert_eq!(draws, 80);
+                        // Both rail layouts: entry routes, four device sessions and
+                        // record panels, one protocol binding, three plot documents,
+                        // twelve tool pages, and every non-entry settings category.
+                        let expected_per_layout = Route::ALL.len()
+                            + 4 * 2 + 1 + 3 + 12
+                            + (pages::settings::Preferences::CATEGORY_COUNT - 1);
+                        assert_eq!(draws, 2 * expected_per_layout);
                         handle.update(cx, |_, window, cx| {
                             app.update(cx, |model, cx| model.smoke_repeat_navigation(window, cx));
                         }).expect("repeat continues across navigation");
@@ -2388,6 +2394,32 @@ pub fn run() {
                             });
                         }
                     }
+                    cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| {
+                                assert!(model.is_mock());
+                                model.goto(Route::Settings);
+                                model.preferences.smoke_component_transparency_prepare();
+                                cx.notify();
+                            });
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            let slider = app.read(cx).preferences.smoke_component_transparency_slider();
+                            slider.update(cx, |model, cx| model.set_value(65.0, window, cx));
+                        }).expect("native transparency slider");
+                    });
+                    // The actual GPUI Change event is delivered between updates.
+                    cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| {
+                                model.preferences.smoke_component_transparency_verify();
+                                cx.notify();
+                            });
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                        }).expect("native transparency preview and apply");
+                        eprintln!("JANUS_COMPONENT_TRANSPARENCY_OK slider=65 applied=true mock-only");
+                    });
                     cx.update(|cx| {
                         eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
                         cx.quit();
