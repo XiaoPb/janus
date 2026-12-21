@@ -106,16 +106,32 @@ def place_capture(canvas, im, region):
     x, y, w, h = region
     resized = ImageOps.contain(im, (w, h), Image.Resampling.LANCZOS)
     left, top = x + (w - resized.width) // 2, y + (h - resized.height) // 2
-    shadow = Image.new("RGBA", canvas.size)
-    sd = ImageDraw.Draw(shadow)
-    sd.rectangle((left - 2, top + 11, left + resized.width + 2, top + resized.height + 13),
-                 fill=(0, 0, 0, 155))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(20))
-    canvas.paste(shadow, (0, 0), shadow)
+    # Keep the native screenshot at its original aspect ratio. Only the
+    # extreme outer window corners receive an antialiased presentation mask.
+    radius = max(8, round(18 * resized.width / 1320))
+    size = resized.size
+    mask = Image.new("L", (size[0] * 4, size[1] * 4))
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, size[0] * 4 - 1, size[1] * 4 - 1), radius=radius * 4, fill=255
+    )
+    mask = mask.resize(size, Image.Resampling.LANCZOS)
+
+    # A near-invisible cool-gray shadow and a two-tone hairline keep the
+    # window separated from the pale background without a heavy dark frame.
+    shadow = Image.new("L", canvas.size)
+    shadow.paste(mask.point(lambda value: value * 7 // 255), (left, top + 2))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(6))
+    canvas.paste((82, 103, 128), (0, 0, canvas.width, canvas.height), shadow)
     d = ImageDraw.Draw(canvas)
-    d.rectangle((left - 2, top - 2, left + resized.width + 1, top + resized.height + 1),
-                fill=(122, 150, 178))
-    canvas.paste(resized, (left, top))
+    d.rounded_rectangle(
+        (left - 2, top - 2, left + size[0] + 1, top + size[1] + 1),
+        radius=radius + 2, fill=(204, 215, 224),
+    )
+    d.rounded_rectangle(
+        (left - 1, top - 1, left + size[0], top + size[1]),
+        radius=radius + 1, fill=(250, 252, 254),
+    )
+    canvas.paste(resized, (left, top), mask)
     return left, top + resized.height
 
 
