@@ -18,6 +18,14 @@ In Goodix single-bank mode the address field remains visible but cannot be edite
 
 An image is limited to 16 MiB. ZIP input and decompressed size are bounded and an archive may contain at most 64 entries. Encrypted, split, unsafe-path, and ambiguous packages are not supported. A package that passes parsing is not necessarily compatible with the selected hardware.
 
+![SMP / MCUmgr update screen](../images/ota.jpg)
+
+*SMP / MCUmgr preparation. Select compatible firmware and validate it before upgrading; no flash write is shown.*
+
+![Goodix update screen](../images/ota-goodix.jpg)
+
+*Goodix OTA preparation. Confirm the target and settings for the device protocol before starting.*
+
 ## Progress, errors, and recovery
 
 - **No device in the dropdown:** Check that BLE is connected and advertises the relevant upgrade service. An ordinary GATT connection is not proof that OTA is available. Reconnect if the service list is stale.
@@ -28,7 +36,3 @@ An image is limited to 16 MiB. ZIP input and decompressed size are bounded and a
 ## Things to know
 
 Normal device mode writes firmware to the target. Mock-only rehearsal exercises the workflow without hardware; it does not verify a physical update, signature trust, or recovery. Use the manufacturer's supported package, power, and recovery procedure and never guess at flash addresses.
-
-![SMP / MCUmgr update screen](../images/ota.jpg)
-
-![Goodix update screen](../images/ota-goodix.jpg)

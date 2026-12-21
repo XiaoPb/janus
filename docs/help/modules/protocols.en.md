@@ -22,6 +22,10 @@
 
 Changing a parser does not change baud rate, BLE notifications, or the TCP connection role. The terminal's HEX/text display and selected character encoding do not transcode incoming bytes for the protocol parser.
 
+![Device protocols and recording screen](../images/protocols.jpg)
+
+*The delimiter preview maps 23.7,48.2,101.3 to three numeric fields, ch0, ch1, and ch2, before applying the rule.*
+
 ## Text protocols
 
 These formats accept LF (`0A`) or CRLF (`0D 0A`); CR alone does not end a line. Transport reads can split a line or even a UTF-8 character. The maximum line body is 64 KiB. Invalid UTF-8, short unfinished lines and oversized lines do not yield numbers; after a size overflow decoding resumes on the next line.
@@ -90,8 +94,6 @@ TimeMs,Field,Value,Text
 - **Preview works, but no live lines:** check that the rule is applied, the selected session and RX path are active, and the required delimiter or sync bytes are present on the wire. JustFloat needs an initial marker. Select the matching numeric channels in the chart.
 - **Shifted or missing values:** inspect the original bytes in HEX and compare field width, endianness, signedness, units and empty field positions. Stream gaps, disconnects and rebinding discard pending fragments rather than joining bytes from different runs. No-header binary formats cannot reliably recover from an insertion or deletion.
 - **Need byte-for-byte evidence:** use the original device traffic recording as well. Decoded CSV omits wire checksums, incomplete/failed records and other raw bytes, so it cannot reconstruct a session exactly.
-
-![Device protocols and recording screen](../images/protocols.jpg)
 
 ## Mixed-log payloads and field names
 

@@ -2,9 +2,13 @@
 
 ## Open and use
 
-- **Local file:** In Charts, choose **Open CSV**. CSV, TXT, and All files are picker filters; every file is parsed as CSV, not as a device text protocol. The first import previews the opening rows so you can confirm skipped rows, a header, the X axis, and selected columns. Each file has its own tab.
+- **Local file:** In Charts, open the data source page and choose **Open CSV** on the **Select a local CSV file** card. CSV, TXT, and All files are picker filters; every file is parsed as CSV, not as a device text protocol. The first import previews the opening rows so you can confirm skipped rows, a header, the X axis, and selected columns. Each file has its own tab.
 - **Live data:** Connect a device and bind a parser in Device Protocols. In Charts, select the device and function and open the live plot. The waveform shortcut in a device session can configure the parser and open a detached plot. Live charts use finite values from decoded records, not unparsed log text.
 - **Add a chart:** Each new card has its own channel selector. Select up to four traces per chart, in source order. Add another card to separate different signals or scales.
+
+![Chart data source selection](../images/plot-source.jpg)
+
+*Open a data source and choose a local CSV file or a bound device protocol.*
 
 ## Things to know
 
@@ -17,6 +21,10 @@ A local file must be UTF-8 (BOM allowed), at most 8 MiB, with up to 100,000 samp
 3. **Time X:** Let Janus recognize a seconds header (Time, Time (s), Timestamp, or Timestamp (s)), or choose a one-based column explicitly. Use decimal seconds, not ISO dates or integer milliseconds disguised as seconds. Recognized Unix-seconds columns can display in the local time zone. An explicit time column takes precedence over the sample rate.
 4. **Numeric X:** Choose numeric X and a column to retain its units, such as distance, ticks, or sequence numbers. The sample rate does not convert it. Time and numeric X must contain valid, non-decreasing values. Ties are allowed; correct blanks and reversals in the source. Don't also select the X column as a Y series.
 5. **Data columns:** Leave blank to use remaining columns, or give a comma-separated list of one-based numeric columns. For columns time (s), CH0, CH1, comment, choose time column 1 and data columns 2,3. A failed reload leaves the previously valid plot open so you can fix the import settings.
+
+![Initial CSV import preview](../images/plot-import.jpg)
+
+*On first import, inspect the opening rows before confirming header, skipped rows, and X axis.*
 
 ## Zoom, link, and analyze
 
@@ -32,6 +40,14 @@ A local file must be UTF-8 (BOM allowed), at most 8 MiB, with up to 100,000 samp
 - **Statistics and offset:** Analysis lists max, min, mean, and difference for the current range, not necessarily the whole file. A trace's X offset aligns it visually without modifying source data. With focus on the offset field, use arrow keys or the wheel; Shift makes larger adjustments.
 - **Time progression:** Pause freezes the live view while incoming samples continue buffering. Resume jumps to the newest buffered sample. Panning or zooming leaves follow mode; use Follow latest to return. CSV playback advances display through the local file only. Detaching a chart does not create a second device subscription for the same tab.
 
+![Charts and CSV screen](../images/plot.jpg)
+
+*Chart from the sample CSV: select channels by name and inspect data with zoom, overview, and analysis controls.*
+
+![Multi-channel statistics](../images/plot-analysis.jpg)
+
+*Analysis mode combines raw channel statistics, Y-axis groups, offsets, and readout-axis selection.*
+
 ## Preview, export, and troubleshoot
 
 In Analysis, choose CSV preview from a trace menu to review one trace, or whole-chart CSV preview for all visible traces. Multi-trace output follows the source row and channel order. Offsets only decide whether a trace value is inside the range; cells outside it are blank. An explicitly chosen X column retains its original field text in preview and in saved CSV. This is a slice of the visible data, not an unparsed device log or full recording backup.
@@ -40,4 +56,6 @@ In Analysis, choose CSV preview from a trace menu to review one trace, or whole-
 - **Time looks wrong:** Check the X mode, column, and units. Convert milliseconds to decimal seconds for a time X, or use numeric X to keep the original unit. Use the actual time column for irregular samples instead of estimating with a fixed rate.
 - **Gaps:** Check empty values, optional N/A values, or a gap in live history. Janus does not connect across missing data or replace it with zero.
 
-![Charts and CSV screen](../images/plot.jpg)
+![Chart CSV preview](../images/plot-csv-preview.jpg)
+
+*CSV preview in Analysis shows the original X field and selected traces, with an option to save.*

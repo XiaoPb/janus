@@ -11,3 +11,19 @@
 这里只执行合成夹具，不连接、配置或写入设备，不自动保存夹具或结果，不代表真机通过。
 
 [实现与验收](technical.md) · [页面地图](../README.md)
+
+## 界面与操作图示
+
+![工具箱](../../help/images/tools.jpg)
+
+*从工具箱打开各类独立工具。*
+
+![HEX 转文本](../../help/images/tools-converter.jpg)
+
+*样本 4A 61 6E 75 73 解码为 Janus。*
+
+![离线产测演练](../../help/images/factory.jpg)
+
+*内置合成夹具运行结果，仅表示离线判定，不是硬件验证。*
+
+更多步骤、示例与排查请见[应用帮助](../../help/modules/tools.md)。

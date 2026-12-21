@@ -17,3 +17,19 @@
 实际连上 MQTT 5 后，新建订阅可展开「订阅选项」，配置订阅标识符、No Local、Retain as Published、保留消息处理和用户属性。订阅标识符可留空；填写时须为 1–268435455。用户属性以输入顺序发送，可重复使用同一个名称。
 
 [实现与验收](technical.md) · [页面地图](../README.md)
+
+## 界面与操作图示
+
+![MQTT 会话](../../help/images/mqtt.jpg)
+
+*订阅、发布和消息预览可在同一会话进行。*
+
+![MQTT 连接配置](../../help/images/mqtt-connect.jpg)
+
+*设定本地测试 Broker 和 MQTT 版本；身份验证字段留空仅适用于允许匿名的测试端点。*
+
+![MQTT 订阅设置](../../help/images/mqtt-subscribe.jpg)
+
+*选择订阅过滤表达式、QoS、别名和颜色。*
+
+更多步骤、示例与排查请见[应用帮助](../../help/modules/mqtt.md)。

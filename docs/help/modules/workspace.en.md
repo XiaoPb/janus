@@ -6,6 +6,14 @@
 2. Each module has its own entry and tabs. Select a tab to revisit a session or tool; leaving it does not disconnect it or pause recording. Check the session and its status bar for the real connection, recording, and traffic state.
 3. The main title bar switches language and theme. Builds with the title bar shortcut have an **Open help** icon. The offline manual is also under **Settings → About & updates → Open help**.
 
+![Workspace and shortcuts screen](../images/workspace.jpg)
+
+*Use home shortcuts, the sidebar, and title-bar search to navigate; switch open sessions via tabs.*
+
+![Standalone help window](../images/help-reader.jpg)
+
+*The help window organizes modules in the left navigation and section anchors on the right.*
+
 ## Things to know
 
 Recently used device and CSV shortcuts are saved locally across restarts. A device shortcut focuses its open tab or takes you to the module if the connection has closed; it never reconnects. A CSV opens only when you select its shortcut. To free a port, stop a hardware action, or finish a recording, explicitly stop or disconnect it in the session instead of only changing pages.
@@ -25,5 +33,3 @@ Recently used device and CSV shortcuts are saved locally across restarts. A devi
 | A tab is hidden but the device keeps working | Check the module, tab overflow, and detached windows before opening a duplicate connection. |
 | Enter does not add a line in the send box | Ordinary sessions use Enter to send and Shift+Enter for a newline. An active IME handles Enter while composing; VT100 mode handles terminal keys separately. |
 | A compact rail only shows icons | Expand the rail, use global search, or hover for control names. |
-
-![Workspace and shortcuts screen](../images/workspace.jpg)

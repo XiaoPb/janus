@@ -29,6 +29,20 @@ For example, try Dark with **Apply for this run**, then choose **Save and apply*
 - **Connection defaults:** Set initial UART baud rate, data bits, parity, stop bits, and flow control, plus BLE scan duration, TCP timeout, and MQTT keepalive. What a session can use still depends on the transport.
 - **Plot and CSV:** Choose initial header, skip, statistics, X linking, and range preferences. Override them in a chart or import dialog without changing the original file. **Shortcuts** lists existing controls; it is not a key-binding editor.
 
+![Settings and storage screen](../images/settings.jpg)
+
+*Appearance settings: select artwork, material, and independent component transparency; adjust the draft before applying.*
+
+**Dropdowns and ordinary buttons:** With a background image selected, component transparency also applies to default/secondary buttons, the Select field and its option list. Menus retain a stronger surface tint for readability; text, selection, accent, danger and success colors remain unchanged. Without artwork or in high-contrast mode, original styling is retained.
+
+![Dark appearance and artwork](../images/settings-dark.jpg)
+
+*Dark appearance retains the selected artwork and material, with independently adjustable component transparency.*
+
+![Component transparency](../images/settings-opacity.jpg)
+
+*Transparency affects surface fills while selected states and accents remain distinct.*
+
 ## Storage and logs
 
 Janus uses a single writable storage root. Use each derived folder's **Open** action to verify its location. By default, a portable Windows build uses the application directory, macOS uses the user's Application Support directory, and Linux uses the user's XDG data directory. You can try a different root before saving it permanently.
@@ -41,10 +55,10 @@ Janus uses a single writable storage root. Use each derived folder's **Open** ac
 
 Changing the root does not move existing files. Active recordings keep the path they started with. Apply the new setting, then start a new recording to use the new location. Application diagnostics are separate from raw device captures and don't record original traffic payloads. If needed, raise the level to reproduce a problem, retain the relevant excerpt, then restore your normal level. Review personal paths, device information, and credentials before sharing.
 
-![Settings and storage screen](../images/settings.jpg)
-
 ## Local MCP
 
 In **Settings → MCP**, enable the listener, select an access level, and trust the client. For each trusted client, choose direct serial discovery and open, BLE scan and connect, TCP or MQTT connect, and the permitted data operations. See [Janus MCP tool reference](mcp-tools.en.md).
 
-**Dropdowns and ordinary buttons:** With a background image selected, component transparency also applies to default/secondary buttons, the Select field and its option list. Menus retain a stronger surface tint for readability; text, selection, accent, danger and success colors remain unchanged. Without artwork or in high-contrast mode, original styling is retained.
+![Local MCP settings](../images/mcp.jpg)
+
+*Enable Local MCP in Settings; manage access levels and client permissions separately.*

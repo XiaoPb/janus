@@ -7,6 +7,10 @@
 3. In the connected session, inspect the GATT services and characteristics. Set **TX** to a writable characteristic. Set **RX** to one or more characteristics that support notifications. Match both service UUID and characteristic UUID from the device documentation.
 4. Filter the session log by characteristic as needed. In Device protocols, choose the binding's actual TX/RX routes independently, especially when command responses and sample notifications use different characteristics. The log's display filter is not a protocol binding.
 
+![Bluetooth LE screen](../images/ble.jpg)
+
+*Live scan results: check the target's advertised name before connecting. Other device names and addresses are obscured; no device is connected in the illustration.*
+
 ## Characteristics, payloads, and protocols
 
 | Item | Meaning |
@@ -24,5 +28,3 @@ Example with test firmware: Service A provides a writable command characteristic
 - **Connected but cannot write:** Check the write property, service, and characteristic. Connected does not mean the chosen GATT operation is available.
 - **Notifications but no plots:** Clear any display filter, verify the parser's actual RX route and frame format, and make sure the peripheral started streaming.
 - **No notifications after reconnect:** Recheck the current session's TX/RX selections and peripheral state. BLE GATT is not classic Bluetooth Serial Port Profile and does not create a system COM port.
-
-![Bluetooth LE screen](../images/ble.jpg)

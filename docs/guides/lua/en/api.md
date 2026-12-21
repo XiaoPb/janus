@@ -15,6 +15,10 @@ Signatures below use brackets for optional arguments. Timeouts are in millisecon
 | `janus.checksum(kind, bytes)`, `janus.verify_checksum(kind, bytes, value)` | Numeric SUM8, XOR or CRC16/MODBUS and comparison. Choose wire byte order from your protocol. |
 | `janus.log(level, text)`, `janus.result(key, value)`, `janus.finish(ok[, code])` | Bounded logs, scalar report fields (UTF-8 text, integer, finite number, or boolean), and terminal status. Use HEX for binary report fields. |
 
+![Lua editor and API reference entry point](../../../help/images/lua.jpg)
+
+*Open the API reference from the Lua editor; execution remains separate from device permissions.*
+
 ## Devices and ownership
 
 | API | Contract |
@@ -67,8 +71,6 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 | `proto:close()` | Release the script's protocol reference. To end a script-owned BLE connection and its live binding, call `dev:close()` or let the run end. |
 
 The installed protocol-frame example shows how to inspect the current binding, wait for a frame, and report a bounded result. There are no `on_rx` or `on_stop` callbacks or direct plotting calls.
-
-![Lua editor and API reference entry point](../../../help/images/lua.jpg)
 
 ### UART modem lines
 

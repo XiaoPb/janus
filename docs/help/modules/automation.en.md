@@ -19,6 +19,14 @@ Open Automation from the Toolbox or from a device session's shortcut, which pres
 
 On an isolated UART loopback or local TCP test peer, send a query, expect `VER:`, then expect `OK`. Two matches may arrive together or in separate UART/TCP chunks; matching consumes bytes through each match and excludes RX received before startup. BLE notifications and MQTT messages keep separate boundaries and are not joined across characteristics, topics, or messages. Sequences send raw bytes; successful writes are not device execution or protocol ACKs.
 
+![Timers, sequences, and replies screen](../images/automation.jpg)
+
+*The timer sends PING at a configured 1000 ms interval on the COM9 loopback session; it can be paused or stopped.*
+
+![Timer loopback log](../images/automation-log.jpg)
+
+*The COM9 loopback log shows timed PING requests and PONG responses; the run stopped after 13 sends.*
+
 ## Auto-reply and Lua
 
 Set the match type and pattern, reply, delay, cooldown, and maximum hit count. Verify a sample with **Test match**, then enable the rule, bind the intended device, and run it.
@@ -34,6 +42,10 @@ For example, use an isolated peer to send `PING` and test a `PONG` reply before 
 
 Lua uses the matching optional Worker. Preview offline first, then review device permissions and destinations before a live run. See the [Lua user guide](../../guides/lua/en/README.md) and [Lua API reference](../../guides/lua/en/api.md) for devices, encodings, APIs, and examples.
 
+![Auto-reply configuration](../images/automation-reply.jpg)
+
+*Check the matching condition and reply bytes before starting auto-reply on a live session.*
+
 ## Saving, importing, and shortcuts
 
 - The storage root contains `scripts/timer/timer.json`, `scripts/commands/library.json`, `scripts/rules/rules.json`, and `scripts/lua/`. Bundled files are installed on first use without overwriting names. Changing the storage root does not move older files or execute anything.
@@ -44,5 +56,3 @@ Lua uses the matching optional Worker. Preview offline first, then review device
 ## Things to know
 
 If nothing is sent, check whether the session is still connected, the route is correct, the preview validates, or a job is paused or already occupies that session. With TX but no response, check the line ending, checksum, actual RX, and response timeout. Test scripts and rules against an isolated peer before using a production device.
-
-![Timers, sequences, and replies screen](../images/automation.jpg)

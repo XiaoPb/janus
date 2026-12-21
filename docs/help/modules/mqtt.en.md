@@ -9,6 +9,10 @@
 
 **EMQX test configuration** fills an unsaved plaintext draft without changing the selected MQTT version; it does not connect, overwrite a profile, or publish by itself. Do not use a public broker for private data.
 
+![MQTT connection settings](../images/mqtt-connect.jpg)
+
+*Configure the MQTT version, transport, and broker endpoint before connecting.*
+
 ## Subscriptions, publishing, and previews
 
 | Item | How it works |
@@ -19,6 +23,14 @@
 | Receive preview | Plaintext, JSON, Base64, Hex, CBOR, and MsgPack are views of the original message. Base64 displays the received bytes encoded to Base64, not automatic decoding of Base64 text inside a payload. Invalid or oversized structured previews fall back to Hex. Original payload, export, and copy behavior are not rewritten. |
 
 With a controlled development broker, subscribe to `janus-demo/a/status` and confirm it was accepted. Publish UTF-8 `{"ok":true}` to the same topic (QoS 0, Retain off). Review RX in JSON view. If No Local or broker policy suppresses the delivery to the sender, publish with a separate client. TX alone does not establish delivery.
+
+![MQTT connections and messages screen](../images/mqtt.jpg)
+
+*The local MQTT test broker delivers subscribed temperature JSON and echoes a published sample command.*
+
+![Topic subscription settings](../images/mqtt-subscribe.jpg)
+
+*Set the topic filter, QoS, local alias, and receive-message color before subscribing.*
 
 ## MQTT 5 and session recovery
 
@@ -32,5 +44,3 @@ With a controlled development broker, subscribe to `janus-demo/a/status` and con
 - **Handshake failure:** Check the port against TCP/TLS/WS/WSS, certificate and hostname, the WebSocket path, MQTT version, and broker authentication. Do not switch to plaintext merely to bypass a TLS failure.
 - **No reply or wrong subscription behavior:** Check broker acknowledgements, ACLs, granted QoS, wildcard/shared support, No Local, and Retain. If messages arrived but are not visible, clear the filter or try Hex.
 - **No prior state after reconnect:** Check whether the disconnect was intentional, whether the broker session expired, and whether the client ID changed. A saved profile is not broker session or message storage.
-
-![MQTT connections and messages screen](../images/mqtt.jpg)

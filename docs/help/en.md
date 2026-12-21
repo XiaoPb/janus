@@ -2,7 +2,7 @@
 
 [简体中文](README.md)
 
-Browse the guides by module. In Janus, use the title bar help icon or choose **Settings → About & updates → Open Help** to read them offline. Screenshots show the actual Windows UI; the chart uses a sample CSV.
+Browse the guides by module. In Janus, use the title bar help icon or choose **Settings → About & updates → Open Help** to read them offline. Illustrations show actual Windows UI and workflows; the chart uses a sample CSV. Screens shared with the Chinese guides may show Simplified Chinese labels.
 
 ## Find a guide by task
 

@@ -12,11 +12,11 @@
 
 <p align="center">简体中文 · <a href="docs/readme/en.md">English</a></p>
 
-![Janus 桌面应用工作区](docs/readme/images/overview.jpg)
+<p align="center"><a href="docs/readme/gallery.md"><img src="docs/readme/images/carousel.gif" alt="Janus 设备工作区：串口收发、多通道波形、MQTT 与自动化" width="100%"></a></p>
 
 *在一个工作区连接设备、查看收发记录、分析波形和运行自动化。*
 
-[浏览功能图集](docs/readme/gallery.md)
+[静态功能总览](docs/readme/images/overview.jpg) · [浏览完整功能图集](docs/readme/gallery.md)
 
 ## 快速开始
 
@@ -28,7 +28,7 @@
 cargo run -p janus-ui --locked
 ```
 
-打开串口、BLE、TCP 或 MQTT 页面建立连接。只想看波形时，直接在绘图页打开本地 CSV 内容文件，不用连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
+打开串口、BLE、TCP 或 MQTT 页面建立连接。只想看波形时，在绘图页打开数据源并选择本地 CSV 文件，不会连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
 
 [查看发布页](https://github.com/XiaoPb/janus/releases) · [构建与打包说明](scripts/packaging/README.md)
 
@@ -41,6 +41,8 @@ Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 2
 | 连接与调试 | 串口、BLE GATT、TCP 客户端与服务端、RFC 2217、MQTT 3.1.1 / 5.0；支持收发、查看和记录数据。 |
 | 协议与波形 | 将协议绑定到设备，查看解析后的实时曲线并记录 CSV；也可按 CSV 内容导入本地 UTF-8 文件进行比较。 |
 | 自动化 | 保存命令和发送序列，设置定时发送与自动回复，或使用可选的 Lua 脚本运行器。 |
+| 外观与工作区 | 可选择整窗背景图与窗口材质，独立调节组件透明度，支持独立窗口和浅色/深色外观。 |
+| 本机 AI 接入 | 本机 MCP 按访问等级和能力授权连接客户端。 |
 | 设备工具 | 使用 SMP / MCUmgr 或 Goodix OTA 页面准备升级并核对结果；升级前请确认固件与设备匹配。 |
 
 MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start、会话过期和高级订阅选项。支持在同一进程内恢复会话，不支持应用重启后接续。
@@ -57,7 +59,7 @@ MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 
 
 ## 文档与贡献
 
-- [Janus Wiki（中文）](docs/help/README.md) · [English Wiki](docs/help/en.md)
+- [GitHub Wiki（中文）](https://github.com/XiaoPb/janus/wiki) · [English Wiki](https://github.com/XiaoPb/janus/wiki/Home-en) · [应用帮助源文档](docs/help/README.md)
 
 
 - [用户指南](docs/guides/user-guide.md) · [协议用法](docs/guides/protocol-usage.md) · [实时波形](docs/guides/realtime-waveforms.md)

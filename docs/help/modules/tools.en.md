@@ -6,6 +6,10 @@ Select a tool from the Toolbox to open its tab. Selecting it again focuses the e
 
 HEX, CRC, Baud Rate, Timer, and Text Codec are local utilities. Automation and OTA use explicitly selected device routes. The GH3220 offline tool uses synthetic test fixtures only.
 
+![Toolbox screen](../images/tools.jpg)
+
+*Open converters, calculators, automation, or firmware tools from the toolbox.*
+
 ## Converters, calculators, and stopwatch
 
 | Tool | Input and output | Example |
@@ -18,6 +22,10 @@ HEX, CRC, Baud Rate, Timer, and Text Codec are local utilities. Automation and O
 
 HEX, CRC, and Base64 validate the **input text** length of 1–4096 UTF-8 bytes; spaces and digits in HEX input count toward that length. Invalid input does not reuse the previous result. Baud Rate is a calculator and does not change live UART settings.
 
+![Data converters](../images/tools-converter.jpg)
+
+*HEX-to-text decodes 4A 61 6E 75 73 to Janus (5 bytes) locally, without writing to a device.*
+
 ## Device tools
 
 - [Automation](automation.en.md): device-scoped timers, sequences, rules, and Lua; opening the editor or a preview sends nothing.
@@ -27,5 +35,3 @@ HEX, CRC, and Base64 validate the **input text** length of 1–4096 UTF-8 bytes;
 ## Things to know
 
 If converted HEX or Base64 cannot be read as text, check the format first, then check whether the underlying bytes are UTF-8. Keep non-text data in HEX. When CRC values disagree, distinguish ASCII from hexadecimal bytes (text `12` is `31 32`, while HEX `12` is one byte), then verify the algorithm and byte order. Local calculation results are not evidence of successful device I/O.
-
-![Toolbox screen](../images/tools.jpg)

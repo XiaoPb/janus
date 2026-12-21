@@ -2,7 +2,15 @@
 
 ## Open and use
 
-Open **Settings → About & updates**. Copy the Janus version, commit, and running platform shown at the top. Expand **Core components** for the dependency versions in this build. Click the entire **Updates** or **Feedback** row to expand that section. **Open help** opens the offline manual without needing a network connection.
+Open **Settings → About & updates**. Copy the Janus version, commit, and running platform shown at the top. Expand **Core components** for the dependency versions in this build. Click the entire **Updates** or **Feedback** row to expand that section. **Open help** opens the offline manual without needing a network connection. **Privacy policy** opens the complete scrollable policy inside the app, without opening a browser.
+
+![About, updates, and feedback screen](../images/updates.jpg)
+
+*About and updates: view the current version and available update entry, and open help or feedback.*
+
+![In-app privacy policy](../images/privacy.jpg)
+
+*Read the privacy policy in the app and review logs or feedback attachments before sharing.*
 
 ## Things to know
 
@@ -21,5 +29,3 @@ Open **Settings → About & updates**. Copy the Janus version, commit, and runni
 1. Describe what you did, what you expected, and what happened. Copy the version and platform. For a transport- or layout-specific issue, include its category, relevant settings, and reproducible steps rather than an entire capture.
 2. In **Feedback**, refresh the local diagnostics and adjust **Include recent logs** and **Hide file and folder names** as needed. Review the preview before copying or saving it as TXT. The log-folder action can help locate the relevant time range. Even with file names hidden, remove credentials, device identifiers, addresses, topics, and personal paths before sharing.
 3. The GitHub bug and feature buttons open blank issue forms of the selected type; they do not attach the report or submit it. Paste only the material you have reviewed. You can also copy the feedback email address and send a message yourself. Do not attach raw device traffic to a public issue.
-
-![About, updates, and feedback screen](../images/updates.jpg)

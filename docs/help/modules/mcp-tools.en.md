@@ -30,6 +30,10 @@ The status card counts trusted clients. Copy instructions and Copy endpoint do n
 | Claude Code | `mcpServers.janus` in the local personal MCP JSON; `headers.Authorization` carries the token. |
 | VS Code | `servers.janus` in the user-level MCP JSON; `headers.Authorization` carries the token. |
 
+![Local MCP settings](../images/mcp.jpg)
+
+*Choose the access level under Local MCP before connecting a client; do not share the invitation token.*
+
 ## Direct discovery and connections
 
 Under the selected trusted client, enable **Direct discovery and connections**. The global Manage connections switch is still required. Discovery, opening, and direct read/send/line control are separate. When enabled, a capability does not require ticking individual ports or hosts. The settings page does not have a per-device approval list; use the enabled capability to open a new connection. RFC 2217 uses the TCP switch and accepts an IP address or localhost.

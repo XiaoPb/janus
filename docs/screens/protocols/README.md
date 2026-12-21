@@ -5,3 +5,11 @@
 功能数据按设置目录分开保存；在录制列表核对路径并按需停止。选择解析格式见 [协议指南](../../guides/protocol-usage.md)。
 
 [实现与验收](technical.md) · [页面地图](../README.md)
+
+## 界面与操作图示
+
+![设备协议](../../help/images/protocols.jpg)
+
+*绑定来源、试解样本与配置录制。*
+
+更多步骤、示例与排查请见[应用帮助](../../help/modules/protocols.md)。

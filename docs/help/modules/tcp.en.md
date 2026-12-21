@@ -11,6 +11,10 @@ On **TCP → New connection**, choose a mode on the left, configure it on the ri
 
 Successful endpoints can be reused. The list distinguishes the transport and actual address; the same port on another IP is not the same listener. An accepted peer's ephemeral port can change and is not a stable automation identity.
 
+![TCP connection manager](../images/tcp-connect.jpg)
+
+*Choose client or server, enter the endpoint, then connect or listen.*
+
 ## Loopback exercise and byte boundaries
 
 1. Start a raw TCP server on `127.0.0.1:0`. If the actual port displayed is `49152`, connect the client to `127.0.0.1:49152` (substitute the actual number).
@@ -18,11 +22,13 @@ Successful endpoints can be reused. The list distinguishes the transport and act
 3. For binary data, use HEX on both sides. TCP is a byte stream: one send can split across reads, and many sends can coalesce. A raw read block is not a message. Delimit with LF, a length field, or another parser-defined frame that both sides agree on.
 4. If the server does not reply, check whether it waits for a line ending. A raw TCP client does not inherit an old UART LF default. Add the framing required by the peer instead of relying on a serial preference.
 
+![TCP client and server screen](../images/tcp.jpg)
+
+*TCP local loopback session: the server returns PONG, echoed text, and periodic messages; check the endpoint and counters below.*
+
 ## Things to know
 
 - **Connection refused:** Verify the server host, actual port, and listener state. A listener on `127.0.0.1` is not accessible to another host.
 - **Cannot listen:** Use an explicit unicast local address, not a wildcard, multicast, or broadcast address. Check status and notification for failures such as address or port conflicts. Test loopback with port zero to isolate conflicts.
 - **Connection but no data, or a partial message:** Verify direction, transmit activity, framing, and encoding. A new connection starts a new stream; do not rely on any partial frame from the old connection.
 - Raw TCP terminal traffic is not itself TLS-protected. Use an appropriate local or controlled test network.
-
-![TCP client and server screen](../images/tcp.jpg)

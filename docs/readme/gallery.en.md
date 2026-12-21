@@ -6,20 +6,65 @@
 
 ## Connections and traffic
 
-[Home](images/home-en.jpg) · [Serial traffic](images/uart-en.jpg) · [ANSI / VT100 terminal](images/terminal-en.jpg) · [Bluetooth LE](images/ble-en.jpg) · [TCP client and server](images/tcp-en.jpg) · [MQTT 5](images/mqtt-en.jpg)
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="images/home-en.jpg"><img src="images/home-en.jpg" alt="Home shortcuts" width="100%"></a><br>Home shortcuts</td>
+    <td width="50%" align="center"><a href="images/uart-en.jpg"><img src="images/uart-en.jpg" alt="Serial traffic" width="100%"></a><br>Serial traffic</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/terminal-en.jpg"><img src="images/terminal-en.jpg" alt="ANSI / VT100 terminal" width="100%"></a><br>ANSI / VT100 terminal</td>
+    <td width="50%" align="center"><a href="images/ble-en.jpg"><img src="images/ble-en.jpg" alt="Bluetooth LE discovery and connection" width="100%"></a><br>Bluetooth LE discovery and connection</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/tcp-en.jpg"><img src="images/tcp-en.jpg" alt="TCP client and server" width="100%"></a><br>TCP client and server</td>
+    <td width="50%" align="center"><a href="images/mqtt-en.jpg"><img src="images/mqtt-en.jpg" alt="MQTT sessions and messages" width="100%"></a><br>MQTT sessions and messages</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/rfc2217-en.jpg"><img src="images/rfc2217-en.jpg" alt="RFC 2217 forwarding" width="100%"></a><br>RFC 2217 forwarding</td>
+    <td width="50%"></td>
+  </tr>
+</table>
 
 ## Decoding, plotting, and automation
 
-[Device protocols](images/protocols-en.jpg) · [Waveforms and CSV](images/waveform-en.jpg) · [Device automation](images/automation-en.jpg) · [Lua editor](images/lua-en.jpg) · [Local MCP](images/mcp-en.jpg)
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="images/protocols-en.jpg"><img src="images/protocols-en.jpg" alt="Device protocols and sample decoding" width="100%"></a><br>Device protocols and sample decoding</td>
+    <td width="50%" align="center"><a href="images/waveform-en.jpg"><img src="images/waveform-en.jpg" alt="Multi-channel waveforms and CSV" width="100%"></a><br>Multi-channel waveforms and CSV</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/automation-en.jpg"><img src="images/automation-en.jpg" alt="Device automation" width="100%"></a><br>Device automation</td>
+    <td width="50%" align="center"><a href="images/lua-en.jpg"><img src="images/lua-en.jpg" alt="Lua editor" width="100%"></a><br>Lua editor</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/mcp-en.jpg"><img src="images/mcp-en.jpg" alt="Local MCP" width="100%"></a><br>Local MCP</td>
+    <td width="50%"></td>
+  </tr>
+</table>
 
-## Firmware, factory testing, and tools
+## Tools, firmware, and settings
 
-[Goodix OTA](images/ota_goodix-en.jpg) · [SMP / MCUmgr OTA](images/ota_smp-en.jpg) · [GH3220 offline factory testing](images/factory-en.jpg) · [Toolbox](images/toolbox-en.jpg) · [Appearance settings](images/settings-en.jpg) · [Privacy policy](images/privacy-en.jpg) · [In-app help](images/help-en.jpg)
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="images/ota_goodix-en.jpg"><img src="images/ota_goodix-en.jpg" alt="Goodix OTA" width="100%"></a><br>Goodix OTA</td>
+    <td width="50%" align="center"><a href="images/ota_smp-en.jpg"><img src="images/ota_smp-en.jpg" alt="SMP / MCUmgr OTA" width="100%"></a><br>SMP / MCUmgr OTA</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/factory-en.jpg"><img src="images/factory-en.jpg" alt="GH3220 offline rehearsal" width="100%"></a><br>GH3220 offline rehearsal</td>
+    <td width="50%" align="center"><a href="images/toolbox-en.jpg"><img src="images/toolbox-en.jpg" alt="Toolbox" width="100%"></a><br>Toolbox</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/settings-en.jpg"><img src="images/settings-en.jpg" alt="Artwork, material, and transparency" width="100%"></a><br>Artwork, material, and transparency</td>
+    <td width="50%" align="center"><a href="images/privacy-en.jpg"><img src="images/privacy-en.jpg" alt="Privacy policy" width="100%"></a><br>Privacy policy</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="images/help-en.jpg"><img src="images/help-en.jpg" alt="In-app help" width="100%"></a><br>In-app help</td>
+    <td width="50%" align="center"><a href="images/updates-en.jpg"><img src="images/updates-en.jpg" alt="About and updates" width="100%"></a><br>About and updates</td>
+  </tr>
+</table>
 
-## Reading demo
+## Examples
 
-The UART and TCP examples show local loopback traffic. The plots use the sample CSV. The Bluetooth, MQTT, and firmware images show the setup screens, not completed hardware runs.
+The screenshots show the current Windows UI. Serial and TCP use local loopback. BLE shows a live scan (third-party names and addresses are masked). MQTT uses an isolated local broker to subscribe, receive, and publish. Charts use sample CSV data. Lua shows offline preview, production testing uses a synthetic fixture, and OTA illustrates preparation; none implies hardware acceptance or a completed flash write.
 
 [Page map](../screens/README.md) · [Sample CSV](../store/fixtures/synthetic-plot.csv)
-
-English captions accompany the Windows screenshots, which use the Simplified Chinese interface.

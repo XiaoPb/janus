@@ -9,6 +9,10 @@
 3. Select the starting device and exact route for a live run. Grant read and write separately. You can also grant other connected sessions or saved targets, each with its own scope. An active connection can only use a pre-authorized alias, not an arbitrary port, BLE characteristic, IP or topic. Only run scripts and connect to devices you trust and control.
 4. Save a named version if you want to use the script again. Changing the draft or target or starting another run invalidates the previous grant. Device and route bindings, when present, must match; changing tabs never changes the running script's target. Already submitted transmissions cannot be recalled.
 
+![Lua editor and API reference entry point](../../../help/images/lua.jpg)
+
+*Lua editor: check the script and preview it offline before granting access to a live run.*
+
 ## Working rules
 
 - Scripts use UTF-8 source and Lua 5.4. Each run starts a fresh worker and VM. There is no access to `os`, `io`, `package`, `debug`, `require`, dynamic loading, coroutines, shell commands, arbitrary files, or network sockets. The documented device APIs are the only transport entry points.
@@ -81,5 +85,3 @@ Lua needs a matching optional worker packaged beside the executable. The other a
 A run allows up to eight devices including the starting device, 256 KiB of source, 16 MiB of VM memory, 100 ms of continuous computation, and a 60-second default overall deadline (10 minutes maximum). The budget is also bounded by the number of IPC calls (10,000), single read/write size (64 KiB), reporting size (256 KiB), and IPC frame size (1 MiB). A long wait cannot extend the overall deadline.
 
 Bundled examples cover PING/PONG, parameters, binary data, five encodings, multi-device waits, protocol frames and TCP listeners. The live examples require `run_live:bool=true` and separate grants. Windows and Linux portable distributions put samples in `scripts/lua/` beside the executable; the macOS app bundles them in `Contents/Resources/scripts/lua/`, and Linux DEB in `/usr/share/janus/scripts/lua/`. The editable library is determined by your storage root.
-
-![Lua editor and API reference entry point](../../../help/images/lua.jpg)

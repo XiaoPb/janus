@@ -62,6 +62,13 @@
                 "zh-CN": "工作区与快捷键界面",
                 "en": "Workspace and shortcuts screen"
               }
+            },
+            {
+              "id": "help-reader",
+              "alt": {
+                "zh-CN": "独立帮助窗口",
+                "en": "Standalone help window"
+              }
             }
           ]
         }
@@ -114,6 +121,13 @@
             }
           ],
           "screenshots": [
+            {
+              "id": "uart-connect",
+              "alt": {
+                "zh-CN": "串口连接配置",
+                "en": "Serial connection settings"
+              }
+            },
             {
               "id": "uart",
               "alt": {
@@ -204,6 +218,13 @@
           ],
           "screenshots": [
             {
+              "id": "tcp-connect",
+              "alt": {
+                "zh-CN": "TCP 连接管理",
+                "en": "TCP connection manager"
+              }
+            },
+            {
               "id": "tcp",
               "alt": {
                 "zh-CN": "TCP 客户端与服务端界面",
@@ -293,10 +314,24 @@
           ],
           "screenshots": [
             {
+              "id": "mqtt-connect",
+              "alt": {
+                "zh-CN": "MQTT 连接配置",
+                "en": "MQTT connection settings"
+              }
+            },
+            {
               "id": "mqtt",
               "alt": {
                 "zh-CN": "MQTT 连接与消息界面",
                 "en": "MQTT connections and messages screen"
+              }
+            },
+            {
+              "id": "mqtt-subscribe",
+              "alt": {
+                "zh-CN": "订阅主题设置",
+                "en": "Topic subscription settings"
               }
             }
           ]
@@ -480,10 +515,38 @@
           ],
           "screenshots": [
             {
+              "id": "plot-source",
+              "alt": {
+                "zh-CN": "绘图数据源选择",
+                "en": "Chart data source selection"
+              }
+            },
+            {
+              "id": "plot-import",
+              "alt": {
+                "zh-CN": "首次 CSV 导入预览",
+                "en": "Initial CSV import preview"
+              }
+            },
+            {
               "id": "plot",
               "alt": {
                 "zh-CN": "绘图与 CSV界面",
                 "en": "Charts and CSV screen"
+              }
+            },
+            {
+              "id": "plot-analysis",
+              "alt": {
+                "zh-CN": "多通道统计分析",
+                "en": "Multi-channel statistics"
+              }
+            },
+            {
+              "id": "plot-csv-preview",
+              "alt": {
+                "zh-CN": "图表 CSV 预览",
+                "en": "Chart CSV preview"
               }
             }
           ]
@@ -685,6 +748,20 @@
                 "zh-CN": "定时、序列与回复界面",
                 "en": "Timers, sequences, and replies screen"
               }
+            },
+            {
+              "id": "automation-log",
+              "alt": {
+                "zh-CN": "定时发送回环记录",
+                "en": "Timer loopback log"
+              }
+            },
+            {
+              "id": "automation-reply",
+              "alt": {
+                "zh-CN": "自动回复配置",
+                "en": "Auto-reply configuration"
+              }
             }
           ]
         }
@@ -741,6 +818,13 @@
               "alt": {
                 "zh-CN": "工具箱界面",
                 "en": "Toolbox screen"
+              }
+            },
+            {
+              "id": "tools-converter",
+              "alt": {
+                "zh-CN": "数据转换工具",
+                "en": "Data converters"
               }
             }
           ]
@@ -910,6 +994,27 @@
                 "zh-CN": "设置与存储界面",
                 "en": "Settings and storage screen"
               }
+            },
+            {
+              "id": "settings-dark",
+              "alt": {
+                "zh-CN": "深色外观与背景",
+                "en": "Dark appearance and artwork"
+              }
+            },
+            {
+              "id": "settings-opacity",
+              "alt": {
+                "zh-CN": "组件透明度设置",
+                "en": "Component transparency"
+              }
+            },
+            {
+              "id": "mcp",
+              "alt": {
+                "zh-CN": "本机 MCP 设置",
+                "en": "Local MCP settings"
+              }
             }
           ]
         },
@@ -965,7 +1070,15 @@
               }
             }
           ],
-          "screenshots": []
+          "screenshots": [
+            {
+              "id": "mcp",
+              "alt": {
+                "zh-CN": "本机 MCP 设置",
+                "en": "Local MCP settings"
+              }
+            }
+          ]
         },
         {
           "id": "updates.guide",
@@ -1011,6 +1124,13 @@
               "alt": {
                 "zh-CN": "关于、更新与反馈界面",
                 "en": "About, updates, and feedback screen"
+              }
+            },
+            {
+              "id": "privacy",
+              "alt": {
+                "zh-CN": "应用内隐私说明",
+                "en": "In-app privacy policy"
               }
             }
           ]

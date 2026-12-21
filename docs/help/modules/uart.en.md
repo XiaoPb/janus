@@ -9,6 +9,10 @@
 
 The six UART indicators appear in Connection parameters when the device sidebar is open, or in the bottom status bar when it is closed. CTS, DSR, DCD and RI are read from the port. DTR and RTS show the last command acknowledged by the port for this connection; they are not pin measurements. Hover a light for its state. The indicators do not change the lines. With the device sidebar closed, use the Parameters gear in the terminal toolbar to access the same row of DTR, RTS, Break, and read-status controls.
 
+![Serial connection settings](../images/uart-connect.jpg)
+
+*Before connecting, choose the port and set serial parameters.*
+
 ## Send, filter, and record
 
 | Task | How |
@@ -22,18 +26,22 @@ The six UART indicators appear in Connection parameters when the device sidebar 
 
 Loopback exercise: with a pre-existing virtual port pair, open each end at the same settings. Send `PING` with LF from end A; end B should show the text. Switch to HEX to confirm the final `0A`. Simply opening one port does not generate an echo.
 
+![Serial and VT100 screen](../images/uart.jpg)
+
+*COM9 / COM10 virtual loopback: send PING and ECHO, then inspect PONG, echoed text, and the RX/TX counters.*
+
 ## VT100 and the regular log
 
 The regular text log's ANSI/VT100 option displays SGR colors only. For a cursor and character grid, use the icon next to the UART log title to switch to **VT100 Screen**; it is unavailable in HEX mode. Click the dark, monospaced terminal to focus it and type directly. Enter, Backspace, and arrow keys send terminal input, while the device decides whether to echo it. The display handles common cursor movements, erasing, and basic/high-intensity foreground colors; it is not a local shell.
 
 Uncommitted input-method composition is local. Drag to select or double-click to select a word in the visible grid, then right-click Copy or use Ctrl+C / ⌘C; copying sends no bytes. VT100 does not paste into the terminal, keep scrollback, or send automatic terminal replies. Clear only clears its screen, and switching back restores the regular log and prior draft.
 
+![VT100 terminal on the COM9 virtual port](../images/uart-vt100.jpg)
+
+*VT100 screen: ANSI colors and terminal text sent over COM10 are displayed on COM9. Focus the character grid to type.*
+
 ## Things to know
 
 - **Missing port:** Rescan and check OS device enumeration. An occupied port may belong to another program or an RFC 2217 listener in Janus.
 - **No visible data:** Confirm the device is transmitting. Use Raw blocks + HEX to distinguish waiting for LF from no bytes coming in, and clear any active filter.
 - **Garbled or no echo:** Verify physical serial settings before changing encoding and line endings. A focused VT100 cursor does not mean the remote device has echo enabled.
-
-![Serial and VT100 screen](../images/uart.jpg)
-
-![VT100 terminal on the COM9 virtual port](../images/uart-vt100.jpg)

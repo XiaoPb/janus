@@ -15,6 +15,10 @@ Each file is limited to 128 KiB. Both must use `version: 1`; `model`, `protocol`
 - Each `thresholds` entry represents one channel. Operators are `lt`, `le`, `gt`, `ge`, `eq`, `ne`, inclusive `range`, and `present`. Threshold values must be finite (`present` takes no value), and a range's lower bound cannot exceed its upper bound.
 - The fixture's `readings` connect an item to `delay_ms` and an `observation`. Use `kind: values` for raw unsigned 16-bit integers, or `kind: disconnected` to rehearse a disconnect. Missing values, channel count mismatches, timeout, and simulated disconnects report an error rather than passing. Thresholds are supplied by the plan and are not calibrated device specifications.
 
+![GH3220 offline production-test rehearsal screen](../images/factory.jpg)
+
+*The built-in synthetic fixture completes the offline rehearsal and displays PASS; this is not a hardware acceptance result.*
+
 ## Minimal example
 
 Plan:
@@ -49,5 +53,3 @@ Chip initialization should pass with this pair. Changing the fixture value to `0
 ## Things to know
 
 If **Run** is disabled, check that both inputs are present, IDs match, and the fixture declares synthetic data. A failed import leaves the prior selection visible but blocks a run; replace the invalid input with a valid file of the same kind or choose the built-in fixture. Results stay in memory and are not automatically saved or exported. The tool does not connect to devices, access registers, or flash firmware. It is not a hardware acceptance record.
-
-![GH3220 offline production-test rehearsal screen](../images/factory.jpg)

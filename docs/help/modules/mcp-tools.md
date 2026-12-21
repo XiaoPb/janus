@@ -30,6 +30,10 @@
 | Claude Code | 本机个人 MCP JSON 的 `mcpServers.janus`，通过 `headers.Authorization` 发送令牌。 |
 | VS Code | 用户级 MCP JSON 的 `servers.janus`，通过 `headers.Authorization` 发送令牌。 |
 
+![本机 MCP 设置](../images/mcp.jpg)
+
+*在本机 MCP 设置页选择访问等级后再连接客户端，不要分享邀请中的令牌。*
+
 ## 主动发现与连接
 
 在已信任的客户端下开启「主动发现与连接」。仍需开启全局的「管理连接」。发现、打开、主动连接的收发与线路控制分别授权，无需逐台勾选设备。设置页不再逐设备勾选授权；客户端用已开启的能力建立连接。RFC 2217 使用 TCP 开关，只接受 IP 地址或 localhost。

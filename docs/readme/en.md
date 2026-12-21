@@ -12,11 +12,11 @@
 
 <p align="center"><a href="../../README.md">简体中文</a> · English</p>
 
-![Janus desktop workspace](images/overview-en.jpg)
+<p align="center"><a href="gallery.en.md"><img src="images/carousel-en.gif" alt="Janus device workspace: serial traffic, multi-channel waveforms, MQTT and automation" width="100%"></a></p>
 
 *Connect devices, inspect traffic, plot waveforms, and automate tasks in one workspace.*
 
-[Browse the feature gallery](gallery.en.md)
+[Static overview](images/overview-en.jpg) · [Browse the full feature gallery](gallery.en.md)
 
 ## Quick start
 
@@ -28,7 +28,7 @@ On Windows, install the [Rust toolchain](../../rust-toolchain.toml) and Visual S
 cargo run -p janus-ui --locked
 ```
 
-Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a device, open a local file containing CSV data in the Plot workspace. The native picker defaults to CSV and offers TXT and All files filters.
+Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a device, open the data source page in the Plot workspace, then open a local CSV file. The native picker defaults to CSV and offers TXT and All files filters.
 
 [Releases](https://github.com/XiaoPb/janus/releases) · [Build and packaging guide](../../scripts/packaging/README.md)
 
@@ -41,6 +41,8 @@ Windows x64: ZIP / EXE / MSI. macOS Apple Silicon: ZIP / PKG / DMG. Ubuntu 24.04
 | Connect and debug | Send, receive, inspect, and record data over UART, BLE GATT, TCP client or server, RFC 2217, or MQTT 3.1.1 / 5.0. |
 | Protocols and waveforms | Bind a decoder to a device, plot parsed data live, and record CSV files. Import local UTF-8 files containing CSV data for comparison. |
 | Automation | Save commands and send sequences, schedule sends, set up automatic replies, or use the optional Lua script runner. |
+| Appearance and workspace | Choose full-window artwork and material, and adjust component opacity independently. Supports detached windows and light/dark appearance. |
+| Local AI access | Connect local MCP clients with explicit permission levels and capabilities. |
 | Device tools | Prepare updates and check the result in the SMP / MCUmgr or Goodix OTA workspace. Verify firmware and device compatibility before upgrading. |
 
 MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start, session expiry, and advanced subscriptions. It can recover a session within the same process, but not across an app restart.
@@ -57,7 +59,7 @@ Local MCP is off by default. When enabled, it listens only on the loopback inter
 
 ## Documentation and contributing
 
-- [Janus Wiki](../help/en.md) · [中文 Wiki](../help/README.md)
+- [GitHub Wiki](https://github.com/XiaoPb/janus/wiki/Home-en) · [中文 Wiki](https://github.com/XiaoPb/janus/wiki) · [In-app help source](../help/en.md)
 
 
 - [User guide](../guides/user-guide.md) · [Protocols](../guides/protocol-usage.md) · [Live waveforms](../guides/realtime-waveforms.md)
