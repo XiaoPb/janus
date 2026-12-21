@@ -579,6 +579,7 @@ impl TerminalScreen {
     // Only paint occupied runs; blank cells and unused canvas space are one
     // continuous target. Anchor runs by grid column so Unicode fallback fonts
     // cannot displace following text.
+    #[allow(clippy::too_many_arguments)] // Explicit terminal grid, input hooks and background.
     pub(super) fn render_viewport(
         &self,
         family: gpui_kit::SharedString,

@@ -275,19 +275,17 @@ impl Glass {
             return el;
         }
         let mut element = self.style(el, t, layer).relative().rounded(radius);
-        if self.rim > 0 {
-            if let Some(source) = self.rim_source(t, layer) {
-                let texture = source.texture.clone();
-                let strength = f32::from(self.rim.min(100)) / 100.;
-                element = element.child(curved::overlay(
-                    slot,
-                    texture,
-                    radius,
-                    Self::highlight(t),
-                    source.recipe,
-                    strength,
-                ));
-            }
+        if self.rim > 0
+            && let Some(source) = self.rim_source(t, layer)
+        {
+            let strength = f32::from(self.rim.min(100)) / 100.;
+            element = element.child(curved::overlay(
+                slot,
+                source,
+                radius,
+                Self::highlight(t),
+                strength,
+            ));
         }
         element
     }
@@ -308,14 +306,13 @@ impl Glass {
         if let Some(slot) = next_scoped_slot() {
             return Some(curved::overlay(
                 slot,
-                source.texture.clone(),
+                source,
                 radius,
                 Self::highlight(if layer == Layer::Terminal {
                     Tokens::DARK
                 } else {
                     t
                 }),
-                source.recipe,
                 strength,
             ));
         }

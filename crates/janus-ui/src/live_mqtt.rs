@@ -2111,6 +2111,7 @@ fn stream_tools(
         .child(terminal_toolbar::encoding_menu(s, en, cx))
 }
 
+#[allow(clippy::too_many_arguments)] // Explicit session, presentation, and rendering inputs.
 fn stream(
     s: &Session,
     v: &View,
@@ -2403,6 +2404,7 @@ fn stream(
     }
     wrap
 }
+#[allow(clippy::too_many_arguments)] // Keep the window owner and material explicit.
 pub(in super::super) fn session(
     s: &Session,
     f: &Fields,

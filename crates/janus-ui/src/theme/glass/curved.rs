@@ -1,5 +1,6 @@
 //! Layer-aware curved bevel. Eight non-overlapping perimeter tiles share one
 //! rounded-rectangle signed distance field; image pixels are sampled off-thread.
+use super::Refraction;
 use gpui_kit::{
     App, Bounds, Div, ObjectFit, ParentElement, Pixels, RenderImage, Styled, Window, WindowId,
     canvas, div, point, px, size,
@@ -301,11 +302,11 @@ fn paint(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
-    texture: Arc<RenderImage>,
+    source: Refraction,
     radius: Pixels,
     highlight: u32,
-    recipe: Recipe,
 ) {
+    let Refraction { texture, recipe } = source;
     let dpi = window.scale_factor();
     let pixel = |p: Pixels| (f32::from(p) * dpi).round() as i32;
     let viewport = window.viewport_size();
@@ -360,13 +361,11 @@ fn paint(
                 .iter()
                 .position(|e| !e.pending)
                 .and_then(|i| cache.remove(i))
+                && e.slot.0 == slot.0
+                && let Some((_, tiles)) = e.ready
             {
-                if e.slot.0 == slot.0 {
-                    if let Some((_, tiles)) = e.ready {
-                        for tile in tiles.iter() {
-                            let _ = window.drop_image(tile.image.clone());
-                        }
-                    }
+                for tile in tiles.iter() {
+                    let _ = window.drop_image(tile.image.clone());
                 }
             }
         }
@@ -412,10 +411,10 @@ fn paint(
                         CACHE.with_borrow_mut(|cache| {
                             if let Some(e) = cache.iter_mut().find(|e| e.slot == slot) {
                                 e.pending = false;
-                                if e.desired == key {
-                                    if let Some(tiles) = result {
-                                        e.ready = Some((key, tiles));
-                                    }
+                                if e.desired == key
+                                    && let Some(tiles) = result
+                                {
+                                    e.ready = Some((key, tiles));
                                 }
                             }
                         });
@@ -431,10 +430,9 @@ fn paint(
 }
 pub(super) fn overlay(
     slot: usize,
-    texture: Arc<RenderImage>,
+    source: Refraction,
     radius: Pixels,
     highlight: u32,
-    recipe: Recipe,
     strength: f32,
 ) -> Div {
     div()
@@ -446,16 +444,7 @@ pub(super) fn overlay(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
-                    paint(
-                        slot,
-                        bounds,
-                        window,
-                        cx,
-                        texture.clone(),
-                        radius,
-                        highlight,
-                        recipe,
-                    )
+                    paint(slot, bounds, window, cx, source.clone(), radius, highlight)
                 },
             )
             .size_full(),

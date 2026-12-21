@@ -451,6 +451,7 @@ fn catalog_columns(area: f32, en: bool, font: u8) -> usize {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)] // Keep the catalog layout and material inputs explicit.
 pub(super) fn directory(
     level: CatalogLevel,
     en: bool,
