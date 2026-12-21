@@ -21,7 +21,7 @@ shasum -a 256 "<download>"
 
 Windows PowerShell 使用 `Get-FileHash -Algorithm SHA256 -LiteralPath '<download>'`。哈希大小写无关。只有清单验签和包哈希都吻合才算通过。
 
-Janus 的 GitHub 更新检查将构建时固定的公钥用于验签，并对照该平台发布资产声明的摘要。它不会下载到用户目录、运行或替换安装包；从浏览器下载后的文件请按上述步骤校验。Minisign 不授予 Windows SmartScreen 或 macOS Gatekeeper 信任。Microsoft Store 的 MSIX 仍由微软签名和更新。
+Janus 构建时固定公钥。检查更新时先校验整个平台清单签名，去核对 GitHub 发布资产声明的 SHA-256。Windows x64 对可确认的便携版、默认按用户安装的 NSIS Setup EXE 和 MSI 提供“下载更新”和“重启更新”，各自只匹配同类包。下载与执行前均验证实际文件及对应已签名清单。正常窗口不会触发自动重启；请先停止连接、录制、OTA、Lua、MCP任务并保存草稿，再点击重启。安装类型不明或 macOS/Linux/MSIX 旁载版仍支持手动签名校验与更新。Microsoft Store 版仍交给商店。Minisign 不授予 SmartScreen 或 Gatekeeper 信任。
 
 ### 密钥保管
 
@@ -37,6 +37,35 @@ Starting with v0.3.0, Windows, macOS, and Linux GitHub releases use one **Ed2551
 2. Run the Minisign command above with the pinned public key from a trusted copy of the project documentation or a known-good build.
 3. Hash the downloaded package and compare it with its exact filename entry in the verified manifest. Stop if the signature is missing or invalid, the entry is missing or duplicated, or the digest differs.
 
-Janus pins the release public key at build time. Its GitHub update check verifies the signature and compares the platform’s published asset digests before offering the Release link; it does not download or install updates. Verify browser downloads manually. Minisign does not confer SmartScreen or Gatekeeper trust. Microsoft Store manages the Store MSIX signature and updates.
+Janus pins the release public key at build time. Its update check verifies the platform manifest against the published asset digests. On recognized Windows x64 portable, per-user NSIS Setup EXE and per-user MSI deliveries, Download update streams only the matching package and verifies its exact SHA-256. Restart to update repeats verification and waits for the old application process. Disconnect devices, stop recording, OTA, automation and MCP, and save drafts first. There is no automatic restart. The portable replacement keeps recovery copies of managed program files and preserves user scripts. Native installers handle their own package registration; MSI will not prompt a computer reboot automatically. macOS/Linux, unknown installation types, and sideloaded MSIX retain the signed release link/manual upgrade path. Microsoft Store manages Store MSIX updates. Verify browser downloads manually. Minisign does not confer SmartScreen or Gatekeeper trust.
 
 Only the public key is injected at build time. Keep the encrypted private key, passphrase, and recovery material outside Git, build artifacts, logs, and public Releases. In Actions, the key and passphrase live in the release-tag-only, reviewer-protected `release-minisign` environment. Existing binaries do not learn a rotated key merely because a repository variable changed.
+
+## Restart update implementation and next platform adapters
+
+Windows x64: the UI explicitly downloads one artifact and shows progress, then
+offers Restart to update. Failed downloads can be tried again; the first
+implementation is not a persistent/resumable downloader across application
+exits. A private copy of the installed executable revalidates the signed
+manifest and the selected package under a retained read handle, waits for the
+specific old process, and applies only to the matching installation. Portable
+ZIP verifies and stages a file allowlist before replacement, preserves existing
+Lua source files, and rolls back on known replacement/launch failures. The MSI
+transaction manages its own product registration/rollback; Setup uses native
+silent installation with a local program-file recovery copy. System restart
+requests never automatically restart Windows. Alternate/custom installation
+locations remain manual.
+
+Planned macOS: distinguish system-managed PKG receipts from manually placed
+Janus.app bundles; verify and stage the complete signed ZIP bundle and use
+platform code-signing checks, preserve Application Support, and only replace
+when the destination is writable and the old process exited. A PKG that
+requires authorization must keep the native user-consent flow. DMG remains
+a manual distribution format unless its provenance and target are explicit.
+
+Planned Linux: identify a real AppImage file rather than replacing a temporary
+mount, use exact signed AppImage with executable permission and atomic swap;
+use the portable tar archive with a fixed allowlist for portable installations.
+Debian packages remain managed by the package manager, never replace /usr/bin
+behind dpkg's back or automatically elevate. Validate these adapters on their
+native systems before advertising Restart to update there.

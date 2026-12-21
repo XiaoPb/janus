@@ -65,7 +65,7 @@ one SHA256SUMS file. The in-app updater keeps its existing canonical asset names
 MSI, DMG and AppImage are alternate GitHub downloads. AppImage uses the same
 Ubuntu 24.04 build as the tarball and needs compatible host desktop libraries;
 it is not a promise of compatibility with older or arbitrary Linux distributions.
-MSI and NSIS are alternative installations, not in-place upgrades of each other.
+MSI and NSIS are alternative installations, not in-place upgrades of each other. Windows packages carry a channel marker: portable ZIP, NSIS Setup and MSI update only their own recognized installation. About downloads the selected package against its signed platform manifest, repeats verification in an independent helper, waits for a deliberate restart, and does not touch user-edited Lua scripts. The helper uses Setup's silent mode or the native per-user MSI service, never upgrades an MSI through Setup, and does not automatically reboot Windows. A release link is still available for manual installation, unsupported placements and other platforms.
 
 For manual verification, obtain the [Janus release public key](../../docs/upgrade/release-signatures.md)
 from a trusted source independently of the package download. In the directory containing the

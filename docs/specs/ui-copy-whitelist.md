@@ -134,3 +134,7 @@
 | 确认 | 同意并继续 | Agree and continue |
 | 拒绝 | 不同意并退出 | Decline and exit |
 | 保存失败 | 无法保存同意记录。请检查配置目录的写入权限后重试。 | Could not save your choice. Check that the configuration folder is writable, then try again. |
+
+- Windows About update: 下载更新 / Download update; 重启更新 / Restart to update; 正在下载 / Downloading (actual percentage); 更新已验证 / Update verified; 正在准备更新 / Preparing update; 更新处理失败 / Could not prepare update; 重启前请断开设备、停止任务和 MCP，并保存草稿。 / Disconnect devices, stop tasks and MCP, and save drafts before restarting. The helper reports native installation failure or system restart requirement without exposing raw internal errors.
+
+- Update package variants: ZIP / EXE / MSI; 取消更新 / Discard update.

@@ -62,3 +62,7 @@ In **Settings → MCP**, enable the listener, select an access level, and trust 
 ![Local MCP settings](../images/mcp.jpg)
 
 *Enable Local MCP in Settings; manage access levels and client permissions separately.*
+
+### Windows restart to update
+
+Download update selects the matching Windows x64 portable ZIP, per-user Setup EXE or MSI. It checks the publisher's signed manifest and the downloaded file SHA-256. Stop device sessions, listeners, recording, OTA, automation and MCP, and save drafts before selecting Restart to update. The app never restarts automatically. Other delivery methods retain the release-page/manual update path; Microsoft Store editions are updated by the Store.
