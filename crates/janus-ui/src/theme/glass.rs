@@ -185,21 +185,31 @@ impl Glass {
                 .rounded(radius)
                 .overflow_hidden()
                 .bg(rgb(Self::session_base(t, layer)))
+                // Canvas::paint does not push Style.opacity onto the GPUI window
+                // paint stack. A dedicated Div does; keep it around only the
+                // image canvas, not the opaque base or any foreground content.
                 .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, _| {
-                            let Some(root) = viewport.get() else {
-                                return;
-                            };
-                            let cover = ObjectFit::Cover.get_bounds(root, texture.size(0));
-                            let _ =
-                                window.paint_image(bounds, cover, radius.into(), texture, 0, false);
-                        },
-                    )
-                    .absolute()
-                    .inset_0()
-                    .opacity(opacity),
+                    div().absolute().inset_0().opacity(opacity).child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| {
+                                let Some(root) = viewport.get() else {
+                                    return;
+                                };
+                                let cover = ObjectFit::Cover.get_bounds(root, texture.size(0));
+                                let _ = window.paint_image(
+                                    bounds,
+                                    cover,
+                                    radius.into(),
+                                    texture,
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
                 ),
         )
     }
