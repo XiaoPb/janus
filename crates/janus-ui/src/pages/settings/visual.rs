@@ -240,11 +240,11 @@ pub(super) fn defaults_heading(t: &Tokens, icon: IconId, text: &'static str) -> 
         .child(glyph(icon, t.ink_muted))
         .child(caption(text))
 }
-pub(super) fn caption(text: &'static str) -> Div {
+pub(super) fn caption(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(gpui_kit::rems(13. / 14.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
+        .child(text.into())
 }
 pub(super) fn help(t: &Tokens, text: &'static str) -> Div {
     div()
@@ -252,7 +252,7 @@ pub(super) fn help(t: &Tokens, text: &'static str) -> Div {
         .text_color(rgb(t.ink_muted))
         .child(text)
 }
-fn copy(t: &Tokens, id: IconId, title: &'static str, _desc: &'static str) -> Div {
+fn copy(t: &Tokens, id: IconId, title: impl Into<SharedString>, _desc: &'static str) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -1178,9 +1178,10 @@ fn about_expander(
     t: Tokens,
     id: &'static str,
     icon: IconId,
-    title: &'static str,
+    title: impl Into<SharedString>,
     expanded: bool,
 ) -> Button {
+    let title = title.into();
     crate::ui::full_bleed_row(regular_button(Button::new(id)).ghost(), space::MD)
         // Match field() rows instead of inheriting the button content inset.
         .px_0()
@@ -1188,7 +1189,7 @@ fn about_expander(
             metrics::FIELD_CONTENT + 2. * t.density.padding(metrics::FIELD_PAD)
         ))
         .cursor_pointer()
-        .accessibility_label(title)
+        .accessibility_label(title.clone())
         .aria_expanded(expanded)
         .child(
             div()
@@ -1296,12 +1297,7 @@ pub(super) fn about(
         );
     let mut result = div().flex().flex_col().gap(px(space::SM)).child(header);
     if p.license {
-        result = result.child(
-            group(&t)
-                .child(note(&t, include_str!("../../../../../LICENSE")))
-                .child(note(&t, crate::components::app_icon::TABLER_NOTICE))
-                .child(note(&t, crate::components::app_icon::TABLER_LICENSE)),
-        );
+        result = result.child(group(&t).child(note(&t, include_str!("../../../../../LICENSE"))));
     }
     let github_updates = crate::windows_delivery::current().github_checks();
     let info = group(&t).overflow_hidden().when(github_updates, |card| {
@@ -1324,38 +1320,7 @@ pub(super) fn about(
             card.child(disclosure_body(&t).child(updates::panel(p, &t, locale, cx)))
         })
     });
-    let info = info.child(
-        about_expander(
-            t,
-            "component-details",
-            IconId::Code,
-            w("核心组件", "Core components"),
-            p.component_info,
-        )
-        .when(!github_updates, |row| {
-            row.rounded_tl(crate::ui::design::corner::LG - px(space::HAIRLINE))
-                .rounded_tr(crate::ui::design::corner::LG - px(space::HAIRLINE))
-        })
-        .on_click(cx.listener(|app, _, _, cx| {
-            app.preferences.component_info = !app.preferences.component_info;
-            cx.notify();
-        })),
-    );
-    let info = info.when(p.component_info, |card| {
-        card.child(
-            about_components().fold(disclosure_body(&t), |body, (name, version)| {
-                body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::SM))
-                        .child(div().min_w_0().child(name))
-                        .child(div().flex_none().child(note(&t, version))),
-                )
-            }),
-        )
-    });
+
     let info = info
         .child(field(
             &t,
@@ -1509,6 +1474,184 @@ pub(super) fn path_field(
         .child(value)
 }
 
+#[inline(never)]
+pub(super) fn third_party_card(
+    p: &Preferences,
+    t: Tokens,
+    locale: &'static str,
+    cx: &mut Cx<'_>,
+) -> Div {
+    let w = |z, e| word(locale == "en", z, e);
+    let libraries = third_party::libraries();
+    let title = format!(
+        "{} ({})",
+        w("开源库", "Open-source libraries"),
+        libraries.len()
+    );
+    let card = group(&t).overflow_hidden().child(
+        about_expander(
+            t,
+            "component-details",
+            IconId::Code,
+            title,
+            p.component_info,
+        )
+        .rounded_tl(crate::ui::design::corner::LG - px(space::HAIRLINE))
+        .rounded_tr(crate::ui::design::corner::LG - px(space::HAIRLINE))
+        .when(!p.component_info, |row| {
+            row.rounded_bl(crate::ui::design::corner::LG - px(space::HAIRLINE))
+                .rounded_br(crate::ui::design::corner::LG - px(space::HAIRLINE))
+        })
+        .on_click(cx.listener(|app, _, _, cx| {
+            let prefs = &mut app.preferences;
+            prefs.component_info = !prefs.component_info;
+            prefs.expanded_library = None;
+            cx.notify();
+        })),
+    );
+    card.when(p.component_info, |card| {
+        card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(libraries.iter().enumerate().map(|(index, library)| {
+                    let expanded = p.expanded_library == Some(index);
+                    let version = library
+                        .version
+                        .as_deref()
+                        .unwrap_or(w("内嵌资源", "Bundled asset"));
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .border_t_1()
+                        .border_color(rgb(t.line))
+                        .child(
+                            crate::ui::full_bleed_row(
+                                regular_button(Button::new(("third-party-library", index))).ghost(),
+                                space::MD,
+                            )
+                            .min_h(px(control::FORM + space::SM))
+                            .px(px(space::MD + space::SM))
+                            .when(index + 1 == libraries.len() && !expanded, |row| {
+                                row.rounded_bl(crate::ui::design::corner::LG - px(space::HAIRLINE))
+                                    .rounded_br(crate::ui::design::corner::LG - px(space::HAIRLINE))
+                            })
+                            .accessibility_label(format!(
+                                "{} · {} · {}",
+                                library.name, version, library.license
+                            ))
+                            .aria_expanded(expanded)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::SM))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .whitespace_normal()
+                                                    .child(library.name.clone()),
+                                            )
+                                            .child(note(&t, version.to_owned())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink(1.)
+                                            .min_w_0()
+                                            .max_w(px(metrics::LICENSE_BADGE_MAX))
+                                            .rounded(px(space::XS))
+                                            .px(px(space::SM))
+                                            .py(px(space::XXS))
+                                            .bg(rgb(t.accent_soft))
+                                            .text_color(rgb(t.ink))
+                                            .text_sm()
+                                            .whitespace_normal()
+                                            .child(library.license.clone()),
+                                    )
+                                    .child(div().flex_none().child(glyph(
+                                        if expanded {
+                                            IconId::Expand
+                                        } else {
+                                            IconId::Right
+                                        },
+                                        t.ink_muted,
+                                    ))),
+                            )
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    let selected = &mut app.preferences.expanded_library;
+                                    *selected = if *selected == Some(index) {
+                                        None
+                                    } else {
+                                        Some(index)
+                                    };
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .when(expanded, |row| {
+                            row.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .px(px(space::MD))
+                                    .py(px(space::SM))
+                                    .gap(px(space::MD))
+                                    .when(library.declared != library.license, |body| {
+                                        body.child(
+                                            note(
+                                                &t,
+                                                format!(
+                                                    "{}: {}",
+                                                    w(
+                                                        "上游许可声明",
+                                                        "Upstream license declaration"
+                                                    ),
+                                                    library.declared
+                                                ),
+                                            )
+                                            .whitespace_normal(),
+                                        )
+                                    })
+                                    .children(library.documents().map(|(name, text)| {
+                                        let heading = if let Some(id) = name.strip_prefix("SPDX: ")
+                                        {
+                                            format!(
+                                                "{} · {id}",
+                                                w("SPDX 参考正文", "SPDX reference text")
+                                            )
+                                        } else {
+                                            name.to_owned()
+                                        };
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(space::XS))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(heading),
+                                            )
+                                            .child(note(&t, text).w_full().whitespace_normal())
+                                    })),
+                            )
+                        })
+                })),
+        )
+    })
+}
 #[inline(never)]
 pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
     let w = |z, e| word(locale == "en", z, e);

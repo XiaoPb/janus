@@ -66,57 +66,60 @@ fn source_revision() -> Option<String> {
         .map(|hash| hash[..7].to_owned())
 }
 
-// These are Cargo-generated [[package]] records, not arbitrary TOML.
-// Omit missing or ambiguous entries rather than displaying a guessed version.
-fn locked_version<'a>(lock: &'a str, name: &str) -> Option<&'a str> {
-    let mut matches = lock.split("[[package]]").skip(1).filter_map(|record| {
-        let field = |prefix| {
-            record
-                .lines()
-                .find_map(|line| line.strip_prefix(prefix)?.strip_suffix('"'))
-        };
-        (field("name = \"")? == name).then_some(field("version = \"")?)
-    });
-    let value = matches.next()?;
-    (matches.next().is_none() && printable_version(value)).then_some(value)
-}
-
-fn printable_version(value: &str) -> bool {
-    value.len() <= 96
-        && value
-            .trim_start_matches('v')
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_digit)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
-}
-
-fn stamp_components() {
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = workspace.join("Cargo.lock");
-    watch(&path);
-    let lock = fs::read_to_string(path).unwrap_or_default();
-    for (package, key) in [
-        ("gpui-kit", "JANUS_COMPONENT_GPUI_KIT"),
-        ("gpui", "JANUS_COMPONENT_GPUI"),
-        ("tokio", "JANUS_COMPONENT_TOKIO"),
-    ] {
-        let version = locked_version(&lock, package).unwrap_or_default();
-        println!("cargo:rustc-env={key}={version}");
+/// Embed only the license inventory for this release platform and payload.
+fn stamp_third_party() {
+    const WORKER: &str = "JANUS_WITH_LUA";
+    let worker = match env::var(WORKER).as_deref() {
+        Ok("true") => true,
+        Ok("false") | Err(env::VarError::NotPresent) => false,
+        _ => panic!("{WORKER} must be true or false"),
+    };
+    println!("cargo:rerun-if-env-changed={WORKER}");
+    println!("cargo:rustc-env=JANUS_WITH_LUA_BUILD={worker}");
+    let path = std::path::Path::new("../../target/third-party/catalog.json");
+    watch(path);
+    let input: serde_json::Value =
+        serde_json::from_slice(&fs::read(path).unwrap_or_else(|error| {
+            panic!("Cannot read generated third-party catalog ({}): {error}; run: python scripts/third-party-licenses.py", path.display())
+        }))
+            .expect("decode third-party catalog");
+    let target = env::var("TARGET").expect("Cargo target");
+    let includes = |entry: &serde_json::Value, key: &str| {
+        entry[key]
+            .as_array()
+            .expect("catalog platform array")
+            .iter()
+            .any(|value| value.as_str() == Some(&target))
+    };
+    let mut texts = serde_json::Map::new();
+    let mut libraries = Vec::new();
+    for entry in input["libraries"].as_array().expect("catalog entries") {
+        if includes(entry, "targets") || (worker && includes(entry, "worker_targets")) {
+            for document in entry["documents"].as_array().expect("catalog documents") {
+                let key = document[1].as_str().expect("catalog document key");
+                let text = input["texts"][key].as_str().expect("catalog document text");
+                texts.entry(key.to_owned()).or_insert_with(|| text.into());
+            }
+            libraries.push(serde_json::json!({
+                "name": entry["name"],
+                "version": entry["version"],
+                "license": entry["license"],
+                "declared": entry["declared"],
+                "documents": entry["documents"],
+            }));
+        }
     }
-    let path = workspace.join("assets/icons/tabler/manifest.json");
-    watch(&path);
-    let icons = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let tag = icons
-        .as_ref()
-        .and_then(|manifest| manifest.get("tag")?.as_str())
-        .filter(|value| printable_version(value))
-        .unwrap_or_default();
-    println!("cargo:rustc-env=JANUS_COMPONENT_TABLER={tag}");
+    assert!(
+        !libraries.is_empty(),
+        "No third-party license records for {target}; verify the target and run: python scripts/third-party-licenses.py"
+    );
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(
+        out.join("third-party.json"),
+        serde_json::to_vec(&serde_json::json!({"libraries": libraries, "texts": texts}))
+            .expect("encode third-party catalog"),
+    )
+    .expect("write third-party catalog");
 }
 
 fn stamp_update_key() {
@@ -152,7 +155,7 @@ fn stamp_update_key() {
 
 fn main() {
     stamp_source_revision();
-    stamp_components();
+    stamp_third_party();
     stamp_update_key();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

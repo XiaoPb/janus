@@ -5,8 +5,10 @@
 use gpui_kit::{App, Hsla, IntoElement, RenderOnce, StyleRefinement, Styled, Svg, Window, px, svg};
 
 /// Display these notices together when packaging Janus or building its About view.
-pub const TABLER_NOTICE: &str = include_str!("../../../../assets/icons/tabler/NOTICE.md");
-pub const TABLER_LICENSE: &str = include_str!("../../../../assets/icons/tabler/LICENSE");
+#[cfg(test)]
+const TABLER_NOTICE: &str = include_str!("../../../../assets/icons/tabler/NOTICE.md");
+#[cfg(test)]
+const TABLER_LICENSE: &str = include_str!("../../../../assets/icons/tabler/LICENSE");
 
 macro_rules! icon_map {
     ($($key:ident => $file:literal,)+) => {

@@ -17,7 +17,42 @@ permissions:
   contents: read
 
 jobs:
+  third_party_licenses:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Fetch locked dependencies for all shipped targets
+        run: |
+          rustup show
+          cargo fetch --locked \
+            --target x86_64-pc-windows-msvc \
+            --target aarch64-apple-darwin \
+            --target x86_64-unknown-linux-gnu
+      - name: Generate the third-party license catalog
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python scripts/test_third_party_licenses.py
+          python scripts/third-party-licenses.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janus-third-party-catalog
+          path: target/third-party/catalog.json
+          if-no-files-found: error
+          # A partial retry can reuse the successful generator's artifact; a
+          # complete retry replaces it with the same locked run's fresh result.
+          overwrite: true
+          retention-days: 30
+
   desktop:
+    needs: third_party_licenses
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +61,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -43,6 +81,21 @@ jobs:
           test_tmp="$(mktemp -d "${RUNNER_TEMP}/janus-tests.XXXXXX")"
           test_tmp="$(cd "$test_tmp" && pwd -P)"
           printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: janus-third-party-catalog
+          path: ${{ runner.temp }}/janus-third-party-catalog
+      - name: Use the generated license catalog
+        env:
+          JANUS_LICENSE_CATALOG: ${{ runner.temp }}/janus-third-party-catalog/catalog.json
+        run: >-
+          python -c "import os, shutil, json, hashlib; from pathlib import Path;
+          source = Path(os.environ['JANUS_LICENSE_CATALOG']);
+          lock = Path('Cargo.lock').read_bytes().replace(bytes([13,10]), bytes([10]));
+          assert json.loads(source.read_text(encoding='utf-8'))['lock'] == hashlib.sha256(lock).hexdigest(), 'License catalog does not match Cargo.lock';
+          output = Path('target/third-party/catalog.json');
+          output.parent.mkdir(parents=True, exist_ok=True);
+          shutil.copyfile(source, output)"
       - name: Compile and run noninteractive tests
         run: cargo test --workspace --all-features --locked
       - name: Install pinned Minisign for release tests
@@ -92,9 +145,10 @@ jobs:
           PY
 
   package:
-    needs: [desktop, release_preflight]
+    needs: [third_party_licenses, desktop, release_preflight]
     if: >-
-      ${{ !cancelled() && needs.desktop.result == 'success' &&
+      ${{ !cancelled() && needs.third_party_licenses.result == 'success' &&
+      needs.desktop.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
         needs.release_preflight.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.build_packages)) }}
@@ -116,6 +170,21 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: janus-third-party-catalog
+          path: ${{ runner.temp }}/janus-third-party-catalog
+      - name: Use the generated license catalog
+        env:
+          JANUS_LICENSE_CATALOG: ${{ runner.temp }}/janus-third-party-catalog/catalog.json
+        run: >-
+          python -c "import os, shutil, json, hashlib; from pathlib import Path;
+          source = Path(os.environ['JANUS_LICENSE_CATALOG']);
+          lock = Path('Cargo.lock').read_bytes().replace(bytes([13,10]), bytes([10]));
+          assert json.loads(source.read_text(encoding='utf-8'))['lock'] == hashlib.sha256(lock).hexdigest(), 'License catalog does not match Cargo.lock';
+          output = Path('target/third-party/catalog.json');
+          output.parent.mkdir(parents=True, exist_ok=True);
+          shutil.copyfile(source, output)"
       - name: Install Linux build and packaging dependencies
         if: runner.os == 'Linux'
         run: |

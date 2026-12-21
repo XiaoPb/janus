@@ -12,6 +12,7 @@ mod metrics {
     pub const KEY_WIDTH: f32 = 145.;
     pub const NUMERIC_WIDTH: f32 = 66.;
     pub const HEX_WIDTH: f32 = 114.;
+    pub const LICENSE_BADGE_MAX: f32 = 240.;
     pub const ART_WIDTH: f32 = 96.;
     pub const ART_HEIGHT: f32 = 54.;
     pub const APP_MARK: f32 = 64.;
@@ -26,6 +27,7 @@ mod sharing;
 mod shortcuts;
 mod storage;
 mod system_accent;
+mod third_party;
 mod updates;
 // Use the same Kit controls and draft-only mutations in every settings section.
 macro_rules! toggle_field {
@@ -86,17 +88,6 @@ fn about_version() -> String {
     )
 }
 
-fn about_components() -> impl Iterator<Item = (&'static str, &'static str)> {
-    [
-        ("GPUI Kit", option_env!("JANUS_COMPONENT_GPUI_KIT")),
-        ("GPUI", option_env!("JANUS_COMPONENT_GPUI")),
-        ("Tokio", option_env!("JANUS_COMPONENT_TOKIO")),
-        ("Tabler Icons", option_env!("JANUS_COMPONENT_TABLER")),
-    ]
-    .into_iter()
-    .filter_map(|(name, version)| Some((name, version.filter(|value| !value.is_empty())?)))
-}
-
 #[derive(Default)]
 pub struct Preferences {
     pub(crate) interface_fonts: Vec<String>,
@@ -113,6 +104,7 @@ pub struct Preferences {
     version_copied: bool,
     update_info: bool,
     component_info: bool,
+    expanded_library: Option<usize>,
     updates: updates::State,
     feedback: feedback::State,
     uninstall: bool,
@@ -147,8 +139,8 @@ impl Values {
         self.custom_accent.unwrap_or(visual::COLORS[self.accent])
     }
 }
-// The About scroll container has three direct children: product header,
-// the shared card containing the disclosures, and file locations.
+// The About scroll container has four direct children: product header,
+// the shared disclosure card, file locations, and open-source licenses.
 const ABOUT_FEEDBACK: usize = 1;
 
 impl Preferences {
@@ -250,6 +242,7 @@ impl Preferences {
         self.license = false;
         self.update_info = false;
         self.component_info = false;
+        self.expanded_library = None;
         self.version_copied = false;
         self.uninstall = false;
         true
@@ -1449,6 +1442,7 @@ pub fn render(
                 .child(header.flex_none())
                 .child(updates.flex_none())
                 .child(visual::locations(prefs, *t, locale, cx).flex_none())
+                .child(visual::third_party_card(prefs, *t, locale, cx).flex_none())
         }),
     };
     let contents = match section {
@@ -1646,21 +1640,15 @@ mod localization_tests {
     }
 
     #[test]
-    fn about_components_are_build_versions_and_default_to_collapsed() {
-        let rows: Vec<_> = super::about_components().collect();
-        assert_eq!(
-            rows.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-            ["GPUI Kit", "GPUI", "Tokio", "Tabler Icons"]
-        );
-        assert!(rows.iter().all(|(_, version)| {
-            let version = version.trim_start_matches('v');
-            semver::Version::parse(version).is_ok()
-        }));
+    fn third_party_disclosures_reset_with_settings_route() {
         let mut prefs = super::Preferences::fixture();
         assert!(!prefs.component_info);
+        assert!(prefs.expanded_library.is_none());
         prefs.component_info = true;
+        prefs.expanded_library = Some(2);
         assert!(prefs.stage_scene("settings-about"));
         assert!(!prefs.component_info && !prefs.update_info && !prefs.summary);
+        assert!(prefs.expanded_library.is_none());
     }
 
     #[test]
