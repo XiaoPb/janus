@@ -138,3 +138,5 @@
 - Windows About update: 下载更新 / Download update; 重启更新 / Restart to update; 正在下载 / Downloading (actual percentage); 更新已验证 / Update verified; 正在准备更新 / Preparing update; 更新处理失败 / Could not prepare update; 重启前请断开设备、停止任务和 MCP，并保存草稿。 / Disconnect devices, stop tasks and MCP, and save drafts before restarting. The helper reports native installation failure or system restart requirement without exposing raw internal errors.
 
 - Update package variants: ZIP / EXE / MSI; 取消更新 / Discard update.
+
+- 下载线路 / Download route; 直连 GitHub / Direct GitHub; 请输入 HTTPS 下载前缀或留空。 / Enter an HTTPS download prefix or leave it empty.; www.gh-proxy.org 使用官方 gh-proxy.org 下载端点。 / www.gh-proxy.org uses the official gh-proxy.org download endpoint.

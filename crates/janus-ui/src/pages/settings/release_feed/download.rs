@@ -144,6 +144,7 @@ pub(crate) fn download(
     channel: Channel,
     tag: &str,
     kind: Kind,
+    route: &str,
     dir: &Path,
     report: impl Fn(u64, u64),
 ) -> Result<VerifiedPackage, FeedError> {
@@ -181,10 +182,12 @@ pub(crate) fn download(
             .create_new(true)
             .open(&partial)
             .map_err(|_| FeedError::Local)?;
-        let response =
-            tokio::time::timeout(Duration::from_secs(30), asset_response(&client, asset))
-                .await
-                .map_err(|_| FeedError::Timeout)??;
+        let response = tokio::time::timeout(
+            Duration::from_secs(30),
+            asset_response_at(&client, routed_asset_url(&asset.url, route)?),
+        )
+        .await
+        .map_err(|_| FeedError::Timeout)??;
         let mut body = response.into_body();
         let mut count = 0u64;
         let mut hash = Sha256::new();

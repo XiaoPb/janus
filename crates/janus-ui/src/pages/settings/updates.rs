@@ -2,7 +2,11 @@
 use super::release_feed::{self, Channel, Check};
 use super::visual::word;
 use super::*;
+#[cfg(windows)]
+use crate::components::app_icon::Icon;
 use crate::components::app_icon::IconId;
+#[cfg(windows)]
+use gpui_kit::component::Sizable;
 use std::time::{Duration, Instant};
 
 const CHANNELS: [Channel; 3] = [Channel::Stable, Channel::Rc, Channel::Nightly];
@@ -20,6 +24,10 @@ pub(super) struct State {
     download: Download,
     #[cfg(windows)]
     restart_blocked: bool,
+    #[cfg(windows)]
+    route_invalid: bool,
+    #[cfg(windows)]
+    route_save_failed: bool,
 }
 
 #[cfg(windows)]
@@ -43,6 +51,12 @@ impl State {
             return false;
         }
         !self.in_flight
+    }
+    #[cfg(windows)]
+    fn can_download(&self) -> bool {
+        !self.route_invalid
+            && !self.route_save_failed
+            && matches!(self.download, Download::Idle | Download::Failed)
     }
     fn due(&self, now: Instant) -> bool {
         self.can_check()
@@ -104,6 +118,174 @@ fn set_options(p: &mut Preferences, channel: Option<Channel>, auto: bool) {
     p.state.draft.auto_check_updates = next.auto_check_updates;
     p.state.applied = next;
     p.updates.save_failed = false;
+}
+
+#[cfg(windows)]
+fn set_route(p: &mut Preferences, input: &str) -> bool {
+    if matches!(
+        p.updates.download,
+        Download::Fetching(_) | Download::Ready(_) | Download::Preparing
+    ) || !crate::windows_delivery::current().github_checks()
+    {
+        return false;
+    }
+    let Ok(route) = release_feed::normalize_route(input) else {
+        p.updates.route_invalid = true;
+        return false;
+    };
+    p.updates.route_invalid = false;
+    if p.state.applied.update_download_route == route {
+        p.updates.route_save_failed = false;
+        return true;
+    }
+    if !p.memory_only && p.restore_issue.is_some() {
+        p.updates.route_save_failed = true;
+        return false;
+    }
+    let mut next = p.state.applied.clone();
+    next.update_download_route = route;
+    if !p.memory_only {
+        let revision = storage::location().and_then(|path| {
+            let mut store = storage::LocalStore {
+                path,
+                revision: p.revision,
+            };
+            store.save(&next)?;
+            Ok(store.revision)
+        });
+        let Ok(revision) = revision else {
+            p.updates.route_save_failed = true;
+            return false;
+        };
+        p.revision = revision;
+    }
+    p.state.draft.update_download_route = next.update_download_route.clone();
+    p.state.applied = next;
+    p.updates.route_save_failed = false;
+    true
+}
+
+// GPUI Kit has no editable AutoComplete in this pinned version. Use the same
+// native Input + preset menu combination as the editable waveform controls.
+#[cfg(windows)]
+#[derive(IntoElement)]
+struct RouteInput {
+    app: WeakEntity<JanusApp>,
+    committed: String,
+    name: &'static str,
+    direct: &'static str,
+    enabled: bool,
+}
+
+#[cfg(windows)]
+struct RouteBinding {
+    input: Entity<gpui_kit::base::input::InputState>,
+    committed: String,
+    enabled: bool,
+    _subscription: Subscription,
+}
+
+#[cfg(windows)]
+impl RenderOnce for RouteInput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::{
+            base::input::{InputEvent, InputState},
+            component::menu::{DropdownMenu, PopupMenuItem},
+        };
+        let app = self.app.clone();
+        let binding = window.use_keyed_state(
+            "update-download-route",
+            cx,
+            |window, cx: &mut Context<RouteBinding>| {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(self.committed.clone())
+                        .placeholder(self.direct)
+                });
+                let subscription = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |binding, input, event: &InputEvent, _, cx| {
+                        if binding.enabled
+                            && matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                        {
+                            let raw = input.read(cx).value().to_string();
+                            let _ = app.update(cx, |app, cx| {
+                                set_route(&mut app.preferences, &raw);
+                                cx.notify();
+                            });
+                        }
+                    },
+                );
+                RouteBinding {
+                    input,
+                    committed: self.committed.clone(),
+                    enabled: self.enabled,
+                    _subscription: subscription,
+                }
+            },
+        );
+        let input = binding.update(cx, |binding, cx| {
+            if binding.committed != self.committed {
+                binding.committed = self.committed.clone();
+                binding.input.update(cx, |input, cx| {
+                    input.set_value(self.committed.clone(), window, cx)
+                });
+            }
+            if binding.input.read(cx).presentation().placeholder().as_ref() != self.direct {
+                binding.input.update(cx, |input, cx| {
+                    input.set_placeholder(self.direct, window, cx)
+                });
+            }
+            binding.enabled = self.enabled;
+            binding.input.clone()
+        });
+        let owner = self.app;
+        let direct = self.direct;
+        let enabled = self.enabled;
+        let trigger = Button::new("update-route-presets")
+            .ghost()
+            .xsmall()
+            .accessibility_label(self.name)
+            .child(Icon::new(IconId::Expand).size(px(control::INLINE_ICON)))
+            .disabled(!enabled)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (label, value) in std::iter::once((direct, "")).chain(
+                    release_feed::DOWNLOAD_ROUTES
+                        .into_iter()
+                        .map(|route| (route, route)),
+                ) {
+                    let owner = owner.clone();
+                    let input = input.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let saved = owner
+                            .update(cx, |app, cx| {
+                                let saved = set_route(&mut app.preferences, value);
+                                cx.notify();
+                                saved
+                            })
+                            .unwrap_or(false);
+                        if saved {
+                            input.update(cx, |input, cx| {
+                                input.set_value(value.to_owned(), window, cx)
+                            });
+                        }
+                    }));
+                }
+                menu
+            });
+        div()
+            .w(px(metrics::SELECT_WIDTH))
+            .max_w_full()
+            .max_w(relative(0.52))
+            .min_w_0()
+            .child(
+                regular_input(&binding.read(cx).input)
+                    .aria_label(self.name)
+                    .disabled(!enabled)
+                    .suffix(trigger),
+            )
+    }
 }
 
 pub(crate) fn check_if_due(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
@@ -169,15 +351,11 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     let Ok(version) = semver::Version::parse(tag.trim_start_matches('v')) else {
         return;
     };
-    if !kind.supports(&version)
-        || !matches!(
-            app.preferences.updates.download,
-            Download::Idle | Download::Failed
-        )
-    {
+    if !kind.supports(&version) || !app.preferences.updates.can_download() {
         return;
     }
     let tag = tag.clone();
+    let route = app.preferences.applied().update_download_route.clone();
     let channel = app
         .preferences
         .applied()
@@ -192,7 +370,7 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     cx.spawn(async move |entity, cx| {
         let result = cx
             .background_spawn(async move {
-                crate::update_install::download(channel, &tag, kind, |done, total| {
+                crate::update_install::download(channel, &tag, kind, &route, |done, total| {
                     if let Ok(mut p) = progress.lock() {
                         *p = (done, total);
                     }
@@ -359,6 +537,7 @@ pub(super) fn panel(
                                     }
                                 ))
                                 .outline()
+                                .disabled(!state.can_download())
                                 .on_click(cx.listener(|app, _, _, cx| start_download(app, cx))),
                         );
                     }
@@ -430,6 +609,43 @@ pub(super) fn panel(
                     cx.notify();
                 })),
         ))
+        .children({
+            #[cfg(windows)]
+            {
+                let name = w("下载线路", "Download route");
+                crate::update_install::visible_kind().map(|_| visual::field(
+                    t,
+                    IconId::Tcp,
+                    name,
+                    "",
+                    RouteInput {
+                        app: cx.entity().downgrade(),
+                        committed: p.applied().update_download_route.clone(),
+                        name,
+                        direct: w("直连 GitHub", "Direct GitHub"),
+                        enabled: matches!(state.download, Download::Idle | Download::Failed),
+                    },
+                ))
+            }
+            #[cfg(not(windows))]
+            { None::<Div> }
+        })
+        .children({
+            #[cfg(windows)]
+            {
+                (p.applied().update_download_route == release_feed::DOWNLOAD_ROUTES[0]).then(|| note(t, w("www.gh-proxy.org 使用官方 gh-proxy.org 下载端点。", "www.gh-proxy.org uses the official gh-proxy.org download endpoint.")).whitespace_normal())
+            }
+            #[cfg(not(windows))]
+            { None::<Div> }
+        })
+        .children({
+            #[cfg(windows)]
+            {
+                state.route_invalid.then(|| note(t, w("请输入 HTTPS 下载前缀或留空。", "Enter an HTTPS download prefix or leave it empty.")).whitespace_normal())
+            }
+            #[cfg(not(windows))]
+            { None::<Div> }
+        })
         .child(
             div()
                 .w_full()
@@ -481,7 +697,12 @@ pub(super) fn panel(
                 ),
             )
         }))
-        .when(state.save_failed, |body| {
+        .when({
+            #[cfg(windows)]
+            { state.save_failed || state.route_save_failed }
+            #[cfg(not(windows))]
+            { state.save_failed }
+        }, |body| {
             body.child(note(
                 t,
                 w("无法保存更新设置", "Couldn't save update settings"),
@@ -492,6 +713,50 @@ pub(super) fn panel(
 #[cfg(test)]
 mod tests {
     use super::{CHECK_INTERVAL, Channel, Duration, Instant, Preferences, State, set_options};
+
+    #[cfg(windows)]
+    #[test]
+    fn route_saves_only_the_valid_selection_and_never_during_transfer() {
+        use super::{Download, set_route};
+        let mut p = Preferences::fixture();
+        assert!(p.applied().update_download_route.is_empty());
+        let original_size = p.applied().size;
+        p.state.draft.size = original_size + 1;
+        assert!(set_route(&mut p, "https://gh-proxy.com"));
+        assert_eq!(p.applied().update_download_route, "https://gh-proxy.com/");
+        assert_eq!(
+            p.state.applied.update_download_route,
+            p.state.draft.update_download_route
+        );
+        assert_eq!(p.state.applied.size, original_size);
+        assert_eq!(p.state.draft.size, original_size + 1);
+        assert!(!set_route(&mut p, "http://unsafe.example.com"));
+        assert!(p.updates.route_invalid);
+        assert_eq!(p.applied().update_download_route, "https://gh-proxy.com/");
+        p.updates.download = Download::Fetching(Default::default());
+        assert!(!set_route(&mut p, ""));
+        assert_eq!(p.applied().update_download_route, "https://gh-proxy.com/");
+        p.updates.download = Download::Idle;
+        assert!(set_route(&mut p, ""));
+        assert!(p.applied().update_download_route.is_empty());
+        assert!(!p.updates.route_invalid);
+        let serialized = serde_json::to_value(p.applied()).unwrap();
+        assert!(serialized.get("update_download_route").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_route_save_does_not_download_through_previous_selection() {
+        use super::set_route;
+        let mut p = Preferences::fixture();
+        p.memory_only = false;
+        p.restore_issue = Some("fixture restore failure");
+        assert!(!set_route(&mut p, "https://gh-proxy.com/"));
+        assert!(!p.updates.can_download());
+        assert!(p.applied().update_download_route.is_empty());
+        assert!(set_route(&mut p, ""));
+        assert!(p.updates.can_download());
+    }
 
     #[test]
     fn checks_are_hourly_and_channel_switch_ignores_old_results() {

@@ -267,13 +267,14 @@ pub(crate) fn download(
     channel: Channel,
     tag: &str,
     kind: Kind,
+    route: &str,
     report: impl Fn(u64, u64),
 ) -> io::Result<Ready> {
     if current_kind() != Some(kind) {
         return Err(invalid());
     }
     let directory = Builder::new().prefix(PREFIX).tempdir()?;
-    let package = release_feed::download(channel, tag, kind, directory.path(), report)
+    let package = release_feed::download(channel, tag, kind, route, directory.path(), report)
         .map_err(io::Error::other)?;
     let exe = std::env::current_exe()?;
     Ok(Ready {

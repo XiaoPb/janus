@@ -194,6 +194,8 @@ pub struct Values {
     pub(super) update_channel: Option<super::release_feed::Channel>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) auto_check_updates: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) update_download_route: String,
     pub lines: u32,
     pub mib: u32,
     pub raw: bool,
@@ -271,6 +273,7 @@ impl Default for Values {
             toolbox_order: Default::default(),
             update_channel: None,
             auto_check_updates: false,
+            update_download_route: String::new(),
             lines: 2000,
             mib: 64,
             raw: true,

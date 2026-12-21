@@ -189,13 +189,85 @@ fn redirect_target(location: &str) -> Result<Uri, FeedError> {
     Ok(target)
 }
 
+// Only a user-selected prefix can change an asset's transport URL. Metadata,
+// manifest and signature always use the canonical GitHub route.
+#[cfg(windows)]
+pub(super) const DOWNLOAD_ROUTES: [&str; 3] = [
+    "https://www.gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.org/",
+];
+
+#[cfg(windows)]
+pub(super) fn normalize_route(raw: &str) -> Result<String, FeedError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    if raw.len() > 256 || !raw.is_ascii() || raw.contains(['?', '#', '\\', '@', '%']) {
+        return Err(FeedError::Invalid);
+    }
+    let uri: Uri = raw.parse().map_err(|_| FeedError::Invalid)?;
+    let authority = uri.authority().ok_or(FeedError::Invalid)?;
+    let host = authority.host();
+    if uri.scheme_str() != Some("https")
+        || authority.port().is_some_and(|port| port.as_u16() != 443)
+        || !host.contains('.')
+        || host.ends_with('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+        || uri.path().contains("//")
+        || uri.path().split('/').any(|part| {
+            matches!(part, "." | "..")
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err(FeedError::Invalid);
+    }
+    // No arbitrary target URLs, userinfo, query strings or fragments.
+    Ok(format!("{}/", raw.trim_end_matches('/')))
+}
+
+#[cfg(windows)]
+fn routed_asset_url(canonical: &str, raw: &str) -> Result<Uri, FeedError> {
+    if !canonical.starts_with(ASSET_ROOT) {
+        return Err(FeedError::Invalid);
+    }
+    let normalized = normalize_route(raw)?;
+    let prefix = match normalized.as_str() {
+        // This exact advertised alias serves HTML on some endpoints; its
+        // documented no-www equivalent is the working asset endpoint.
+        "https://www.gh-proxy.org/" => "https://gh-proxy.org/",
+        other => other,
+    };
+    format!("{prefix}{canonical}")
+        .parse()
+        .map_err(|_| FeedError::Invalid)
+}
+
 async fn asset_response(
     client: &HttpsClient,
     document: &AdvertisedPackage,
 ) -> Result<hyper::Response<hyper::body::Incoming>, FeedError> {
     let url: Uri = document.url.parse().map_err(|_| FeedError::Invalid)?;
+    asset_response_at(client, url).await
+}
+
+async fn asset_response_at(
+    client: &HttpsClient,
+    url: Uri,
+) -> Result<hyper::Response<hyper::body::Incoming>, FeedError> {
     let mut response = request(client, url, "application/octet-stream").await?;
-    // The exact canonical download URL was selected above. Follow at most one
+    // The canonical asset (or explicit user-selected route) was selected above. Follow at most one
     // redirect to GitHub's release CDN. Never use a system handler or send credentials.
     if matches!(response.status().as_u16(), 302 | 303 | 307 | 308) {
         let location = response
@@ -468,6 +540,71 @@ fn select_entries<A: serde::de::DeserializeOwned, T>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn only_explicit_https_routes_are_used_for_canonical_packages() {
+        let canonical = format!("{ASSET_ROOT}v0.3.3/janus-0.3.3-windows-x86_64-portable.zip");
+        assert_eq!(
+            routed_asset_url(&canonical, "  ").unwrap().to_string(),
+            canonical
+        );
+        assert_eq!(
+            routed_asset_url(&canonical, DOWNLOAD_ROUTES[0])
+                .unwrap()
+                .to_string(),
+            format!("https://gh-proxy.org/{canonical}")
+        );
+        for route in &DOWNLOAD_ROUTES[1..] {
+            assert_eq!(
+                routed_asset_url(&canonical, route).unwrap().to_string(),
+                format!("{route}{canonical}")
+            );
+        }
+        assert_eq!(
+            normalize_route("  https://example.com/download  ").unwrap(),
+            "https://example.com/download/"
+        );
+        assert_eq!(
+            routed_asset_url(&canonical, "https://example.com/download")
+                .unwrap()
+                .to_string(),
+            format!("https://example.com/download/{canonical}")
+        );
+        for invalid in [
+            "http://example.com/",
+            "https://user@example.com/",
+            "https://example.com/?token=secret",
+            "https://example.com/#fragment",
+            "https://example.com:1234/",
+            "https://127.0.0.1/",
+            "https://localhost/",
+            "https://example.com/a//b/",
+            "https://example.com/a/../b",
+            "https://example.com/%2e%2e/",
+            "https://example.com/\\",
+            "//example.com/",
+            "https://[::1]/",
+            "https://example.com/https://github.com/",
+        ] {
+            assert_eq!(
+                normalize_route(invalid),
+                Err(FeedError::Invalid),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            routed_asset_url(
+                "https://api.github.com/repos/XiaoPb/janus/releases",
+                DOWNLOAD_ROUTES[0]
+            ),
+            Err(FeedError::Invalid)
+        );
+        assert_eq!(
+            redirect_target("https://a.different-proxy.example.com/file"),
+            Err(FeedError::Invalid)
+        );
+    }
+
     #[test]
     fn managed_or_unidentified_delivery_cannot_reach_the_release_feed() {
         for delivery in [super::Delivery::Store, super::Delivery::Unknown] {

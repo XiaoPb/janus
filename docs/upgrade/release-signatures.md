@@ -69,3 +69,19 @@ use the portable tar archive with a fixed allowlist for portable installations.
 Debian packages remain managed by the package manager, never replace /usr/bin
 behind dpkg's back or automatically elevate. Validate these adapters on their
 native systems before advertising Restart to update there.
+
+### Optional package download routes
+
+The Windows About/Update field defaults to empty (direct HTTPS). An explicit
+public HTTPS prefix is appended only in front of the already authorized canonical
+installer URL, with no credentials, query or fragment; the exact www.gh-proxy.org
+preset resolves to the service's documented gh-proxy.org asset endpoint. Other
+optional routes are https://gh-proxy.com/ and https://hk.gh-proxy.org/; these
+third-party services have no guaranteed availability or speed across regions.
+The canonical asset name, expected byte length and signed SHA-256 remain intact.
+Release discovery, manifests and Minisign signatures are fetched directly from
+GitHub; redirects remain restricted to the known HTTPS GitHub release CDN.
+A route cannot authorize a package, downgrade, or bypass an invalid signature.
+A failed route must be cleared or changed by the user, never retried via another
+proxy automatically. No proxy setting is applied to device transports, local
+files, GitHub credentials or MCP traffic.
