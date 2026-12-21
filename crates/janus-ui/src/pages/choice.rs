@@ -220,10 +220,7 @@ fn build_select<T: Clone + Eq + 'static>(
             } else {
                 trigger
             };
-            let trigger = match glass_fill {
-                Some(fill) => trigger.bg(fill),
-                None => trigger,
-            };
+            let trigger = crate::ui::select_surface(trigger, glass_fill);
             trigger
                 .id(id)
                 .placeholder(placeholder)

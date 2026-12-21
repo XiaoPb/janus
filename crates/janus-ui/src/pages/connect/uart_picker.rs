@@ -134,7 +134,7 @@ pub(super) fn picker(ui: &DeviceWorkspace, en: bool, busy: bool, t: &Tokens, ind
     if let Some(state) = &ui.port_picker {
         bar = bar.child(
             div().flex_1().min_w_0().child(
-                Select::new(state)
+                crate::ui::select_surface(Select::new(state), crate::theme::glass::input_fill())
                     .id("uart-port-picker")
                     .accessibility_label(if en { "Serial port" } else { "串口" })
                     .placeholder("")

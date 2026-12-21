@@ -21,6 +21,15 @@ pub(crate) fn regular_button(
     button.with_size(Size::Medium).h(px(design::control::FORM))
 }
 
+/// GPUI Select retains its delegate, keyboard navigation and native popup.
+pub(crate) fn select_surface<E: Styled>(select: E, fill: Option<gpui_kit::Rgba>) -> E {
+    if let Some(fill) = fill {
+        select.bg(fill)
+    } else {
+        select
+    }
+}
+
 pub(crate) fn regular_input(
     state: &gpui_kit::Entity<gpui_kit::base::input::InputState>,
 ) -> gpui_kit::component::input::Input {

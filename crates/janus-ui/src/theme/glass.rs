@@ -42,6 +42,45 @@ pub(crate) enum Layer {
     Chart,
     Terminal,
 }
+/// Pure, comparable input to the global component theme cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ControlSurfaces {
+    pub(crate) artwork: bool,
+    pub(crate) glass: bool,
+    pub(crate) percent: u8,
+}
+
+impl ControlSurfaces {
+    pub(crate) fn new(artwork: bool, glass: bool, percent: u8) -> Self {
+        if !artwork || percent == 0 {
+            return Self::default();
+        }
+        Self {
+            artwork,
+            glass,
+            percent: percent.min(100),
+        }
+    }
+
+    /// Keep menu contents legible even above unrelated foreground controls.
+    /// Only the fill is translucent: selected rows, glyphs, focus and outlines are not.
+    pub(crate) fn popup_alpha(self) -> u8 {
+        self.alpha(if self.glass { 204 } else { 210 })
+    }
+    pub(crate) fn button_alpha(self) -> u8 {
+        self.alpha(if self.glass { 96 } else { 138 })
+    }
+    pub(crate) fn button_hover_alpha(self) -> u8 {
+        self.alpha(if self.glass { 140 } else { 172 })
+    }
+    fn alpha(self, floor: u32) -> u8 {
+        if !self.artwork {
+            return 255;
+        }
+        (255 - ((255 - floor) * u32::from(self.percent.min(100)) + 50) / 100) as u8
+    }
+}
+
 struct Scope {
     glass: Glass,
     tokens: Tokens,
@@ -519,6 +558,22 @@ impl Glass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_surface_cache_key_tracks_only_effective_changes() {
+        let reset = ControlSurfaces::default();
+        assert_eq!(ControlSurfaces::new(false, true, 65), reset);
+        assert_eq!(ControlSurfaces::new(true, true, 0), reset);
+        let a = ControlSurfaces::new(true, false, 65);
+        assert_ne!(a, reset);
+        assert_eq!(a, ControlSurfaces::new(true, false, 65));
+        assert_ne!(a, ControlSurfaces::new(true, false, 66));
+        assert_ne!(a, ControlSurfaces::new(true, true, 65));
+        assert_eq!(
+            ControlSurfaces::new(true, false, 100),
+            ControlSurfaces::new(true, false, 255)
+        );
+    }
+
     #[test]
     fn scopes_restore_and_cap_curves() {
         let glass = Glass {

@@ -158,7 +158,13 @@ pub struct JanusApp {
     language: Language,
     theme: ThemeMode,
     system_theme: ThemeMode,
-    kit_style: Option<(ThemeMode, ui::Tokens, u8, String)>,
+    kit_style: Option<(
+        ThemeMode,
+        ui::Tokens,
+        u8,
+        String,
+        theme::glass::ControlSurfaces,
+    )>,
     views: HashMap<DeviceId, DeviceView>,
     plot_paused: bool,
     last_error: Option<String>,
@@ -904,10 +910,15 @@ impl JanusApp {
             self.ui_tokens(),
             self.visual_font_size(),
             self.preferences.interface_family(self.route).to_owned(),
+            theme::glass::ControlSurfaces::new(
+                self.preferences.has_artwork(self.route),
+                self.preferences.glass_active(self.route),
+                visual.component_transparency,
+            ),
         );
         // Applying a kit theme triggers a redraw. Never reapply an unchanged palette.
         if self.kit_style.as_ref() != Some(&style) {
-            theme::legacy::apply_family(cx, style.0, style.1, style.2, &style.3);
+            theme::legacy::apply_family(cx, style.0, style.1, style.2, &style.3, style.4);
             self.kit_style = Some(style);
         }
     }

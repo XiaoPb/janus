@@ -661,14 +661,17 @@ impl JanusApp {
                     .child(text(label, t.ink))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Select::new(picker)
-                                .search_placeholder("")
-                                .empty(|_, _| div())
-                                .id("hardware-port")
-                                .accessibility_label(label)
-                                .placeholder("")
-                                .w_full()
-                                .h(px(control::FORM)),
+                            crate::ui::select_surface(
+                                Select::new(picker),
+                                crate::theme::glass::input_fill(),
+                            )
+                            .search_placeholder("")
+                            .empty(|_, _| div())
+                            .id("hardware-port")
+                            .accessibility_label(label)
+                            .placeholder("")
+                            .w_full()
+                            .h(px(control::FORM)),
                         ),
                     )
                     .child(

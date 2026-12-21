@@ -444,6 +444,7 @@ impl Form {
     ) -> AnyElement {
         let form = self.clone();
         ParameterSelect {
+            fill: crate::theme::glass::input_fill(),
             id: format!("profile-{:?}-{key:?}", self.field.entity_id()),
             session: self
                 .session
@@ -489,6 +490,7 @@ pub(super) fn session_select(
         format!("terminal-{id}-{key}-{}", panel.is_some())
     };
     ParameterSelect {
+        fill: crate::theme::glass::input_fill(),
         id: element_id,
         session: Some((id, epoch, panel)),
         presentation,
@@ -562,6 +564,7 @@ fn can_stage(action: Action, route: usize, notify: bool) -> bool {
 type Confirm = Box<dyn Fn(usize, &mut JanusApp, &mut Window, &mut Cx<'_>)>;
 #[derive(IntoElement)]
 struct ParameterSelect {
+    fill: Option<gpui_kit::Rgba>,
     id: String,
     presentation: SelectPresentation,
     placeholder: Option<String>,
@@ -577,6 +580,7 @@ struct ParameterSelect {
 impl RenderOnce for ParameterSelect {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
+            fill,
             id,
             presentation,
             placeholder,
@@ -624,7 +628,7 @@ impl RenderOnce for ParameterSelect {
             });
         }
         let mut wrapper = div().flex_none();
-        let mut select = Select::new(&state)
+        let mut select = crate::ui::select_surface(Select::new(&state), fill)
             .id(id.clone())
             .w_full()
             .disabled(busy)
