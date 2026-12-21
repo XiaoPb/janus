@@ -1,6 +1,9 @@
 //! Explicit setup for a native RTT session. Rendering never scans or opens a probe.
 use super::*;
-use janus_services::rtt::{Catalog, Config, Location, ProbeChoice, ProbeId};
+use janus_services::rtt::{
+    Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_SPEED_KHZ, MIN_SPEED_KHZ, ProbeChoice,
+    ProbeId, RateInfo,
+};
 
 pub(crate) struct Draft {
     pub mode_usb: bool,
@@ -13,6 +16,7 @@ pub(crate) struct Draft {
     probe: Option<ProbeId>,
     chip: Entity<InputState>,
     core: Entity<InputState>,
+    speed: Entity<InputState>,
     location: Entity<InputState>,
     up: Entity<InputState>,
     extra_up: Entity<InputState>,
@@ -21,8 +25,7 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
-        let mut input =
-            |value: &'static str| cx.new(|cx| InputState::new(w, cx).default_value(value));
+        let mut input = |value: String| cx.new(|cx| InputState::new(w, cx).default_value(value));
         Self {
             mode_usb: false,
             defmt: false,
@@ -32,12 +35,17 @@ impl Draft {
             catalog: None,
             probes: Vec::new(),
             probe: None,
-            chip: input(""),
-            core: input("0"),
-            location: input(""),
-            up: input("0"),
-            extra_up: input(""),
-            down: input(""),
+            chip: input("".into()),
+            core: input("0".into()),
+            speed: input(if DEFAULT_SPEED_KHZ == 0 {
+                "Auto".into()
+            } else {
+                DEFAULT_SPEED_KHZ.to_string()
+            }),
+            location: input("".into()),
+            up: input("0".into()),
+            extra_up: input("".into()),
+            down: input("".into()),
         }
     }
 
@@ -50,6 +58,7 @@ impl Draft {
             probe: self.probe.clone()?,
             chip,
             core: self.core.read(cx).value().trim().parse().ok()?,
+            speed_khz: parse_speed(self.speed.read(cx).value().trim())?,
             location: parse_location(self.location.read(cx).value().trim())?,
             up: None,
             additional_up: Vec::new(),
@@ -146,6 +155,7 @@ impl Draft {
     pub fn page(&self, busy: bool, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
         let w = |zh, english| if en { english } else { zh };
         let busy = busy || self.reading_channels;
+        let invalid_speed = parse_speed(self.speed.read(cx).value().trim()).is_none();
         let field = |label: &'static str, value: &Entity<InputState>| {
             col()
                 .flex_1()
@@ -214,7 +224,7 @@ impl Draft {
                 }));
         let inspect = crate::ui::regular_button(Button::new("rtt-read-channels"))
             .label(w("读取通道", "Read channels"))
-            .disabled(busy || self.scanning || self.probe.is_none())
+            .disabled(busy || self.scanning || self.probe.is_none() || invalid_speed)
             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                 app.inspect_rtt_channels(cx)
             }));
@@ -234,7 +244,24 @@ impl Draft {
                 line()
                     .gap(px(space::MD))
                     .child(field(w("芯片型号", "Target chip"), &self.chip))
-                    .child(field(w("核编号", "Core index"), &self.core)),
+                    .child(field(w("核编号", "Core index"), &self.core))
+                    .child(field(
+                        w("调试速率 (Auto/kHz)", "Debug speed (Auto/kHz)"),
+                        &self.speed,
+                    )),
+            )
+            .children(invalid_speed.then(|| {
+                text(
+                    w(
+                        "调试速率：Auto 或 100–50000 kHz",
+                        "Debug speed: Auto or 100–50000 kHz",
+                    ),
+                    t.danger,
+                )
+            }))
+            .children(
+                self.channel_catalog(cx)
+                    .map(|catalog| text(rate_summary(&catalog.rate, en), t.ink_muted)),
             )
             .child(
                 line()
@@ -274,7 +301,7 @@ impl Draft {
                     crate::ui::regular_button(Button::new("network-rtt-usb"))
                         .primary()
                         .label(w("连接 RTT", "Connect RTT"))
-                        .disabled(busy || self.scanning || self.probe.is_none())
+                        .disabled(busy || self.scanning || self.probe.is_none() || invalid_speed)
                         .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                             app.connect_network(Route::Rtt, false, cx)
                         })),
@@ -285,7 +312,65 @@ impl Draft {
 }
 
 fn same_target(a: &Config, b: &Config) -> bool {
-    a.probe == b.probe && a.chip == b.chip && a.core == b.core && a.location == b.location
+    a.probe == b.probe
+        && a.chip == b.chip
+        && a.core == b.core
+        && a.location == b.location
+        && a.speed_khz == b.speed_khz
+}
+
+pub(super) fn short_rate_summary(rate: &RateInfo) -> String {
+    match rate.maximum_khz {
+        Some(max) => {
+            let prefix = if rate.maximum_at_ceiling { "≥" } else { "" };
+            format!("{}/{prefix}{max} kHz", rate.actual_khz)
+        }
+        None => format!("{} kHz", rate.actual_khz),
+    }
+}
+
+fn rate_summary(rate: &RateInfo, en: bool) -> String {
+    let actual = rate.actual_khz;
+    if rate.requested_khz != 0 {
+        return if en {
+            format!("Manual · Actual {actual} kHz")
+        } else {
+            format!("手动 · 实际 {actual} kHz")
+        };
+    }
+    match rate.maximum_khz {
+        Some(max) if rate.maximum_at_ceiling => {
+            if en {
+                format!("Auto · Actual {actual} kHz · Max ≥{max} kHz (app limit)")
+            } else {
+                format!("自动 · 实际 {actual} kHz · 上限 ≥{max} kHz（应用检测边界）")
+            }
+        }
+        Some(max) => {
+            if en {
+                format!("Auto · Actual {actual} kHz · Probe max {max} kHz")
+            } else {
+                format!("自动 · 实际 {actual} kHz · 探针上限 {max} kHz")
+            }
+        }
+        None => {
+            if en {
+                format!("Auto · Actual {actual} kHz · Probe max unavailable")
+            } else {
+                format!("自动 · 实际 {actual} kHz · 探针上限不可用")
+            }
+        }
+    }
+}
+
+fn parse_speed(value: &str) -> Option<u32> {
+    if value.eq_ignore_ascii_case("auto") || value == "自动" {
+        return Some(0);
+    }
+    let speed = value.parse().ok()?;
+    (MIN_SPEED_KHZ..=MAX_SPEED_KHZ)
+        .contains(&speed)
+        .then_some(speed)
 }
 
 fn parse_extra_up(value: &str) -> Option<Vec<u8>> {
@@ -429,9 +514,10 @@ impl JanusApp {
                 {
                     match result {
                         Ok(catalog) => draft.catalog = Some((target, catalog)),
-                        Err(_) => {
+                        Err(error) => {
                             draft.catalog = None;
-                            net.errors.insert(Route::Rtt, UiNotice::RttConnectionFailed);
+                            net.errors
+                                .insert(Route::Rtt, UiNotice::Raw(error.to_string()));
                         }
                     }
                 }
@@ -491,6 +577,40 @@ impl JanusApp {
 mod tests {
     use super::*;
     #[test]
+    fn rate_summary_shows_actual_and_max_only_when_known() {
+        let mut rate = RateInfo {
+            requested_khz: 0,
+            actual_khz: 1000,
+            maximum_khz: Some(2000),
+            maximum_at_ceiling: false,
+        };
+        assert_eq!(short_rate_summary(&rate), "1000/2000 kHz");
+        assert_eq!(
+            rate_summary(&rate, true),
+            "Auto · Actual 1000 kHz · Probe max 2000 kHz"
+        );
+        rate.maximum_khz = Some(50000);
+        rate.maximum_at_ceiling = true;
+        assert!(rate_summary(&rate, true).contains("≥50000 kHz (app limit)"));
+        assert_eq!(short_rate_summary(&rate), "1000/≥50000 kHz");
+        rate.maximum_khz = None;
+        rate.maximum_at_ceiling = false;
+        assert!(rate_summary(&rate, true).contains("Probe max unavailable"));
+        assert_eq!(short_rate_summary(&rate), "1000 kHz");
+        rate.requested_khz = 1000;
+        assert_eq!(rate_summary(&rate, true), "Manual · Actual 1000 kHz");
+    }
+
+    #[test]
+    fn rtt_speed_input_defaults_to_auto_and_distinguishes_manual_rate() {
+        assert_eq!(parse_speed("Auto"), Some(0));
+        assert_eq!(parse_speed("自动"), Some(0));
+        assert_eq!(parse_speed("1000"), Some(1000));
+        assert_eq!(parse_speed("0"), None);
+        assert_eq!(DEFAULT_SPEED_KHZ, 0);
+    }
+
+    #[test]
     fn native_draft_parse_distinguishes_address_elf_and_disabled_channel() {
         assert!(matches!(
             parse_location("0x20000300"),
@@ -503,5 +623,10 @@ mod tests {
         assert_eq!(optional_channel("256"), None);
         assert_eq!(parse_extra_up("1, 3"), Some(vec![1, 3]));
         assert_eq!(parse_extra_up("1,,3"), None);
+        assert_eq!(parse_speed("4000"), Some(4000));
+        assert_eq!(parse_speed("400"), Some(400));
+        assert_eq!(parse_speed("0"), None);
+        assert_eq!(parse_speed("50001"), None);
+        assert_eq!(parse_speed(""), None);
     }
 }

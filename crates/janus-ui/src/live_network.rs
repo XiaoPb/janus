@@ -76,8 +76,8 @@ impl UiNotice {
                 "defmt requires an Up channel and a matching ELF",
             ),
             Self::RttUsbInvalid => (
-                "请检查芯片、核、控制块和通道",
-                "Check chip, core, control block and channels",
+                "检查芯片、核、调试速率、控制块和通道",
+                "Check chip, core, debug speed, control block and channels",
             ),
             Self::RttConnectionFailed => ("RTT 连接失败", "RTT connection failed"),
             Self::InvalidConnection => ("连接参数无效", "Invalid connection parameters"),
@@ -1875,6 +1875,7 @@ impl JanusApp {
         } else {
             None
         };
+        let rtt_is_usb = rtt_usb.is_some();
         let rtt_read_only = rtt_usb.as_ref().is_some_and(|config| config.down.is_none());
         let rtt_defmt = if let Some(config) = &rtt_usb
             && net.rtt_usb.as_ref().is_some_and(|draft| draft.defmt)
@@ -2113,6 +2114,11 @@ impl JanusApp {
                             profile_name
                                 .clone()
                                 .unwrap_or_else(|| format!("{} · {}", p.client, endpoint))
+                        } else if let Some(catalog) = rtt_channels.as_ref() {
+                            format!(
+                                "RTT {endpoint} · {}",
+                                rtt::short_rate_summary(&catalog.rate)
+                            )
                         } else if rtt_bridge {
                             format!("RTT {endpoint}")
                         } else {
@@ -2166,6 +2172,8 @@ impl JanusApp {
                                 route,
                                 if failed_defmt {
                                     UiNotice::RttDefmtElf
+                                } else if rtt_is_usb {
+                                    UiNotice::Raw(e)
                                 } else {
                                     UiNotice::RttConnectionFailed
                                 },
