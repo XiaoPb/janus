@@ -22,6 +22,7 @@ For example, try Dark with **Apply for this run**, then choose **Save and apply*
 ## Key settings by category
 
 - **Appearance:** Choose Light, Dark, or System, an accent, window material, interface font and size, density, contrast, reduced motion, and sidebar defaults. Windows effects such as Mica fall back where unsupported. Choose Solid for predictable contrast or lower rendering cost. Interface and terminal fonts are separate.
+- **Glass backgrounds:** Choose Glass under Appearance, then choose Something Blue (default), Love in Bloom, After Midnight, or First Dance. You can also browse to a local image or clear it. Changing presets keeps current visibility, tint mix, blur and edge lighting; Restore default image resets both the preset and its parameters. Apply for this run only, or Save and apply to keep the choice across restarts.
 - **Language and time:** Switch Chinese and English, local time or UTC, date style, 12/24-hour time, and milliseconds. These change display formatting, not original CSV cells or the device clock.
 - **Terminal:** Set default receive/send formats, encoding, line ending, follow scrolling, wrapping, timestamps, receive-only view, and ANSI colors. Text uses the encoding and line ending; HEX is the direct byte view. The ANSI color setting is not the VT100 mode toggle.
 - **Connection defaults:** Set initial UART baud rate, data bits, parity, stop bits, and flow control, plus BLE scan duration, TCP timeout, and MQTT keepalive. What a session can use still depends on the transport.
