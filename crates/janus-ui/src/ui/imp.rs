@@ -4,6 +4,7 @@
 //! or hard-code copy, so every string arrives from the caller's translation.
 
 use super::{BadgeTone, Tokens, design::space};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Div, ParentElement, SharedString, Styled, component::button::Button, div, px, rgb,
 };
@@ -45,6 +46,7 @@ pub fn card(tokens: &Tokens, title: Option<SharedString>, body: AnyElement) -> D
         .border_1()
         .border_color(rgb(tokens.line))
         .bg(rgb(tokens.surface));
+    container = crate::theme::glass::surface(container, *tokens, crate::theme::glass::Layer::Panel);
     if let Some(title) = title {
         container = container.child(
             div()
@@ -104,7 +106,11 @@ pub fn stat_tile(
         .px(crate::ui::design::text_space::MD)
         .py(crate::ui::design::text_space::SM)
         .rounded(crate::ui::design::corner::MD)
-        .bg(rgb(tokens.background))
+        .bg(crate::theme::glass::fill(
+            *tokens,
+            tokens.background,
+            crate::theme::glass::Layer::Preview,
+        ))
         .child(
             div()
                 .text_xs()
@@ -157,6 +163,9 @@ pub fn empty_state(
         .border_1()
         .border_color(rgb(tokens.line))
         .bg(rgb(tokens.surface))
+        .when(true, |el| {
+            crate::theme::glass::surface(el, *tokens, crate::theme::glass::Layer::Panel)
+        })
         .child(div().text_lg().child(text(title)))
         .child(
             div()

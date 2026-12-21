@@ -57,8 +57,11 @@ impl Render for DetachedView {
                         window.set_window_title(&title);
                         self.native_title = title.clone();
                     }
+                    let glass = app.preferences.glass_style(crate::Route::Plot);
+                    glass.retire_disabled(window);
                     div()
                         .id("detached-plot")
+                        .when(glass.enabled, |el| el.relative())
                         .size_full()
                         .flex()
                         .flex_col()
@@ -70,12 +73,23 @@ impl Render for DetachedView {
                                 .to_owned(),
                         )
                         .text_size(px(app.visual_font_size() as f32))
+                        .children(
+                            app.preferences.glass_wallpaper(
+                                crate::Route::Plot,
+                                t,
+                                app.preferences
+                                    .appearance_for(crate::Route::Plot)
+                                    .tinted_shell(t),
+                            ),
+                        )
                         .child(render_child(app, title, t, window, cx))
                         .child(app.preferences.workspace_body(
                             crate::Route::Plot,
                             false,
                             t,
-                            app.render_plot_page(t, cx),
+                            glass.scope(t, crate::Route::Plot as usize, || {
+                                app.render_plot_page(t, cx)
+                            }),
                         ))
                         .child(
                             div()

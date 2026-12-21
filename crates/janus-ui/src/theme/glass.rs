@@ -1,0 +1,302 @@
+//! Shared, application-local glass material layers. Paint surfaces, never text.
+use crate::ui::{Tokens, luminance, mix_rgb};
+use gpui_kit::{BoxShadow, Div, ParentElement, Pixels, RenderImage, Rgba, Styled, px, rgba};
+use std::{cell::RefCell, sync::Arc};
+mod curved;
+
+/// Source is the existing decoded application-local image, never a screen capture.
+#[derive(Clone)]
+pub(crate) struct Refraction {
+    pub(crate) original: Arc<RenderImage>,
+    pub(crate) opacity: u8,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Glass {
+    pub(crate) enabled: bool,
+    pub(crate) rim: u8,
+    pub(crate) refraction: Option<Refraction>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layer {
+    Workspace,
+    Panel,
+    Log,
+    Input,
+    Preview,
+    Dialog,
+    Chart,
+}
+struct Scope {
+    glass: Glass,
+    tokens: Tokens,
+    namespace: usize,
+    next: usize,
+}
+thread_local! {
+    static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+}
+struct RestoreScope(Option<Scope>);
+impl Drop for RestoreScope {
+    fn drop(&mut self) {
+        SCOPE.with_borrow_mut(|slot| *slot = self.0.take());
+    }
+}
+const MAX_SCOPE_CURVES: usize = 32;
+fn next_scoped_slot() -> Option<usize> {
+    SCOPE.with_borrow_mut(|scope| {
+        let scope = scope.as_mut()?;
+        if !scope.glass.enabled || scope.next >= MAX_SCOPE_CURVES {
+            return None;
+        }
+        let slot = 100_000 + scope.namespace * 4096 + scope.next;
+        scope.next += 1;
+        Some(slot)
+    })
+}
+fn scoped_glass() -> Glass {
+    SCOPE.with_borrow(|scope| scope.as_ref().map(|s| s.glass.clone()).unwrap_or_default())
+}
+/// Structural card/panel: grouped surfaces only. Dense rows are fill-only.
+pub(crate) fn surface<E: Styled + ParentElement>(el: E, t: Tokens, layer: Layer) -> E {
+    let glass = scoped_glass();
+    let radius = match layer {
+        Layer::Panel => px(16.),
+        Layer::Dialog => px(12.),
+        Layer::Workspace => px(12.),
+        _ => px(8.),
+    };
+    glass.decorate(el, t, layer, radius)
+}
+/// Small/scrolling surfaces retain their foreground and have no texture tasks.
+pub(crate) fn fill(t: Tokens, base: u32, layer: Layer) -> Rgba {
+    let glass = scoped_glass();
+    let alpha = if glass.enabled {
+        (glass.fill(t, layer).a * 255.).round() as u32
+    } else {
+        255
+    };
+    rgba((base << 8) | alpha)
+}
+pub(crate) fn active() -> bool {
+    scoped_glass().enabled
+}
+pub(crate) fn input_fill() -> Option<Rgba> {
+    SCOPE.with_borrow(|s| {
+        let s = s.as_ref()?;
+        s.glass
+            .enabled
+            .then(|| s.glass.fill(s.tokens, Layer::Input))
+    })
+}
+pub(crate) fn close_window(id: gpui_kit::WindowId) {
+    curved::close_window(id);
+}
+impl Glass {
+    pub(crate) fn retire_disabled(&self, window: &mut gpui_kit::Window) {
+        if !self.enabled || self.rim == 0 {
+            curved::clear_disabled(window);
+        }
+    }
+    /// Scope exists only while constructing this window's page tree. Nested
+    /// scopes restore the previous value even if construction unwinds.
+    pub(crate) fn scope<R>(
+        &self,
+        tokens: Tokens,
+        namespace: usize,
+        render: impl FnOnce() -> R,
+    ) -> R {
+        let previous = SCOPE.with_borrow_mut(|s| {
+            s.replace(Scope {
+                glass: self.clone(),
+                tokens,
+                namespace,
+                next: 0,
+            })
+        });
+        let _restore = RestoreScope(previous);
+        render()
+    }
+
+    pub(crate) fn fill(&self, t: Tokens, layer: Layer) -> Rgba {
+        let (base, alpha) = match layer {
+            Layer::Workspace => (t.status_surface(), 32),
+            Layer::Panel => (t.surface, 82),
+            Layer::Log => (t.background, 108),
+            Layer::Input => (t.surface, 138),
+            Layer::Preview => (t.background, 116),
+            Layer::Dialog => (t.surface, 220),
+            Layer::Chart => (t.surface, 210),
+        };
+        rgba((base << 8) | if self.enabled { alpha } else { 255 })
+    }
+    fn highlight(t: Tokens) -> u32 {
+        if luminance(t.ink) > 0.5 {
+            mix_rgb(t.ink, t.accent_soft, 8)
+        } else {
+            mix_rgb(t.surface, t.accent_soft, 8)
+        }
+    }
+    fn edge(&self, t: Tokens) -> Rgba {
+        rgba((t.line << 8) | (if self.rim == 0 { 78 } else { 100 }))
+    }
+    fn shadows(&self, t: Tokens, layer: Layer) -> Vec<BoxShadow> {
+        if !self.enabled || self.rim == 0 {
+            return Vec::new();
+        }
+        let strength = u32::from(self.rim.min(100));
+        let shade = if luminance(t.ink) > 0.5 {
+            t.background
+        } else {
+            t.ink
+        };
+        let color = |rgb: u32, alpha: u32| rgba((rgb << 8) | (alpha * strength / 100)).into();
+        let input = matches!(layer, Layer::Log | Layer::Input | Layer::Preview);
+        // A barely visible cast shadow provides depth; the actual rim below is
+        // separately sampled from the background, not fabricated with glow.
+        vec![
+            BoxShadow::new(px(0.), px(2.), color(shade, if input { 12 } else { 28 }))
+                .blur_radius(px(5.)),
+        ]
+    }
+    pub(crate) fn decorate<E: Styled + ParentElement>(
+        &self,
+        el: E,
+        t: Tokens,
+        layer: Layer,
+        radius: Pixels,
+    ) -> E {
+        if !self.enabled {
+            return el;
+        }
+        let radius = if layer == Layer::Panel {
+            radius.max(px(16.))
+        } else {
+            radius
+        };
+        if let Some(slot) = next_scoped_slot() {
+            return self.decorate_curved(el, t, layer, radius, slot);
+        }
+        // Deterministic budget fallback: still a translucent surface, no task.
+        self.style(el, t, layer).rounded(radius)
+    }
+    /// Stable explicit slots are used by the toolbox and independent window chrome.
+    pub(crate) fn decorate_curved<E: Styled + ParentElement>(
+        &self,
+        el: E,
+        t: Tokens,
+        layer: Layer,
+        radius: Pixels,
+        slot: usize,
+    ) -> E {
+        if !self.enabled {
+            return el;
+        }
+        let mut element = self.style(el, t, layer).relative().rounded(radius);
+        if self.rim > 0 {
+            if let Some(source) = &self.refraction {
+                let texture = source.original.clone();
+                let strength =
+                    f32::from(self.rim.min(100)) / 100. * f32::from(source.opacity.min(100)) / 100.;
+                element = element.child(curved::overlay(
+                    slot,
+                    texture,
+                    radius,
+                    Self::highlight(t),
+                    t.surface,
+                    luminance(t.ink) > 0.5,
+                    strength,
+                ));
+            }
+        }
+        element
+    }
+    /// Overlay is absolute and drawn only on narrow edges. The parent owns its
+    /// normal hitbox and layout; only cache misses allocate perimeter buffers.
+    pub(crate) fn edge_layer(&self, t: Tokens, radius: Pixels, scale: f32) -> Option<Div> {
+        let source = self.refraction.as_ref()?;
+        if !self.enabled || self.rim == 0 {
+            return None;
+        }
+        let strength =
+            f32::from(self.rim.min(100)) / 100. * f32::from(source.opacity.min(100)) / 100. * scale;
+        if let Some(slot) = next_scoped_slot() {
+            return Some(curved::overlay(
+                slot,
+                source.original.clone(),
+                radius,
+                Self::highlight(t),
+                t.surface,
+                luminance(t.ink) > 0.5,
+                strength,
+            ));
+        }
+        None
+    }
+    /// Call only on surface elements, never on a text subtree opacity.
+    /// Non-glass leaves the original styling exactly intact.
+    pub(crate) fn style<E: Styled>(&self, element: E, t: Tokens, layer: Layer) -> E {
+        if !self.enabled {
+            return element;
+        }
+        element
+            .bg(self.fill(t, layer))
+            .border_color(self.edge(t))
+            .shadow(self.shadows(t, layer))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scopes_restore_and_cap_curves() {
+        let glass = Glass {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(!active());
+        glass.scope(Tokens::LIGHT, 1, || {
+            assert!(active());
+            assert!(input_fill().unwrap().a < 1.);
+            let a = next_scoped_slot().unwrap();
+            Glass::default().scope(Tokens::DARK, 2, || {
+                assert!(!active());
+                assert!(next_scoped_slot().is_none());
+            });
+            assert_eq!(next_scoped_slot(), Some(a + 1));
+            for _ in 2..MAX_SCOPE_CURVES {
+                assert!(next_scoped_slot().is_some());
+            }
+            assert!(next_scoped_slot().is_none());
+        });
+        assert!(!active());
+    }
+    #[test]
+    fn distinct_layers_and_highlight_are_bounded() {
+        for t in [Tokens::LIGHT, Tokens::DARK] {
+            let glass = Glass {
+                enabled: true,
+                rim: 100,
+                refraction: None,
+            };
+            let alphas = [Layer::Workspace, Layer::Panel, Layer::Log, Layer::Input]
+                .map(|l| glass.fill(t, l).a);
+            assert!(alphas.windows(2).all(|p| p[0] < p[1]));
+            assert!(alphas[3] < 1.);
+            let shadows = glass.shadows(t, Layer::Panel);
+            assert_eq!(shadows.len(), 1);
+            assert!(!shadows[0].inset);
+            assert!(
+                Glass {
+                    enabled: true,
+                    rim: 0,
+                    refraction: None,
+                }
+                .shadows(t, Layer::Panel)
+                .is_empty()
+            );
+            assert!(Glass::default().shadows(t, Layer::Panel).is_empty());
+            assert_eq!(Glass::default().fill(t, Layer::Log).a, 1.);
+        }
+    }
+}

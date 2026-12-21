@@ -313,6 +313,9 @@ impl JanusApp {
         let geometry = self.search_geometry(window);
         let locked = self.shell_locked();
         let label = self.search_label();
+        let glass = self.preferences.glass_style(self.route);
+        let tokens = self.ui_tokens();
+        let selected = self.searching;
         div()
             .id("title-search")
             .absolute()
@@ -320,6 +323,18 @@ impl JanusApp {
             .top(px(geometry.top))
             .w(px(geometry.width))
             .h(px(control::FORM))
+            .when(glass.enabled, |el| {
+                glass
+                    .style(el, tokens, crate::theme::glass::Layer::Input)
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(tokens.accent)
+                    } else {
+                        gpui_kit::rgba((tokens.control_border() << 8) | 160)
+                    })
+                    .children(glass.edge_layer(tokens, px(8.), 0.85))
+            })
             .occlude()
             .aria_keyshortcuts("Control+K")
             .focus_trap("workspace-search", &self.input.search_dialog)
@@ -346,6 +361,9 @@ impl JanusApp {
             .child(
                 regular_input(&self.search)
                     .w_full()
+                    .when(glass.enabled, |input| {
+                        input.appearance(false).bg(gpui_kit::rgba(0))
+                    })
                     .disabled(locked)
                     .aria_label(label)
                     .prefix(Icon::new(IconId::Search).size(px(control::INLINE_ICON))),
@@ -372,6 +390,9 @@ impl JanusApp {
                     .bg(rgb(t.overlay()))
                     .border_1()
                     .border_color(rgb(t.line))
+                    .when(true, |el| {
+                        crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Dialog)
+                    })
                     .shadow_md()
                     .on_mouse_down_out(cx.listener(
                         move |this, e: &gpui_kit::MouseDownEvent, window, cx| {
@@ -413,7 +434,15 @@ impl JanusApp {
                                     .px(crate::ui::design::text_space::MD)
                                     .text_sm()
                                     .rounded(crate::ui::design::corner::MD)
-                                    .bg(rgb(if current { t.accent_soft } else { t.overlay() }))
+                                    .bg(crate::theme::glass::fill(
+                                        t,
+                                        if current { t.accent_soft } else { t.overlay() },
+                                        if current {
+                                            crate::theme::glass::Layer::Input
+                                        } else {
+                                            crate::theme::glass::Layer::Workspace
+                                        },
+                                    ))
                                     .text_color(rgb(if current { t.accent } else { t.ink }))
                                     .hover(move |s| s.bg(rgb(t.surface_hover)))
                                     .child(Icon::new(icon).size(px(shell::CAPTION_ICON)))

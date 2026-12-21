@@ -52,6 +52,9 @@ pub(super) fn dialog(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) ->
                 .rounded(crate::ui::design::corner::MD)
                 .shadow_md()
                 .bg(rgb(t.surface))
+                .when(true, |el| {
+                    crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Dialog)
+                })
                 .text_color(rgb(t.ink))
                 .capture_key_down(pane::listen(cx, |app, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {

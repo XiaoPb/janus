@@ -632,6 +632,9 @@ impl JanusApp {
                 .border_1()
                 .border_color(rgb(t.line))
                 .bg(rgb(t.surface))
+                .when(true, |el| {
+                    crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Panel)
+                })
         };
         let section_title = |label, icon| {
             line()

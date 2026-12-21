@@ -155,6 +155,9 @@ pub(super) fn dialog(
                 .rounded(crate::ui::design::corner::MD)
                 .shadow_md()
                 .bg(rgb(t.surface))
+                .when(true, |el| {
+                    crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Dialog)
+                })
                 .text_color(rgb(t.ink))
                 .capture_key_down(pane::listen(cx, move |app, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" && app.plot_workspace.close_snapshot(tab) {

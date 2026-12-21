@@ -8,6 +8,7 @@ use crate::{
         design::{control, space},
     },
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, AppContext, Bounds, Div, DragMoveEvent, Entity, Focusable,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
@@ -561,6 +562,9 @@ pub(super) fn panel(
                     .border_1()
                     .border_color(rgb(t.line))
                     .bg(rgb(t.surface))
+                    .when(true, |el| {
+                        crate::theme::glass::surface(el, *t, crate::theme::glass::Layer::Dialog)
+                    })
                     .child(
                         div()
                             .flex()

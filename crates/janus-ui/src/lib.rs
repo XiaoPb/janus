@@ -2405,7 +2405,8 @@ pub fn run() {
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::init(cx);
-            cx.on_window_closed(|cx, _window_id| {
+            cx.on_window_closed(|cx, window_id| {
+                theme::glass::close_window(window_id);
                 if cx.windows().is_empty() {
                     cx.quit();
                 }

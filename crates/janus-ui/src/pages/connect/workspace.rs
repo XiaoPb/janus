@@ -1901,6 +1901,9 @@ fn landing(
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
             .rounded(crate::ui::design::corner::LG)
+            .when(true, |el| {
+                crate::theme::glass::surface(el, *t, crate::theme::glass::Layer::Panel)
+            })
             .gap(px(space::FORM_GAP))
             .p(px(space::LG))
             .min_w_0()
@@ -2124,7 +2127,11 @@ fn landing(
             page = page.child(
                 col()
                     .flex_shrink_0()
-                    .bg(rgb(t.background))
+                    .bg(crate::theme::glass::fill(
+                        *t,
+                        t.background,
+                        crate::theme::glass::Layer::Preview,
+                    ))
                     .rounded(crate::ui::design::corner::MD)
                     .p(px(space::SM))
                     .child(text(tr(en, "检查证书 · 只读模拟"), t.ink))
@@ -2254,7 +2261,11 @@ fn landing(
     if k != "uart" {
         rows = rows.child(
             line()
-                .bg(rgb(t.background))
+                .bg(crate::theme::glass::fill(
+                    *t,
+                    t.background,
+                    crate::theme::glass::Layer::Preview,
+                ))
                 .rounded(crate::ui::design::corner::MD)
                 .px(px(space::SM))
                 .py(px(space::XS))
@@ -2290,11 +2301,19 @@ fn landing(
                         space::SM
                     })))
                     .rounded(crate::ui::design::corner::MD)
-                    .bg(rgb(if l.selected == i {
-                        t.accent_soft
-                    } else {
-                        t.surface
-                    }))
+                    .bg(crate::theme::glass::fill(
+                        *t,
+                        if l.selected == i {
+                            t.accent_soft
+                        } else {
+                            t.surface
+                        },
+                        if l.selected == i {
+                            crate::theme::glass::Layer::Input
+                        } else {
+                            crate::theme::glass::Layer::Preview
+                        },
+                    ))
                     .child(
                         Icon::new(icon)
                             .size(px(control::INLINE_ICON))
@@ -2638,6 +2657,9 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .border_1()
         .border_color(rgb(t.line))
         .rounded(crate::ui::design::corner::LG)
+        .when(true, |el| {
+            crate::theme::glass::surface(el, *t, crate::theme::glass::Layer::Dialog)
+        })
         .max_w(px(DIALOG_MAX_WIDTH));
     let b = |act, n: &str, off, cx: &mut Cx<'_>| {
         crate::ui::regular_button(action(s, act, tr(en, n), off, cx))
@@ -2669,7 +2691,11 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .px(px(space::SM))
                 .py(px(space::XS))
-                .bg(rgb(t.background))
+                .bg(crate::theme::glass::fill(
+                    *t,
+                    t.background,
+                    crate::theme::glass::Layer::Preview,
+                ))
                 .rounded(crate::ui::design::corner::MD)
         };
         content = content
@@ -2826,7 +2852,11 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 "SUBACK",
                 t.ink_muted,
             )
-            .bg(rgb(t.background)),
+            .bg(crate::theme::glass::fill(
+                *t,
+                t.background,
+                crate::theme::glass::Layer::Preview,
+            )),
         );
         for (i, r) in s.subscriptions.iter().enumerate() {
             let row = columns(
@@ -3748,6 +3778,11 @@ fn terminal(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let ui = host.ui;
+    use crate::theme::glass::Layer;
+    let glass = host
+        .app
+        .map(|app| app.preferences.glass_style(app.route))
+        .unwrap_or_default();
     let supported = session_sidebar::supported(s.kind);
     let width = f.sidebar.visible_width(ui.workspace_width);
     let expanded = supported && width.is_some();
@@ -3799,6 +3834,9 @@ fn terminal(
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
+            .when(glass.enabled, |el| {
+                glass.decorate(el, *t, Layer::Panel, crate::ui::design::corner::LG)
+            })
     };
     // Budget the composer before the log. A zero flex basis keeps intrinsic
     // Textarea measurements from forcing the send row outside the shell.
@@ -4265,7 +4303,11 @@ fn terminal(
                 .occlude(true),
         );
     } else {
-        page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(min_height)));
+        page = page.child(
+            f.log
+                .view(s.id, &typography, en, &glass, *t, cx)
+                .min_h(px(min_height)),
+        );
     }
     if let Some(reason) = s.uart_open_failure() {
         page = page.child(
@@ -4503,14 +4545,19 @@ fn terminal(
                     .border_1()
                     .border_color(rgb(t.line))
                     .rounded(crate::ui::design::corner::LG)
+                    .when(glass.enabled, |el| {
+                        glass.decorate(el, *t, Layer::Panel, crate::ui::design::corner::LG)
+                    })
                     .children(inline_before)
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(DRAFT_MIN_WIDTH))
                             .capture_key_down(keyboard)
+                            .relative()
                             .child(
-                                Textarea::new(&f.draft)
+                                glass
+                                    .style(Textarea::new(&f.draft), *t, Layer::Input)
                                     .small()
                                     .font_family(typography.family)
                                     .text_size(px(typography.size))
@@ -4522,7 +4569,8 @@ fn terminal(
                                     } else {
                                         "发送草稿：Enter 发送，Shift+Enter 换行"
                                     }),
-                            ),
+                            )
+                            .children(glass.edge_layer(*t, crate::ui::design::corner::MD, 0.55)),
                     )
                     .children(inline_after)
                     .child(
@@ -4578,6 +4626,7 @@ fn terminal(
                 session: s,
                 fields: f,
                 tokens: t,
+                glass: &glass,
                 en,
                 workspace: ui.workspace_width,
             },
@@ -4769,6 +4818,7 @@ fn render_workspace_inner(
                     clock: janus_core::time::DisplayClock::new(p.utc, p.twelve, p.millis),
                 },
                 panel_grid(ui.workspace_width, "mqtt"),
+                preferences.glass_style(crate::Route::Mqtt),
                 host.app
                     .map(|app| app.session_action_window(crate::Route::Mqtt, id)),
                 cx,

@@ -123,6 +123,15 @@ pub(crate) struct SearchTool {
 pub(crate) struct ToolCursor(Tool, usize);
 
 impl Toolbox {
+    pub(crate) fn catalog_visible(&self, hardware: bool) -> bool {
+        matches!(self.active, Catalog | DeviceCatalog)
+            || (hardware
+                && !matches!(
+                    self.active,
+                    Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation | Factory
+                ))
+    }
+
     fn searchable_catalog(hardware: bool) -> impl Iterator<Item = Tool> {
         let levels = [
             catalog::CatalogLevel::of(false, hardware),
@@ -569,13 +578,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
     let tb = context.toolbox;
     let mut page = div().flex().flex_col().gap(px(space::MD));
     let hardware = context.service.mode() == janus_services::ServiceMode::Hardware;
-    if matches!(tb.active, Catalog | DeviceCatalog)
-        || (hardware
-            && !matches!(
-                tb.active,
-                Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation | Factory
-            ))
-    {
+    if tb.catalog_visible(hardware) {
         return catalog::directory(
             catalog::CatalogLevel::of(tb.active == DeviceCatalog, hardware),
             en,
@@ -583,6 +586,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             area,
             context.service.settings().font_size(),
             &context.preferences.applied().toolbox_order,
+            context.preferences.glass_style(crate::Route::Tools),
             cx,
         );
     }

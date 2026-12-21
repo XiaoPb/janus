@@ -83,7 +83,11 @@ pub(super) fn view(
         .gap(px(space::XS))
         .p(px(space::MD))
         .rounded(crate::ui::design::corner::MD)
-        .bg(rgb(t.background));
+        .bg(crate::theme::glass::fill(
+            *t,
+            t.background,
+            crate::theme::glass::Layer::Preview,
+        ));
     match compute(values.each_ref().map(|x| x.as_ref())) {
         Ok(v) => {
             for (label, value) in [

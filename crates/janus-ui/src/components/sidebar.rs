@@ -12,11 +12,30 @@ pub(super) fn navigation_tile(
     selected: bool,
     t: Tokens,
 ) -> Stateful<Div> {
-    let tile = div().id(id).bg(t.shell_item_fill(selected));
+    let glass = crate::theme::glass::active();
+    let tile = div().id(id).bg(if glass && selected {
+        rgba((t.accent_soft << 8) | 124)
+    } else {
+        t.shell_item_fill(selected)
+    });
+    let tile = if glass && selected {
+        tile.border_1()
+            .border_color(rgba((t.accent << 8) | 145))
+            .hover(move |s| s.bg(rgba((t.accent_soft << 8) | 170)))
+    } else {
+        tile
+    };
     if selected {
         tile
     } else {
-        tile.hover(move |s| s.bg(t.shell_item_hover()).text_color(rgb(t.ink)))
+        tile.hover(move |s| {
+            s.bg(if glass {
+                rgba((t.accent << 8) | 27)
+            } else {
+                t.shell_item_hover()
+            })
+            .text_color(rgb(t.ink))
+        })
     }
 }
 

@@ -114,7 +114,11 @@ pub(super) fn rail(
         .p(px(space::SM))
         .w_full()
         .flex_shrink_0()
-        .bg(rgb(t.background))
+        .bg(crate::theme::glass::fill(
+            t,
+            t.background,
+            crate::theme::glass::Layer::Preview,
+        ))
         .rounded(crate::ui::design::corner::MD);
     for (i, section) in SECTIONS.into_iter().enumerate() {
         let selected = section == state.section;
@@ -213,6 +217,9 @@ pub(super) fn group(t: &Tokens) -> Div {
         .border_1()
         .border_color(rgb(t.line))
         .rounded(crate::ui::design::corner::LG)
+        .when(true, |el| {
+            crate::theme::glass::surface(el, *t, crate::theme::glass::Layer::Panel)
+        })
         .px(px(space::MD))
 }
 /// Use the same paper, inset and divider as Appearance, without a second

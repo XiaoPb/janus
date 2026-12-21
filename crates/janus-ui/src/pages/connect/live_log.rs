@@ -371,6 +371,8 @@ impl LiveLog {
         id: u64,
         typography: &TerminalType,
         en: bool,
+        glass: &crate::theme::glass::Glass,
+        t: Tokens,
         cx: &mut Cx<'_>,
     ) -> Div {
         use gpui_kit::MouseButton;
@@ -398,6 +400,7 @@ impl LiveLog {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .relative()
                     .capture_any_mouse_down(crate::JanusApp::window_listener(
                         cx,
                         move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
@@ -421,7 +424,12 @@ impl LiveLog {
                         crate::JanusApp::window_listener(cx, release),
                     )
                     .child(
-                        Textarea::new(&self.editor)
+                        glass
+                            .style(
+                                Textarea::new(&self.editor),
+                                t,
+                                crate::theme::glass::Layer::Log,
+                            )
                             .readonly(true)
                             .aria_label(if en {
                                 "Receive and transmit log"
@@ -432,7 +440,8 @@ impl LiveLog {
                             .text_size(px(typography.size))
                             .line_height(px(log_line_height(typography)))
                             .h(gpui_kit::relative(1.)),
-                    ),
+                    )
+                    .children(glass.edge_layer(t, crate::ui::design::corner::MD, 0.75)),
             )
     }
 }

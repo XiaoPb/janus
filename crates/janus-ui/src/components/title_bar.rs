@@ -668,7 +668,13 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .rounded(px(shell::TAB_RADIUS))
             // Preserve the former outline inset without painting a frame.
             .p(px(space::HAIRLINE))
-            .text_color(rgb(if selected { t.ink } else { t.ink_muted }))
+            .text_color(rgb(if selected && crate::theme::glass::active() {
+                t.accent
+            } else if selected {
+                t.ink
+            } else {
+                t.ink_muted
+            }))
             .child(label)
             .when_some(id, |s, id| {
                 s.child(

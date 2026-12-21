@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{AnyWindowHandle, Point, WeakEntity, WindowBounds, WindowId, WindowOptions};
 use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE};
 use ui::design::{shell, space};
@@ -1041,10 +1042,13 @@ impl Render for SessionView {
                         window.set_window_title(title.as_ref());
                         *native_title = title.clone();
                     }
+                    let glass = app.preferences.glass_style(tab.0);
+                    glass.retire_disabled(window);
                     let caption =
                         crate::components::title_bar::render_child(app, title, t, window, cx);
                     div()
                         .id("detached-session")
+                        .when(glass.enabled, |el| el.relative())
                         .track_focus(&fallback)
                         .size_full()
                         .flex()
@@ -1068,6 +1072,11 @@ impl Render for SessionView {
                                     cx.notify();
                                 }
                             },
+                        ))
+                        .children(app.preferences.glass_wallpaper(
+                            tab.0,
+                            t,
+                            app.preferences.appearance_for(tab.0).tinted_shell(t),
                         ))
                         .child(caption)
                         .child(

@@ -25,10 +25,15 @@ pub(crate) fn regular_input(
     state: &gpui_kit::Entity<gpui_kit::base::input::InputState>,
 ) -> gpui_kit::component::input::Input {
     // Input::h configures its multiline editor, not the single-line frame.
-    Styled::h(
+    let input = Styled::h(
         gpui_kit::component::input::Input::new(state),
         px(design::control::FORM),
-    )
+    );
+    if let Some(fill) = crate::theme::glass::input_fill() {
+        input.bg(fill)
+    } else {
+        input
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -341,7 +346,7 @@ fn brand_wordmark_light(selected: u32, backdrop: [u32; 2], high_contrast: bool) 
 
 // WCAG relative luminance for opaque sRGB token pairs. This does not claim
 // that every composited native control or antialiased glyph passes an audit.
-fn luminance(rgb: u32) -> f64 {
+pub(crate) fn luminance(rgb: u32) -> f64 {
     let linear = |shift| {
         let n = f64::from((rgb >> shift) & 255_u32) / 255.0;
         if n <= 0.04045 {

@@ -137,6 +137,9 @@ fn pane(t: &Tokens) -> Div {
         .border_1()
         .border_color(rgb(t.line))
         .rounded(crate::ui::design::corner::LG)
+        .when(true, |el| {
+            crate::theme::glass::surface(el, *t, crate::theme::glass::Layer::Panel)
+        })
         .p(px(space::MD))
 }
 fn input(i: &Entity<InputState>, label: &'static str, busy: bool, t: &Tokens) -> Div {
@@ -2115,13 +2118,27 @@ fn stream(
     Presentation { english: en, clock }: Presentation,
     f: &Fields,
     rows: Arc<Vec<Arc<MqttMessage>>>,
+    glass: &crate::theme::glass::Glass,
     cx: &mut Cx<'_>,
 ) -> Div {
     let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
     let key = s.network.as_ref().unwrap().key;
     let encoding = s.effective_encoding();
-    let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
+    let mut wrap = stack()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .when(glass.enabled, |el| {
+            glass.decorate(
+                el.rounded(crate::ui::design::corner::LG)
+                    .border_1()
+                    .p(px(space::SM)),
+                *t,
+                crate::theme::glass::Layer::Log,
+                crate::ui::design::corner::LG,
+            )
+        });
     let mut header = row().flex_wrap();
     header = header.child(
         div()
@@ -2227,6 +2244,7 @@ fn stream(
     }
     wrap = wrap.child(header);
     let ink = t.ink;
+    let glass_enabled = glass.enabled;
     let tokens = *t;
     let receive_format = v.receive_format;
     let large_bodies = v.large_bodies.clone();
@@ -2263,7 +2281,9 @@ fn stream(
                 .content(
                     BubbleContent::new()
                         .relative()
-                        .bg(rgb(fill))
+                        .bg(gpui_kit::rgba(
+                            (fill << 8) | if glass_enabled { 180 } else { 255 },
+                        ))
                         .rounded(crate::ui::design::corner::LG)
                         .border_color(rgb(tokens.line))
                         .children(stripes[index].map(|stripe| {
@@ -2389,6 +2409,7 @@ pub(in super::super) fn session(
     t: &Tokens,
     presentation: Presentation,
     grid: Grid,
+    glass: crate::theme::glass::Glass,
     owner: Option<gpui_kit::AnyWindowHandle>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
@@ -2461,9 +2482,18 @@ pub(in super::super) fn session(
             owner,
             cx,
         );
-        body = body.child(rail);
+        body = body.child(rail.when(glass.enabled, |el| {
+            glass.decorate(
+                el.rounded(crate::ui::design::corner::LG)
+                    .border_1()
+                    .p(px(space::SM)),
+                *t,
+                crate::theme::glass::Layer::Panel,
+                crate::ui::design::corner::LG,
+            )
+        }));
     }
-    body = body.child(stream(s, v, t, presentation, f, rows, cx));
+    body = body.child(stream(s, v, t, presentation, f, rows, &glass, cx));
     let mode = if v.json { 2 } else { u8::from(s.send_hex) };
     let format = crate::pages::choice::select(
         format!("mqtt-encoding-{id}"),
@@ -2610,7 +2640,12 @@ pub(in super::super) fn session(
                         .min_w(px(TOPIC_MIN_WIDTH))
                         .capture_key_down(keyboard)
                         .child(
-                            Textarea::new(&f.draft)
+                            glass
+                                .style(
+                                    Textarea::new(&f.draft),
+                                    *t,
+                                    crate::theme::glass::Layer::Input,
+                                )
                                 .small()
                                 .min_h(px(PAYLOAD_MIN_HEIGHT))
                                 .max_h(px(if wide {

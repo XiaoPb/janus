@@ -57,7 +57,11 @@ pub(super) fn view(op: Operation, input: &str, t: Tokens, en: bool) -> Div {
         .flex_col()
         .gap(px(space::SM))
         .rounded(crate::ui::design::corner::MD)
-        .bg(rgb(t.background))
+        .bg(crate::theme::glass::fill(
+            t,
+            t.background,
+            crate::theme::glass::Layer::Preview,
+        ))
         .p(px(space::MD));
     match rows(op, input, en) {
         Err(msg) => list.child(

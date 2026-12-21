@@ -42,6 +42,8 @@ fn shortcut_columns(inner: f32, en: bool, font: u8, count: usize) -> usize {
 pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> AnyElement {
     let en = app.language == Language::English;
     let t = app.ui_tokens();
+    let glass = app.preferences.glass_style(Route::Home);
+    use crate::theme::glass::Layer;
     let area = super::workspace_width(app, window);
     let wide = area >= WIDE_AREA;
     let roomy = area >= ROOMY_AREA;
@@ -65,6 +67,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
+            .when(glass.enabled, |el| {
+                glass.decorate(el, t, Layer::Panel, crate::ui::design::corner::LG)
+            })
             .p(px(space::LG))
             .flex()
             .flex_col()
@@ -140,6 +145,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
+        .when(glass.enabled, |el| {
+            glass.decorate(el, t, Layer::Panel, crate::ui::design::corner::LG)
+        })
         .p(px(welcome_pad))
         .child(title);
     let mut shortcuts = div()
@@ -212,7 +220,11 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                         SHORTCUT_HEIGHT
                     }))
                     .rounded(crate::ui::design::corner::LG)
-                    .bg(rgb(t.background))
+                    .bg(crate::theme::glass::fill(
+                        t,
+                        t.background,
+                        crate::theme::glass::Layer::Preview,
+                    ))
                     .px(px(if roomy {
                         space::FORM_GAP
                     } else if wide {
@@ -272,7 +284,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 .child(word("继续会话", "Resume")),
         )
         .when(app.preferences.has_artwork(Route::Home), |el| {
-            el.bg(rgb(t.surface))
+            glass
+                .style(el.bg(rgb(t.surface)), t, Layer::Panel)
                 .rounded(crate::ui::design::corner::LG)
                 .p(px(space::SM))
         })

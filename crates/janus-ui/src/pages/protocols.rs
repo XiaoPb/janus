@@ -3,6 +3,7 @@ use crate::ui::{
     design::{control, space},
     regular_button, regular_input,
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, ParentElement, Styled, Window,
     base::{Disableable, input::InputState},
@@ -644,6 +645,9 @@ pub fn render(
             .border_1()
             .border_color(rgb(tokens.line))
             .bg(rgb(tokens.surface))
+            .when(true, |el| {
+                crate::theme::glass::surface(el, tokens, crate::theme::glass::Layer::Panel)
+            })
             .child(
                 div()
                     .text_sm()

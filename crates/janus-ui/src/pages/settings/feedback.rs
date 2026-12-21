@@ -233,7 +233,11 @@ pub(super) fn panel(
         .overflow_y_scroll()
         .flex_none()
         .h(px(control::FORM * 7.))
-        .bg(rgb(t.background))
+        .bg(crate::theme::glass::fill(
+            *t,
+            t.background,
+            crate::theme::glass::Layer::Preview,
+        ))
         .rounded(crate::ui::design::corner::MD)
         .p(px(space::MD))
         .text_sm()

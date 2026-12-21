@@ -199,10 +199,14 @@ impl Preferences {
     }
 
     pub(crate) fn fixture() -> Self {
-        Self {
+        #[allow(unused_mut)]
+        let mut fixture = Self {
             memory_only: true,
             ..Self::default()
-        }
+        };
+        #[cfg(all(debug_assertions, feature = "fixture-driver"))]
+        fixture.seed_glass_fixture();
+        fixture
     }
 
     fn toggle_diagnostics(&mut self) {
@@ -756,6 +760,8 @@ pub fn render(
                             if p.state.section == Appearance {
                                 p.artwork.cancel();
                                 p.edits = Default::default();
+                                artwork::restore_default(this, cx);
+                                return;
                             }
                             if p.state.section == Storage {
                                 p.cancel_storage_picker()
@@ -1436,7 +1442,11 @@ pub fn render(
         .flex_col()
         .gap(px(space::MD))
         .p(px(space::MD))
-        .bg(rgb(t.background))
+        .bg(crate::theme::glass::fill(
+            *t,
+            t.background,
+            crate::theme::glass::Layer::Workspace,
+        ))
         .rounded(crate::ui::design::corner::LG)
         .min_h_0()
         .child(head.flex_shrink_0())

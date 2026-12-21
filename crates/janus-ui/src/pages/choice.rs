@@ -141,6 +141,7 @@ fn build_select<T: Clone + Eq + 'static>(
     let label = label.into();
     let placeholder = placeholder.into();
     let view = cx.weak_entity();
+    let glass_fill = crate::theme::glass::input_fill();
     let items: Vec<_> = options
         .into_iter()
         .map(|(key, text, disabled)| Item {
@@ -218,6 +219,10 @@ fn build_select<T: Clone + Eq + 'static>(
                 trigger.small()
             } else {
                 trigger
+            };
+            let trigger = match glass_fill {
+                Some(fill) => trigger.bg(fill),
+                None => trigger,
             };
             trigger
                 .id(id)

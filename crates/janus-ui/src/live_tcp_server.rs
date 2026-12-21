@@ -1128,6 +1128,9 @@ impl JanusApp {
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
+            .when(true, |el| {
+                crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Panel)
+            })
             .child(text(
                 if en {
                     "Connections and servers"
@@ -1191,6 +1194,9 @@ pub(super) fn entry_card(t: Tokens) -> Div {
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
         .rounded(crate::ui::design::corner::LG)
+        .when(true, |el| {
+            crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Panel)
+        })
         .gap(px(space::FORM_GAP))
         .p(px(space::LG))
 }

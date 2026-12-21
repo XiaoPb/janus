@@ -116,7 +116,7 @@ pub struct Values {
         deserialize_with = "ignore_legacy_bubbles"
     )]
     pub(super) legacy_mqtt_bubbles: (),
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "super::artwork::default_selection")]
     pub artwork: Option<super::artwork::Selection>,
     // Absent in earlier v1 snapshots and bundled recipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,7 +218,7 @@ impl Default for Values {
             custom_accent: None,
             custom_background: None,
             legacy_mqtt_bubbles: (),
-            artwork: None,
+            artwork: super::artwork::default_selection(),
             tint: None,
             density: ListDensity::Standard,
             interface_font: None,
@@ -378,10 +378,12 @@ impl Values {
                     || self.theme >= 3
                     || self.material >= crate::theme::material::PICKER.len()
                     || self.opacity > 100
-                    || self
-                        .artwork
-                        .as_ref()
-                        .is_some_and(|a| !(5..=100).contains(&a.opacity))
+                    || self.artwork.as_ref().is_some_and(|a| {
+                        !(5..=100).contains(&a.opacity)
+                            || !(4..=48).contains(&a.blur)
+                            || a.rim > 100
+                            || a.mix > 100
+                    })
                     || [self.custom_accent, self.custom_background]
                         .into_iter()
                         .flatten()

@@ -14,6 +14,11 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EDGE: u32 = 8192;
 const MAX_PIXELS: u64 = 12_000_000;
 pub const DEFAULT_OPACITY: u8 = 20;
+pub(crate) const BUILTIN_ARTWORK: &str = "janus:default-glass";
+const BUILTIN_IMAGE: &[u8] = include_bytes!("../../../../assets/backgrounds/default-glass.jpg");
+pub(crate) fn is_builtin(path: &Path) -> bool {
+    path == Path::new(BUILTIN_ARTWORK)
+}
 
 pub fn opacity(percent: u8) -> f32 {
     f32::from(percent.clamp(5, 100)) / 100.
@@ -52,7 +57,121 @@ fn check_path(path: &Path) -> Result<()> {
 }
 
 /// Call via background_spawn on selection or restore; cache the result, not the path as an image URL.
-pub fn load(path: &Path) -> Result<Arc<RenderImage>> {
+#[derive(Clone)]
+pub struct ArtworkImages {
+    pub original: Arc<RenderImage>,
+    pub(crate) blurred: Arc<image::RgbaImage>,
+    pub light: Arc<RenderImage>,
+    pub dark: Arc<RenderImage>,
+    pub light_bounds: [u32; 2],
+    pub dark_bounds: [u32; 2],
+    pub sigma: u8,
+    pub mix: u8,
+}
+
+const GLASS_MAX_EDGE: u32 = 1920;
+pub const DEFAULT_BLUR: u8 = 8;
+pub const DEFAULT_RIM: u8 = 50;
+pub const DEFAULT_MIX: u8 = 50;
+
+fn frost(pixels: &image::RgbaImage, sigma: u8) -> image::RgbaImage {
+    let (w, h) = pixels.dimensions();
+    let scale = (GLASS_MAX_EDGE as f32 / w.max(h) as f32).min(1.);
+    let (w, h) = (
+        (w as f32 * scale).round().max(1.) as u32,
+        (h as f32 * scale).round().max(1.) as u32,
+    );
+    let image = image::imageops::resize(pixels, w, h, image::imageops::FilterType::Triangle);
+    image::imageops::blur(&image, f32::from(sigma.clamp(4, 48)))
+}
+
+/// Tone the cached blur itself rather than making the whole image disappear.
+/// Per-channel linear tint retains hue and detail without introducing black or
+/// white extremes that would wash out under the shell contrast limit.
+fn toned(mut image: image::RgbaImage, dark: bool, mix: u8) -> image::RgbaImage {
+    let mix = u16::from(mix.min(100));
+    let original = 100 - mix;
+    for pixel in image.pixels_mut() {
+        for c in &mut pixel.0[..3] {
+            let value = u16::from(*c);
+            *c = if dark {
+                ((value * original + 50) / 100) as u8
+            } else {
+                ((value * original + 255 * mix + 50) / 100) as u8
+            };
+        }
+    }
+    image
+}
+
+/// GPUI input pixels are BGRA. RGB extrema conservatively bound every
+/// bilinearly sampled pixel as well as every channel after resizing.
+fn rgb_bounds(image: &image::RgbaImage) -> [u32; 2] {
+    let mut lo = [255u8; 3];
+    let mut hi = [0u8; 3];
+    for pixel in image.pixels().filter(|p| p.0[3] != 0) {
+        for i in 0..3 {
+            lo[i] = lo[i].min(pixel.0[2 - i]);
+            hi[i] = hi[i].max(pixel.0[2 - i]);
+        }
+    }
+    let pack = |v: [u8; 3]| (u32::from(v[0]) << 16) | (u32::from(v[1]) << 8) | u32::from(v[2]);
+    if lo[0] > hi[0] {
+        [0, 0xffffff]
+    } else {
+        [pack(lo), pack(hi)]
+    }
+}
+
+/// The drawable image's extrema are cached, never scanned in render. Include
+/// the underlying tint to bound transparent pixels and image interpolation.
+/// A luminance interval containing a foreground cannot satisfy the floor.
+pub fn glass_opacity(percent: u8, t: crate::ui::Tokens, stops: [u32; 2], bounds: [u32; 2]) -> f32 {
+    use crate::ui::{contrast, luminance, mix_rgb};
+    let max = u32::from(percent.clamp(5, 100));
+    let safe = (0..=max)
+        .rev()
+        .find(|&amount| {
+            let mut lo = 1.0f64;
+            let mut hi = 0.0f64;
+            let mut darkest = 0;
+            let mut lightest = 0;
+            for base in stops {
+                for bg in [
+                    base,
+                    mix_rgb(base, bounds[0], amount),
+                    mix_rgb(base, bounds[1], amount),
+                ] {
+                    let l = luminance(bg);
+                    if l <= lo {
+                        lo = l;
+                        darkest = bg;
+                    }
+                    if l >= hi {
+                        hi = l;
+                        lightest = bg;
+                    }
+                }
+            }
+            [t.ink, t.ink_muted, t.accent].into_iter().all(|ink| {
+                let l = luminance(ink);
+                if l < lo {
+                    contrast(ink, darkest) >= 4.5
+                } else if l > hi {
+                    contrast(ink, lightest) >= 4.5
+                } else {
+                    false
+                }
+            })
+        })
+        .unwrap_or(0);
+    safe as f32 / 100.
+}
+
+pub fn load(path: &Path, sigma: u8, mix: u8) -> Result<ArtworkImages> {
+    if is_builtin(path) {
+        return load_bytes(BUILTIN_IMAGE, sigma, mix);
+    }
     check_path(path)?;
     for parent in path
         .ancestors()
@@ -81,8 +200,46 @@ pub fn load(path: &Path) -> Result<Arc<RenderImage>> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BYTES, "Image too large");
-    let pixels = decode(&bytes)?;
-    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+    load_bytes(&bytes, sigma, mix)
+}
+fn load_bytes(bytes: &[u8], sigma: u8, mix: u8) -> Result<ArtworkImages> {
+    let pixels = decode(bytes)?;
+    let blurred = Arc::new(frost(&pixels, sigma));
+    Ok(tone_assets(
+        Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+        blurred,
+        sigma,
+        mix,
+    ))
+}
+
+impl ArtworkImages {
+    /// Tint edits reuse the bounded blur and original edge texture; no decoding or blur.
+    pub(crate) fn retone(&self, mix: u8) -> Self {
+        tone_assets(self.original.clone(), self.blurred.clone(), self.sigma, mix)
+    }
+}
+
+fn tone_assets(
+    original: Arc<RenderImage>,
+    blurred: Arc<image::RgbaImage>,
+    sigma: u8,
+    mix: u8,
+) -> ArtworkImages {
+    let light = toned((*blurred).clone(), false, mix);
+    let dark = toned((*blurred).clone(), true, mix);
+    let light_bounds = rgb_bounds(&light);
+    let dark_bounds = rgb_bounds(&dark);
+    ArtworkImages {
+        original,
+        blurred,
+        light: Arc::new(RenderImage::new(vec![image::Frame::new(light)])),
+        dark: Arc::new(RenderImage::new(vec![image::Frame::new(dark)])),
+        light_bounds,
+        dark_bounds,
+        sigma,
+        mix,
+    }
 }
 
 fn decode(bytes: &[u8]) -> Result<image::RgbaImage> {
@@ -118,6 +275,128 @@ fn decode(bytes: &[u8]) -> Result<image::RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frost_is_bounded_and_changes_high_contrast_pixels() {
+        let mut source = image::RgbaImage::from_pixel(2304, 16, image::Rgba([0, 0, 0, 255]));
+        for x in 1152..2304 {
+            for y in 0..16 {
+                source.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let blurred = frost(&source, DEFAULT_BLUR);
+        assert_eq!(blurred.width(), 1920);
+        assert!(blurred.get_pixel(960, 8).0[0] > 0 && blurred.get_pixel(960, 8).0[0] < 255);
+        assert_eq!(blurred.get_pixel(960, 8).0[3], 255);
+        for t in [crate::ui::Tokens::LIGHT, crate::ui::Tokens::DARK] {
+            let stops = crate::theme::material::glass_stops(&t, 100);
+            assert!(glass_opacity(100, t, stops, [0, 0xffffff]) <= 1.0);
+            assert!(glass_opacity(100, t, stops, [0, 0xffffff]) > 0.);
+        }
+    }
+    #[test]
+    fn actual_light_image_allows_more_than_extreme_image() {
+        let t = crate::ui::Tokens::LIGHT;
+        let stops = crate::theme::material::glass_stops(&t, 100);
+        let sample = image::RgbaImage::from_pixel(4, 4, image::Rgba([239, 230, 220, 255]));
+        assert_eq!(rgb_bounds(&sample), [0xdce6ef, 0xdce6ef]);
+        let safe = glass_opacity(100, t, stops, rgb_bounds(&sample));
+        assert!(safe > glass_opacity(100, t, stops, [0, 0xffffff]));
+        assert!(safe > 0.8);
+    }
+    #[test]
+    fn theme_tint_preserves_wallpaper_color_and_contrast() {
+        let mut image = image::RgbaImage::from_pixel(2, 1, image::Rgba([0, 0, 0, 255]));
+        image.put_pixel(1, 0, image::Rgba([220, 90, 40, 255]));
+        for (dark, t) in [
+            (false, crate::ui::Tokens::LIGHT),
+            (true, crate::ui::Tokens::DARK),
+        ] {
+            let output = toned(image.clone(), dark, DEFAULT_MIX);
+            assert_ne!(output.get_pixel(0, 0), output.get_pixel(1, 0));
+            assert_eq!(output.get_pixel(1, 0).0[3], 255);
+            let stops = crate::theme::material::glass_stops(&t, 100);
+            assert!(
+                glass_opacity(100, t, stops, rgb_bounds(&output))
+                    > glass_opacity(100, t, stops, [0, 0xffffff])
+            );
+        }
+    }
+    #[test]
+    fn first_layer_visibility_preserves_colour_and_is_monotonic() {
+        let image = image::RgbaImage::from_fn(2, 1, |x, _| {
+            image::Rgba(if x == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            })
+        });
+        for (dark, t, expected_span) in [
+            (false, crate::ui::Tokens::LIGHT, 127),
+            (true, crate::ui::Tokens::DARK, 128),
+        ] {
+            let texture = toned(image.clone(), dark, DEFAULT_MIX);
+            let span = texture.get_pixel(1, 0).0[0] - texture.get_pixel(0, 0).0[0];
+            assert_eq!(span, expected_span);
+            let stops = crate::theme::material::glass_stops(&t, 100);
+            let bounds = rgb_bounds(&texture);
+            let low = glass_opacity(5, t, stops, bounds);
+            let mid = glass_opacity(50, t, stops, bounds);
+            let high = glass_opacity(100, t, stops, bounds);
+            assert!(0.0 < low && low <= mid && mid <= high);
+            for base in stops {
+                for endpoint in bounds {
+                    let bg = crate::ui::mix_rgb(base, endpoint, (high * 100.).round() as u32);
+                    for ink in [t.ink, t.ink_muted, t.accent] {
+                        assert!(crate::ui::contrast(ink, bg) >= 4.5);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn mix_endpoints_and_midpoint_preserve_alpha() {
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([20, 100, 220, 180]));
+        for dark in [false, true] {
+            assert_eq!(toned(image.clone(), dark, 0), image);
+            let mid = toned(image.clone(), dark, 50);
+            assert_eq!(
+                mid.get_pixel(0, 0).0,
+                if dark {
+                    [10, 50, 110, 180]
+                } else {
+                    [138, 178, 238, 180]
+                }
+            );
+            assert_eq!(
+                toned(image.clone(), dark, 100).get_pixel(0, 0).0,
+                if dark {
+                    [0, 0, 0, 180]
+                } else {
+                    [255, 255, 255, 180]
+                }
+            );
+        }
+    }
+    #[test]
+    fn embedded_default_decodes_without_machine_path() {
+        let a = load(Path::new(BUILTIN_ARTWORK), DEFAULT_BLUR, DEFAULT_MIX).unwrap();
+        assert_eq!((a.sigma, a.mix), (DEFAULT_BLUR, DEFAULT_MIX));
+        assert!(a.blurred.width() > 1 && a.blurred.height() > 1);
+        assert!(BUILTIN_IMAGE.len() < MAX_BYTES as usize);
+        assert!(!is_builtin(Path::new("janus:other")));
+    }
+    #[test]
+    fn retone_reuses_original_and_blur_cache() {
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([20, 80, 140, 255]));
+        let original = Arc::new(RenderImage::new(vec![image::Frame::new(pixels.clone())]));
+        let blurred = Arc::new(pixels);
+        let cached = tone_assets(original, blurred, 8, 50);
+        let updated = cached.retone(0);
+        assert!(Arc::ptr_eq(&cached.original, &updated.original));
+        assert!(Arc::ptr_eq(&cached.blurred, &updated.blurred));
+        assert_eq!((updated.mix, updated.sigma), (0, 8));
+        assert_ne!(cached.light_bounds, updated.light_bounds);
+    }
     #[test]
     fn channels_and_limits() {
         let png = |width| {

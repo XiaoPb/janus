@@ -273,11 +273,19 @@ fn port_row(
         } else {
             tokens.line
         }))
-        .bg(rgb(if row.selected {
-            tokens.surface_hover
-        } else {
-            tokens.surface
-        }))
+        .bg(crate::theme::glass::fill(
+            *tokens,
+            if row.selected {
+                tokens.surface_hover
+            } else {
+                tokens.surface
+            },
+            if row.selected {
+                crate::theme::glass::Layer::Input
+            } else {
+                crate::theme::glass::Layer::Preview
+            },
+        ))
         .child(
             div()
                 .flex()
@@ -378,7 +386,11 @@ fn recent_card(
                 .px(crate::ui::design::text_space::MD)
                 .py(crate::ui::design::text_space::SM)
                 .rounded(crate::ui::design::corner::MD)
-                .bg(rgb(tokens.background))
+                .bg(crate::theme::glass::fill(
+                    *tokens,
+                    tokens.background,
+                    crate::theme::glass::Layer::Preview,
+                ))
                 .child(
                     div()
                         .flex()

@@ -1,6 +1,7 @@
 //! One protocol workspace: library, per-route editor, and read-only example sheets.
 //! Fixture navigation is shared by buttons and the hidden parity harness.
 use super::*;
+use gpui_kit::prelude::FluentBuilder;
 const ARROW_SIZE: f32 = 14.;
 const CHOICE_MIN_HEIGHT: f32 = 38.;
 const TARGET_MIN_WIDTH: f32 = 135.;
@@ -150,6 +151,9 @@ pub(super) fn panel(t: Tokens) -> Div {
         .border_color(rgb(t.line))
         .rounded(crate::ui::design::corner::LG)
         .bg(rgb(t.surface))
+        .when(true, |el| {
+            crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Panel)
+        })
 }
 pub(super) fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
     plain(text).text_color(rgb(t.ink_muted))

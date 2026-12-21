@@ -1954,6 +1954,9 @@ fn card(t: Tokens) -> gpui_kit::Div {
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
+        .when(true, |el| {
+            crate::theme::glass::surface(el, t, crate::theme::glass::Layer::Panel)
+        })
 }
 
 const CSV_PREVIEW_KEY_WIDTH: f32 = 113.;
@@ -3352,7 +3355,11 @@ fn chart_canvas(
         .relative()
         .w_full()
         .h(px(if overview { OVERVIEW_HEIGHT } else { c.height }))
-        .bg(rgb(if overview { t.background } else { t.surface }))
+        .bg(crate::theme::glass::fill(
+            t,
+            if overview { t.background } else { t.surface },
+            crate::theme::glass::Layer::Chart,
+        ))
         .on_mouse_move(pane::listen(
             cx,
             move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {

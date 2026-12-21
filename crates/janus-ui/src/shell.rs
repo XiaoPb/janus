@@ -319,6 +319,17 @@ impl JanusApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let glass = self.preferences.glass_style(self.route);
+        glass.scope(t, self.route as usize, || {
+            self.workspace_content(t, window, cx)
+        })
+    }
+    fn workspace_content(
+        &self,
+        t: ui::Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !self.is_mock() && self.route == Route::Uart {
             return self.hardware_console(t, cx);
         }
@@ -553,6 +564,9 @@ impl JanusApp {
             material.wordmark_backgrounds(&coat, prefs.opacity),
             prefs.contrast,
         );
+        let glass_workspace = self.preferences.glass_active(self.route);
+        let glass = self.preferences.glass_style(self.route);
+        glass.retire_disabled(window);
         div()
             .relative()
             .id("janus-shell")
@@ -619,13 +633,16 @@ impl JanusApp {
                     this.shell_key(e, window, cx)
                 }
             }))
-            .child(components::title_bar::render(self, shell, window, cx))
+            .children(self.preferences.glass_wallpaper(self.route, shell, coat))
+            .child(glass.scope(shell, 91, || {
+                components::title_bar::render(self, shell, window, cx)
+            }))
             .child(
                 observe_pair(self.layout_probe.as_ref(), Part::Rail, Part::Frame)
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(components::sidebar::render(self, shell, cx))
+                    .child(glass.scope(shell, 92, || components::sidebar::render(self, shell, cx)))
                     .child(
                         // The frame owns all four corners and the bottom stroke.
                         // Only its body scrolls; the status is a non-scrolling sibling.
@@ -642,7 +659,13 @@ impl JanusApp {
                             .rounded(px(FRAME_RADIUS))
                             .border(px(FRAME_STROKE))
                             .border_color(rgb(material.frame(&t)))
-                            .bg(rgb(t.status_surface()))
+                            .bg(if glass_workspace {
+                                self.preferences
+                                    .glass_style(self.route)
+                                    .fill(t, crate::theme::glass::Layer::Workspace)
+                            } else {
+                                rgb(t.status_surface())
+                            })
                             .child(self.preferences.workspace_body(
                                 self.route,
                                 self.toolbox.record_picker_open(),
@@ -653,6 +676,9 @@ impl JanusApp {
                             .children(self.searching.then(|| self.search_backdrop(t, cx))),
                     ),
             )
-            .children(self.searching.then(|| self.search_overlay(t, window, cx)))
+            .children(
+                self.searching
+                    .then(|| glass.scope(t, 90, || self.search_overlay(t, window, cx))),
+            )
     }
 }

@@ -874,6 +874,22 @@ impl Render for HelpView {
                 render_child(app, word(en, "帮助", "Help").into(), tokens, window, cx)
             })
             .ok();
+        let (glass, wallpaper) = self
+            .owner
+            .read_with(cx, |app, _| {
+                (
+                    app.preferences.glass_style(crate::Route::Settings),
+                    app.preferences.glass_wallpaper(
+                        crate::Route::Settings,
+                        tokens,
+                        app.preferences
+                            .appearance_for(crate::Route::Settings)
+                            .tinted_shell(tokens),
+                    ),
+                )
+            })
+            .unwrap_or_default();
+        glass.retire_disabled(window);
         let content = div()
             .flex_1()
             .min_h_0()
@@ -883,7 +899,11 @@ impl Render for HelpView {
             .flex_col()
             .gap(px(space::SM))
             .p(px(space::LG))
-            .bg(rgb(tokens.background))
+            .bg(if glass.enabled {
+                glass.fill(tokens, crate::theme::glass::Layer::Workspace)
+            } else {
+                rgb(tokens.background)
+            })
             .text_color(rgb(tokens.ink))
             .child(toolbar)
             .children(narrow_results)
@@ -904,6 +924,15 @@ impl Render for HelpView {
                             .flex_col()
                             .p(px(space::MD))
                             .bg(rgb(tokens.surface))
+                            .when(glass.enabled, |el| {
+                                glass.decorate_curved(
+                                    el,
+                                    tokens,
+                                    crate::theme::glass::Layer::Dialog,
+                                    px(12.),
+                                    99_500,
+                                )
+                            })
                             .child(
                                 div()
                                     .id("help-reader")
@@ -920,12 +949,16 @@ impl Render for HelpView {
             );
         div()
             .id("janus-help-window")
+            .when(glass.enabled, |el| {
+                el.relative().bg(rgb(tokens.status_surface()))
+            })
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, e, window, cx| this.keys(e, window, cx)))
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
+            .children(wallpaper)
             .children(caption)
             .child(content)
     }

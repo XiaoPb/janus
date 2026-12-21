@@ -64,7 +64,13 @@ fn example(tool: Tool, en: bool, t: Tokens) -> (&'static str, &'static str, u32)
     }
 }
 #[inline(never)]
-fn title_line(tool: Tool, label: &'static str, color: u32, t: Tokens) -> Div {
+fn title_line(
+    tool: Tool,
+    label: &'static str,
+    color: u32,
+    t: Tokens,
+    glass: &crate::theme::glass::Glass,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -74,6 +80,9 @@ fn title_line(tool: Tool, label: &'static str, color: u32, t: Tokens) -> Div {
                 .size(px(control::FORM))
                 .rounded(crate::ui::design::corner::LG)
                 .bg(rgb(t.background))
+                .when(glass.enabled, |el| {
+                    glass.style(el, t, crate::theme::glass::Layer::Preview)
+                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -207,6 +216,7 @@ fn tile(
     en: bool,
     t: Tokens,
     hardware: bool,
+    glass: &crate::theme::glass::Glass,
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
     let (tool, title, _) = CATALOG[index];
@@ -226,6 +236,15 @@ fn tile(
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
+        .when(glass.enabled, |el| {
+            glass.decorate_curved(
+                el,
+                t,
+                crate::theme::glass::Layer::Panel,
+                px(16.),
+                level as usize * 1000 + index,
+            )
+        })
         .role(Role::Button)
         .aria_label(label)
         .tab_index(0)
@@ -276,7 +295,7 @@ fn tile(
                 cx.stop_propagation();
             }
         }))
-        .child(title_line(tool, label, color, t));
+        .child(title_line(tool, label, color, t, glass));
     if hardware {
         return el.into_any_element();
     }
@@ -288,6 +307,9 @@ fn tile(
                 .justify_between()
                 .rounded(crate::ui::design::corner::MD)
                 .bg(rgb(t.background))
+                .when(glass.enabled, |el| {
+                    glass.style(el, t, crate::theme::glass::Layer::Preview)
+                })
                 .h(px(EXAMPLE_HEIGHT))
                 .px(px(space::MD))
                 .child(div().text_sm().child(left))
@@ -308,7 +330,12 @@ fn tile(
     el.into_any_element()
 }
 #[inline(never)]
-fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
+fn gateway(
+    en: bool,
+    t: Tokens,
+    glass: &crate::theme::glass::Glass,
+    cx: &mut Context<JanusApp>,
+) -> Div {
     let name = if en { "Device jobs" } else { "设备任务" };
     div()
         .flex_1()
@@ -322,12 +349,15 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
+        .when(glass.enabled, |el| {
+            glass.decorate_curved(el, t, crate::theme::glass::Layer::Panel, px(16.), 9999)
+        })
         .child(
             div()
                 .id("device-jobs-tile")
                 .cursor_pointer()
                 .on_click(cx.listener(|app, _, w, cx| app.toolbox.open(DeviceCatalog, 0, w, cx)))
-                .child(title_line(DeviceCatalog, name, t.accent, t)),
+                .child(title_line(DeviceCatalog, name, t.accent, t, glass)),
         )
         .child(note(
             &t,
@@ -428,6 +458,7 @@ pub(super) fn directory(
     area: f32,
     font: u8,
     saved: &[Vec<String>; 3],
+    glass: crate::theme::glass::Glass,
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
     let device = level == CatalogLevel::DemoJobs;
@@ -510,9 +541,9 @@ pub(super) fn directory(
         let mut row = div().flex().flex_shrink_0().gap(px(gap));
         for &index in line {
             let item = if index == CATALOG.len() {
-                gateway(en, t, cx).into_any_element()
+                gateway(en, t, &glass, cx).into_any_element()
             } else {
-                tile(index, level, en, t, hardware, cx)
+                tile(index, level, en, t, hardware, &glass, cx)
             };
             row = row.child(
                 div()

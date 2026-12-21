@@ -224,6 +224,7 @@ pub(super) struct PanelSpec<'a> {
     pub(super) session: &'a Session,
     pub(super) fields: &'a Fields,
     pub(super) tokens: &'a Tokens,
+    pub(super) glass: &'a crate::theme::glass::Glass,
     pub(super) en: bool,
     pub(super) workspace: f32,
 }
@@ -273,6 +274,14 @@ fn render_panel(
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
+        .when(spec.glass.enabled, |el| {
+            spec.glass.decorate(
+                el,
+                *t,
+                crate::theme::glass::Layer::Panel,
+                crate::ui::design::corner::LG,
+            )
+        })
         .child(
             col()
                 .min_w_0()
