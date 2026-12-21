@@ -95,3 +95,7 @@
 - 绘图主路径和 Y 轴刻度必须共用同一数值投影；不能只用三行均布文字冒充五条实际网格线。缩略轴拖动时先预览，松开才更新撤销历史；侧向缩放与有限缓存更新不得改写原始时间、录制或手动频率。
 
 - GitHub 签名发布只把固定公钥注入编译；受保护签名任务完成后由独立发布任务重新验签并逐包核对 SHA-256。私钥与口令不进仓库、编译环境、日志或产物；可信更新不得回退到仅校验未签名哈希。历史未签名例外按已批准的精确标签保留，Store/MSIX 签名和更新链独立。
+
+- 应用内玻璃背景须共享预模糊图像缓存，选图/恢复时后台生成，不在 render 路径重新模糊、采集桌面或修改 GPUI；高对比和无图回退，普通收发日志和输入面使用独立半透明层，文字不改变透明度；VT100 字符格及图表保留语义色。玻璃边缘通过 GPUI 对同一图像 atlas 的 Cover 区域偏移采样，分带裁剪和淡化，0% 关闭；不要用白色描边/普通阴影冒充折射，也不要为每块卡片创建或模糊独立图片。独立 fixture 仅用于 Mock 界面复测。
+
+- Glass material: construct each route in a window-local render scope, use shared Card/group surfaces and fill-only neutral controls/list rows; continuous rounded SDF rims sample the cached original in-app image via Cover coordinates. Perimeter cache is bounded, debounced, and retires closed/disabled windows; preserve graph/ANSI/VT100 semantic colors and native/consent readability.
