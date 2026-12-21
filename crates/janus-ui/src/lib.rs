@@ -2404,11 +2404,21 @@ pub fn run() {
                             });
                             window.refresh();
                             window.draw(cx).clear(cx);
-                            let slider = app.read(cx).preferences.smoke_component_transparency_slider();
-                            slider.update(cx, |model, cx| model.set_value(65.0, window, cx));
-                        }).expect("native transparency slider");
+                        }).expect("render native transparency slider");
                     });
-                    // The actual GPUI Change event is delivered between updates.
+                    // Like a real gesture on a rendered frame, emit only after
+                    // GPUI activates the newly registered subscription.
+                    cx.background_executor().timer(Duration::from_millis(30)).await;
+                    cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            let slider = app.read(cx).preferences.smoke_component_transparency_slider();
+                            // Use the same step path as keyboard/accessibility interaction.
+                            // set_value only synchronizes state; it never emits Change.
+                            slider.update(cx, |model, cx| model.step_thumb(false, 65.0, window, cx));
+                        }).expect("native transparency slider change");
+                    });
+                    // Allow the actual deferred GPUI Change event to reach the model.
+                    cx.background_executor().timer(Duration::from_millis(30)).await;
                     cx.update(|cx| {
                         handle.update(cx, |_, window, cx| {
                             app.update(cx, |model, cx| {
