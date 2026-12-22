@@ -21,7 +21,7 @@ shasum -a 256 "<download>"
 
 Windows PowerShell 使用 `Get-FileHash -Algorithm SHA256 -LiteralPath '<download>'`。哈希大小写无关。只有清单验签和包哈希都吻合才算通过。
 
-Janus 构建时固定公钥。检查更新时先校验整个平台清单签名，去核对 GitHub 发布资产声明的 SHA-256。Windows x64 对可确认的便携版、默认按用户安装的 NSIS Setup EXE 和 MSI 提供“下载更新”和“重启更新”，各自只匹配同类包。下载与执行前均验证实际文件及对应已签名清单。正常窗口不会触发自动重启；请先停止连接、录制、OTA、Lua、MCP任务并保存草稿，再点击重启。安装类型不明或 macOS/Linux/MSIX 旁载版仍支持手动签名校验与更新。Microsoft Store 版仍交给商店。Minisign 不授予 SmartScreen 或 Gatekeeper 信任。
+Janus 构建时固定公钥。检查更新时先校验整个平台清单签名，去核对 GitHub 发布资产声明的 SHA-256。Windows x64 对可确认的便携版、按用户安装的 NSIS Setup EXE 和 MSI（含已验证的自定义注册安装位置）提供“下载更新”和“重启更新”，各自只匹配同类包。自定义安装位置仅在当前用户的安装器注册信息及交付标记能够验证实际安装时支持更新；原生安装器更新保留该位置，不会自行迁移。无法识别的安装维持手动更新。下载与执行前均验证实际文件及对应已签名清单。正常窗口不会触发自动重启；请先停止连接、录制、OTA、Lua、MCP任务并保存草稿，再点击重启。安装类型不明或 macOS/Linux/MSIX 旁载版仍支持手动签名校验与更新。Microsoft Store 版仍交给商店。Minisign 不授予 SmartScreen 或 Gatekeeper 信任。
 
 ### 密钥保管
 
@@ -53,8 +53,10 @@ ZIP verifies and stages a file allowlist before replacement, preserves existing
 Lua source files, and rolls back on known replacement/launch failures. The MSI
 transaction manages its own product registration/rollback; Setup uses native
 silent installation with a local program-file recovery copy. System restart
-requests never automatically restart Windows. Alternate/custom installation
-locations remain manual.
+requests never automatically restart Windows. Custom NSIS Setup and MSI
+locations are supported only when the current-user installer registration
+and delivery marker verify the existing installation. Native updates preserve
+that exact destination; unrecognized installations retain manual updates.
 
 Planned macOS: distinguish system-managed PKG receipts from manually placed
 Janus.app bundles; verify and stage the complete signed ZIP bundle and use
