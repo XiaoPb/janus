@@ -578,6 +578,43 @@ fn validate_rtt_extent(
     Ok(())
 }
 
+const RTT_SCAN_CHUNK: usize = 16 * 1024;
+const RTT_SCAN_OVERLAP: usize = Rtt::RTT_ID.len() - 1;
+
+/// The scan reads each eligible byte once. Keep the last fifteen bytes in the
+/// host buffer so subsequent USB reads start at the natural chunk boundary.
+struct ScanWindow {
+    bytes: Vec<u8>,
+    prefix: usize,
+}
+
+impl ScanWindow {
+    fn new() -> Self {
+        Self {
+            bytes: vec![0; RTT_SCAN_CHUNK + RTT_SCAN_OVERLAP],
+            prefix: 0,
+        }
+    }
+
+    fn input(&mut self, len: usize) -> &mut [u8] {
+        &mut self.bytes[self.prefix..self.prefix + len]
+    }
+
+    fn view(&self, pos: u64, len: usize) -> (u64, &[u8]) {
+        (pos - self.prefix as u64, &self.bytes[..self.prefix + len])
+    }
+
+    fn advance(&mut self, len: usize) {
+        let end = self.prefix + len;
+        self.prefix = end.min(RTT_SCAN_OVERLAP);
+        self.bytes.copy_within(end - self.prefix..end, 0);
+    }
+
+    fn reset(&mut self) {
+        self.prefix = 0;
+    }
+}
+
 /// Resolve a control block without draining RTT data or writing target memory.
 fn resolve_metadata(
     core: &mut probe_rs::Core<'_>,
@@ -598,7 +635,7 @@ fn resolve_metadata(
         })
         .collect::<Vec<_>>();
     let scan = target.rtt_scan_regions.clone();
-    let exact = exact.or_else(|| match scan {
+    let exact = exact.or(match scan {
         ScanRegion::Exact(addr) => Some(addr),
         _ => None,
     });
@@ -625,34 +662,69 @@ fn resolve_metadata(
             .collect();
     }
     ram.sort_by_key(|r| r.start);
+    #[cfg(test)]
+    let scan_start = std::time::Instant::now();
+    #[cfg(test)]
+    eprintln!(
+        "RTT native 64-bit transfers: {}",
+        core.supports_native_64bit_access()
+    );
+    #[cfg(test)]
+    let (mut read_time, mut metadata_time, mut scanned) =
+        (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
     let mut budget = 4 * 1024 * 1024;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut found: Option<(Rtt, Catalog)> = None;
-    let mut bytes = vec![0; 16 * 1024];
+    let mut window = ScanWindow::new();
     let magic = &Rtt::RTT_ID;
     for range in ram {
+        if range.end.saturating_sub(range.start) < magic.len() as u64 {
+            continue;
+        }
+        window.reset();
         let mut pos = range.start;
-        while range.end - pos >= magic.len() as u64 {
-            let len = (range.end - pos).min(bytes.len() as u64) as usize;
+        while pos < range.end {
+            let len = (range.end - pos).min(RTT_SCAN_CHUNK as u64) as usize;
             if len > budget || std::time::Instant::now() >= deadline {
                 return Err(fail(
                     "Auto RTT scan limit reached; select ELF/AXF or enter the address",
                 ));
             }
             budget -= len;
-            core.read(pos, &mut bytes[..len])
+            #[cfg(test)]
+            let read_start = std::time::Instant::now();
+            core.read(pos, window.input(len))
                 .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
-            for (i, window) in bytes[..len].windows(magic.len()).enumerate() {
-                let addr = pos + i as u64;
-                if window != magic
-                    || addr % 4 != 0
+            #[cfg(test)]
+            {
+                read_time += read_start.elapsed();
+                scanned += len;
+            }
+            let (start, bytes) = window.view(pos, len);
+            // RTT headers are word aligned. Check only candidate positions;
+            // the overlap retains every possible cross-chunk header.
+            let first_aligned = ((4 - start % 4) % 4) as usize;
+            for (i, bytes) in bytes
+                .windows(magic.len())
+                .enumerate()
+                .skip(first_aligned)
+                .step_by(4)
+            {
+                let addr = start + i as u64;
+                if bytes != magic
                     || range.end - addr < 24
                     || found.as_ref().is_some_and(|(_, c)| c.address == addr)
                 {
                     continue;
                 }
+                #[cfg(test)]
+                let metadata_start = std::time::Instant::now();
                 validate_rtt_extent(core, addr, range.end)?;
                 let candidate = read_metadata(core, addr, true)?;
+                #[cfg(test)]
+                {
+                    metadata_time += metadata_start.elapsed();
+                }
                 if found.is_some() {
                     return Err(fail(
                         "Multiple RTT blocks found; select ELF/AXF or enter the address",
@@ -660,12 +732,18 @@ fn resolve_metadata(
                 }
                 found = Some(candidate);
             }
-            if pos + len as u64 == range.end {
-                break;
-            }
-            pos += (len - magic.len() + 1) as u64;
+            window.advance(len);
+            pos += len as u64;
         }
     }
+    #[cfg(test)]
+    eprintln!(
+        "RTT scan: {} bytes, total {:.3} ms, reads {:.3} ms, descriptors {:.3} ms",
+        scanned,
+        scan_start.elapsed().as_secs_f64() * 1000.,
+        read_time.as_secs_f64() * 1000.,
+        metadata_time.as_secs_f64() * 1000.
+    );
     found.ok_or_else(|| {
         fail("Auto could not locate RTT in selected-core RAM; select ELF/AXF or enter the address")
     })
@@ -739,13 +817,27 @@ fn with_rtt<T>(
             trial_result(rate, probe.set_speed(rate))
         })?)
     };
+    #[cfg(test)]
+    let attach_start = std::time::Instant::now();
     let mut session = probe
         .attach(config.chip.trim(), Permissions::default())
         .map_err(|e| open_error(format!("attach target: {e:#?}")))?;
+    #[cfg(test)]
+    eprintln!(
+        "RTT target attach {:.3} ms",
+        attach_start.elapsed().as_secs_f64() * 1000.
+    );
     let mut maximum = None;
     let (actual_speed_khz, (rtt, mut catalog)) = if jlink_swd && auto {
+        #[cfg(test)]
+        let rate_start = std::time::Instant::now();
         let max = detect_jlink_max(|rate| set_jlink_attached_rate(&mut session, rate))?;
         maximum = Some(max);
+        #[cfg(test)]
+        eprintln!(
+            "RTT rate negotiation {:.3} ms",
+            rate_start.elapsed().as_secs_f64() * 1000.
+        );
         stable_auto_rate(max, |rate| {
             let configured = set_jlink_attached_rate(&mut session, rate)
                 .map_err(|e| MetadataFailure::Fatal(e.into_error()))?;
@@ -1476,6 +1568,43 @@ bad"
 
     // Explicitly gated: not part of CI and never automatically opens an arbitrary probe.
     // The approved Nordic fixture recognizes only benign mode/status commands.
+    #[test]
+    fn scan_carries_fifteen_bytes_without_overlapping_usb_reads() {
+        let mut scan = ScanWindow::new();
+        let chunk = RTT_SCAN_CHUNK;
+        let base = 0x2000_0000u64;
+        let offset = chunk - 8;
+        let mut ram = vec![0u8; 2 * chunk + 3];
+        ram[offset..offset + Rtt::RTT_ID.len()].copy_from_slice(&Rtt::RTT_ID);
+        let mut found = vec![];
+        let mut reads = vec![];
+        for (step, input) in ram.chunks(chunk).enumerate() {
+            let pos = base + (step * chunk) as u64;
+            reads.push((pos, input.len()));
+            scan.input(input.len()).copy_from_slice(input);
+            let (start, bytes) = scan.view(pos, input.len());
+            found.extend(
+                bytes
+                    .windows(Rtt::RTT_ID.len())
+                    .enumerate()
+                    .filter(|(_, bytes)| *bytes == Rtt::RTT_ID)
+                    .map(|(i, _)| start + i as u64),
+            );
+            scan.advance(input.len());
+        }
+        assert_eq!(found, vec![base + offset as u64]);
+        assert_eq!(
+            reads,
+            vec![
+                (base, chunk),
+                (base + chunk as u64, chunk),
+                (base + (2 * chunk) as u64, 3)
+            ]
+        );
+        scan.reset();
+        assert_eq!(scan.view(base, 0), (base, [].as_slice()));
+    }
+
     #[test]
     fn chip_completion_limits_suggestions_and_prioritizes_exact_matches() {
         let results = chip_choices(" nRf54L15 ");
