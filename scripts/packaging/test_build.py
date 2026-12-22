@@ -97,6 +97,13 @@ class Packaging(unittest.TestCase):
         self.assertRegex(init, r'StrCmp \$0 "" [A-Za-z_]+\s+\$\{GetParent\}')
         self.assertNotRegex(init, r'StrCmp \$0 "" [+-][0-9]+')
 
+    def test_nsis_normalizes_nonexistent_directory_without_erasing_it(self):
+        source = (build.PACKAGING / "windows.nsi").read_text("utf8")
+        self.assertIn("Function NormalizeDirectory", source)
+        self.assertIn("kernel32::GetFullPathNameW", source)
+        self.assertIn("kernel32::GetLongPathNameW", source)
+        self.assertNotRegex(source, r'(?m)^\s*GetFullPathName\s+\$(?:INSTDIR|PreviousDir|OtherDir)')
+
     @unittest.skipUnless(os.name == "nt" and os.getenv("JANUS_NATIVE_INSTALLERS") == "true",
                          "requires a disposable native Windows packaging runner")
     def test_native_windows_install_upgrade_uninstall(self):
@@ -110,7 +117,7 @@ class Packaging(unittest.TestCase):
                         self.fail("Native installer tests require a clean disposable user")
                 except FileNotFoundError:
                     pass
-        setup_root = self.root / "Setup space 中文"
+        setup_root = self.root / "new parent 中文" / "Setup space 中文"
         msi_root = self.root / "MSI space 中文"
         alternate = self.root / "must not relocate"
         products = []
@@ -139,6 +146,33 @@ class Packaging(unittest.TestCase):
         def registered(key, view, root):
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | view) as handle:
                 self.assertEqual(Path(winreg.QueryValueEx(handle, "InstallLocation")[0]).resolve(), root.resolve())
+        def check_normalizer_without_payload():
+            # The helper is extracted exactly from production, but the probe has
+            # no installer payload, file writes, registry changes, or shortcuts.
+            production = (build.PACKAGING / "windows.nsi").read_text("utf8")
+            helper = "Function NormalizeDirectory" + production.split("Function NormalizeDirectory", 1)[1].split("FunctionEnd", 1)[0] + "FunctionEnd"
+            script = self.root / "normalize.nsi"
+            exe = self.root / "normalize.exe"
+            cases = [
+                (str(setup_root), str(setup_root)),
+                (str(setup_root) + "\\", str(setup_root)),
+                (str(self.root), str(self.root.resolve())),
+                (setup_root.anchor, ""),
+                ("relative\\folder", ""),
+                ("C:drive-relative", ""),
+                ("", ""),
+            ]
+            lines = ["Unicode true", '!include "FileFunc.nsh"', 'Name "Janus path probe"',
+                     f'OutFile "{exe}"', 'RequestExecutionLevel user', 'SilentInstall silent', helper, "Section"]
+            for index, (input_path, expected) in enumerate(cases):
+                lines.extend([f'Push "{input_path}"', "Call NormalizeDirectory", "Pop $0",
+                              f'StrCmp $0 "{expected}" next{index}', f"SetErrorLevel {90 + index}",
+                              "Quit", f"next{index}:"])
+            lines.extend(["SetErrorLevel 0", "SectionEnd"])
+            script.write_text("\n".join(lines), encoding="utf-8")
+            run(["makensis", "/INPUTCHARSET", "UTF8", "/V2", str(script)])
+            run([str(exe), "/S"])
+        check_normalizer_without_payload()
         def prepare(version):
             stage = self.root / version
             stage.mkdir()
@@ -163,6 +197,8 @@ class Packaging(unittest.TestCase):
             setup1, msi1 = prepare("0.0.1")
             setup2, msi2 = prepare("0.0.2")
             setup_call(setup1, setup_root)
+            msi_call("/i", msi1, f"JANUSFOLDER={setup_root}", expected=None)
+            self.assertEqual((setup_root / "janus-ui.exe").read_bytes(), b"0.0.1")
             msi_call("/i", msi1, f"JANUSFOLDER={msi_root}")
             registered(setup_key, winreg.KEY_WOW64_32KEY, setup_root)
             registered(msi_key, winreg.KEY_WOW64_64KEY, msi_root)
@@ -182,8 +218,10 @@ class Packaging(unittest.TestCase):
                 self.assertEqual((root / "janus-ui.exe").read_bytes(), b"0.0.2")
             registered(setup_key, winreg.KEY_WOW64_32KEY, setup_root)
             registered(msi_key, winreg.KEY_WOW64_64KEY, msi_root)
-            msi_call("/x", products[-1])
             run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}')
+            setup_call(setup1, msi_root, expected=5)
+            self.assertEqual((msi_root / "janus-ui.exe").read_bytes(), b"0.0.2")
+            msi_call("/x", products[-1])
             for root in (setup_root, msi_root):
                 self.assertFalse((root / "janus-ui.exe").exists())
                 self.assertEqual((root / "scripts/lua/preview-ping.lua").read_bytes(), b"user edited")
