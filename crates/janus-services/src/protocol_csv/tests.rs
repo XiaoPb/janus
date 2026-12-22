@@ -242,6 +242,7 @@ fn function_directory_must_not_be_a_link() {
 #[test]
 fn writer_rotates_before_plot_cell_budget_and_keeps_order() {
     let dir = temp("plot-budget");
+    let data_dir = dir.join("DATA");
     let width = MAX_PLOT_COLUMNS;
     let header = (0..width)
         .map(|n| format!("C{n}"))
@@ -270,6 +271,7 @@ fn writer_rotates_before_plot_cell_budget_and_keeps_order() {
     assert_eq!(status.files.len(), 2);
     let mut at = 0;
     for path in &status.files {
+        assert_eq!(path.parent(), Some(data_dir.as_path()));
         let raw = fs::read_to_string(path).unwrap();
         assert!(raw.len() <= MAX_PLOT_CSV_BYTES);
         assert_eq!(raw.lines().next(), Some(header.trim_end()));
@@ -283,13 +285,14 @@ fn writer_rotates_before_plot_cell_budget_and_keeps_order() {
         fs::remove_file(path).unwrap();
     }
     assert_eq!(at, rows);
-    fs::remove_dir(dir.join("Data")).unwrap();
+    fs::remove_dir(data_dir).unwrap();
     fs::remove_dir(dir).unwrap();
 }
 
 #[test]
 fn oversized_record_reports_first_gap_and_publishes_previous_row() {
     let dir = temp("oversized-record");
+    let data_dir = dir.join("DATA");
     let state = Arc::new(Mutex::new(ProtocolCsvStatus {
         active: true,
         queued: 2,
@@ -324,11 +327,12 @@ fn oversized_record_reports_first_gap_and_publishes_previous_row() {
     assert_eq!(status.first_gap, Some(2));
     assert_eq!((status.written, status.synced), (1, 1));
     assert_eq!(status.files.len(), 1);
+    assert_eq!(status.files[0].parent(), Some(data_dir.as_path()));
     assert_eq!(
         fs::read_to_string(&status.files[0]).unwrap(),
         "TimeMs,Field,Value,Text\r\n1,k,1,\r\n"
     );
     fs::remove_file(&status.files[0]).unwrap();
-    fs::remove_dir(dir.join("Data")).unwrap();
+    fs::remove_dir(data_dir).unwrap();
     fs::remove_dir(dir).unwrap();
 }
