@@ -2,7 +2,11 @@
 use super::*;
 use gpui_kit::{
     Anchor,
-    component::menu::{DropdownMenu, PopupMenuItem},
+    component::{
+        checkbox::Checkbox,
+        menu::{DropdownMenu, PopupMenuItem},
+        popover::Popover,
+    },
 };
 use janus_services::rtt::{
     Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_SPEED_KHZ, MIN_SPEED_KHZ, ProbeChoice,
@@ -26,6 +30,7 @@ pub(crate) struct Draft {
     extra_up: Entity<InputState>,
     down: Entity<InputState>,
     _target_inputs: Vec<gpui_kit::Subscription>,
+    extra_open: bool,
 }
 
 impl Draft {
@@ -69,6 +74,7 @@ impl Draft {
             extra_up,
             down,
             _target_inputs,
+            extra_open: false,
         }
     }
 
@@ -97,7 +103,7 @@ impl Draft {
         target.up = optional_channel(self.up.read(cx).value().trim())?;
         target.down = optional_channel(self.down.read(cx).value().trim())?;
         let extra = self.extra_up.read(cx).value();
-        target.additional_up = parse_extra_up(extra.trim())?;
+        target.additional_up = distinct_extra_up(parse_extra_up(extra.trim())?, target.up);
         (target.up.is_some() || target.down.is_some() || !target.additional_up.is_empty())
             .then_some(target)
     }
@@ -176,7 +182,7 @@ impl Draft {
     }
 
     pub fn page(&self, busy: bool, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-        let w = |zh, english| if en { english } else { zh };
+        let w = move |zh, english| if en { english } else { zh };
         let busy = busy || self.reading_channels;
         let invalid_speed = parse_speed(self.speed.read(cx).value().trim()).is_none();
         let field = |label: &'static str, value: &Entity<InputState>| {
@@ -223,34 +229,165 @@ impl Draft {
                     .disabled(busy)
                     .suffix(chip_menu),
             );
-        let location_input = self.location.clone();
-        let location_label = w(
-            "控制块：Auto、0x… 或 ELF/AXF 路径",
-            "Control block: Auto, 0x… or ELF/AXF path",
-        );
-        let location_auto = Button::new("rtt-location-auto")
-            .ghost()
-            .xsmall()
-            .label("Auto")
-            .accessibility_label(w(
-                "自动查找 RTT 控制块",
-                "Find RTT control block automatically",
-            ))
-            .disabled(busy)
-            .on_click(move |_, window, cx| {
-                location_input.update(cx, |input, cx| input.set_value("Auto", window, cx));
+        let speed_label = w("调试速率 (kHz)", "Debug speed (kHz)");
+        let speed_input = self.speed.clone();
+        let speed_menu = completion_trigger("rtt-speed-presets", speed_label, busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                let current = parse_speed(speed_input.read(cx).value().trim());
+                for (rate, label) in SPEED_PRESETS {
+                    let input = speed_input.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(current == Some(rate))
+                            .on_click(move |_, window, cx| {
+                                input.update(cx, |input, cx| input.set_value(label, window, cx))
+                            }),
+                    );
+                }
+                menu
             });
-        let location = col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(space::INSET))
-            .child(text(location_label, t.ink_muted))
-            .child(
-                crate::ui::regular_input(&self.location)
-                    .aria_label(location_label)
-                    .disabled(busy)
-                    .suffix(location_auto),
-            );
+        let speed = input_column(speed_label, t).child(
+            crate::ui::regular_input(&self.speed)
+                .aria_label(speed_label)
+                .disabled(busy)
+                .suffix(speed_menu),
+        );
+        let location_input = self.location.clone();
+        let location_label = w("控制块地址", "Control block address");
+        let open_file = cx.entity().downgrade();
+        let location_menu = completion_trigger("rtt-location-presets", location_label, busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                let current = parse_location(location_input.read(cx).value().trim());
+                let auto = location_input.clone();
+                let manual = location_input.clone();
+                let file = open_file.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Auto")
+                        .checked(current == Some(Location::Auto))
+                        .on_click(move |_, window, cx| {
+                            auto.update(cx, |input, cx| input.set_value("Auto", window, cx))
+                        }),
+                );
+                menu = menu.item(
+                    PopupMenuItem::new(w("手动输入 (0x…)", "Enter hex address (0x…)"))
+                        .checked(matches!(current, Some(Location::Address(_))))
+                        .on_click(move |_, window, cx| {
+                            manual.update(cx, |input, cx| {
+                                if !matches!(
+                                    parse_location(input.value().trim()),
+                                    Some(Location::Address(_))
+                                ) {
+                                    input.set_value("0x", window, cx);
+                                }
+                                input.focus(window, cx);
+                            })
+                        }),
+                );
+                menu.item(
+                    PopupMenuItem::new(w("选择 ELF/AXF", "Choose ELF/AXF"))
+                        .checked(matches!(current, Some(Location::Elf(_))))
+                        .on_click(move |_, window, cx| {
+                            let _ = file.update(cx, |app, cx| app.pick_rtt_elf(window, cx));
+                        }),
+                )
+            });
+        let location = input_column(location_label, t).child(
+            crate::ui::regular_input(&self.location)
+                .aria_label(location_label)
+                .disabled(busy)
+                .suffix(location_menu),
+        );
+        let extra_label = w("额外 Up 通道", "Additional Up channels");
+        let primary = optional_channel(self.up.read(cx).value().trim()).flatten();
+        let selected = parse_extra_up(self.extra_up.read(cx).value().trim());
+        let catalog = self.channel_catalog(cx);
+        let extra_trigger = completion_trigger(
+            "rtt-extra-up-menu",
+            w("选择额外 Up 通道", "Select additional Up channels"),
+            busy || catalog.is_none() || selected.is_none(),
+        );
+        let mut extra_popup = Popover::new("rtt-extra-up-popup")
+            .anchor(Anchor::TopRight)
+            .trigger(extra_trigger)
+            .open(self.extra_open && !busy && catalog.is_some() && selected.is_some())
+            .on_open_change(JanusApp::window_listener(cx, |app, open: &bool, _, cx| {
+                if let Some(draft) = app
+                    .devices_ui
+                    .network
+                    .as_mut()
+                    .and_then(|net| net.rtt_usb.as_mut())
+                {
+                    draft.extra_open = *open;
+                    cx.notify();
+                }
+            }));
+        if let (Some(catalog), Some(selected)) = (catalog, selected) {
+            let mut options = col()
+                .id("rtt-extra-up-choices")
+                .max_h(px(220.))
+                .overflow_y_scroll();
+            for ch in &catalog.up {
+                let Ok(number) = u8::try_from(ch.number) else {
+                    continue;
+                };
+                let name = ch.name.as_deref().unwrap_or("");
+                let label = if primary == Some(number) {
+                    format!("{number} · {name} · {}", w("主通道", "Primary"))
+                } else {
+                    format!("{number} · {name}")
+                };
+                options = options.child(
+                    Checkbox::new(format!("rtt-extra-up-{number}"))
+                        .label(label)
+                        .checked(primary == Some(number) || selected.contains(&number))
+                        .disabled(primary == Some(number))
+                        .on_change(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                            let Some(net) = app.devices_ui.network.as_ref() else {
+                                return;
+                            };
+                            let Some(draft) = net.rtt_usb.as_ref() else {
+                                return;
+                            };
+                            if app.route != Route::Rtt
+                                || !draft.mode_usb
+                                || draft.reading_channels
+                                || net.busy.contains(&Route::Rtt)
+                                || draft.channel_catalog(cx).is_none()
+                            {
+                                return;
+                            }
+                            let primary =
+                                optional_channel(draft.up.read(cx).value().trim()).flatten();
+                            let Some(current) =
+                                parse_extra_up(draft.extra_up.read(cx).value().trim())
+                            else {
+                                return;
+                            };
+                            let Some(next) = toggle_extra_up(current, primary, number) else {
+                                return;
+                            };
+                            draft.extra_up.clone().update(cx, |input, cx| {
+                                input.set_value(
+                                    next.iter()
+                                        .map(u8::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    window,
+                                    cx,
+                                )
+                            });
+                            cx.notify();
+                        })),
+                );
+            }
+            extra_popup = extra_popup.child(div().min_w(px(168.)).child(options));
+        }
+        let extra = input_column(extra_label, t).child(
+            crate::ui::regular_input(&self.extra_up)
+                .aria_label(extra_label)
+                .disabled(busy)
+                .suffix(extra_popup),
+        );
         let probe_label = w("USB 探针", "USB probe");
         let select = crate::pages::choice::select(
             "rtt-probe",
@@ -311,6 +448,21 @@ impl Draft {
             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                 app.inspect_rtt_channels(cx)
             }));
+        let summary = self.channel_catalog(cx).map(|catalog| {
+            let source = match parse_location(self.location.read(cx).value().trim()) {
+                Some(Location::Elf(_)) => "ELF/AXF",
+                Some(Location::Address(_)) => w("手动", "Manual"),
+                _ => "Auto",
+            };
+            text(
+                format!(
+                    "{} · {source}: {:#X}",
+                    rate_summary(&catalog.rate, en),
+                    catalog.address
+                ),
+                t.ink_muted,
+            )
+        });
         col()
             .gap(px(space::FORM_GAP))
             .child(
@@ -328,10 +480,7 @@ impl Draft {
                     .gap(px(space::MD))
                     .child(chip)
                     .child(field(w("核编号", "Core index"), &self.core))
-                    .child(field(
-                        w("调试速率 (Auto/kHz)", "Debug speed (Auto/kHz)"),
-                        &self.speed,
-                    )),
+                    .child(speed),
             )
             .children(invalid_speed.then(|| {
                 text(
@@ -342,23 +491,8 @@ impl Draft {
                     t.danger,
                 )
             }))
-            .children(self.channel_catalog(cx).map(|catalog| {
-                let source = match parse_location(self.location.read(cx).value().trim()) {
-                    Some(Location::Elf(_)) => "ELF/AXF",
-                    Some(Location::Address(_)) => w("手动", "Manual"),
-                    _ => "Auto",
-                };
-                text(
-                    format!(
-                        "{} · {source}: {:#X}",
-                        rate_summary(&catalog.rate, en),
-                        catalog.address
-                    ),
-                    t.ink_muted,
-                )
-            }))
             .child(
-                line().gap(px(space::MD)).child(location).child(
+                line().items_end().gap(px(space::MD)).child(location).child(
                     crate::ui::regular_button(Button::new("rtt-open-elf"))
                         .label(w("选择 ELF/AXF", "Choose ELF/AXF"))
                         .disabled(busy)
@@ -369,31 +503,78 @@ impl Draft {
             )
             .child(
                 line()
+                    .items_end()
                     .gap(px(space::MD))
                     .child(div().flex_1().min_w_0().child(up))
                     .child(div().flex_1().min_w_0().child(down))
                     .child(inspect),
             )
-            .child(field(
-                w(
-                    "额外 Up 通道（逗号分隔）",
-                    "Additional Up channels (comma-separated)",
-                ),
-                &self.extra_up,
-            ))
+            .child(extra)
             .child(
-                line().justify_end().gap(px(space::SM)).child(decode).child(
-                    crate::ui::regular_button(Button::new("network-rtt-usb"))
-                        .primary()
-                        .label(w("连接 RTT", "Connect RTT"))
-                        .disabled(busy || self.scanning || self.probe.is_none() || invalid_speed)
-                        .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
-                            app.connect_network(Route::Rtt, false, cx)
-                        })),
-                ),
+                line()
+                    .justify_end()
+                    .gap(px(space::SM))
+                    .child(div().flex_1().min_w_0().children(summary))
+                    .child(decode)
+                    .child(
+                        crate::ui::regular_button(Button::new("network-rtt-usb"))
+                            .primary()
+                            .label(w("连接 RTT", "Connect RTT"))
+                            .disabled(
+                                busy || self.scanning || self.probe.is_none() || invalid_speed,
+                            )
+                            .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
+                                app.connect_network(Route::Rtt, false, cx)
+                            })),
+                    ),
             )
             .into_any_element()
     }
+}
+
+const SPEED_PRESETS: [(u32, &str); 6] = [
+    (0, "Auto"),
+    (100, "100"),
+    (400, "400"),
+    (1000, "1000"),
+    (2000, "2000"),
+    (4000, "4000"),
+];
+
+fn input_column(label: &'static str, t: &Tokens) -> Div {
+    col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(space::INSET))
+        .child(text(label, t.ink_muted))
+}
+
+fn completion_trigger(key: &'static str, label: &'static str, disabled: bool) -> Button {
+    Button::new(key)
+        .ghost()
+        .xsmall()
+        .accessibility_label(label)
+        .disabled(disabled)
+        .child(Icon::new(IconId::Expand).size(px(12.)))
+}
+
+fn distinct_extra_up(mut channels: Vec<u8>, primary: Option<u8>) -> Vec<u8> {
+    let mut seen = [false; 256];
+    channels.retain(|&n| Some(n) != primary && !std::mem::replace(&mut seen[usize::from(n)], true));
+    channels
+}
+
+fn toggle_extra_up(channels: Vec<u8>, primary: Option<u8>, n: u8) -> Option<Vec<u8>> {
+    if primary == Some(n) {
+        return None;
+    }
+    let mut channels = distinct_extra_up(channels, primary);
+    if channels.contains(&n) {
+        channels.retain(|&ch| ch != n);
+    } else {
+        channels.push(n);
+    }
+    Some(channels)
 }
 
 fn same_target(a: &Config, b: &Config) -> bool {
@@ -664,6 +845,20 @@ impl JanusApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extra_up_selection_preserves_order_without_duplicates_or_primary() {
+        assert_eq!(distinct_extra_up(vec![3, 0, 2, 3], Some(0)), vec![3, 2]);
+        assert_eq!(toggle_extra_up(vec![3, 2], Some(0), 3), Some(vec![2]));
+        assert_eq!(toggle_extra_up(vec![3, 2], Some(0), 7), Some(vec![3, 2, 7]));
+        assert_eq!(toggle_extra_up(vec![3, 2], Some(0), 0), None);
+        assert!(
+            SPEED_PRESETS
+                .into_iter()
+                .all(|(n, label)| parse_speed(label) == Some(n))
+        );
+        assert_eq!(parse_speed("1234"), Some(1234));
+    }
+
     #[test]
     fn rate_summary_shows_actual_and_max_only_when_known() {
         let mut rate = RateInfo {
