@@ -5933,6 +5933,66 @@ mod csv_tab_tests {
         );
     }
     #[test]
+    fn hover_exact_gh_frame_reads_each_visible_column_with_its_own_offset_and_axis() {
+        let data = Dataset {
+            axis: Axis::Frames {
+                function_id: 1,
+                fps: 25.,
+                breaks: Default::default(),
+            },
+            x: vec![1, 2, 3, 4, 5],
+            names: (0..4).map(|i| format!("f1.algo[{i}]")).collect(),
+            values: vec![
+                vec![Some(0.), Some(0.), Some(70.), Some(0.), Some(0.)],
+                vec![Some(0.), Some(0.), Some(98.), Some(0.), Some(0.)],
+                vec![Some(0.), Some(0.), Some(-0.25), Some(0.), Some(0.)],
+                vec![Some(0.), Some(0.), None, Some(0.), Some(0.)],
+            ],
+            source_x: None,
+            blank_cells: 0,
+            na_cells: 0,
+        };
+        let mut chart = Chart::new(&data, 0..4);
+        let zone = jiff::tz::TimeZone::UTC;
+        for (i, expected) in ["70.0", "98.0", "-0.25", "\u{2014}"].iter().enumerate() {
+            assert_eq!(
+                hover_sample(&data, &chart.lines[i], 3, &zone)
+                    .split_whitespace()
+                    .next(),
+                Some(*expected)
+            );
+        }
+        assert_eq!(
+            hover_sample(&data, &chart.lines[0], 2, &zone)
+                .split_whitespace()
+                .next(),
+            Some("0.0")
+        );
+        for (i, shift) in [(0, 1), (1, -1), (2, 0)] {
+            chart.lines[i].delta = shift;
+        }
+        chart.range = (1, 6);
+        let traces = project(&data, &chart, Tokens::LIGHT, false);
+        for (i, x, value) in [(0, 4, "70.0"), (1, 2, "98.0"), (2, 3, "-0.25")] {
+            let fraction = (x - chart.range.0) as f32 / (chart.range.1 - chart.range.0) as f32;
+            assert!(
+                traces[i]
+                    .points
+                    .iter()
+                    .any(|point| (point.0 - fraction).abs() < 1e-6)
+            );
+            let sample = hover_sample(&data, &chart.lines[i], x, &zone);
+            assert_eq!(sample.split_whitespace().next(), Some(value));
+            assert!(sample.ends_with(&data.axis.display(3)));
+        }
+        assert_eq!(
+            hover_sample(&data, &chart.lines[0], 3, &zone)
+                .split_whitespace()
+                .next(),
+            Some("0.0")
+        );
+    }
+    #[test]
     fn aligned_fixture_uses_shifted_sample_for_hover_and_visible_stats() {
         let data = Import::sample().parse().unwrap();
         let mut doc = Document::build(data);
