@@ -35,6 +35,8 @@ cargo run -p janus-ui --locked
 
 Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 24.04 x64：tar.gz / DEB / AppImage（从 v0.2.0 起）。
 
+Windows Setup 和 MSI 首次安装时可以选择安装目录，后续同类型安装包的更新保留原路径。macOS PKG 支持安装位置选项，ZIP、DMG、AppImage 和 tar.gz 可按需放置；DEB 仍使用系统标准安装目录。
+
 ## 功能
 
 | 工作流 | 能做什么 |
@@ -42,11 +44,11 @@ Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 2
 | 连接与调试 | 串口、BLE GATT、TCP 客户端与服务端、RFC 2217、RTT、MQTT 3.1.1 / 5.0；支持收发、查看和记录数据。 |
 | 协议与波形 | 将协议绑定到设备，查看解析后的实时曲线并记录 CSV；也可按 CSV 内容导入本地 UTF-8 文件进行比较。 |
 | 自动化 | 保存命令和发送序列，设置定时发送与自动回复，或使用可选的 Lua 脚本运行器。 |
-| 外观与工作区 | 可选择整窗背景图与窗口材质，独立调节组件透明度，支持独立窗口和浅色/深色外观。 |
+| 外观与工作区 | 可选择整窗背景图与窗口材质，独立调节组件透明度，支持独立窗口和浅色/深色外观；侧栏收起时悬停图标即可查看功能名称。 |
 | 本机 AI 接入 | 本机 MCP 按访问等级和能力授权连接客户端。 |
 | 设备工具 | 使用 SMP / MCUmgr 或 Goodix OTA 页面准备升级并核对结果；升级前请确认固件与设备匹配。 |
 
-RTT 支持本地 J-Link 桥接和 USB 探针直连；可自动定位控制块、选择芯片、调试速率及多个 Up 通道，底部区分启用与未启用通道。详见 [RTT 使用说明](docs/help/modules/rtt.md)。目前实际硬件验收为 Windows nRF54L15 DK / J-Link，其他平台及探针按各自驱动要求使用。
+RTT 支持本地 J-Link 桥接和 USB 探针直连，首次打开默认 USB 直连并自动枚举探针，不会自动连接目标；可自动定位控制块、选择芯片、调试速率及多个 Up 通道，底部区分启用与未启用通道。详见 [RTT 使用说明](docs/help/modules/rtt.md)。目前实际硬件验收为 Windows nRF54L15 DK / J-Link，其他平台及探针按各自驱动要求使用。
 
 MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start、会话过期和高级订阅选项。支持在同一进程内恢复会话，不支持应用重启后接续。
 
