@@ -13,13 +13,13 @@
 ## USB 直连
 
 - 生产路径使用 `probe-rs 0.32.0`。只在用户主动点击后枚举 USB 探针、读取通道或连接；不会后台扫描。使用默认权限附加用户指定芯片与核，不主动重置、烧录、解除保护或更换驱动。
-- 控制块使用 4 字节对齐的手工地址，或读取本地 ELF 的 `_SEGGER_RTT` 符号。地址必须落在目标 RAM 中；不自动遍历目标 RAM。
+- 控制块默认 Auto，也可输入 4 字节对齐的手工地址，或读取 ELF/AXF 中的 `_SEGGER_RTT`。地址与描述符须落在所选核心的 RAM 中。
 - Up/Down 可分别禁用或选择实际编号，稀疏编号不是数组下标。通道探查只读元数据。联网后的发送成功只表示字节写入选定 Down 缓冲区；满缓冲区最多等待 500ms，超时报已写字节，不自动重放。
 - 一支探针同一时间只打开一个 USB 直连会话，单会话可同时比较多条 Up 通道，但只选一条主 Up 接入解析和录制；一条 Down 用于发送。与桥接共用设备页、原始收发和会话生命周期。实际探针、驱动、目标核仍需独立实测。
 
 ## 后续实施
 
-1. **定位扩展：**真机覆盖显式地址和匹配 ELF 后，再评估受控 RAM 范围扫描。
+1. **定位：**支持 Auto 受控 RAM 扫描、ELF/AXF 和手工地址。
 2. **多通道：**同一探针多 Up 监看已由单一后端轮询并按通道分发；下行一次指定一个通道，后续硬件验收需覆盖稀疏编号和大流量。
 3. **上层接入：**以设备会话复用收发和录制；协议、波形与 VT100 复用会话路径；USB defmt 使用 ELF 解码视图，原始数据不被替换；Lua 可按手动授权使用已连接会话；MCP 使用独立权限接入已打开的会话，不继承 TCP 授权，也不替代操作者打开探针，不因 L0 可收发就视为全部已支持。
 4. **平台：**桥接用系统 TCP；直连逐台确认 Windows USB 驱动适配、Linux udev 权限和 macOS 真机行为。Janus 不自动替换 J-Link 驱动或申请管理员权限。
@@ -40,7 +40,7 @@
 - The previous default J-Link rate was 400 kHz and the transport waited 10 ms for commands before every RX read, even with pending ring data. On a fake ready backlog of 160 alternating-channel chunks, only 74 chunks arrived in 800 ms before the fix.
 - Default Auto; manual values 100–50000 kHz; configure via probe-rs before RTT (J-Link SWD after normal attach, other probes before attach); reject unsupported rates rather than silently lowering them. The channel catalog key includes the chosen speed. The transport polls commands once per iteration; after useful RX/TX it immediately polls again, yields after 16 productive iterations, and waits 10 ms only when idle. A full Down ring retains the bounded 500 ms write deadline; no automatic replay or unbounded userspace queue.
 - Baseline is separate from Janus: the NCS 3.0.0 nRF54L15DK fixture has 3 Up/2 Down; vendor J-Link requested 4 MHz (later DLL readback reported 2 MHz) 30 s at 500 Hz per waveform/binary stream measured 14989 frames per stream, zero internal sequence gaps, zero additional target drops/skip counters. Vendor 400 kHz 5 s had 184 extra binary drops; this is not Janus evidence.
-- For authorized physical A/B use the ignored `rtt::tests::physical_rtt_fixture_benchmark` in the transport test binary. Explicit `JANUS_RTT_PHYSICAL=approved`, `JANUS_RTT_SERIAL`, `JANUS_RTT_CHIP`, `JANUS_RTT_ELF`, `JANUS_RTT_SPEED_KHZ` (auto or explicit kHz), `JANUS_RTT_DURATION_SECS` (5–30), `JANUS_RTT_PUMP=legacy|adaptive`, and a new absolute `JANUS_RTT_OUTPUT` directory are required. The benchmark reads 3 Up, uses Down0 benign fixture mode commands, records raw streams and compares target counters between FAST/NORMAL, then attempts restoring normal and closes. Never run in CI or while another debugger owns the probe. On this known fixture adaptive Auto requires detected max 2000 and actual 1000, zero measured target drops and sequence gaps; adaptive manual 1000/2000 and supported 4000 also require zero. 400 and legacy runs report losses rather than silently ignoring them.
+- For authorized physical A/B use the ignored `rtt::tests::physical_rtt_fixture_benchmark` in the transport test binary. Explicit `JANUS_RTT_PHYSICAL=approved`, `JANUS_RTT_SERIAL`, `JANUS_RTT_CHIP`, `JANUS_RTT_ELF`, `JANUS_RTT_SPEED_KHZ` (auto or explicit kHz), `JANUS_RTT_DURATION_SECS` (5–30), `JANUS_RTT_PUMP=legacy|adaptive`, and a new absolute `JANUS_RTT_OUTPUT` directory are required. Optionally set `JANUS_RTT_LOCATION=auto|manual`; otherwise the fixture uses ELF/AXF. The benchmark reads 3 Up, uses Down0 benign fixture mode commands, records raw streams and compares target counters between FAST/NORMAL, then attempts restoring normal and closes. Never run in CI or while another debugger owns the probe. On this known fixture adaptive Auto requires detected max 2000 and actual 1000, zero measured target drops and sequence gaps; adaptive manual 1000/2000 and supported 4000 also require zero. 400 and legacy runs report losses rather than silently ignoring them.
 
 The probe-rs 0.32 J-Link GET_SPEEDS response depends on the physical interface, which is selected during normal attach; the generic Probe API disallows rate changes after attachment. Use the public ArmDebugInterface/DapProbe control for J-Link SWD and validate its reported rate. Never bypass an unsupported-rate check. Vendor J-Link may accept a requested 4000 kHz without guaranteeing it actually runs at that rate.
 
@@ -92,3 +92,10 @@ The two Auto runs decoded 60084 frames in 60.109 seconds with no measured new ri
 The exact isolated Release candidate was exercised against the already approved physical PCA10156 board. The USB Direct form opened with Auto as its default; reading channels displayed Auto, actual 1000 kHz and probe maximum 2000 kHz. A direct connection attempt with manual 4000 kHz showed the precise red error `open failed: probe does not support debug speed 4000 kHz` and created no session. Returning the field to Auto opened the three-Up session with the accessible caption `RTT nRF54L15 · 1000/2000 kHz`; Down0 ping produced the live received PONG at local time 01:03:19.870. The test disconnected and left the Auto setup page ready for another explicit connection. No unsupported-rate fallback, firmware reset or flashing was performed during this GUI acceptance.
 
 Final Release regression: transport 83 passed / 8 ignored; services 223 passed / 3 ignored; RTT-specific transport 14 passed / 1 physical ignored, then manually gated physical runs separately passed; RTT UI 3/3 and embedded Help 10/10; full UI 741 passed / 11 ignored / 1 known pre-existing MQTT MessagePack failure described above. Strict Release Clippy for transport and UI all features passed. The actual hardware benchmark executable used for Auto and manual comparisons has SHA-256 B6151D0A89CC998079770FBAAF64DF1BD8666DA8119A16E400A82E31B8901DE2.
+
+
+### USB control block discovery
+
+Auto is the default. The scan uses selected-core non-alias RAM, intersects explicit chip RTT ranges and rejects empty ranges. Limit scanning to 4 MiB, 16 KiB chunks with magic overlap, and a soft 15 s deadline. Require a unique candidate and two consistent static catalog reads; manual and ELF/AXF remain exact and never silently fall back.
+
+Windows nRF54L15 DK USB acceptance: the native setup page resolved Auto, ELF, AXF (same fixture ELF contents with an AXF extension), and manual `0x20001100` to the same verified block. Each hardware benchmark enumerated 3 Up / 2 Down, received PONG, and compared accepted versus observed high-rate frames for approximately five seconds. Across all four runs, 20,143 frames matched with zero new firmware drops, sequence gaps, or scheduler skips. The fixture was returned to its normal rate and the probe released.

@@ -103,3 +103,6 @@
 - Auto RTT SWD rate: on J-Link, bounded monotonic search via public post-attach DAP set_speed (16 attempts at most; only UnsupportedSpeed narrows) and start at half detected/max-capped rate, then validate two read-only static catalogs. Only explicit recoverable transport/read failures permit lower-rate retry. Never consume RTT rings for rate negotiation, mask permission/configuration/malformed errors, or silently downgrade manual values. Other probes use bounded conservative defaults and never claim a detected max.
 
 - Auto physical repeatability: the test J-Link OB reported max 2000 kHz, Auto selected 1000 twice; two fresh 30-second connections matched host/target counts for 60084 total waveform/binary frames with no new drops/gaps/skips. Manual 2000 succeeded; manual 4000 rejected without sending.
+
+
+- USB RTT Auto address resolution must not assume the RAM base is the control block. Use selected-core non-alias RAM and probe-rs RTT scan metadata; never broaden an explicitly empty range. ELF and AXF are both ELF-object inputs for `_SEGGER_RTT`, regardless of extension.

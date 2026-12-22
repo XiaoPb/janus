@@ -1,5 +1,9 @@
 //! Explicit setup for a native RTT session. Rendering never scans or opens a probe.
 use super::*;
+use gpui_kit::{
+    Anchor,
+    component::menu::{DropdownMenu, PopupMenuItem},
+};
 use janus_services::rtt::{
     Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_SPEED_KHZ, MIN_SPEED_KHZ, ProbeChoice,
     ProbeId, RateInfo,
@@ -21,11 +25,33 @@ pub(crate) struct Draft {
     up: Entity<InputState>,
     extra_up: Entity<InputState>,
     down: Entity<InputState>,
+    _target_inputs: Vec<gpui_kit::Subscription>,
 }
 
 impl Draft {
     pub fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
         let mut input = |value: String| cx.new(|cx| InputState::new(w, cx).default_value(value));
+        let chip = input("".into());
+        let core = input("0".into());
+        let speed = input(if DEFAULT_SPEED_KHZ == 0 {
+            "Auto".into()
+        } else {
+            DEFAULT_SPEED_KHZ.to_string()
+        });
+        let location = input("Auto".into());
+        let up = input("0".into());
+        let extra_up = input("".into());
+        let down = input("".into());
+        let _target_inputs = [&chip, &core, &speed, &location]
+            .into_iter()
+            .map(|field| {
+                cx.subscribe(field, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
         Self {
             mode_usb: false,
             defmt: false,
@@ -35,17 +61,14 @@ impl Draft {
             catalog: None,
             probes: Vec::new(),
             probe: None,
-            chip: input("".into()),
-            core: input("0".into()),
-            speed: input(if DEFAULT_SPEED_KHZ == 0 {
-                "Auto".into()
-            } else {
-                DEFAULT_SPEED_KHZ.to_string()
-            }),
-            location: input("".into()),
-            up: input("0".into()),
-            extra_up: input("".into()),
-            down: input("".into()),
+            chip,
+            core,
+            speed,
+            location,
+            up,
+            extra_up,
+            down,
+            _target_inputs,
         }
     }
 
@@ -168,6 +191,66 @@ impl Draft {
                         .disabled(busy),
                 )
         };
+        let chip_label = w("芯片型号", "Target chip");
+        let chip_input = self.chip.clone();
+        let chip_menu = Button::new("rtt-chip-choices")
+            .ghost()
+            .xsmall()
+            .child(Icon::new(IconId::Expand).size(px(12.)))
+            .accessibility_label(w("搜索芯片", "Search chips"))
+            .disabled(busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                let options = janus_services::rtt::chip_choices(&chip_input.read(cx).value());
+                menu = menu.scrollable(true).max_h(px(240.));
+                for name in options {
+                    let field = chip_input.clone();
+                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                        move |_, window, cx| {
+                            field.update(cx, |input, cx| input.set_value(name.clone(), window, cx))
+                        },
+                    ));
+                }
+                menu
+            });
+        let chip = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(space::INSET))
+            .child(text(chip_label, t.ink_muted))
+            .child(
+                crate::ui::regular_input(&self.chip)
+                    .aria_label(chip_label)
+                    .disabled(busy)
+                    .suffix(chip_menu),
+            );
+        let location_input = self.location.clone();
+        let location_label = w(
+            "控制块：Auto、0x… 或 ELF/AXF 路径",
+            "Control block: Auto, 0x… or ELF/AXF path",
+        );
+        let location_auto = Button::new("rtt-location-auto")
+            .ghost()
+            .xsmall()
+            .label("Auto")
+            .accessibility_label(w(
+                "自动查找 RTT 控制块",
+                "Find RTT control block automatically",
+            ))
+            .disabled(busy)
+            .on_click(move |_, window, cx| {
+                location_input.update(cx, |input, cx| input.set_value("Auto", window, cx));
+            });
+        let location = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(space::INSET))
+            .child(text(location_label, t.ink_muted))
+            .child(
+                crate::ui::regular_input(&self.location)
+                    .aria_label(location_label)
+                    .disabled(busy)
+                    .suffix(location_auto),
+            );
         let probe_label = w("USB 探针", "USB probe");
         let select = crate::pages::choice::select(
             "rtt-probe",
@@ -243,7 +326,7 @@ impl Draft {
             .child(
                 line()
                     .gap(px(space::MD))
-                    .child(field(w("芯片型号", "Target chip"), &self.chip))
+                    .child(chip)
                     .child(field(w("核编号", "Core index"), &self.core))
                     .child(field(
                         w("调试速率 (Auto/kHz)", "Debug speed (Auto/kHz)"),
@@ -259,28 +342,30 @@ impl Draft {
                     t.danger,
                 )
             }))
-            .children(
-                self.channel_catalog(cx)
-                    .map(|catalog| text(rate_summary(&catalog.rate, en), t.ink_muted)),
-            )
-            .child(
-                line()
-                    .gap(px(space::MD))
-                    .child(field(
-                        w(
-                            "控制块地址（0x…）或 ELF 路径",
-                            "Control block address (0x…) or ELF path",
-                        ),
-                        &self.location,
-                    ))
-                    .child(
-                        crate::ui::regular_button(Button::new("rtt-open-elf"))
-                            .label(w("选择 ELF", "Choose ELF"))
-                            .disabled(busy)
-                            .on_click(JanusApp::window_listener(cx, |app, _, window, cx| {
-                                app.pick_rtt_elf(window, cx)
-                            })),
+            .children(self.channel_catalog(cx).map(|catalog| {
+                let source = match parse_location(self.location.read(cx).value().trim()) {
+                    Some(Location::Elf(_)) => "ELF/AXF",
+                    Some(Location::Address(_)) => w("手动", "Manual"),
+                    _ => "Auto",
+                };
+                text(
+                    format!(
+                        "{} · {source}: {:#X}",
+                        rate_summary(&catalog.rate, en),
+                        catalog.address
                     ),
+                    t.ink_muted,
+                )
+            }))
+            .child(
+                line().gap(px(space::MD)).child(location).child(
+                    crate::ui::regular_button(Button::new("rtt-open-elf"))
+                        .label(w("选择 ELF/AXF", "Choose ELF/AXF"))
+                        .disabled(busy)
+                        .on_click(JanusApp::window_listener(cx, |app, _, window, cx| {
+                            app.pick_rtt_elf(window, cx)
+                        })),
+                ),
             )
             .child(
                 line()
@@ -392,6 +477,9 @@ fn optional_channel(value: &str) -> Option<Option<u8>> {
 }
 
 fn parse_location(value: &str) -> Option<Location> {
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+        return Some(Location::Auto);
+    }
     if let Some(hex) = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
@@ -616,6 +704,9 @@ mod tests {
             parse_location("0x20000300"),
             Some(Location::Address(0x20000300))
         ));
+        assert_eq!(parse_location("Auto"), Some(Location::Auto));
+        assert_eq!(parse_location(""), Some(Location::Auto));
+        assert_eq!(parse_location("aUtO"), Some(Location::Auto));
         assert!(parse_location("0xZZ").is_none());
         assert!(parse_location("relative.elf").is_none());
         assert_eq!(optional_channel(""), Some(None));

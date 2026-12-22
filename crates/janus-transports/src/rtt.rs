@@ -72,6 +72,7 @@ pub fn list_probes() -> Vec<ProbeChoice> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Location {
+    Auto,
     Address(u64),
     Elf(PathBuf),
 }
@@ -109,6 +110,7 @@ pub struct RateInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
+    pub address: u64,
     pub up: Vec<ChannelInfo>,
     pub down: Vec<ChannelInfo>,
     pub rate: RateInfo,
@@ -133,6 +135,7 @@ impl Drop for Claim {
 
 fn address(location: &Location) -> Result<u64> {
     let addr = match location {
+        Location::Auto => return Err(invalid("Auto requires a connected target")),
         Location::Address(addr) => *addr,
         Location::Elf(path) => {
             let file = std::fs::File::open(path).map_err(open_error)?;
@@ -152,6 +155,40 @@ fn address(location: &Location) -> Result<u64> {
         return Err(invalid("invalid RTT control block address"));
     }
     Ok(addr)
+}
+
+/// Find useful completion choices without rendering thousands of items.
+pub fn chip_choices(query: &str) -> Vec<String> {
+    static CHIPS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+        let registry = probe_rs::config::Registry::from_builtin_families();
+        let mut chips = registry
+            .families()
+            .iter()
+            .flat_map(|family| &family.variants)
+            .flat_map(|chip| std::iter::once(&chip.name).chain(chip.package_variants.iter()))
+            .map(|name| (name.to_ascii_lowercase(), name.clone()))
+            .collect::<Vec<_>>();
+        chips.sort_unstable();
+        chips.dedup_by(|a, b| a.0 == b.0);
+        chips
+    });
+    let query = query.trim().to_ascii_lowercase();
+    CHIPS
+        .iter()
+        .filter(|(key, _)| key == &query)
+        .chain(
+            CHIPS
+                .iter()
+                .filter(|(key, _)| key != &query && key.starts_with(&query)),
+        )
+        .chain(
+            CHIPS
+                .iter()
+                .filter(|(key, _)| !key.starts_with(&query) && key.contains(&query)),
+        )
+        .take(48)
+        .map(|(_, name)| name.clone())
+        .collect()
 }
 
 fn invalid(message: &str) -> TransportError {
@@ -474,6 +511,7 @@ fn metadata_error(addr: u64, error: probe_rs::rtt::Error) -> MetadataFailure {
 
 fn channel_catalog(rtt: &mut Rtt) -> Catalog {
     Catalog {
+        address: rtt.ptr(),
         up: rtt
             .up_channels()
             .iter()
@@ -518,6 +556,121 @@ fn read_metadata(
     Ok((rtt, catalog))
 }
 
+// The probe-rs RTT layout uses a 24-byte header plus one descriptor per
+// advertised channel. Check the length before allowing descriptor reads.
+fn validate_rtt_extent(
+    core: &mut probe_rs::Core<'_>,
+    addr: u64,
+    limit: u64,
+) -> std::result::Result<(), MetadataFailure> {
+    use probe_rs::MemoryInterface;
+    let mut counts = [0u32; 2];
+    core.read_32(addr + 16, &mut counts)
+        .map_err(|e| metadata_error(addr, e.into()))?;
+    let descriptor_size = if core.is_64_bit() { 32 } else { 24 };
+    if counts.into_iter().any(|n| n > 255)
+        || limit - addr < 24 + descriptor_size * (u64::from(counts[0]) + u64::from(counts[1]))
+    {
+        return Err(MetadataFailure::Fatal(invalid(
+            "RTT channel descriptors exceed the valid RAM range",
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a control block without draining RTT data or writing target memory.
+fn resolve_metadata(
+    core: &mut probe_rs::Core<'_>,
+    index: usize,
+    exact: Option<u64>,
+    twice: bool,
+) -> std::result::Result<(Rtt, Catalog), MetadataFailure> {
+    use probe_rs::{MemoryInterface, rtt::ScanRegion};
+    let fail = |message| MetadataFailure::Fatal(invalid(message));
+    let target = core.target();
+    let name = &target.cores[index].name;
+    let mut ram = target
+        .memory_map
+        .iter()
+        .filter_map(|region| match region {
+            MemoryRegion::Ram(r) if !r.is_alias && r.cores.contains(name) => Some(r.range.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let scan = target.rtt_scan_regions.clone();
+    let exact = exact.or_else(|| match scan {
+        ScanRegion::Exact(addr) => Some(addr),
+        _ => None,
+    });
+    if let Some(addr) = exact {
+        let end = ram
+            .iter()
+            .filter(|r| r.start <= addr && addr.checked_add(24).is_some_and(|end| end <= r.end))
+            .map(|r| r.end)
+            .max()
+            .ok_or_else(|| fail("RTT address is outside the selected core's RAM"))?;
+        validate_rtt_extent(core, addr, end)?;
+        return read_metadata(core, addr, twice);
+    }
+    if let ScanRegion::Ranges(ranges) = scan {
+        ram = ram
+            .iter()
+            .flat_map(|r| {
+                ranges.iter().filter_map(move |s| {
+                    let start = r.start.max(s.start);
+                    let end = r.end.min(s.end);
+                    (start < end).then_some(start..end)
+                })
+            })
+            .collect();
+    }
+    ram.sort_by_key(|r| r.start);
+    let mut budget = 4 * 1024 * 1024;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut found: Option<(Rtt, Catalog)> = None;
+    let mut bytes = vec![0; 16 * 1024];
+    let magic = &Rtt::RTT_ID;
+    for range in ram {
+        let mut pos = range.start;
+        while range.end - pos >= magic.len() as u64 {
+            let len = (range.end - pos).min(bytes.len() as u64) as usize;
+            if len > budget || std::time::Instant::now() >= deadline {
+                return Err(fail(
+                    "Auto RTT scan limit reached; select ELF/AXF or enter the address",
+                ));
+            }
+            budget -= len;
+            core.read(pos, &mut bytes[..len])
+                .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
+            for (i, window) in bytes[..len].windows(magic.len()).enumerate() {
+                let addr = pos + i as u64;
+                if window != magic
+                    || addr % 4 != 0
+                    || range.end - addr < 24
+                    || found.as_ref().is_some_and(|(_, c)| c.address == addr)
+                {
+                    continue;
+                }
+                validate_rtt_extent(core, addr, range.end)?;
+                let candidate = read_metadata(core, addr, true)?;
+                if found.is_some() {
+                    return Err(fail(
+                        "Multiple RTT blocks found; select ELF/AXF or enter the address",
+                    ));
+                }
+                found = Some(candidate);
+            }
+            if pos + len as u64 == range.end {
+                break;
+            }
+            pos += (len - magic.len() + 1) as u64;
+        }
+    }
+    found.ok_or_else(|| {
+        fail("Auto could not locate RTT in selected-core RAM; select ELF/AXF or enter the address")
+    })
+}
+
 fn set_jlink_attached_rate(
     session: &mut probe_rs::Session,
     requested: u32,
@@ -550,10 +703,13 @@ fn with_rtt<T>(
     if config.speed_khz != 0 && !(MIN_SPEED_KHZ..=MAX_SPEED_KHZ).contains(&config.speed_khz) {
         return Err(invalid("RTT debug speed must be Auto or 100..50000 kHz"));
     }
-    let addr = address(&config.location)?;
+    let addr = match config.location {
+        Location::Auto => None,
+        _ => Some(address(&config.location)?),
+    };
     #[cfg(test)]
     eprintln!(
-        "RTT resolved control block {addr:#x}, target {}, core {}",
+        "RTT resolved control block {addr:x?}, target {}, core {}",
         config.chip, config.core
     );
     let _owner = Claim::take(&config.probe)?;
@@ -586,17 +742,6 @@ fn with_rtt<T>(
     let mut session = probe
         .attach(config.chip.trim(), Permissions::default())
         .map_err(|e| open_error(format!("attach target: {e:#?}")))?;
-    let end = addr + Rtt::control_block_size() as u64;
-    {
-        let core = session
-            .core(config.core)
-            .map_err(|e| open_error(format!("open core: {e}")))?;
-        if !core.target().memory_map.iter().any(|region| {
-            matches!(region, MemoryRegion::Ram(ram) if ram.range.start <= addr && end <= ram.range.end)
-        }) {
-            return Err(invalid("RTT control block address is outside the target RAM map"));
-        }
-    }
     let mut maximum = None;
     let (actual_speed_khz, (rtt, mut catalog)) = if jlink_swd && auto {
         let max = detect_jlink_max(|rate| set_jlink_attached_rate(&mut session, rate))?;
@@ -608,7 +753,7 @@ fn with_rtt<T>(
             let mut core = session
                 .core(config.core)
                 .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
-            read_metadata(&mut core, addr, true)
+            resolve_metadata(&mut core, config.core, addr, true)
         })?
     } else {
         let actual = if let Some(rate) = initial_speed {
@@ -621,7 +766,8 @@ fn with_rtt<T>(
         let mut core = session.core(config.core).map_err(open_error)?;
         (
             actual,
-            read_metadata(&mut core, addr, auto).map_err(MetadataFailure::into_error)?,
+            resolve_metadata(&mut core, config.core, addr, auto)
+                .map_err(MetadataFailure::into_error)?,
         )
     };
     catalog.rate = RateInfo {
@@ -1331,6 +1477,19 @@ bad"
     // Explicitly gated: not part of CI and never automatically opens an arbitrary probe.
     // The approved Nordic fixture recognizes only benign mode/status commands.
     #[test]
+    fn chip_completion_limits_suggestions_and_prioritizes_exact_matches() {
+        let results = chip_choices(" nRf54L15 ");
+        assert!(
+            results
+                .first()
+                .is_some_and(|name| name.eq_ignore_ascii_case("nRF54L15"))
+        );
+        assert_eq!(chip_choices("").len(), 48);
+        assert!(!chip_choices("54L15").is_empty());
+        assert!(chip_choices("not_a_real_chip").is_empty());
+    }
+
+    #[test]
     #[ignore = "physical nRF54L15 RTT fixture; explicit probe/ELF/output/duration permission required"]
     fn physical_rtt_fixture_benchmark() {
         assert_eq!(
@@ -1356,6 +1515,7 @@ bad"
         let waveform_fixture =
             PathBuf::from(std::env::var_os("JANUS_RTT_ELF").expect("matching ELF"));
         assert!(waveform_fixture.is_absolute());
+        let expected_address = address(&Location::Elf(waveform_fixture.clone())).unwrap();
         let output =
             PathBuf::from(std::env::var_os("JANUS_RTT_OUTPUT").expect("new output directory"));
         assert!(output.is_absolute() && !output.exists());
@@ -1370,7 +1530,13 @@ bad"
             chip: std::env::var("JANUS_RTT_CHIP").expect("exact target chip"),
             core: 0,
             speed_khz: speed,
-            location: Location::Elf(waveform_fixture),
+            location: match std::env::var("JANUS_RTT_LOCATION").as_deref() {
+                Ok("auto") => Location::Auto,
+                Ok("manual") => {
+                    Location::Address(address(&Location::Elf(waveform_fixture)).unwrap())
+                }
+                _ => Location::Elf(waveform_fixture),
+            },
             up: Some(0),
             additional_up: vec![1, 2],
             down: Some(0),
@@ -1418,8 +1584,15 @@ bad"
         let mut fixture_confirmed = false;
         let mut rate_info = RateInfo::default();
         let result = (|| -> std::result::Result<(), String> {
-            fixture_collect(&events, &mut raw, Duration::from_secs(2), None)?;
+            fixture_collect(&events, &mut raw, Duration::from_secs(20), Some("TICK"))?;
             let c = cache.get().ok_or("no native channel catalog")?;
+            if c.address != expected_address {
+                return Err(format!(
+                    "resolved {:#x}, expected {expected_address:#x}",
+                    c.address
+                ));
+            }
+            eprintln!("RTT control block verified at {:#x}", c.address);
             let matches =
                 |channels: &[ChannelInfo], expected: &[(&str, usize)]| {
                     channels.len() == expected.len()
@@ -1442,6 +1615,11 @@ bad"
                 );
             }
             fixture_confirmed = true;
+            session
+                .send(SendRequest::bytes(b"ping\n".to_vec()))
+                .map_err(|e| e.to_string())?;
+            fixture_collect(&events, &mut raw, Duration::from_secs(5), Some("PONG"))?;
+            eprintln!("verified RTT PONG");
             rate_info = c.rate.clone();
             session
                 .send(SendRequest::bytes(b"normal\nstats\n".to_vec()))
