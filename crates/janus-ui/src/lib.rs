@@ -147,6 +147,7 @@ pub struct JanusApp {
 
     events: mpsc::Receiver<AppEvent>,
     runtime_log_failed: bool,
+    session_log: runtime_log::SessionEvents,
     devices: Vec<DeviceTab>,
     live_tab: Option<DeviceId>,
     live_wire: (u64, u64),
@@ -469,6 +470,7 @@ impl JanusApp {
 
             events,
             runtime_log_failed: runtime_log::failed(),
+            session_log: runtime_log::SessionEvents::default(),
             devices: vec![DeviceTab {
                 device_id: 0,
                 port_name: active_port.clone(),
@@ -1009,9 +1011,11 @@ impl JanusApp {
         }
         while let Ok(event) = self.events.try_recv() {
             self.preferences.mcp_resident.observe(&event);
+            if let Some(event) = self.session_log.event(&event) {
+                runtime_log::emit(event);
+            }
             match event {
                 AppEvent::Connected { device_id, .. } => {
-                    runtime_log::emit(runtime_log::Event::SerialConnected);
                     if let Some(device) = self
                         .devices
                         .iter_mut()
@@ -1022,7 +1026,6 @@ impl JanusApp {
                     changed = true;
                 }
                 AppEvent::Disconnected { device_id, reason } => {
-                    runtime_log::emit(runtime_log::Event::SerialDisconnected);
                     if let Some(device) = self
                         .devices
                         .iter_mut()
@@ -1046,7 +1049,6 @@ impl JanusApp {
                     changed = true;
                 }
                 AppEvent::Error { device_id, error } => {
-                    runtime_log::emit(runtime_log::Event::SerialError);
                     if self
                         .devices
                         .iter()

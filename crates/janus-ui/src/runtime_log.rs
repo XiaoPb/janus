@@ -66,9 +66,6 @@ pub(crate) enum Event {
     WindowReady,
     BleScanStarted,
     BleScanFailed,
-    SerialConnected,
-    SerialDisconnected,
-    SerialError,
     TransportOpened(Transport),
     TransportClosed(Transport),
     TransportError(Transport),
@@ -77,10 +74,12 @@ pub(crate) enum Event {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Transport {
+    Uart,
     Ble,
     Tcp,
     Rtt,
     Mqtt,
+    CsvReplay,
     Other,
 }
 
@@ -95,13 +94,62 @@ impl Transport {
         }
     }
 
+    fn from_type(kind: janus_core::TransportType) -> Self {
+        use janus_core::TransportType;
+        match kind {
+            TransportType::Serial => Self::Uart,
+            TransportType::BleNative | TransportType::BleAt => Self::Ble,
+            TransportType::Tcp => Self::Tcp,
+            TransportType::Rtt => Self::Rtt,
+            TransportType::Mqtt => Self::Mqtt,
+            TransportType::CsvReplay => Self::CsvReplay,
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
+            Self::Uart => "uart",
             Self::Ble => "ble",
             Self::Tcp => "tcp",
             Self::Rtt => "rtt",
             Self::Mqtt => "mqtt",
+            Self::CsvReplay => "csv_replay",
             Self::Other => "other",
+        }
+    }
+}
+
+/// Low-rate connection lifecycle events from the ordered application event bus.
+#[derive(Default)]
+pub(crate) struct SessionEvents {
+    // An error/close event carries only a device ID. The Connected event
+    // precedes them on this bus. Retire IDs on close, never guess a category.
+    active: std::collections::HashMap<janus_core::DeviceId, Transport>,
+}
+
+impl SessionEvents {
+    pub(crate) fn event(&mut self, event: &janus_services::AppEvent) -> Option<Event> {
+        use janus_services::AppEvent;
+
+        match event {
+            AppEvent::Connected {
+                device_id,
+                transport,
+            } => {
+                let kind = Transport::from_type(*transport);
+                self.active.insert(*device_id, kind);
+                Some(Event::TransportOpened(kind))
+            }
+            AppEvent::Disconnected { device_id, .. } => Some(Event::TransportClosed(
+                self.active.remove(device_id).unwrap_or(Transport::Other),
+            )),
+            AppEvent::Error { device_id, .. } => Some(Event::TransportError(
+                self.active
+                    .get(device_id)
+                    .copied()
+                    .unwrap_or(Transport::Other),
+            )),
+            _ => None,
         }
     }
 }
@@ -118,9 +166,6 @@ impl Event {
             Self::WindowReady => (Level::Trace, "window_ready", "-"),
             Self::BleScanStarted => (Level::Debug, "ble_scan_started", "-"),
             Self::BleScanFailed => (Level::Warn, "ble_scan_failed", "-"),
-            Self::SerialConnected => (Level::Info, "session_opened", "uart"),
-            Self::SerialDisconnected => (Level::Info, "session_closed", "uart"),
-            Self::SerialError => (Level::Warn, "transport_error", "uart"),
             Self::TransportOpened(kind) => (Level::Info, "session_opened", kind.label()),
             Self::TransportClosed(kind) => (Level::Info, "session_closed", kind.label()),
             Self::TransportError(kind) => (Level::Warn, "transport_error", kind.label()),
@@ -556,6 +601,121 @@ impl Segmented {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_events_preserve_transport_categories_and_retire_disconnected_ids() {
+        use janus_core::{Error, TransportType};
+        use janus_services::AppEvent;
+
+        let mut sessions = SessionEvents::default();
+        let transports = [
+            (TransportType::Serial, "uart"),
+            (TransportType::BleNative, "ble"),
+            (TransportType::BleAt, "ble"),
+            (TransportType::Tcp, "tcp"),
+            (TransportType::Rtt, "rtt"),
+            (TransportType::Mqtt, "mqtt"),
+            (TransportType::CsvReplay, "csv_replay"),
+        ];
+        let fields = |sessions: &mut SessionEvents, event| sessions.event(&event).unwrap().fields();
+        let error = |device_id| AppEvent::Error {
+            device_id,
+            error: Error::Operation("test-only error".into()),
+        };
+        let disconnected = |device_id| AppEvent::Disconnected {
+            device_id,
+            reason: "test-only reason".into(),
+        };
+
+        // Interleave live devices: another device's connection must not affect
+        // the category of an existing device's errors or close.
+        for (index, &(transport, label)) in transports.iter().enumerate() {
+            let event = AppEvent::Connected {
+                device_id: index as u64 + 1,
+                transport,
+            };
+            assert_eq!(
+                fields(&mut sessions, event),
+                (Level::Info, "session_opened", label)
+            );
+        }
+        for (index, &(_, label)) in transports.iter().enumerate().rev() {
+            let id = index as u64 + 1;
+            assert_eq!(
+                fields(&mut sessions, error(id)),
+                (Level::Warn, "transport_error", label)
+            );
+            assert_eq!(
+                fields(&mut sessions, disconnected(id)),
+                (Level::Info, "session_closed", label)
+            );
+            assert_eq!(
+                fields(&mut sessions, error(id)),
+                (Level::Warn, "transport_error", "other")
+            );
+        }
+        assert_eq!(
+            fields(&mut sessions, disconnected(99)),
+            (Level::Info, "session_closed", "other")
+        );
+
+        // Unknown or already-disconnected IDs cannot inherit a stale category.
+        assert_eq!(
+            fields(
+                &mut sessions,
+                AppEvent::Connected {
+                    device_id: 1,
+                    transport: TransportType::Mqtt,
+                }
+            ),
+            (Level::Info, "session_opened", "mqtt")
+        );
+        assert_eq!(
+            fields(&mut sessions, error(1)),
+            (Level::Warn, "transport_error", "mqtt")
+        );
+        assert!(
+            sessions
+                .event(&AppEvent::Status {
+                    device_id: 1,
+                    status: janus_core::DeviceStatus::Connected,
+                })
+                .is_none()
+        );
+    }
+    #[test]
+    fn session_events_follow_real_tcp_loopback_service_lifecycle() {
+        use janus_services::{AppService, EventFilter};
+        use std::net::{Ipv4Addr, Shutdown, TcpListener};
+
+        // A private ephemeral loopback listener, never a physical device or remote host.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = AppService::new();
+        let events = app.subscribe(EventFilter::all());
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+
+        let mut sessions = SessionEvents::default();
+        let first = sessions
+            .event(&events.try_recv().unwrap())
+            .unwrap()
+            .fields();
+        assert_eq!(first, (Level::Info, "session_opened", "tcp"));
+        peer.shutdown(Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.is_connected(id) {
+            assert!(Instant::now() < deadline, "TCP service did not process EOF");
+            app.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let remaining: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| sessions.event(&event).map(Event::fields))
+            .collect();
+        assert!(remaining.contains(&(Level::Info, "session_closed", "tcp")));
+        assert!(remaining.iter().all(|(_, _, category)| *category == "tcp"));
+    }
+
     #[test]
     fn feedback_recent_is_bounded_and_isolates_storage_generations() {
         let mut r = Recent::default();
