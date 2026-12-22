@@ -263,6 +263,7 @@ pub(crate) struct Link {
     pub(super) rtt_bridge: bool,
     pub(crate) rtt_read_only: bool,
     pub(super) rtt_channels: Option<janus_services::rtt::Catalog>,
+    rtt_selection: Option<rtt::ChannelSelection>,
     pub(super) rtt_defmt: Option<rtt_defmt::Log>,
     pub(super) show_rtt_defmt: bool,
     pub(super) inline_selection: Option<(u64, u64)>,
@@ -663,6 +664,7 @@ impl Link {
             rtt_bridge: false,
             rtt_read_only: false,
             rtt_channels: None,
+            rtt_selection: None,
             rtt_defmt: None,
             show_rtt_defmt: false,
             inline_selection: None,
@@ -1877,6 +1879,7 @@ impl JanusApp {
         };
         let rtt_is_usb = rtt_usb.is_some();
         let rtt_read_only = rtt_usb.as_ref().is_some_and(|config| config.down.is_none());
+        let rtt_selection = rtt_usb.as_ref().map(rtt::ChannelSelection::from_config);
         let rtt_defmt = if let Some(config) = &rtt_usb
             && net.rtt_usb.as_ref().is_some_and(|draft| draft.defmt)
         {
@@ -2130,6 +2133,7 @@ impl JanusApp {
                         link.rfc2217 = rfc;
                         link.rtt_bridge = rtt_bridge;
                         link.rtt_channels = rtt_channels;
+                        link.rtt_selection = rtt_selection;
                         link.rtt_read_only = rtt_read_only;
                         link.show_rtt_defmt = decoder.is_some();
                         link.rtt_defmt = decoder;

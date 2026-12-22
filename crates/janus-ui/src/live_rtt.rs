@@ -7,6 +7,7 @@ use gpui_kit::{
         menu::{DropdownMenu, PopupMenuItem},
         popover::Popover,
     },
+    relative,
 };
 use janus_services::rtt::{
     Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_SPEED_KHZ, MIN_SPEED_KHZ, ProbeChoice,
@@ -610,8 +611,154 @@ fn channel_label(channel: &janus_services::rtt::ChannelInfo) -> String {
     }
 }
 
-fn channel_counts(catalog: &Catalog) -> String {
-    format!("Up {} / Down {}", catalog.up.len(), catalog.down.len())
+/// The choices captured when opening a USB RTT session. A live tab must
+/// never infer its active channels from the currently edited setup form.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct ChannelSelection {
+    up: Vec<u8>,
+    down: Option<u8>,
+}
+
+impl ChannelSelection {
+    pub(super) fn from_config(config: &Config) -> Self {
+        Self::new(config.up, config.additional_up.clone(), config.down)
+    }
+
+    fn new(primary: Option<u8>, additional: Vec<u8>, down: Option<u8>) -> Self {
+        Self {
+            up: primary
+                .into_iter()
+                .chain(distinct_extra_up(additional, primary))
+                .collect(),
+            down,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ChannelIndicator {
+    number: usize,
+    active: bool,
+}
+
+/// Data for the single shared footer, including the full untruncated
+/// selection for assistive technology and the hover detail.
+pub(crate) struct FooterChannels {
+    pub(crate) detail: Option<String>,
+    up: Vec<ChannelIndicator>,
+    down: Vec<ChannelIndicator>,
+}
+
+impl FooterChannels {
+    fn new(catalog: &Catalog, selection: &ChannelSelection, detail: Option<String>) -> Self {
+        let indicators = |channels: &[janus_services::rtt::ChannelInfo], selected: &[u8]| {
+            channels
+                .iter()
+                .map(|c| ChannelIndicator {
+                    number: c.number,
+                    active: selected.iter().any(|n| usize::from(*n) == c.number),
+                })
+                .collect()
+        };
+        Self {
+            detail,
+            up: indicators(&catalog.up, &selection.up),
+            down: indicators(&catalog.down, selection.down.as_slice()),
+        }
+    }
+
+    pub(crate) fn summary(&self, en: bool) -> String {
+        let describe = |name: &str, channels: &[ChannelIndicator]| {
+            let numbers = |active| {
+                channels
+                    .iter()
+                    .filter(|c| c.active == active)
+                    .map(|c| c.number.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let enabled = numbers(true);
+            let disabled = numbers(false);
+            let show = |s: String| if s.is_empty() { "—".into() } else { s };
+            format!(
+                "{name}: {} {} / {} {}",
+                if en { "Enabled" } else { "启用" },
+                show(enabled),
+                if en { "Inactive" } else { "未启用" },
+                show(disabled),
+            )
+        };
+        format!(
+            "{} · {}",
+            describe("Up", &self.up),
+            describe("Down", &self.down)
+        )
+    }
+
+    pub(crate) fn render(&self, t: Tokens, en: bool) -> AnyElement {
+        let group = |name: &'static str, channels: &[ChannelIndicator]| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::XXS))
+                .min_w_0()
+                .overflow_hidden()
+                .child(div().flex_shrink_0().child(name))
+                .children(
+                    channels
+                        .is_empty()
+                        .then(|| div().flex_shrink_0().child("—")),
+                )
+                .children(channels.iter().map(|ch| {
+                    let state = if ch.active {
+                        if en { "Enabled" } else { "启用" }
+                    } else if en {
+                        "Inactive"
+                    } else {
+                        "未启用"
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .min_w(px(crate::ui::design::control::INLINE_ICON))
+                        .px(px(space::XXS))
+                        .rounded(crate::ui::design::corner::SM)
+                        .border_1()
+                        .border_color(rgb(if ch.active { t.accent } else { t.line }))
+                        .text_color(rgb(if ch.active { t.accent } else { t.ink_muted }))
+                        .when(ch.active, |node| node.bg(rgb(t.accent_soft)))
+                        .id((
+                            if name == "Up" {
+                                "rtt-up-indicator"
+                            } else {
+                                "rtt-down-indicator"
+                            },
+                            ch.number,
+                        ))
+                        .role(gpui_kit::Role::Group)
+                        .aria_label(format!("{name} {}: {state}", ch.number))
+                        .child(ch.number.to_string())
+                }))
+        };
+        let summary = self.summary(en);
+        div()
+            .id("rtt-channel-indicators")
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .min_w_0()
+            .max_w(relative(0.65))
+            .overflow_hidden()
+            .aria_label(summary.clone())
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(summary.clone()).build(w, cx)
+            })
+            .child(group("Up", &self.up))
+            .child(group("Down", &self.down))
+            .into_any_element()
+    }
 }
 
 fn catalog_status(catalog: &Catalog, location: &Location, en: bool) -> String {
@@ -624,8 +771,7 @@ fn catalog_status(catalog: &Catalog, location: &Location, en: bool) -> String {
         Location::Address(_) => "手动",
     };
     format!(
-        "{} · {} · {source}: {:#X}",
-        channel_counts(catalog),
+        "{} · {source}: {:#X}",
         short_rate_summary(&catalog.rate),
         catalog.address
     )
@@ -688,25 +834,30 @@ fn probe_selection<'a, T: PartialEq>(
     }
 }
 
+fn connected_channels(session: &Session) -> Option<FooterChannels> {
+    if session.kind != "rtt" || !session.online {
+        return None;
+    }
+    let link = session.network.as_ref()?;
+    Some(FooterChannels::new(
+        link.rtt_channels.as_ref()?,
+        link.rtt_selection.as_ref()?,
+        None,
+    ))
+}
 impl JanusApp {
-    pub(crate) fn rtt_connected_status(&self) -> Option<String> {
+    pub(crate) fn rtt_connected_status(&self) -> Option<FooterChannels> {
         if self.route != Route::Rtt || self.is_mock() {
             return None;
         }
         let session = self
             .devices_ui
             .active_tab("rtt")
-            .and_then(|id| self.devices_ui.mock.sessions.get(&id))
-            .filter(|s| s.kind == "rtt" && s.online)?;
-        session
-            .network
-            .as_ref()?
-            .rtt_channels
-            .as_ref()
-            .map(channel_counts)
+            .and_then(|id| self.devices_ui.mock.sessions.get(&id))?;
+        connected_channels(session)
     }
 
-    pub(crate) fn rtt_setup_status(&self, cx: &App) -> Option<String> {
+    pub(crate) fn rtt_setup_status(&self, cx: &App) -> Option<FooterChannels> {
         if self.route != Route::Rtt || self.is_mock() || self.devices_ui.active_tab("rtt").is_some()
         {
             return None;
@@ -717,10 +868,19 @@ impl JanusApp {
         }
         let catalog = draft.channel_catalog(cx)?;
         let location = parse_location(draft.location.read(cx).value().trim())?;
-        Some(catalog_status(
+        let selection = ChannelSelection::new(
+            optional_channel(draft.up.read(cx).value().trim())?,
+            parse_extra_up(draft.extra_up.read(cx).value().trim())?,
+            optional_channel(draft.down.read(cx).value().trim())?,
+        );
+        Some(FooterChannels::new(
             catalog,
-            &location,
-            self.language == Language::English,
+            &selection,
+            Some(catalog_status(
+                catalog,
+                &location,
+                self.language == Language::English,
+            )),
         ))
     }
 
@@ -984,7 +1144,7 @@ mod tests {
         };
         assert_eq!(
             catalog_status(&catalog, &Location::Quick, true),
-            "Up 1 / Down 0 · 1234 kHz · Quick locate: 0x1234"
+            "1234 kHz · Quick locate: 0x1234"
         );
         assert_eq!(
             channel_label(&catalog.up[0]),
@@ -992,15 +1152,115 @@ mod tests {
         );
         catalog.up[0].name = None;
         assert_eq!(channel_label(&catalog.up[0]), "17 · 34567 B");
-        assert_eq!(channel_counts(&catalog), "Up 1 / Down 0");
+        let selection = ChannelSelection::new(Some(17), vec![29, 17], None);
+        let one = FooterChannels::new(&catalog, &selection, None);
+        assert_eq!(
+            one.up,
+            vec![ChannelIndicator {
+                number: 17,
+                active: true
+            }]
+        );
+        assert!(one.down.is_empty());
+        catalog.up.push(janus_services::rtt::ChannelInfo {
+            number: 29,
+            name: None,
+            capacity: 12,
+        });
+        catalog.up.push(janus_services::rtt::ChannelInfo {
+            number: 42,
+            name: None,
+            capacity: 12,
+        });
         catalog.down = catalog.up.clone();
-        assert_eq!(channel_counts(&catalog), "Up 1 / Down 1");
+        let all = FooterChannels::new(&catalog, &selection, None);
+        assert_eq!(
+            all.up
+                .iter()
+                .filter(|c| c.active)
+                .map(|c| c.number)
+                .collect::<Vec<_>>(),
+            vec![17, 29]
+        );
+        assert!(all.down.iter().all(|c| !c.active));
+        assert_eq!(
+            all.summary(true),
+            "Up: Enabled 17, 29 / Inactive 42 · Down: Enabled — / Inactive 17, 29, 42"
+        );
+        let other = ChannelSelection::new(None, vec![42, 255], Some(29));
+        let all = FooterChannels::new(&catalog, &other, None);
+        assert_eq!(
+            all.up
+                .iter()
+                .filter(|c| c.active)
+                .map(|c| c.number)
+                .collect::<Vec<_>>(),
+            vec![42]
+        );
+        assert_eq!(
+            all.down
+                .iter()
+                .filter(|c| c.active)
+                .map(|c| c.number)
+                .collect::<Vec<_>>(),
+            vec![29]
+        );
+        assert_eq!(
+            all.summary(false),
+            "Up: 启用 42 / 未启用 17, 29 · Down: 启用 29 / 未启用 17, 42"
+        );
         assert_eq!(
             catalog_status(&catalog, &Location::Address(0x1234), false),
-            "Up 1 / Down 1 · 1234 kHz · 手动: 0x1234"
+            "1234 kHz · 手动: 0x1234"
         );
     }
 
+    #[test]
+    fn connected_indicators_follow_the_session_snapshot_not_the_draft() {
+        let key = SessionKey {
+            session_id: 77,
+            epoch: 3,
+        };
+        let mut session = Session::new(key.session_id, "rtt", 0);
+        session.online = true;
+        let mut link = Link::new(key, "RTT".to_owned());
+        link.rtt_bridge = true;
+        session.network = Some(link);
+        assert!(connected_channels(&session).is_none()); // bridge has no native catalog
+        let selected = ChannelSelection::new(Some(19), vec![27], None);
+        let link = session.network.as_mut().unwrap();
+        let channels = vec![19, 27, 61]
+            .into_iter()
+            .map(|number| janus_services::rtt::ChannelInfo {
+                number,
+                name: None,
+                capacity: 64,
+            })
+            .collect::<Vec<_>>();
+        link.rtt_channels = Some(Catalog {
+            up: channels.clone(),
+            down: channels,
+            ..Catalog::default()
+        });
+        // An enumerated catalog alone does not imply anything is enabled.
+        assert!(connected_channels(&session).is_none());
+        session.network.as_mut().unwrap().rtt_selection = Some(selected.clone());
+        let unrelated_draft = ChannelSelection::new(Some(61), Vec::new(), Some(27));
+        assert_ne!(selected, unrelated_draft);
+        let status = connected_channels(&session).unwrap();
+        assert_eq!(
+            status
+                .up
+                .iter()
+                .filter(|c| c.active)
+                .map(|c| c.number)
+                .collect::<Vec<_>>(),
+            vec![19, 27]
+        );
+        assert!(status.down.iter().all(|c| !c.active));
+        session.online = false;
+        assert!(connected_channels(&session).is_none());
+    }
     #[test]
     fn rtt_speed_input_defaults_to_auto_and_distinguishes_manual_rate() {
         assert_eq!(parse_speed("Auto"), Some(0));

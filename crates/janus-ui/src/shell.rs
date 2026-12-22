@@ -406,15 +406,25 @@ impl JanusApp {
             });
         let mut parts = status.split("    ");
         let mut message = parts.next().unwrap_or_default().to_owned();
-        if let Some(rtt) = self
+        let rtt = self
             .rtt_setup_status(cx)
-            .or_else(|| self.rtt_connected_status())
-        {
+            .or_else(|| self.rtt_connected_status());
+        if let Some(detail) = rtt.as_ref().and_then(|rtt| rtt.detail.as_ref()) {
             if !message.is_empty() {
                 message.push_str(" · ");
             }
-            message.push_str(&rtt);
+            message.push_str(detail);
         }
+        let full_message = rtt.as_ref().map_or_else(
+            || message.clone(),
+            |rtt| {
+                format!(
+                    "{message} · {}",
+                    rtt.summary(self.language == Language::English)
+                )
+            },
+        );
+        let channel_indicators = rtt.map(|rtt| rtt.render(t, self.language == Language::English));
         let metrics: Vec<_> = parts.map(str::to_owned).collect();
         let show_detail = !message.is_empty();
         let mode = if crate::synthetic_gh_plot() {
@@ -462,15 +472,16 @@ impl JanusApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .aria_label(message.clone())
+                            .aria_label(full_message.clone())
                             .child(message.clone())
                             .when(show_detail, |el| {
                                 el.tooltip(move |w, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(message.clone())
+                                    gpui_kit::component::tooltip::Tooltip::new(full_message.clone())
                                         .build(w, cx)
                                 })
                             }),
                     )
+                    .children(channel_indicators)
                     .children(metrics.into_iter().map(|value| {
                         let glyph = if value.starts_with("RX ") {
                             IconId::Export
