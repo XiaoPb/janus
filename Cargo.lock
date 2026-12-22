@@ -4494,6 +4494,7 @@ dependencies = [
 name = "janus-services"
 version = "0.4.3"
 dependencies = [
+ "crc32fast",
  "flume 0.12.0",
  "futures-util",
  "janus-core",
@@ -4502,6 +4503,7 @@ dependencies = [
  "janus-transports",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 
