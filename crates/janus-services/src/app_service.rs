@@ -1018,6 +1018,19 @@ impl AppService {
         };
         match event {
             DeviceEvent::Transport(session, sequence, event) => {
+                if let Some(writer) = self.recordings.get_mut(&device_id) {
+                    match &event {
+                        crate::TransportEvent::Data { packet, .. } => {
+                            writer.offer_v2(session, sequence, packet)
+                        }
+                        crate::TransportEvent::Error(error) => writer.abort_v2(
+                            Some(sequence),
+                            crate::capture_v2::AbortReason::SourceGap,
+                            &error.to_string(),
+                        ),
+                        _ => {}
+                    }
+                }
                 self.automation.observe(session, sequence, &event);
                 stream.history.transactions.transport(session, &event);
                 if stream.source == "mqtt" {
@@ -1209,6 +1222,66 @@ impl AppService {
         }
         self.start_writer(id, segment, binary, text, true)
     }
+    /// Start a typed, lossless capture on the exact open transport session.
+    /// File creation, validation, writes and final publication run on the worker.
+    pub fn start_capture_v2(
+        &mut self,
+        id: DeviceId,
+        final_path: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let Some(Connection::Hardware { stream, .. }) = self.connections.get(&id) else {
+            return Err(Error::new(
+                ErrorKind::NotConnected,
+                "no hardware connection",
+            ));
+        };
+        let transport = match stream.source {
+            "serial" => TransportType::Serial,
+            "ble" => TransportType::BleNative,
+            "tcp" => TransportType::Tcp,
+            "rtt" => TransportType::Rtt,
+            "mqtt" => TransportType::Mqtt,
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "unsupported capture transport",
+                ));
+            }
+        };
+        let key = self
+            .session_key(id)
+            .filter(|key| {
+                self.live_session(*key)
+                    .is_some_and(|session| session.state == crate::TransportState::Open)
+            })
+            .ok_or_else(|| Error::new(ErrorKind::NotConnected, "terminal session is not open"))?;
+        if !final_path.is_absolute()
+            || final_path
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("jcap"))
+        {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid capture path"));
+        }
+        if self.recordings.get(&id).is_some_and(|r| !r.done()) {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "previous recording still running",
+            ));
+        }
+        #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+        if self
+            .recordings
+            .get(&id)
+            .is_some_and(|r| r.fixture_owner().is_some())
+        {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let writer = crate::recorder::Recorder::start_v2(final_path, key, transport)?;
+        self.recordings.insert(id, writer);
+        Ok(())
+    }
+
     fn start_writer(
         &mut self,
         id: DeviceId,

@@ -37,6 +37,8 @@ struct Progress {
     mqtt_bytes: AtomicUsize,
     opened: AtomicBool,
     terminal_path: OnceLock<PathBuf>,
+    v2_final_path: OnceLock<PathBuf>,
+    v2_abort: OnceLock<(Option<u64>, crate::capture_v2::AbortReason)>,
     error: OnceLock<String>,
     #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     fixture_finished: AtomicBool,
@@ -233,10 +235,24 @@ fn terminal_filenames_reserve_the_entire_family() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+struct V2Capture {
+    _reservation: Reservation,
+    record: crate::capture_v2::Record,
+}
+
+struct V2State {
+    key: SessionKey,
+    queue: Option<SyncSender<V2Capture>>,
+    ordinal: u64,
+    last_sequence: Option<u64>,
+    last_elapsed_us: u64,
+}
+
 pub(crate) struct Recorder {
     since: Option<Instant>,
     until: Option<Instant>,
     queue: Option<SyncSender<Capture>>,
+    v2: Option<V2State>,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
     #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
@@ -588,6 +604,7 @@ impl Recorder {
             })?;
         Ok(Self {
             queue: Some(queue),
+            v2: None,
             since: None,
             until: None,
             worker: Some(worker),
@@ -603,8 +620,214 @@ impl Recorder {
         })
     }
 
+    pub(crate) fn start_v2(
+        path: &Path,
+        key: SessionKey,
+        transport: crate::TransportType,
+    ) -> io::Result<Self> {
+        Self::start_v2_with_ready(path, key, transport, || {})
+    }
+    // The ready hook enables deterministic queue saturation testing without
+    // sleeping or replacing the actual writer. Production has a no-op hook.
+    fn start_v2_with_ready(
+        path: &Path,
+        key: SessionKey,
+        transport: crate::TransportType,
+        ready: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        let started = Instant::now();
+        let started_unix_ms = janus_core::time::unix_ms_at_capture(started)
+            .ok_or_else(|| io::Error::other("invalid capture start time"))?;
+        let path = path.to_owned();
+        let (queue, rx) = mpsc::sync_channel::<V2Capture>(CAPACITY);
+        let progress = Arc::new(Progress::default());
+        let target = progress.clone();
+        let worker = thread::Builder::new()
+            .name("janus-record-v2".into())
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+                        let parent = path
+                            .parent()
+                            .ok_or_else(|| io::Error::other("invalid capture directory"))?;
+                        let _guard =
+                            crate::protocol_csv::naming::create_recording_directory(parent)?;
+                        let mut writer = crate::capture_v2::Writer::create(
+                            &path,
+                            crate::capture_v2::Header {
+                                transport,
+                                session: key,
+                                started_unix_ms,
+                            },
+                        )?;
+                        let _ = target.terminal_path.set(terminal_file(&path, "partial"));
+                        target.opened.store(true, Ordering::Release);
+                        ready();
+                        for item in rx {
+                            if let Err(e) = writer.append(&item.record) {
+                                let _ = target.error.set(format!(
+                                    "{e}; first missing source sequence {}",
+                                    item.record.source_sequence
+                                ));
+                                writer.abort(
+                                    Some(item.record.source_sequence),
+                                    crate::capture_v2::AbortReason::IoFailure,
+                                )?;
+                                return Ok(());
+                            }
+                        }
+                        if let Some(&(first_missing, reason)) = target.v2_abort.get() {
+                            writer.abort(first_missing, reason)?;
+                            return Ok(());
+                        }
+                        let final_path = writer.finish()?;
+                        let _ = target.v2_final_path.set(final_path);
+                        Ok(())
+                    }));
+                if let Err(error) =
+                    result.unwrap_or_else(|_| Err(io::Error::other("capture worker panicked")))
+                {
+                    let _ = target.error.set(error.to_string());
+                }
+            })?;
+        Ok(Self {
+            since: Some(started),
+            until: None,
+            queue: None,
+            v2: Some(V2State {
+                key,
+                queue: Some(queue),
+                ordinal: 0,
+                last_sequence: None,
+                last_elapsed_us: 0,
+            }),
+            worker: Some(worker),
+            progress,
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+            fixture: None,
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+            fixture_source: None,
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+            fixture_sequence: 0,
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+            live_bounded: false,
+        })
+    }
+    fn has_queue(&self) -> bool {
+        self.queue.is_some() || self.v2.as_ref().is_some_and(|v| v.queue.is_some())
+    }
+    pub(crate) fn offer_v2(&mut self, key: SessionKey, sequence: u64, packet: &crate::Packet) {
+        if self.outside_segment(packet.timestamp) {
+            return;
+        }
+        let Some(v2) = self.v2.as_mut() else {
+            return;
+        };
+        let Some(queue) = v2.queue.as_ref() else {
+            return;
+        };
+        if key != v2.key
+            || v2
+                .last_sequence
+                .is_some_and(|previous| sequence <= previous)
+        {
+            return;
+        }
+
+        let topic_len = match &packet.route {
+            crate::Route::Topic(topic) => topic.len(),
+            _ => 0,
+        };
+        let size = packet
+            .payload
+            .len()
+            .saturating_add(topic_len)
+            .saturating_add(128);
+        if packet.payload.len() > MQTT_LIMIT || topic_len > u16::MAX as usize {
+            self.abort_v2(
+                Some(sequence),
+                crate::capture_v2::AbortReason::Limit,
+                "capture packet or route exceeds limit",
+            );
+            return;
+        }
+        if self
+            .progress
+            .mqtt_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(size).filter(|sum| *sum <= MQTT_BUDGET)
+            })
+            .is_err()
+        {
+            self.abort_v2(
+                Some(sequence),
+                crate::capture_v2::AbortReason::QueueOverflow,
+                "capture queue byte limit reached",
+            );
+            return;
+        }
+        let elapsed_us = packet
+            .timestamp
+            .saturating_duration_since(self.since.expect("capture start"))
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        let elapsed_us = elapsed_us.max(v2.last_elapsed_us);
+        let record = crate::capture_v2::Record {
+            ordinal: v2.ordinal,
+            source_sequence: sequence,
+            elapsed_us,
+            direction: packet.direction,
+            boundary: packet.boundary,
+            route: packet.route.clone(),
+            retain: packet.retain,
+            mqtt_qos: packet.mqtt_qos,
+            bytes: packet.payload.clone(),
+        };
+        match queue.try_send(V2Capture {
+            _reservation: Reservation(self.progress.clone(), size),
+            record,
+        }) {
+            Ok(()) => {
+                v2.ordinal += 1;
+                v2.last_sequence = Some(sequence);
+                v2.last_elapsed_us = elapsed_us;
+            }
+            Err(TrySendError::Full(_)) => self.abort_v2(
+                Some(sequence),
+                crate::capture_v2::AbortReason::QueueOverflow,
+                "capture queue full",
+            ),
+            Err(TrySendError::Disconnected(_)) => self.abort_v2(
+                Some(sequence),
+                crate::capture_v2::AbortReason::IoFailure,
+                "capture worker disconnected",
+            ),
+        }
+    }
+
+    pub(crate) fn abort_v2(
+        &mut self,
+        first_missing: Option<u64>,
+        reason: crate::capture_v2::AbortReason,
+        detail: &str,
+    ) {
+        if self.v2.is_none() || !self.has_queue() {
+            return;
+        }
+        let _ = self.progress.v2_abort.set((first_missing, reason));
+        let detail = match first_missing {
+            Some(seq) => format!("{detail}; first missing source sequence {seq}"),
+            None => detail.to_owned(),
+        };
+        let _ = self.progress.error.set(detail);
+        self.stop();
+    }
     pub fn terminal_path(&self) -> Option<&Path> {
-        self.progress.terminal_path.get().map(PathBuf::as_path)
+        self.progress
+            .v2_final_path
+            .get()
+            .or_else(|| self.progress.terminal_path.get())
+            .map(PathBuf::as_path)
     }
 
     pub fn done(&self) -> bool {
@@ -613,6 +836,9 @@ impl Recorder {
     pub fn status(&self) -> RecordingStatus {
         let done = self.done();
         if let Some(e) = self.progress.error.get() {
+            if self.v2.is_some() && !done {
+                return RecordingStatus::Draining;
+            }
             return RecordingStatus::Failed(e.clone());
         }
         if done {
@@ -620,12 +846,12 @@ impl Recorder {
             if self.fixture.is_some() && self.progress.fixture_finished.load(Ordering::Acquire) {
                 return RecordingStatus::Finished;
             }
-            if self.queue.is_some() {
+            if self.has_queue() {
                 return RecordingStatus::Failed("recording worker exited unexpectedly".into());
             }
             return RecordingStatus::Finished;
         }
-        if self.queue.is_none() {
+        if !self.has_queue() {
             RecordingStatus::Draining
         } else if self.progress.opened.load(Ordering::Acquire) {
             RecordingStatus::Active
@@ -634,7 +860,7 @@ impl Recorder {
         }
     }
     pub(crate) fn mark_terminal_stop(&mut self, until: Instant) -> bool {
-        if self.since.is_none() || self.queue.is_none() {
+        if self.since.is_none() || !self.has_queue() {
             return false;
         }
         self.until.get_or_insert(until);
@@ -649,11 +875,20 @@ impl Recorder {
             halt.store(true, Ordering::Release);
         }
         self.queue.take();
+        if let Some(v2) = &mut self.v2 {
+            v2.queue.take();
+        }
     }
     pub fn interrupt(&mut self, reason: String) {
-        if self.queue.is_some() {
-            self.stop();
+        if self.v2.is_some() {
+            self.abort_v2(None, crate::capture_v2::AbortReason::SourceGap, &reason);
+            return;
+        }
+        if self.has_queue() {
+            // Publish the failure before dropping the sender: the writer must
+            // never observe EOF as a successful stop after an interruption.
             let _ = self.progress.error.set(reason);
+            self.stop();
         }
     }
     pub fn offer(&mut self, packet: &DataPacket) {
@@ -751,6 +986,17 @@ impl Recorder {
 }
 impl Drop for Recorder {
     fn drop(&mut self) {
+        if self.v2.is_some() {
+            self.abort_v2(
+                None,
+                crate::capture_v2::AbortReason::Cancelled,
+                "capture service shut down",
+            );
+            // On unexpected service shutdown let the worker finish the recoverable prefix.
+            // Do not block the UI on synchronous filesystem I/O.
+            self.worker.take();
+            return;
+        }
         self.stop();
         if let Some(worker) = self.worker.take() {
             #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
@@ -768,6 +1014,310 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn v2_temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "janus-v2-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+    fn wait_v2(recorder: &Recorder) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !recorder.done() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    #[test]
+    fn v2_typed_route_empty_messages_legacy_exclusion_and_stop() {
+        use crate::{
+            Boundary, Packet, Route, TransportType,
+            capture_v2::{Reader, Status},
+            mqtt::MqttQos,
+        };
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 2,
+        };
+        for (kind, route, boundary, qos) in [
+            (
+                TransportType::BleNative,
+                Route::Gatt {
+                    service: 13,
+                    characteristic: 21,
+                },
+                Boundary::Notification,
+                None,
+            ),
+            (
+                TransportType::Mqtt,
+                Route::Topic("a/中文".into()),
+                Boundary::Message,
+                Some(MqttQos::ExactlyOnce),
+            ),
+            (TransportType::Rtt, Route::RttUp(3), Boundary::Stream, None),
+        ] {
+            let root = v2_temp("route");
+            let path = root.join("capture.jcap");
+            let mut rec = Recorder::start_v2(&path, key, kind).unwrap();
+            let packet = Packet {
+                timestamp: Instant::now(),
+                direction: Direction::Rx,
+                route: route.clone(),
+                boundary,
+                payload: Arc::from([]),
+                retain: qos.is_some(),
+                mqtt_qos: qos,
+            };
+            let mut packet = packet;
+            if kind == TransportType::Rtt {
+                packet.payload = Arc::from([0, 255]);
+            }
+            rec.offer(&DataPacket {
+                payload: vec![9],
+                timestamp: packet.timestamp,
+                direction: Direction::Rx,
+            });
+            rec.offer_message(&packet);
+            rec.offer_v2(
+                SessionKey {
+                    session_id: 1,
+                    epoch: 3,
+                },
+                4,
+                &packet,
+            );
+            rec.offer_v2(key, 5, &packet);
+            rec.offer_v2(key, 5, &packet);
+            rec.mark_terminal_stop(Instant::now());
+            rec.stop();
+            wait_v2(&rec);
+            assert_eq!(rec.status(), RecordingStatus::Finished);
+            assert_eq!(rec.terminal_path(), Some(path.as_path()));
+            let mut reader = Reader::open(&path, &AtomicBool::new(false)).unwrap();
+            assert_eq!(reader.status(), Status::Complete);
+            assert_eq!(reader.count(), 1);
+            let row = reader.next_record().unwrap().unwrap();
+            assert_eq!(row.source_sequence, 5);
+            assert_eq!(row.ordinal, 0);
+            assert_eq!(row.route, route);
+            assert_eq!(row.boundary, boundary);
+            assert_eq!(row.bytes, packet.payload);
+            assert_eq!(row.mqtt_qos, qos);
+            assert_eq!(row.retain, packet.retain);
+            assert!(reader.next_record().unwrap().is_none());
+            drop(reader);
+            drop(rec);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(root).unwrap();
+        }
+    }
+    #[test]
+    fn v2_start_stop_cutoff_includes_only_exact_session_at_or_between_bounds() {
+        use crate::{
+            Boundary, Packet, Route, TransportType,
+            capture_v2::{Reader, Status},
+        };
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 2,
+        };
+        let root = v2_temp("cutoff");
+        let path = root.join("capture.jcap");
+        let mut rec = Recorder::start_v2(&path, key, TransportType::Tcp).unwrap();
+        let start = rec.since.unwrap();
+        let stop = start + std::time::Duration::from_millis(10);
+        let tick = std::time::Duration::from_micros(1);
+        let mut packet = Packet {
+            timestamp: start - tick,
+            direction: Direction::Rx,
+            route: Route::Default,
+            boundary: Boundary::Stream,
+            payload: Arc::from([0]),
+            retain: false,
+            mqtt_qos: None,
+        };
+        rec.offer_v2(key, 1, &packet);
+        packet.timestamp = start;
+        rec.offer_v2(key, 2, &packet);
+        // Stop drains source events already pending at a bounded snapshot. The
+        // original cutoff is sticky, and queued packets after it must be excluded.
+        assert!(rec.mark_terminal_stop(stop));
+        assert!(rec.mark_terminal_stop(stop + tick));
+        packet.timestamp = stop;
+        rec.offer_v2(key, 3, &packet);
+        packet.timestamp = stop + tick;
+        rec.offer_v2(key, 4, &packet);
+        packet.timestamp = stop;
+        rec.offer_v2(
+            SessionKey {
+                session_id: 1,
+                epoch: 3,
+            },
+            5,
+            &packet,
+        );
+        rec.stop();
+        rec.offer_v2(key, 6, &packet);
+        wait_v2(&rec);
+        assert_eq!(rec.status(), RecordingStatus::Finished);
+        let mut reader = Reader::open(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(reader.status(), Status::Complete);
+        assert_eq!(reader.count(), 2);
+        let first = reader.next_record().unwrap().unwrap();
+        let second = reader.next_record().unwrap().unwrap();
+        assert_eq!(
+            (first.ordinal, first.source_sequence, first.elapsed_us),
+            (0, 2, 0)
+        );
+        assert_eq!(
+            (second.ordinal, second.source_sequence, second.elapsed_us),
+            (1, 3, 10_000)
+        );
+        assert!(reader.next_record().unwrap().is_none());
+        drop(reader);
+        drop(rec);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn v2_queue_limits_abort_at_exact_source_sequence_and_preserve_admitted_prefix() {
+        use crate::{
+            Boundary, Packet, Route, TransportType,
+            capture_v2::{AbortReason, Reader, RecoveryReason, Status},
+        };
+        let key = SessionKey {
+            session_id: 5,
+            epoch: 9,
+        };
+        for (name, size, admitted) in [
+            ("entries", 8usize, CAPACITY),
+            ("bytes", MQTT_LIMIT, MQTT_BUDGET / (MQTT_LIMIT + 128)),
+        ] {
+            let root = v2_temp(name);
+            let path = root.join("capture.jcap");
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut rec =
+                Recorder::start_v2_with_ready(&path, key, TransportType::Tcp, move || {
+                    let _ = ready_tx.send(());
+                    // Sender drops on unwind; never leave an abandoned test worker blocked.
+                    let _ = release_rx.recv();
+                })
+                .unwrap();
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let mut packet = Packet {
+                timestamp: Instant::now(),
+                direction: Direction::Rx,
+                route: Route::Default,
+                boundary: Boundary::Stream,
+                payload: Arc::from(vec![0; size]),
+                retain: false,
+                mqtt_qos: None,
+            };
+            // Different content and nonconsecutive source sequences demonstrate
+            // captured ordinals are not substituted for source event identity.
+            for i in 0..admitted {
+                packet.payload = Arc::from(vec![(i % 251) as u8; size]);
+                rec.offer_v2(key, 100 + 3 * i as u64, &packet);
+            }
+            assert_eq!(rec.v2.as_ref().unwrap().ordinal, admitted as u64);
+            assert_eq!(
+                rec.progress.mqtt_bytes.load(Ordering::Relaxed),
+                admitted * (size + 128)
+            );
+            let missing = 100 + 3 * admitted as u64;
+            rec.offer_v2(key, missing, &packet);
+            rec.offer_v2(key, missing + 4, &packet);
+            assert_eq!(rec.status(), RecordingStatus::Draining);
+            assert!(
+                rec.progress
+                    .error
+                    .get()
+                    .unwrap()
+                    .contains(&format!("first missing source sequence {missing}"))
+            );
+            release_tx.send(()).unwrap();
+            wait_v2(&rec);
+            assert!(matches!(rec.status(), RecordingStatus::Failed(_)));
+            assert_eq!(rec.progress.mqtt_bytes.load(Ordering::Relaxed), 0);
+            let partial = terminal_file(&path, "partial");
+            assert!(!path.exists());
+            let mut reader = Reader::open(&partial, &AtomicBool::new(false)).unwrap();
+            assert_eq!(reader.count(), admitted as u64);
+            assert_eq!(
+                reader.status(),
+                Status::RecoveredPrefix(RecoveryReason::Aborted {
+                    reason: AbortReason::QueueOverflow,
+                    first_missing: Some(missing)
+                })
+            );
+            for i in 0..admitted {
+                let record = reader.next_record().unwrap().unwrap();
+                assert_eq!(record.ordinal, i as u64);
+                assert_eq!(record.source_sequence, 100 + 3 * i as u64);
+                assert_eq!(record.bytes.len(), size);
+                assert!(record.bytes.iter().all(|&b| b == (i % 251) as u8));
+            }
+            assert!(reader.next_record().unwrap().is_none());
+            drop(reader);
+            drop(rec);
+            std::fs::remove_file(partial).unwrap();
+            std::fs::remove_dir(root).unwrap();
+        }
+    }
+    #[test]
+    fn v2_limit_keeps_verified_partial_with_first_missing_source_sequence() {
+        use crate::{
+            Boundary, Packet, Route, TransportType,
+            capture_v2::{AbortReason, Reader, RecoveryReason, Status},
+        };
+        let root = v2_temp("limit");
+        let path = root.join("capture.jcap");
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 2,
+        };
+        let mut rec = Recorder::start_v2(&path, key, TransportType::Tcp).unwrap();
+        let mut packet = Packet {
+            timestamp: Instant::now(),
+            direction: Direction::Tx,
+            route: Route::Default,
+            boundary: Boundary::Stream,
+            payload: Arc::from([3, 4]),
+            retain: false,
+            mqtt_qos: None,
+        };
+        rec.offer_v2(key, 1, &packet);
+        packet.payload = Arc::from(vec![0; MQTT_LIMIT + 1]);
+        rec.offer_v2(key, 9, &packet);
+        wait_v2(&rec);
+        assert!(
+            matches!(rec.status(),RecordingStatus::Failed(reason) if reason.contains("first missing source sequence 9"))
+        );
+        let partial = terminal_file(&path, "partial");
+        assert_eq!(rec.terminal_path(), Some(partial.as_path()));
+        assert!(!path.exists());
+        let reader = Reader::open(&partial, &AtomicBool::new(false)).unwrap();
+        assert_eq!(reader.count(), 1);
+        assert_eq!(
+            reader.status(),
+            Status::RecoveredPrefix(RecoveryReason::Aborted {
+                reason: AbortReason::Limit,
+                first_missing: Some(9)
+            })
+        );
+        drop(reader);
+        drop(rec);
+        std::fs::remove_file(partial).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[cfg(feature = "ble-native")]
     #[test]
     fn flat_ble_sidecar_preserves_six_fields_for_rx_tx_and_empty_payload() {

@@ -116,12 +116,20 @@ fn failure_hint(reason: &str, en: bool) -> &'static str {
     }
 }
 
+fn v2_capture_path(prefix: &std::path::Path) -> PathBuf {
+    // Endpoint names may contain dots; append rather than replacing a suffix.
+    let mut file = prefix.as_os_str().to_os_string();
+    file.push(".jcap");
+    PathBuf::from(file)
+}
+
 #[derive(Debug)]
 pub(super) struct Capture {
     kind: &'static str,
     port: String,
     directory: Option<PathBuf>,
     selected: [bool; 2],
+    v2: bool,
     segment: Option<PathBuf>,
     status: Option<Status>,
     request_error: Option<String>,
@@ -134,6 +142,7 @@ impl Capture {
             port: port.to_owned(),
             directory: terminal_dir(kind, folder),
             selected: [raw, text],
+            v2: false,
             segment: None,
             status: None,
             request_error: None,
@@ -155,7 +164,28 @@ impl Capture {
         if self.locked() {
             return self.status == Some(Status::Active);
         }
-        online && self.directory.is_some() && self.selected.contains(&true)
+        online && self.directory.is_some() && (self.v2 || self.selected.contains(&true))
+    }
+    fn checked_formats(&self) -> [bool; 3] {
+        [
+            !self.v2 && self.selected[0],
+            !self.v2 && self.selected[1],
+            self.v2,
+        ]
+    }
+    fn choose_format(&mut self, i: usize) {
+        if self.locked() {
+            return;
+        }
+        match i {
+            2 => self.v2 = !self.v2,
+            0 | 1 if self.v2 => {
+                self.v2 = false;
+                self.selected = [i == 0, i == 1];
+            }
+            0 | 1 => self.selected[i] = !self.selected[i],
+            _ => {}
+        }
     }
     fn poll(&mut self, id: u64, service: &AppService) -> bool {
         if !self.locked() {
@@ -183,9 +213,7 @@ impl Capture {
         }
         let id = session.id;
         match a {
-            Action::Choose(i) if !self.locked() && i < self.selected.len() => {
-                self.selected[i] = !self.selected[i];
-            }
+            Action::Choose(i) => self.choose_format(i),
             Action::Record if self.enabled(session.online && !session.disconnect_after_flush) => {
                 let result = if self.locked() {
                     service
@@ -214,13 +242,16 @@ impl Capture {
                     if !janus_services::recording::valid_terminal_prefix(&path) {
                         path = dir.join(format!("_{name}"));
                     }
-                    let [raw, text] = self.selected;
-                    service
-                        .start_terminal_recording(id, &path, raw, text)
-                        .map(|_| {
-                            self.segment = None;
-                            self.status = Some(Status::Starting);
-                        })
+                    let result = if self.v2 {
+                        service.start_capture_v2(id, &v2_capture_path(&path))
+                    } else {
+                        let [raw, text] = self.selected;
+                        service.start_terminal_recording(id, &path, raw, text)
+                    };
+                    result.map(|_| {
+                        self.segment = None;
+                        self.status = Some(Status::Starting);
+                    })
                 };
                 if result.is_err() {
                     crate::runtime_log::emit(crate::runtime_log::Event::CaptureFailed);
@@ -268,6 +299,23 @@ impl Capture {
         format!("{} · {} · RX + TX", self.port, self.label(en))
     }
 
+    fn partial_recovery_hint(&self, en: bool) -> Option<&'static str> {
+        if !matches!(&self.status, Some(Status::Failed(_)))
+            || !self.segment.as_ref().is_some_and(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".jcap.partial"))
+            })
+        {
+            return None;
+        }
+        Some(if en {
+            "Incomplete capture retained. Try opening it in Recording and replay."
+        } else {
+            "已保留未完成的采集文件，可尝试在记录与回放中打开。"
+        })
+    }
+
     fn status_detail(&self, en: bool) -> String {
         let mut lines = vec![self.status_text(en)];
         if let Some(path) = self.segment.as_ref().or(self.directory.as_ref()) {
@@ -278,6 +326,9 @@ impl Capture {
             _ => None,
         }) {
             lines.push(failure_hint(reason, en).to_owned());
+        }
+        if let Some(hint) = self.partial_recovery_hint(en) {
+            lines.push(hint.to_owned());
         }
         lines.join("\n")
     }
@@ -319,6 +370,9 @@ impl Capture {
         if let Some(reason) = failure {
             info = info.child(text(failure_hint(reason, en), t.danger));
         }
+        if let Some(hint) = self.partial_recovery_hint(en) {
+            info = info.child(text(hint, t.warn));
+        }
         info
     }
     pub(super) fn panel(&self, s: &Session, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
@@ -345,6 +399,11 @@ impl Capture {
             } else {
                 "文本（ASCII）· .log"
             },
+            if en {
+                "Capture and replay · .jcap"
+            } else {
+                "采集与回放 · .jcap"
+            },
         ]
         .into_iter()
         .enumerate()
@@ -354,7 +413,7 @@ impl Capture {
             content = content.child(
                 Checkbox::new(format!("capture-{id}-{i}"))
                     .h(px(control::FORM))
-                    .checked(self.selected[i])
+                    .checked(self.checked_formats()[i])
                     .disabled(self.locked())
                     .label(label)
                     .on_change(crate::JanusApp::window_listener(
@@ -376,6 +435,16 @@ impl Capture {
                         },
                     )),
             );
+        }
+        if self.v2 {
+            content = content.child(text(
+                if en {
+                    "Keeps packet boundaries and routes for offline replay."
+                } else {
+                    "保留数据包边界和通道，用于离线回放。"
+                },
+                t.ink_muted,
+            ));
         }
         content.child(
             line()
@@ -610,6 +679,90 @@ mod tests {
         assert!(log.contains("tx") && log.contains("rx"), "{log}");
     }
     #[test]
+    fn terminal_v2_choice_captures_real_loopback_without_legacy_files() {
+        use janus_services::{Boundary, Direction, Route, TransportType, capture_v2};
+        use std::{
+            fs,
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpListener},
+            sync::atomic::AtomicBool,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "janus-ui-v2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut service = AppService::new();
+        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut session = Session::new(id, "tcp", 0);
+        session.hardware = true;
+        session.panel = Some(Panel::Recorder);
+        session.profile.host = "127.0.0.1".into();
+        session.profile.port = listener.local_addr().unwrap().port().to_string();
+        let mut recorder = Capture::new("tcp", "loopback", "data", true, true);
+        recorder.directory = Some(dir.clone());
+        recorder.dispatch(&session, Action::Choose(2), &mut service);
+        assert!(!recorder.has_attempt());
+        recorder.dispatch(&session, Action::Record, &mut service);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = |service: &mut AppService, recorder: &mut Capture, status| {
+            while recorder.status.as_ref() != Some(&status) {
+                assert!(Instant::now() < deadline, "{recorder:?}");
+                service.pump();
+                recorder.poll(id, service);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut service, &mut recorder, Status::Active);
+        let events = service.subscribe(janus_services::EventFilter::all());
+        service.send(id, b"tx\x00\xff").unwrap();
+        let mut bytes = [0; 4];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, *b"tx\x00\xff");
+        peer.write_all(b"rx\x00\xff").unwrap();
+        let mut delivered = 0;
+        while delivered < 8 {
+            assert!(Instant::now() < deadline);
+            service.pump();
+            for event in events.try_iter() {
+                if let janus_services::AppEvent::FrameReceived { frame, .. } = event {
+                    delivered += frame.raw.len();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        recorder.dispatch(&session, Action::Record, &mut service);
+        wait(&mut service, &mut recorder, Status::Finished);
+        let path = recorder.segment.unwrap();
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("jcap"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let mut reader = capture_v2::Reader::open(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(reader.header().transport, TransportType::Tcp);
+        assert_eq!(reader.status(), capture_v2::Status::Complete);
+        let (mut rx, mut tx) = (Vec::new(), Vec::new());
+        while let Some(record) = reader.next_record().unwrap() {
+            assert_eq!(record.route, Route::Default);
+            assert_eq!(record.boundary, Boundary::Stream);
+            match record.direction {
+                Direction::Rx => rx.extend_from_slice(&record.bytes),
+                Direction::Tx => tx.extend_from_slice(&record.bytes),
+            }
+        }
+        assert_eq!(rx, b"rx\x00\xff");
+        assert_eq!(tx, b"tx\x00\xff");
+        drop(reader);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn recording_footer_detail_preserves_segment_path() {
         let mut recorder = Capture::new("uart", "COM19", ".", true, false);
         recorder.directory = Some(std::path::PathBuf::from("recordings"));
@@ -620,6 +773,17 @@ mod tests {
         assert!(label.contains("Stopped"));
         assert!(!label.contains(".dat"));
         assert!(recorder.status_detail(true).contains("device-trace.dat"));
+        recorder.status = Some(Status::Failed("queue full".into()));
+        assert!(recorder.partial_recovery_hint(true).is_none());
+        recorder.segment = Some(PathBuf::from("recordings/device-trace.jcap.partial"));
+        assert!(
+            recorder
+                .status_detail(true)
+                .contains("Incomplete capture retained")
+        );
+        assert!(recorder.partial_recovery_hint(false).is_some());
+        recorder.status = Some(Status::Active);
+        assert!(recorder.partial_recovery_hint(true).is_none());
     }
 
     #[test]
@@ -640,6 +804,41 @@ mod tests {
         rec.status = Some(Status::Active);
         rec.request_error = Some("device disconnected".into());
         assert_eq!(rec.toolbar_variant(), ButtonVariant::Default);
+    }
+
+    #[test]
+    fn v2_capture_is_explicit_exclusive_and_locked_during_recording() {
+        let mut service = AppService::with_mode(janus_services::ServiceMode::Mock);
+        let mut session = Session::new(7, "uart", 0);
+        session.hardware = true;
+        session.panel = Some(Panel::Recorder);
+        let mut rec = Capture::new("uart", "fixture", "data", true, true);
+        rec.directory = Some(std::env::temp_dir());
+        assert_eq!(rec.checked_formats(), [true, true, false]);
+        rec.dispatch(&session, Action::Choose(2), &mut service);
+        assert_eq!(rec.checked_formats(), [false, false, true]);
+        assert!(rec.enabled(true));
+        assert!(!rec.has_attempt());
+        rec.dispatch(&session, Action::Choose(2), &mut service);
+        assert_eq!(rec.checked_formats(), [true, true, false]);
+        rec.dispatch(&session, Action::Choose(2), &mut service);
+        rec.dispatch(&session, Action::Choose(0), &mut service);
+        assert_eq!(rec.checked_formats(), [true, false, false]);
+        rec.dispatch(&session, Action::Choose(2), &mut service);
+        for state in [Status::Starting, Status::Active, Status::Draining] {
+            rec.status = Some(state);
+            for i in 0..3 {
+                rec.dispatch(&session, Action::Choose(i), &mut service);
+                assert_eq!(rec.checked_formats(), [false, false, true]);
+            }
+        }
+        rec.status = Some(Status::Finished);
+        rec.dispatch(&session, Action::Choose(2), &mut service);
+        assert_eq!(rec.checked_formats(), [true, false, false]);
+        assert_eq!(
+            v2_capture_path(&PathBuf::from("broker.emqx.io-1")),
+            PathBuf::from("broker.emqx.io-1.jcap")
+        );
     }
 
     #[test]
