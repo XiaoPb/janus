@@ -18,6 +18,9 @@ use std::{
 const VIEW_ROWS: usize = 128;
 const PREVIEW_BYTES: usize = 256;
 const BATCH: usize = 128;
+// Enough room for a frame/time number or a short route filter; actual controls share FORM height.
+const FRAME_POSITION_INPUT_WIDTH: f32 = 110.;
+const ROUTE_FILTER_INPUT_WIDTH: f32 = 180.;
 type Handle = Arc<Mutex<Cache>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -885,7 +888,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::SM))
-                .child(div().w(px(110.)).child(
+                .child(div().w(px(FRAME_POSITION_INPUT_WIDTH)).child(
                     regular_input(input).aria_label(w("帧号或毫秒", "Frame or milliseconds")),
                 ));
         for (time, label) in [
@@ -962,7 +965,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         filters = filters.child(div().text_sm().child(w("通道", "Channel")));
         filters = filters.child(
             div()
-                .w(px(180.))
+                .w(px(ROUTE_FILTER_INPUT_WIDTH))
                 .child(regular_input(channel).aria_label(w("通道过滤", "Channel filter"))),
         );
     }
