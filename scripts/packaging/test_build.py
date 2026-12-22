@@ -116,18 +116,21 @@ class Packaging(unittest.TestCase):
         products = []
         def run(args, expected=0):
             result = subprocess.run(args, timeout=120, check=False)
-            print(f"Native fixture exit {result.returncode}: {args}", flush=True)
+            print(f"Native fixture exit {result.returncode}: {args!a}", flush=True)
             if expected is None:
-                self.assertNotEqual(result.returncode, 0, str(args))
+                self.assertNotEqual(result.returncode, 0, ascii(args))
             else:
-                self.assertEqual(result.returncode, expected, str(args))
+                self.assertEqual(result.returncode, expected, ascii(args))
         def msi_call(action, target, *args, expected=0):
             log = self.root / f"msiexec-{time.monotonic_ns()}.log"
             try:
                 run(["msiexec.exe", action, str(target), "/qn", "/norestart", "/l*v", str(log), *map(str, args)], expected)
             except AssertionError:
                 if log.is_file():
-                    print("\n".join(log.read_text(encoding="utf-16", errors="replace").splitlines()[-150:]), flush=True)
+                    data = log.read_bytes()
+                    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
+                    tail = "\n".join(data.decode(encoding, errors="replace").splitlines()[-150:])
+                    print(tail.encode("ascii", errors="backslashreplace").decode("ascii"), flush=True)
                 raise
         def setup_call(installer, target=None, expected=0):
             # NSIS requires its final /D= argument unquoted, even with spaces.
