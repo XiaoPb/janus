@@ -8,6 +8,40 @@
     <MajorUpgrade Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer version of Janus (MSI) is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Property Id="WIXUI_INSTALLDIR" Value="JANUSFOLDER" />
+    <Property Id="JANUSFOLDER" Secure="yes" />
+    <UIRef Id="WixUI_InstallDir" />
+    <Property Id="JANUSPREVIOUSFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\XiaoPb\JanusMsi\Components"
+                      Name="InstallLocation" Type="directory" Win64="yes" />
+    </Property>
+    <Property Id="JANUSLEGACYINSTALLED" Secure="yes">
+      <RegistrySearch Id="PreviousInstallMarker" Root="HKCU" Key="Software\XiaoPb\JanusMsi\Components"
+                      Name="Shortcut" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="JANUSSETUPFOLDER" Secure="yes">
+      <RegistrySearch Id="SetupInstallFolder" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\XiaoPb.Janus"
+                      Name="InstallLocation" Type="directory" Win64="no" />
+    </Property>
+    <Property Id="JANUSLEGACYSETUP" Secure="yes">
+      <RegistrySearch Id="LegacySetupIcon" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\XiaoPb.Janus"
+                      Name="DisplayIcon" Type="raw" Win64="no" />
+    </Property>
+    <SetProperty Id="JANUSSETUPFOLDER" Value="[LocalAppDataFolder]Programs\Janus\" Before="CostFinalize" Sequence="both">
+      NOT JANUSSETUPFOLDER AND JANUSLEGACYSETUP
+    </SetProperty>
+    <SetProperty Id="JANUSPREVIOUSFOLDER" Value="[LocalAppDataFolder]Janus MSI\" Before="SetJANUSFOLDER" Sequence="both">
+      NOT JANUSPREVIOUSFOLDER AND JANUSLEGACYINSTALLED
+    </SetProperty>
+    <SetProperty Id="JANUSFOLDER" Value="[JANUSPREVIOUSFOLDER]" Before="CostFinalize" Sequence="both">
+      JANUSPREVIOUSFOLDER AND NOT JANUSFOLDER
+    </SetProperty>
+    <CustomAction Id="RejectRelocation" Error="An existing Janus (MSI) installation must be updated in its original directory." />
+    <CustomAction Id="RejectSetupFolder" Error="Choose a separate installation directory for Janus (MSI)." />
+    <InstallExecuteSequence>
+      <Custom Action="RejectRelocation" Before="InstallValidate">NOT REMOVE AND JANUSPREVIOUSFOLDER AND NOT (JANUSFOLDER ~= JANUSPREVIOUSFOLDER)</Custom>
+      <Custom Action="RejectSetupFolder" Before="InstallValidate">NOT REMOVE AND JANUSSETUPFOLDER AND JANUSFOLDER ~= JANUSSETUPFOLDER</Custom>
+    </InstallExecuteSequence>
     <Icon Id="JanusIcon.ico" SourceFile="$(var.Icon)" />
     <Property Id="ARPPRODUCTICON" Value="JanusIcon.ico" />
     <Condition Message="Janus (MSI) must be installed for the current user only.">
@@ -29,6 +63,8 @@
                     WorkingDirectory="JANUSFOLDER" Icon="JanusIcon.ico" />
           <RegistryValue Root="HKCU" Key="Software\XiaoPb\JanusMsi\Components"
                          Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Root="HKCU" Key="Software\XiaoPb\JanusMsi\Components"
+                         Name="InstallLocation" Type="string" Value="[JANUSFOLDER]" />
         </Component>
       </Directory>
     </Directory>

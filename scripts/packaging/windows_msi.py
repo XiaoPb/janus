@@ -108,6 +108,15 @@ def verify_payload(decompiled, extracted, source, paths):
             raise ValueError(f"Altered Windows MSI payload: {path}")
 
 
+def write_license_rtf(path, license_file):
+    # WiX's default EULA is placeholder text. Render the actual repository
+    # license into an RTF document for the standard InstallDir dialog.
+    license_text = license_file.read_text("utf8")
+    escaped = license_text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    path.write_text(r"{\rtf1\ansi\deff0{\fonttbl{\f0 Consolas;}}\f0\fs18 "
+                    + escaped.replace("\n", r"\par " + "\n") + "}", encoding="ascii")
+
+
 def build_msi(source: Path, installer: Path, version: str, with_lua: bool) -> None:
     """Compile with WiX and compare the extracted cabinet against the staged files."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
@@ -125,6 +134,8 @@ def build_msi(source: Path, installer: Path, version: str, with_lua: bool) -> No
         obj = work / "Janus.wixobj"
         payload = work / "payload.wxi"
         write_payload(payload, paths)
+        license_rtf = work / "License.rtf"
+        write_license_rtf(license_rtf, PACKAGING.parents[1] / "LICENSE")
         product = uuid5(MSI_NAMESPACE, f"product:{version}")
         subprocess.run([
             wix_tool("candle"), "-nologo", "-arch", "x64", "-wx",
@@ -134,7 +145,7 @@ def build_msi(source: Path, installer: Path, version: str, with_lua: bool) -> No
         subprocess.run([
             # ICE91 warns about fixed per-user paths in hypothetical per-machine
             # installs. This package is intentionally per-user only.
-            wix_tool("light"), "-nologo", "-wx", "-sice:ICE91", "-spdb", "-out", installer, obj,
+            wix_tool("light"), "-nologo", "-wx", "-ext", "WixUIExtension", f"-dWixUILicenseRtf={license_rtf}", "-sice:ICE91", "-spdb", "-out", installer, obj,
         ], check=True)
         extracted = work / "extract"
         decompiled = work / "verified.wxs"
