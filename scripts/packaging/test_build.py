@@ -132,8 +132,16 @@ class Packaging(unittest.TestCase):
                 self.assertEqual(result.returncode, expected, ascii(args))
         def msi_call(action, target, *args, expected=0):
             log = self.root / f"msiexec-{time.monotonic_ns()}.log"
+            # MSI parses its own public-property assignment grammar. Quote the
+            # value, not the whole KEY=value token (Python list2cmdline does the latter).
+            cmdline = subprocess.list2cmdline([str(msiexec), action, str(target), "/qn", "/norestart", "/l*v", str(log)])
+            for arg in args:
+                key, value = str(arg).split("=", 1)
+                self.assertEqual(key, "JANUSFOLDER")
+                self.assertNotIn('"', value)
+                cmdline += f' {key}="{value}"'
             try:
-                run([str(msiexec), action, str(target), "/qn", "/norestart", "/l*v", str(log), *map(str, args)], expected)
+                run(cmdline, expected)
             except (AssertionError, subprocess.TimeoutExpired):
                 if log.is_file():
                     data = log.read_bytes()
