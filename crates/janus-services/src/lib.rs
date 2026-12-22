@@ -65,8 +65,9 @@ mod csv_preview;
 pub mod csv_replay;
 mod wave_table;
 pub use csv_preview::{
-    MAX_CSV_PREVIEW_BYTES, MAX_PLOT_CSV_BYTES, read_csv_preview, read_plot_csv,
-    read_plot_csv_content, write_plot_export,
+    CsvSegment, CsvSegments, MAX_CSV_PREVIEW_BYTES, MAX_PLOT_CELLS, MAX_PLOT_COLUMNS,
+    MAX_PLOT_CSV_BYTES, MAX_PLOT_ROWS, index_plot_csv, read_csv_preview, read_plot_csv,
+    read_plot_csv_content, read_plot_csv_head, read_plot_csv_segment, write_plot_export,
 };
 pub use wave_table::{WaveTable, read_wave_text};
 pub mod protocol_mock;

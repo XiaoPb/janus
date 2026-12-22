@@ -612,6 +612,10 @@ fn csv_failure(s: &janus_services::ProtocolCsvStatus, l: Language) -> &'static s
             "File in use; change the save folder",
         ),
         Some(Projection) => w("请检查协议列映射", "Check protocol column mapping"),
+        Some(SegmentBudget) => w(
+            "单条记录超出分段预算，已保留之前的记录",
+            "A record exceeds the plot segment budget; previous records were retained",
+        ),
         Some(Backlog) => w(
             "写入积压，请降低数据速率",
             "Writer overloaded; reduce data rate",

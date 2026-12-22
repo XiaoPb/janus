@@ -9,6 +9,13 @@ use std::{
 
 pub const MAX_CSV_PREVIEW_BYTES: usize = 1024 * 1024;
 pub const MAX_PLOT_CSV_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PLOT_ROWS: usize = 100_000;
+pub const MAX_PLOT_COLUMNS: usize = 512;
+pub const MAX_PLOT_CELLS: usize = 2_000_000;
+mod segments;
+pub use segments::{
+    CsvSegment, CsvSegments, index_plot_csv, read_plot_csv_head, read_plot_csv_segment,
+};
 
 fn local_absolute_path(path: &Path) -> bool {
     if !path.is_absolute() {
@@ -250,4 +257,15 @@ mod tests {
                 .contains("absolute")
         );
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn plot_rejects_unc_prefix_before_filesystem_access() {
+    let path = Path::new(r"\\not-a-local-path.invalid\fixture\file.csv");
+    assert!(!local_absolute_path(path));
+    assert_eq!(
+        read_plot_csv_content(path).unwrap_err(),
+        "Select an absolute local CSV file."
+    );
 }

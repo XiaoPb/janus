@@ -4,7 +4,7 @@ mod recovery;
 pub use recovery::recover_complete_rows;
 #[cfg(test)]
 mod tests;
-use crate::StreamBinding;
+use crate::{MAX_PLOT_CELLS, MAX_PLOT_COLUMNS, MAX_PLOT_CSV_BYTES, MAX_PLOT_ROWS, StreamBinding};
 use janus_protocols::{profile::Profile, session::StructuredEvent};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,7 +23,10 @@ use std::{
 const MAX_ROWS: usize = 8192;
 const MAX_BYTES: usize = 16 << 20;
 const MAX_FILES: usize = 4096;
+// Existing partial recordings still use the old recovery size contract.
 const ROTATE: u64 = 64 << 20;
+const SEGMENT_BUDGET_ERROR: &str = "CSV record exceeds plot segment budget";
+
 static ROWS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Stable failure classes for the UI; never surface raw OS messages or data.
@@ -31,6 +34,7 @@ static BYTES: AtomicUsize = AtomicUsize::new(0);
 pub enum CaptureFailure {
     Io(io::ErrorKind),
     Projection,
+    SegmentBudget,
     Backlog,
     Transport,
 }
@@ -162,7 +166,7 @@ impl Sink {
         {
             let p = &spec.csv;
             let header = header_for(p)?;
-            headers.insert(spec.id, (spec.name.clone(), header));
+            headers.insert(spec.id, (spec.name.clone(), header, p.columns.len()));
         }
         if headers.len() != selected.len() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -190,7 +194,11 @@ impl Sink {
         };
         let headers = BTreeMap::from([(
             0,
-            (form.function.clone(), "TimeMs,Field,Value,Text\r\n".into()),
+            (
+                form.function.clone(),
+                "TimeMs,Field,Value,Text\r\n".into(),
+                4,
+            ),
         )]);
         Self::start_worker(root, binding, None, &[], display_name, headers, partial)
     }
@@ -201,7 +209,7 @@ impl Sink {
         profile: Option<Arc<Profile>>,
         selected: &[u8],
         display_name: &str,
-        headers: BTreeMap<u8, (String, String)>,
+        headers: BTreeMap<u8, (String, String, usize)>,
         partial: bool,
     ) -> io::Result<(Self, Monitor)> {
         let state = Arc::new(Mutex::new(ProtocolCsvStatus {
@@ -454,6 +462,8 @@ struct Segment {
     layout: u64,
     segment: u32,
     size: u64,
+    rows: usize,
+    cells: usize,
     pending: u64,
     first_pending: Option<u64>,
 }
@@ -479,7 +489,7 @@ impl Segment {
 struct Worker {
     device: naming::DeviceKey,
     root: PathBuf,
-    headers: BTreeMap<u8, (String, String)>,
+    headers: BTreeMap<u8, (String, String, usize)>,
     binding: StreamBinding,
     start: u64,
     state: Shared,
@@ -512,11 +522,37 @@ impl Worker {
             }
         }
         line.push_str("\r\n");
-        if self
-            .open
-            .get(&row.id)
-            .is_none_or(|s| s.layout != row.layout || s.size + line.len() as u64 > ROTATE)
+        let (_, header, columns) = &self.headers[&row.id];
+        let columns = *columns;
+        let row_columns = if row.simple.is_some() {
+            4
+        } else {
+            row.cells.len()
+        };
+        // Never publish a recording segment which exceeds the same limits used
+        // by the plot importer. A row which cannot fit fails visibly; the
+        // worker keeps all already durable records and reports the first gap.
+        if columns != row_columns
+            || columns > MAX_PLOT_COLUMNS
+            || header.len().saturating_add(line.len()) > MAX_PLOT_CSV_BYTES
+            || columns.saturating_mul(2) > MAX_PLOT_CELLS
         {
+            // Publish all previously accepted rows before reporting the first
+            // rejected row; no partial segment is silently discarded.
+            while let Some(&id) = self.open.keys().next() {
+                self.close(id)?;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                SEGMENT_BUDGET_ERROR,
+            ));
+        }
+        if self.open.get(&row.id).is_none_or(|s| {
+            s.layout != row.layout
+                || s.size + line.len() as u64 > MAX_PLOT_CSV_BYTES as u64
+                || s.rows >= MAX_PLOT_ROWS
+                || s.cells + columns > MAX_PLOT_CELLS
+        }) {
             let mut next = 1;
             if let Some(old) = self.open.get(&row.id) {
                 next = old
@@ -528,7 +564,7 @@ impl Worker {
             if self.state.lock().unwrap().files.len() + self.open.len() >= MAX_FILES {
                 return Err(io::Error::other("segment limit"));
             }
-            let (name, header) = &self.headers[&row.id];
+            let (name, header, _) = &self.headers[&row.id];
             let r = naming::reserve_named(
                 &self.root,
                 self.start,
@@ -548,6 +584,8 @@ impl Worker {
                     layout: row.layout,
                     segment: r.segment,
                     size: header.len() as u64,
+                    rows: 0,
+                    cells: columns,
                     pending: 0,
                     first_pending: None,
                 },
@@ -557,6 +595,8 @@ impl Worker {
         file.writer.write_all(line.as_bytes())?;
         file.size += line.len() as u64;
         file.pending += 1;
+        file.rows += 1;
+        file.cells += columns;
         let mut s = self.state.lock().unwrap();
         if s.active {
             s.active_files
@@ -601,8 +641,13 @@ impl Worker {
             } else {
                 "I/O"
             };
-            s.failure = Some(CaptureFailure::Io(e.kind()));
-            s.error = Some(format!("CSV {stage}: {:?}", e.kind()));
+            if e.kind() == io::ErrorKind::InvalidData && e.to_string() == SEGMENT_BUDGET_ERROR {
+                s.failure = Some(CaptureFailure::SegmentBudget);
+                s.error = Some(SEGMENT_BUDGET_ERROR.into());
+            } else {
+                s.failure = Some(CaptureFailure::Io(e.kind()));
+                s.error = Some(format!("CSV {stage}: {:?}", e.kind()));
+            }
             s.first_gap = self
                 .open
                 .values()

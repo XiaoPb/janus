@@ -238,3 +238,97 @@ fn function_directory_must_not_be_a_link() {
     fs::remove_dir(root).unwrap();
     fs::remove_dir(target).unwrap();
 }
+
+#[test]
+fn writer_rotates_before_plot_cell_budget_and_keeps_order() {
+    let dir = temp("plot-budget");
+    let width = MAX_PLOT_COLUMNS;
+    let header = (0..width)
+        .map(|n| format!("C{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+        + "\r\n";
+    let state = Arc::new(Mutex::new(ProtocolCsvStatus::default()));
+    let mut worker = Worker {
+        device: naming::device_key("fixture", 1),
+        root: dir.clone(),
+        headers: BTreeMap::from([(1, ("Data".into(), header.clone(), width))]),
+        binding: binding(),
+        start: 1_800_000_000_000,
+        state: state.clone(),
+        open: BTreeMap::new(),
+    };
+    let rows = MAX_PLOT_CELLS / width;
+    for i in 0..rows {
+        let mut values = vec![Some(0); width];
+        values[0] = Some(i as i128);
+        worker.write(Row::reserve(1, 0, values).unwrap()).unwrap();
+    }
+    worker.close(1).unwrap();
+    let status = state.lock().unwrap();
+    assert_eq!((status.written, status.synced), (rows as u64, rows as u64));
+    assert_eq!(status.files.len(), 2);
+    let mut at = 0;
+    for path in &status.files {
+        let raw = fs::read_to_string(path).unwrap();
+        assert!(raw.len() <= MAX_PLOT_CSV_BYTES);
+        assert_eq!(raw.lines().next(), Some(header.trim_end()));
+        let count = raw.lines().count();
+        assert!(count * width <= MAX_PLOT_CELLS);
+        assert!(count - 1 <= MAX_PLOT_ROWS);
+        for row in raw.lines().skip(1) {
+            assert_eq!(row.split_once(',').unwrap().0.parse::<usize>().unwrap(), at);
+            at += 1;
+        }
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(at, rows);
+    fs::remove_dir(dir.join("Data")).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn oversized_record_reports_first_gap_and_publishes_previous_row() {
+    let dir = temp("oversized-record");
+    let state = Arc::new(Mutex::new(ProtocolCsvStatus {
+        active: true,
+        queued: 2,
+        ..Default::default()
+    }));
+    let worker = Worker {
+        device: naming::device_key("fixture", 1),
+        root: dir.clone(),
+        headers: BTreeMap::from([(0, ("Data".into(), "TimeMs,Field,Value,Text\r\n".into(), 4))]),
+        binding: binding(),
+        start: 1_800_000_000_000,
+        state: state.clone(),
+        open: BTreeMap::new(),
+    };
+    let (tx, rx) = flume::bounded(2);
+    tx.send(Row::simple(SimpleCell::Numeric(1, "k".into(), 1.0)).unwrap())
+        .unwrap();
+    tx.send(
+        Row::simple(SimpleCell::Text(
+            2,
+            "k".into(),
+            "x".repeat(MAX_PLOT_CSV_BYTES),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(tx);
+    worker.run(rx);
+    let status = state.lock().unwrap();
+    assert!(status.finished);
+    assert_eq!(status.failure, Some(CaptureFailure::SegmentBudget));
+    assert_eq!(status.first_gap, Some(2));
+    assert_eq!((status.written, status.synced), (1, 1));
+    assert_eq!(status.files.len(), 1);
+    assert_eq!(
+        fs::read_to_string(&status.files[0]).unwrap(),
+        "TimeMs,Field,Value,Text\r\n1,k,1,\r\n"
+    );
+    fs::remove_file(&status.files[0]).unwrap();
+    fs::remove_dir(dir.join("Data")).unwrap();
+    fs::remove_dir(dir).unwrap();
+}

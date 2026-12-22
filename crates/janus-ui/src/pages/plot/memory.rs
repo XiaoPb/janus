@@ -746,9 +746,7 @@ impl CsvSnapshot {
     }
 }
 
-const MAX_PLOT_ROWS: usize = 100_000;
-const MAX_PLOT_COLUMNS: usize = 256;
-const MAX_PLOT_CELLS: usize = 2_000_000;
+use janus_services::{MAX_PLOT_CELLS, MAX_PLOT_COLUMNS, MAX_PLOT_ROWS};
 
 // Skip physical metadata lines first, then parse quoted CSV records. Keep source locations.
 pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, CsvIssue> {
@@ -766,7 +764,7 @@ fn records_with_row_limit(
     let mut remaining = MAX_PLOT_CELLS;
     let mut push_field = |row: &mut Vec<String>, cell: String| -> Result<(), CsvIssue> {
         if row.len() >= MAX_PLOT_COLUMNS {
-            return Err("预览最多 256 列".into());
+            return Err("预览最多 512 列".into());
         }
         remaining = remaining
             .checked_sub(1)
@@ -1187,6 +1185,12 @@ impl Chart {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct CsvSegmentSelection {
+    pub source: std::sync::Arc<janus_services::CsvSegments>,
+    pub part: usize,
+}
+
 #[derive(Debug)]
 pub(super) struct Document {
     pub source_order: Vec<String>,
@@ -1206,6 +1210,7 @@ pub(super) struct Document {
     pub is_example: bool,
     pub import: Option<(usize, bool)>,
     pub original_file: Option<Import>,
+    pub segment: Option<CsvSegmentSelection>,
     pub playback_tools: bool,
     pub seconds: u32,
     pub uart: bool,
@@ -1250,6 +1255,7 @@ impl Document {
             is_example: false,
             import: None,
             original_file: None,
+            segment: None,
             playback_tools: false,
             seconds: 10,
             uart: false,
@@ -1914,7 +1920,7 @@ mod tests {
         assert_eq!(f.parse().unwrap().x.len(), MAX_PLOT_ROWS);
         f.raw = "1,".repeat(MAX_PLOT_COLUMNS) + "1";
         f.header = false;
-        assert_eq!(f.parse().unwrap_err(), CsvIssue::from("预览最多 256 列"));
+        assert_eq!(f.parse().unwrap_err(), CsvIssue::from("预览最多 512 列"));
     }
     #[test]
     fn add_chart_is_a_draft_until_commit() {

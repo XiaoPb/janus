@@ -27,7 +27,16 @@ use gpui_kit::{
     },
     div, px, relative, rgb,
 };
-use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 mod add_chart;
 mod choices;
@@ -595,6 +604,9 @@ struct Pane {
     preview: Preview,
     suggested_skip: Option<usize>,
     pending: bool,
+    segment: Option<CsvSegmentSelection>,
+    segment_required: bool,
+    csv_cancel: Option<Arc<AtomicBool>>,
     skip: Field,
     rate: Field,
     columns: Field,
@@ -616,6 +628,13 @@ struct Pane {
     form_width: Rc<Cell<f32>>,
     sources_width: Rc<Cell<f32>>,
     handles: [gpui_kit::FocusHandle; 6],
+}
+impl Drop for Pane {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.csv_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 }
 #[derive(PartialEq, Eq)]
 pub(crate) struct FrozenDeviceProjection {
@@ -753,6 +772,9 @@ impl PlotWorkspace {
             preview: Preview::default(),
             suggested_skip: None,
             pending: false,
+            segment: None,
+            segment_required: false,
+            csv_cancel: None,
             skip,
             rate,
             columns,
@@ -1217,6 +1239,9 @@ impl PlotWorkspace {
         }
     }
     fn invalidate(&mut self) {
+        if let Some(cancel) = self.pane.csv_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.pane.preview.invalidate();
         self.pane.suggested_skip = None;
         self.pane.pending = false;
@@ -1273,6 +1298,8 @@ impl PlotWorkspace {
             return;
         };
         self.pane.title = title.clone();
+        self.pane.segment = doc.segment.clone();
+        self.pane.segment_required = doc.segment.is_some();
         self.pane.draft_path = self.origins.get(&self.pane.active).cloned();
         self.pane.file = file;
         self.invalidate();
@@ -1305,6 +1332,8 @@ impl PlotWorkspace {
         self.pane.file = csv_open::picked_for_workspace();
         self.pane.title.clear();
         self.pane.draft_path = None;
+        self.pane.segment = None;
+        self.pane.segment_required = false;
         self.pane.entry = SourcePage::Csv;
         self.load(Some(path), true, window, cx)
     }
@@ -1404,6 +1433,9 @@ impl PlotWorkspace {
         })
     }
     fn commit_csv_preview(&mut self) -> Result<usize, CsvIssue> {
+        if self.pane.segment_required && self.pane.segment.is_none() {
+            return Err("选择有效分段后才能打开 CSV".into());
+        }
         let existing = self.pane.import_owner.or_else(|| {
             self.pane
                 .draft_path
@@ -1424,6 +1456,36 @@ impl PlotWorkspace {
             .map(|(_, doc)| doc.linked)
             .unwrap_or(self.defaults.linked);
         let data = self.pane.preview.take().ok_or("请先预览 CSV")?;
+        let preserved_charts = existing
+            .and_then(|id| self.csv.documents.get(&id))
+            .filter(|(_, doc)| {
+                self.pane.segment.is_some()
+                    && doc.segment.is_some()
+                    && doc.data.names == data.names
+                    && (doc.data.axis == data.axis || matches!((&doc.data.axis, &data.axis), (Axis::Time { unix: a, .. }, Axis::Time { unix: b, .. }) if a == b))
+                    && !doc.charts.is_empty()
+            })
+            .map(|(_, doc)| {
+                doc.charts
+                    .iter()
+                    .cloned()
+                    .map(|mut chart| {
+                        chart.range = data.extent();
+                        let span = data.x.first().zip(data.x.last()).map_or(0, |(&a, &b)| i128::from(b) - i128::from(a));
+                        let quantum = match data.axis { Axis::Time { quantum, .. } => quantum.max(1), _ => 1 };
+                        for line in &mut chart.lines {
+                            line.set_delta(stepped_offset(line.delta / quantum * quantum, data.axis.step(), quantum, span, 0));
+                        }
+                        chart.history.clear();
+                        chart.selection = None;
+                        chart.cursor = None;
+                        chart.channel_draft = None;
+                        chart.replacement = None;
+                        chart.error = None;
+                        chart
+                    })
+                    .collect::<Vec<_>>()
+            });
         let id = match existing {
             Some(id) => {
                 self.csv
@@ -1437,13 +1499,14 @@ impl PlotWorkspace {
             self.defaults.apply(doc);
             doc.linked = linked;
             if self.pane.draft_path.is_some() {
-                doc.charts = csv_open::charts(&doc.data);
+                doc.charts = preserved_charts.unwrap_or_else(|| csv_open::charts(&doc.data));
             }
             doc.is_example = self.pane.draft_path.is_none()
                 && self.pane.file.header
                 && self.pane.file.skip == "2"
                 && self.pane.file.time_column.is_none();
             doc.original_file = Some(self.pane.file.clone());
+            doc.segment = self.pane.segment.clone();
             doc.import = Some((
                 self.pane.file.skip.trim().parse().unwrap_or(0),
                 self.pane.file.header,
@@ -1452,9 +1515,11 @@ impl PlotWorkspace {
         if let Some(path) = self.pane.draft_path.clone() {
             self.origins.insert(id, path.clone());
             self.recent.retain(|p| p != &path);
-            self.recent.insert(0, path);
+            self.recent.insert(0, path.clone());
             self.recent.truncate(MAX_CSV_TABS);
-            if let Some(path) = self.origins.get(&id) {
+            if self.pane.segment.is_some() {
+                self.accepted_csv.remove(&path);
+            } else if let Some(path) = self.origins.get(&id) {
                 self.accepted_csv
                     .insert(path.clone(), csv_open::Accepted::new(&mut self.pane.file));
                 self.accepted_csv
@@ -1530,38 +1595,85 @@ impl PlotWorkspace {
                 return;
             }
         };
-        let reload_path = if apply && recent.is_none() {
+        let previous = self.pane.segment.clone();
+        let segment_required = self.pane.segment_required;
+        let reload_path = if (apply || segment_required || previous.is_some()) && recent.is_none() {
             self.pane.draft_path.clone()
         } else {
             None
         };
         self.pane.pending = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pane.csv_cancel = Some(cancel.clone());
         let accepted_files = recent.as_ref().map(|_| self.accepted_csv.clone());
         cx.spawn_in(window, async move |this, cx| {
             let task = cx.background_spawn(async move {
-                let (loaded, result, accepted) = if let Some(path) = recent {
-                    request.raw = janus_services::read_plot_csv_content(&path)?;
-                    let path = std::fs::canonicalize(&path).unwrap_or(path);
-                    let accepted = accepted_files
-                        .as_ref()
-                        .and_then(|files| files.get(&path))
-                        .is_some_and(|entry| entry.restore(&mut request));
-                    let result = if accepted {
-                        csv_open::parse_selected(&mut request)
+                let (loaded, result, accepted, segment, required) = if let Some(path) = recent {
+                    let loaded = janus_services::read_plot_csv_content(&path);
+                    let (path, loaded) = csv_open::resolve_initial_path(path, loaded, |path| {
+                        std::fs::canonicalize(path).ok()
+                    })?;
+                    match loaded {
+                        Ok(raw) => {
+                            request.raw = raw;
+                            let accepted = accepted_files
+                                .as_ref()
+                                .and_then(|files| files.get(&path))
+                                .is_some_and(|entry| entry.restore(&mut request));
+                            let (result, segment) =
+                                csv_open::parse_or_segment(&mut request, &path, !accepted, &cancel);
+                            (
+                                Some(path),
+                                (result, None),
+                                accepted && segment.is_none(),
+                                segment,
+                                false,
+                            )
+                        }
+                        Err(error) if csv_open::is_large_read_error(&error) => {
+                            let (result, segment) =
+                                match csv_open::initial_large_options(&mut request, &path) {
+                                    Ok(()) => {
+                                        csv_open::load_segment(&mut request, &path, None, &cancel)
+                                    }
+                                    Err(error) => (Err(error), None),
+                                };
+                            (Some(path), (result, None), false, segment, true)
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else if let Some(path) = reload_path {
+                    let (result, segment, required) = if previous.is_some() {
+                        let (result, segment) =
+                            csv_open::load_segment(&mut request, &path, previous, &cancel);
+                        (result, segment, true)
                     } else {
-                        csv_open::prepare(&mut request)
+                        match janus_services::read_plot_csv_content(&path) {
+                            Ok(raw) => {
+                                request.raw = raw;
+                                let (result, segment) =
+                                    csv_open::parse_or_segment(&mut request, &path, false, &cancel);
+                                (result, segment, segment_required)
+                            }
+                            Err(error) if csv_open::is_large_read_error(&error) => {
+                                let (result, segment) =
+                                    csv_open::load_segment(&mut request, &path, None, &cancel);
+                                (result, segment, true)
+                            }
+                            Err(error) => return Err(error),
+                        }
                     };
-                    (Some(path), (result, None), accepted)
+                    (None, (result, None), false, segment, required)
                 } else {
-                    let parsed = if let Some(path) = reload_path {
-                        request.raw = janus_services::read_plot_csv_content(&path)?;
-                        (csv_open::parse_selected(&mut request), None)
-                    } else {
-                        parse_preview(&request)
-                    };
-                    (None, parsed, false)
+                    (
+                        None,
+                        parse_preview(&request),
+                        false,
+                        previous,
+                        segment_required,
+                    )
                 };
-                Ok::<_, String>((request, loaded, result, accepted))
+                Ok::<_, String>((request, loaded, result, accepted, segment, required))
             });
             let result = task.await;
             let _ = this.update_in(cx, move |app, window, cx| {
@@ -1584,8 +1696,16 @@ impl PlotWorkspace {
                         return;
                     }
                     w.pane.pending = false;
+                    w.pane.csv_cancel = None;
                     match result {
-                        Ok((file, title, (parsed, suggested_skip), accepted)) => {
+                        Ok((
+                            file,
+                            title,
+                            (parsed, suggested_skip),
+                            accepted,
+                            segment,
+                            required,
+                        )) => {
                             let initial_read = title.is_some();
                             if let Some(id) = title.as_deref().and_then(|path| w.open_csv_tab(path))
                             {
@@ -1597,6 +1717,8 @@ impl PlotWorkspace {
                             }
                             w.pane.suggested_skip = suggested_skip;
                             w.pane.file = file;
+                            w.pane.segment_required = required || segment.is_some();
+                            w.pane.segment = segment;
                             if let Some(title) = title {
                                 // Replace the draft fields together without emitting Change events that
                                 // would invalidate the newly calculated preview.
@@ -2206,7 +2328,41 @@ fn csv_status(issue: &CsvIssue, en: bool) -> String {
     }
 }
 fn status(message: &str, en: bool) -> String {
+    if en
+        && matches!(
+            message,
+            "CSV file changed while indexing; select it again."
+                | "CSV file changed since indexing; select it again."
+        )
+    {
+        return "CSV file changed. Reindex the source.".into();
+    }
     if !en {
+        let localized = match message {
+            "CSV segment loading canceled." => Some("已取消 CSV 分段加载。"),
+            "CSV segment indexing supports files up to 64 MiB." => {
+                Some("当前分段索引支持最大 64 MiB 文件。")
+            }
+            "CSV file changed while indexing; select it again."
+            | "CSV file changed since indexing; select it again." => {
+                Some("CSV 文件已变更，请重新建立索引。")
+            }
+            "CSV header preview exceeds 256 KiB." => Some("CSV 文件头预览超过 256 KiB。"),
+            "CSV contains an unclosed quote." => Some("CSV 存在未闭合的引号。"),
+            "CSV metadata exceeds the segment budget."
+            | "CSV metadata and header exceed the segment budget." => {
+                Some("CSV 元数据或表头超过分段预算。")
+            }
+            "CSV contains no data records." => Some("CSV 不包含数据记录。"),
+            "CSV skip rows exceed the file." => Some("跳过行数超出文件范围。"),
+            "CSV segment count exceeds the index limit." => Some("CSV 分段索引数量超过上限。"),
+            "CSV segment is out of range." => Some("CSV 分段编号超出范围。"),
+            "CSV segment exceeds the plot budget." => Some("CSV 分段超过绘图预算。"),
+            _ => None,
+        };
+        if let Some(localized) = localized {
+            return localized.into();
+        }
         return message.to_owned();
     }
     match message {
@@ -2243,7 +2399,8 @@ fn status(message: &str, en: bool) -> String {
         "预览仅接受 8 MiB 以内的 CSV 文本" => "CSV preview is limited to 8 MiB",
         "跳过行数必须是非负整数" => "Skip rows must be a non-negative integer",
         "预览最多 100000 个样本" => "Preview is limited to 100,000 samples",
-        "预览最多 256 列" => "Preview is limited to 256 columns",
+        "预览最多 512 列" => "Preview is limited to 512 columns",
+        "选择有效分段后才能打开 CSV" => "Select a valid CSV segment before opening",
         "预览最多 2000000 个单元格" => "Preview is limited to 2,000,000 cells",
         "时间列超出范围" => "Time column out of range",
         "数字 X 列超出范围" => "Numeric X column out of range",
@@ -2744,6 +2901,8 @@ fn csv_options(
                             w.invalidate();
                             w.pane.file = Import::sample();
                             w.pane.draft_path = None;
+                            w.pane.segment = None;
+                            w.pane.segment_required = false;
                             w.pane.title = "Demo · Optical.csv".into();
                             for (field, value) in [
                                 (&w.pane.skip, "2"),
@@ -2758,6 +2917,117 @@ fn csv_options(
                 }))
                 .child(csv_file_button(en, true, cx).primary()),
         );
+    }
+    if w.pane.segment_required && !w.pane.pending {
+        panel = panel.child(row().justify_end().child(button(
+            "csv-segment-reindex",
+            if en {
+                "Reindex source"
+            } else {
+                "重新建立索引"
+            },
+            cx,
+            |w, win, cx| {
+                // This explicitly accepts the file's new version only for
+                // preview; a failed read still leaves the document untouched.
+                w.pane.segment = None;
+                w.pane.segment_required = false;
+                w.load(None, true, win, cx);
+            },
+        )));
+    }
+    if let Some(selection) = &w.pane.segment {
+        let count = selection.source.segments.len();
+        let part = selection.part;
+        if let Some(info) = selection.source.segments.get(part) {
+            let last = info.first_record + info.records - 1;
+            let heading = if en {
+                format!(
+                    "Segment {}/{} · records {}–{}",
+                    part + 1,
+                    count,
+                    info.first_record,
+                    last
+                )
+            } else {
+                format!(
+                    "分段 {}/{} · 数据记录 {}–{}",
+                    part + 1,
+                    count,
+                    info.first_record,
+                    last
+                )
+            };
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .child(div().flex_1().min_w_0().child(label(heading)))
+                    .children((!w.pane.pending && count > 1).then(|| {
+                        let options = selection
+                            .source
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .map(|(i, info)| {
+                                let last = info.first_record + info.records - 1;
+                                (
+                                    format!("{} · {}–{}", i + 1, info.first_record, last),
+                                    i == part,
+                                    false,
+                                )
+                            })
+                            .collect();
+                        choices::single_in(
+                            regular_button(
+                                Button::new("csv-segment-picker").outline().label(if en {
+                                    "Select segment"
+                                } else {
+                                    "选择分段"
+                                }),
+                            ),
+                            options,
+                            cx,
+                            |app, i, win, cx| {
+                                let w = &mut app.plot_workspace;
+                                if let Some(s) = &mut w.pane.segment {
+                                    if i < s.source.segments.len() && s.part != i {
+                                        s.part = i;
+                                        w.load(None, true, win, cx);
+                                    }
+                                }
+                            },
+                        )
+                    }))
+                    .children((part > 0 && !w.pane.pending).then(|| {
+                        button(
+                            "csv-segment-prev",
+                            if en { "Previous" } else { "上一段" },
+                            cx,
+                            |w, win, cx| {
+                                if let Some(s) = &mut w.pane.segment {
+                                    s.part = s.part.saturating_sub(1);
+                                }
+                                w.load(None, true, win, cx);
+                            },
+                        )
+                    }))
+                    .children((part + 1 < count && !w.pane.pending).then(|| {
+                        button(
+                            "csv-segment-next",
+                            if en { "Next" } else { "下一段" },
+                            cx,
+                            |w, win, cx| {
+                                if let Some(s) = &mut w.pane.segment {
+                                    if s.part + 1 < s.source.segments.len() {
+                                        s.part += 1;
+                                    }
+                                }
+                                w.load(None, true, win, cx);
+                            },
+                        )
+                    })),
+            );
+        }
     }
     panel = panel.child(fields).child(
         row()
@@ -2840,6 +3110,13 @@ fn csv_options(
     let location = w.pane.preview.error.as_ref().and_then(csv_location);
     if let Some(error) = &w.pane.preview.error {
         let mut status = csv_status(error, en);
+        if w.pane.segment.is_some() && location.is_some() {
+            status = if en {
+                format!("Within this segment: {status}")
+            } else {
+                format!("当前分段内行号：{status}")
+            };
+        }
         if w.pane.file.header
             && let Some(name) = location
                 .and_then(|(_, c)| fields.get(c - 1))
@@ -5253,6 +5530,24 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             cx,
             |w, win, cx| w.edit_draft(1, win, cx),
         ));
+    }
+    if let Some(selection) = &d.segment {
+        let text = if en {
+            format!(
+                "Segment {}/{}",
+                selection.part + 1,
+                selection.source.segments.len()
+            )
+        } else {
+            format!(
+                "分段 {}/{}",
+                selection.part + 1,
+                selection.source.segments.len()
+            )
+        };
+        header = header.child(button("csv-segment-select", text, cx, |w, win, cx| {
+            w.edit_draft(2, win, cx);
+        }));
     }
     let mut playback = plot_toolbar();
     if w.csv.documents.contains_key(&w.pane.active) && d.time_base().is_some() {

@@ -14,6 +14,8 @@ impl PlotWorkspace {
             if confirming || self.pane.active != 0 {
                 self.pane.entry = SourcePage::Choose;
             }
+            self.pane.segment = None;
+            self.pane.segment_required = false;
             self.invalidate();
         }
     }

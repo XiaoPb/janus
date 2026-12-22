@@ -1,4 +1,8 @@
-use super::{CsvIssue, Dataset, Import, records};
+use super::{CsvIssue, CsvSegmentSelection, Dataset, Import, records};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+};
 
 const PRESETS: [(&[&str], &str); 3] = [
     (&["ch", "ipd", "rawdata"], "0123"),
@@ -122,11 +126,10 @@ pub(super) fn picked_for_workspace() -> Import {
     file
 }
 
-pub(super) fn prepare(file: &mut Import) -> Result<Dataset, CsvIssue> {
+fn detect_options(file: &mut Import) {
     if !file.header {
-        return file.parse();
+        return;
     }
-    let original = file.skip.clone();
     let detected = header(&file.raw);
     file.skip = detected.unwrap_or(0).to_string();
     if detected.is_none()
@@ -145,11 +148,120 @@ pub(super) fn prepare(file: &mut Import) -> Result<Dataset, CsvIssue> {
     {
         file.header = false;
     }
+}
+
+pub(super) fn prepare(file: &mut Import) -> Result<Dataset, CsvIssue> {
+    if !file.header {
+        return file.parse();
+    }
+    let original = file.skip.clone();
+    detect_options(file);
     let result = parse_selected(file);
     if result.is_err() && file.time_column.is_some() {
         file.skip = original;
     }
     result
+}
+
+/// Keep ordinary imports unchanged. Only an explicit budget failure enters the
+/// segment path; syntax, numeric and ordering errors must not be hidden.
+fn budget_issue(issue: &CsvIssue) -> bool {
+    matches!(issue, CsvIssue::Message(message) if matches!(
+        message.as_str(),
+        "预览最多 100000 个样本" | "预览最多 2000000 个单元格"
+    ))
+}
+
+pub(super) fn is_large_read_error(error: &str) -> bool {
+    error == "CSV exceeds the 8 MiB preview limit."
+}
+
+/// Preserve the reader's local-path gate. In particular, a rejected UNC or
+/// relative path must never trigger an extra filesystem resolution request.
+pub(super) fn resolve_initial_path(
+    path: PathBuf,
+    loaded: Result<String, String>,
+    resolve: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Result<(PathBuf, Result<String, String>), String> {
+    if let Err(error) = &loaded
+        && !is_large_read_error(error)
+    {
+        return Err(error.clone());
+    }
+    let path = resolve(&path).unwrap_or(path);
+    Ok((path, loaded))
+}
+pub(super) fn initial_large_options(file: &mut Import, path: &Path) -> Result<(), CsvIssue> {
+    file.raw = janus_services::read_plot_csv_head(path).map_err(CsvIssue::Message)?;
+    detect_options(file);
+    Ok(())
+}
+
+/// Load a selected logical part. An option change rebuilds the index and
+/// resets the selected part; a changed source must be explicitly reselected.
+pub(super) fn load_segment(
+    file: &mut Import,
+    path: &Path,
+    previous: Option<CsvSegmentSelection>,
+    cancel: &AtomicBool,
+) -> (Result<Dataset, CsvIssue>, Option<CsvSegmentSelection>) {
+    let skip = match file.skip.trim().parse::<usize>() {
+        Ok(skip) => skip,
+        Err(_) => return (Err("跳过行数必须为非负整数".into()), previous),
+    };
+    if let Some(current) = previous.as_ref()
+        && let Err(error) = current.source.verify_current()
+    {
+        file.raw.clear();
+        return (Err(CsvIssue::Message(error)), previous);
+    }
+    let selection = if let Some(current) = previous
+        .as_ref()
+        .filter(|current| current.source.skip == skip && current.source.header == file.header)
+    {
+        current.clone()
+    } else {
+        match janus_services::index_plot_csv(path, skip, file.header, cancel) {
+            Ok(source) => CsvSegmentSelection {
+                source: Arc::new(source),
+                part: 0,
+            },
+            Err(error) => {
+                if previous.is_some() {
+                    file.raw.clear();
+                }
+                return (Err(CsvIssue::Message(error)), None);
+            }
+        }
+    };
+    match janus_services::read_plot_csv_segment(&selection.source, selection.part, cancel) {
+        Ok(raw) => {
+            file.raw = raw;
+            (parse_selected(file), Some(selection))
+        }
+        Err(error) => {
+            file.raw.clear();
+            (Err(CsvIssue::Message(error)), Some(selection))
+        }
+    }
+}
+
+pub(super) fn parse_or_segment(
+    file: &mut Import,
+    path: &Path,
+    initial: bool,
+    cancel: &AtomicBool,
+) -> (Result<Dataset, CsvIssue>, Option<CsvSegmentSelection>) {
+    let parsed = if initial {
+        prepare(file)
+    } else {
+        parse_selected(file)
+    };
+    if parsed.as_ref().is_err_and(|error| budget_issue(error)) {
+        load_segment(file, path, None, cancel)
+    } else {
+        (parsed, None)
+    }
 }
 
 pub(super) fn parse_selected(file: &mut Import) -> Result<Dataset, CsvIssue> {
@@ -398,5 +510,117 @@ mod defaults_tests {
             "Extra\nDevice\nInfo\nA\nB\nTimeStamp,CH0\n1786412142000,1\n1786412141999,2".into();
         assert_eq!(parse_selected(&mut file).unwrap().x, [0, 1]);
         assert_eq!(file.skip, "5");
+    }
+}
+
+#[cfg(test)]
+mod segmented_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn rejected_nonlocal_paths_never_invoke_canonicalize() {
+        let paths = [
+            PathBuf::from("relative.csv"),
+            PathBuf::from(r"\\not-a-local-path.invalid\test\file.csv"),
+        ];
+        for path in paths {
+            let result = resolve_initial_path(
+                path,
+                Err("Select an absolute local CSV file.".into()),
+                |_| panic!("rejected path must not be resolved"),
+            );
+            assert!(result.is_err());
+        }
+        let original = std::env::temp_dir().join("fixture.csv");
+        let resolved = original.with_file_name("canonical.csv");
+        for loaded in [
+            Ok("a,b\n1,2".into()),
+            Err("CSV exceeds the 8 MiB preview limit.".into()),
+        ] {
+            let (path, output) = resolve_initial_path(original.clone(), loaded.clone(), |path| {
+                assert_eq!(path, original);
+                Some(resolved.clone())
+            })
+            .unwrap();
+            assert_eq!(path, resolved);
+            assert_eq!(output, loaded);
+        }
+    }
+    #[test]
+    fn workspace_loads_record_budget_tail_and_preserves_raw_x_values() {
+        let path = std::env::temp_dir().join(format!(
+            "janus-workspace-segment-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut out = std::fs::File::create_new(&path).unwrap();
+        writeln!(out, "seq,CH0").unwrap();
+        for n in 0..=janus_services::MAX_PLOT_ROWS {
+            writeln!(out, "{n},{}", n + 1).unwrap();
+        }
+        drop(out);
+        let stop = AtomicBool::new(false);
+        let mut file = picked_for_workspace();
+        file.raw = janus_services::read_plot_csv_content(&path).unwrap();
+        file.numeric_x = true;
+        file.time_column = Some(0);
+        let (first, part) = parse_or_segment(&mut file, &path, true, &stop);
+        let first = first.unwrap();
+        assert_eq!(first.values[0].len(), janus_services::MAX_PLOT_ROWS);
+        let mut part = part.expect("row limit must select bounded segments");
+        assert_eq!(part.source.segments.len(), 2);
+        assert_eq!(first.names, ["CH0"]);
+        part.part = 1;
+        let (tail, selected) = load_segment(&mut file, &path, Some(part), &stop);
+        let tail = tail.unwrap();
+        assert_eq!(selected.unwrap().part, 1);
+        assert_eq!(tail.names, first.names);
+        assert_eq!(
+            tail.values[0],
+            [Some((janus_services::MAX_PLOT_ROWS + 1) as f64)]
+        );
+        assert_eq!(
+            tail.source_x.as_ref().unwrap().1[0],
+            janus_services::MAX_PLOT_ROWS.to_string()
+        );
+        let old_index = janus_services::index_plot_csv(&path, 0, true, &stop).unwrap();
+        let mut append = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            append,
+            "{},{}",
+            janus_services::MAX_PLOT_ROWS + 1,
+            janus_services::MAX_PLOT_ROWS + 2
+        )
+        .unwrap();
+        drop(append);
+        let (stale, _) = load_segment(
+            &mut file,
+            &path,
+            Some(CsvSegmentSelection {
+                source: Arc::new(old_index),
+                part: 1,
+            }),
+            &stop,
+        );
+        assert!(stale.is_err());
+        assert!(
+            file.raw.is_empty(),
+            "stale part must not show old segment bytes"
+        );
+        // Explicit reindex does not silently switch an existing document;
+        // returns a new bounded preview for the caller to accept.
+        let (_, fresh) = load_segment(&mut file, &path, None, &stop);
+        let mut fresh = fresh.expect("explicit reindex");
+        fresh.part = 1;
+        let (tail, _) = load_segment(&mut file, &path, Some(fresh), &stop);
+        assert_eq!(tail.unwrap().values[0].len(), 2);
+        std::fs::remove_file(path).unwrap();
     }
 }
