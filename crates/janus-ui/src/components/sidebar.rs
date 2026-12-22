@@ -91,6 +91,18 @@ pub fn item(
     let active = route == app.route;
     let update_ready =
         route == Route::Settings && crate::pages::settings::restart_update_available(app);
+    let accessible_name = if update_ready {
+        format!(
+            "{name}, {}",
+            if app.language == janus_services::Language::English {
+                "Update ready"
+            } else {
+                "更新已就绪"
+            }
+        )
+    } else {
+        name.clone()
+    };
     let tint = match route {
         Route::Uart => t.ok,
         Route::Tcp | Route::Settings => t.ink_muted,
@@ -128,18 +140,7 @@ pub fn item(
         .text_color(rgb(t.ink))
         .role(Role::Tab)
         .aria_selected(active)
-        .aria_label(if update_ready {
-            format!(
-                "{name}, {}",
-                if app.language == janus_services::Language::English {
-                    "Update ready"
-                } else {
-                    "更新已就绪"
-                }
-            )
-        } else {
-            name.to_string()
-        })
+        .aria_label(accessible_name.clone())
         .track_focus(app.input.module(route))
         .tab_index(0)
         .tab_stop(!app.shell_locked())
@@ -204,6 +205,12 @@ pub fn item(
     }
     if compact {
         el = el.justify_center();
+        if !app.shell_locked() {
+            el = el.tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(accessible_name.clone())
+                    .build(window, cx)
+            });
+        }
     } else {
         el = el.px(px(RAIL_PAD)).child(name);
     }
@@ -211,6 +218,118 @@ pub fn item(
         el = el.child(update_dot(compact, t));
     }
     el.into_any_element()
+}
+
+#[cfg(all(test, feature = "fixture-driver"))]
+mod hover_tests {
+    use super::{COMPACT_WIDTH, JanusApp, Route, item, shell};
+    use gpui_kit::{
+        AppContext as _, Background, Context, Entity, IntoElement, ParentElement, Render, Styled,
+        VisualTestContext, Window, div, point, px,
+    };
+    #[gpui_kit::test]
+    fn collapsed_navigation_shows_a_real_hover_popup(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::theme::ActiveTheme;
+        use janus_services::{AppService, Language, ServiceMode, ThemeMode};
+        use std::time::Duration;
+
+        struct Probe {
+            app: Entity<JanusApp>,
+            route: Route,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let tile = self.app.update(cx, |app, cx| {
+                    item(self.route, app, app.rail.compact, app.ui_tokens(), cx)
+                });
+                let width = self.app.read(cx).rail.width();
+                div().size_full().child(div().w(px(width)).child(tile))
+            }
+        }
+        fn popovers(cx: &mut VisualTestContext) -> usize {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let marker: Background = cx.theme().tokens.popover.into();
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background == marker)
+                    .count()
+            })
+        }
+        fn wait(cx: &mut VisualTestContext) {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let (probe, cx) = cx.add_window_view(|window, cx| Probe {
+            app: cx.new(|cx| {
+                JanusApp::new(
+                    window,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            }),
+            route: Route::Home,
+        });
+        for language in [Language::SimplifiedChinese, Language::English] {
+            for theme in [ThemeMode::Light, ThemeMode::Dark] {
+                for route in Route::ALL {
+                    for compact in [true, false] {
+                        probe.update(cx, |probe, cx| {
+                            probe.route = route;
+                            probe.app.update(cx, |app, cx| {
+                                app.rail.compact = compact;
+                                app.set_language_choice(language, cx);
+                                app.set_theme_mode(theme, cx);
+                            });
+                            cx.notify();
+                        });
+                        popovers(cx);
+                        let pointer =
+                            point(px(COMPACT_WIDTH / 2.), px(shell::RAIL_ITEM_HEIGHT / 2.));
+                        let outside = point(px(400.), px(120.));
+                        cx.simulate_mouse_move(pointer, None, Default::default());
+                        let before = popovers(cx);
+                        wait(cx);
+                        let hovered = popovers(cx);
+                        assert_eq!(
+                            hovered > before,
+                            compact,
+                            "{route:?} {language:?} {theme:?}"
+                        );
+                        cx.simulate_mouse_move(outside, None, Default::default());
+                        let _ = popovers(cx);
+                        wait(cx);
+                        assert!(popovers(cx) <= before, "popup did not dismiss: {route:?}");
+                        if compact {
+                            cx.simulate_mouse_move(pointer, None, Default::default());
+                            let before_expanding = popovers(cx);
+                            wait(cx);
+                            assert!(
+                                popovers(cx) > before_expanding,
+                                "popup did not return: {route:?}"
+                            );
+                            // Expansion removes the tooltip builder even if the pointer
+                            // remains on the same navigation target.
+                            probe.update(cx, |probe, cx| {
+                                probe.app.update(cx, |app, _| app.rail.compact = false);
+                                cx.notify();
+                            });
+                            let _ = popovers(cx);
+                            wait(cx);
+                            assert!(popovers(cx) <= before, "expanded popup remained: {route:?}");
+                        }
+                        cx.simulate_mouse_move(outside, None, Default::default());
+                        let _ = popovers(cx);
+                        wait(cx);
+                        assert!(popovers(cx) <= before, "popup did not dismiss: {route:?}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
