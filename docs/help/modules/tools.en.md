@@ -26,6 +26,13 @@ HEX, CRC, and Base64 validate the **input text** length of 1–4096 UTF-8 bytes;
 
 *HEX-to-text decodes 4A 61 6E 75 73 to Janus (5 bytes) locally, without writing to a device.*
 
+## Recording and replay
+
+1. Connect a device and open its recording panel. Choose **JCAP** to record the exact typed transport data, including RX/TX, relative capture time, original transport sequence, BLE characteristic paths, MQTT topic/QoS/retain, and additional RTT Up streams. Zero-length MQTT messages and BLE notifications remain records. DAT and LOG remain separate legacy choices; selecting JCAP is explicit and does not start recording by itself. Stop and wait for completion before opening the result.
+2. Open **Toolbox → Recording and replay → Open capture**. Select a closed `.jcap`, an incomplete `.jcap.partial`, or either file of a legacy `.dat` / `.idx` pair (the older `capture.bin` layout is opened through `capture.idx`). No data is sent to hardware. A valid v2 file has a verified completion footer, per-record checksum and whole-stream SHA-256. A legacy recording has no integrity or completion proof. A truncated, interrupted or damaged file shows only the structurally valid recoverable prefix; confirm before playback or export. Neither replay nor recovery changes the original.
+3. Play at 0.25×, 0.5×, 1×, 2× or 4×; pause, step one frame, rewind, or jump to the one-based frame number or elapsed milliseconds. Select RX/TX and filter channel text; add session-local bookmarks. The recent view is limited to 128 frames, and displays at most 256 bytes per frame, with the full byte count. Export CSV or JSONL to a new path to retain every available original byte and its metadata. The export also identifies integrity status; absent legacy metadata stays blank. An existing file is never replaced. The destination size limit is 40 GiB.
+4. A capture has a maximum file size of 16 GiB, an individual payload limit of 1 MiB, and bounded writer buffers. If recording cannot keep up or write, it stops explicitly and retains the usable prefix. Cancel indexing or export when needed. Files are processed locally and the recorder does not acquire additional MCP or Lua permissions. Checksums detect corruption; they do not authenticate who created the capture.
+
 ## Device tools
 
 - [Automation](automation.en.md): device-scoped timers, sequences, rules, and Lua; opening the editor or a preview sends nothing.

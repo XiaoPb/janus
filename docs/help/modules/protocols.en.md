@@ -2,6 +2,8 @@
 
 ## Open and use
 
+Available device protocol commands appear before live plots, functions, and CSV recording. Select the intended device and protocol before sending a supported command; opening a plot or recording does not itself send commands.
+
 1. Connect a device. In **Device protocols → Protocol binding**, choose the session and a protocol. For a TCP server, select the actual client session. For BLE, identify both the service UUID and characteristic UUID for the protocol RX and TX paths; similar names are not enough.
 2. Establish whether the device sends UTF-8 lines or raw binary. Use **Try decode** where available. A text preview can add a line ending, but a live text stream needs real line-ending bytes. In a hex preview enter byte pairs; do not transmit the hex characters themselves as device data.
 3. Select **Apply binding**. The bound-device list lets you reopen the corresponding protocol tab. The session sidebar can also bind a waveform parser when you save it. Preview does not send a command, change the binding, or write a CSV. Applying a changed rule resets the parser; buffered bytes from the old binding are not carried forward.

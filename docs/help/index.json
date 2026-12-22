@@ -831,6 +831,13 @@
               }
             },
             {
+              "id": "recording-and-replay",
+              "headings": {
+                "zh-CN": "记录与回放",
+                "en": "Recording and replay"
+              }
+            },
+            {
               "id": "device-tools",
               "headings": {
                 "zh-CN": "设备相关工具",

@@ -20,6 +20,8 @@ Recently used device and CSV shortcuts are saved locally across restarts. A devi
 
 ## Search, switch, and detach
 
+When the main rail is collapsed, hover over a navigation or Settings icon for its localized tooltip. Expanding the rail is not necessary.
+
 - **Global search:** Click the centered search box or press Ctrl+K. Find modules, open tabs, and tools by name. Try MQTT or CSV, move through the results with Up/Down, press Enter to open, and Esc to close. Ctrl+F in a device session searches that session's traffic log, not modules or other sessions.
 - **Tab navigation:** Ctrl+Tab and Ctrl+Shift+Tab cycle to the next and previous tabs in the current module. With focus on the tab strip, use Left/Right for tab focus. Ctrl+F4 closes the selected closable tab, not a pinned entry. Esc dismisses foreground search or dialogs; finish IME composition first if candidates are open.
 - **Detached windows:** Drag a detachable tab outside the strip past the drag threshold and release. Horizontal movement inside the strip does not detach it. A detached chart still uses the same charts and data. Close its window to return the tab to the main window, not create a copy. Closing the main window closes the detached windows too.

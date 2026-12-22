@@ -10,7 +10,7 @@
 
 *Open a data source and choose a local CSV file or a bound device protocol.*
 
-Every chart, including GH live presets, displays at most four traces. HRV uses a four-channel RRI chart and a separate confidence/count chart, with independent Y axes. With linked X enabled, hovering either algorithm chart reads the same source sample on both; only the hovered chart displays a mouse Y value. Normal-length legend names remain complete; unusually long names are shortened with their full names available on hover.
+Every chart, including GH live presets, displays at most four traces. HRV uses a four-channel RRI chart and a separate confidence/count chart, with independent Y axes. With linked X enabled, hovering either algorithm chart reads the same source sample on both; only the hovered chart displays a mouse Y value. Normal-length legend names remain complete; unusually long names are shortened with their full names available on hover. Missing channel values are not substituted with nearby samples or zeros. Each chart retains its per-trace offsets. The cursor readout has a translucent theme background so values, grid and underlying curves can be read together.
 
 ## Things to know
 
