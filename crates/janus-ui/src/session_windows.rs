@@ -1103,7 +1103,7 @@ impl Render for SessionView {
                                     cx,
                                     glass.with_parent(t, crate::theme::glass::Layer::Workspace),
                                 )))
-                                .child(app.workspace_status(t, window)),
+                                .child(app.workspace_status(t, window, cx)),
                         )
                         .into_any_element()
                 })

@@ -191,7 +191,7 @@ fn project(
         if !s.rx_only {
             line.push_str(if row.tx { "TX  " } else { "RX  " });
         }
-        if matches!(s.kind, "ble" | "mqtt") {
+        if matches!(s.kind, "ble" | "mqtt") || s.kind == "rtt" && row.route.starts_with("Up ") {
             // Translate only the synthetic RX suffix, never topic names, TX or payload bytes.
             let suffix = (english && s.kind == "mqtt" && !row.tx)
                 .then(|| row.route.rsplit_once(" · "))

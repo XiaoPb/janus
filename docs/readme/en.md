@@ -25,6 +25,7 @@ The steps below run Janus from source. Windows is the primary desktop test envir
 On Windows, install the [Rust toolchain](../../rust-toolchain.toml) and Visual Studio 2022 with the **Desktop development with C++** workload (including the Windows SDK). Run this from Developer PowerShell at the repository root:
 
 ```powershell
+python scripts/third-party-licenses.py
 cargo run -p janus-ui --locked
 ```
 
@@ -38,12 +39,14 @@ Windows x64: ZIP / EXE / MSI. macOS Apple Silicon: ZIP / PKG / DMG. Ubuntu 24.04
 
 | Workflow | What you can do |
 | --- | --- |
-| Connect and debug | Send, receive, inspect, and record data over UART, BLE GATT, TCP client or server, RFC 2217, or MQTT 3.1.1 / 5.0. |
+| Connect and debug | Send, receive, inspect, and record data over UART, BLE GATT, TCP client or server, RFC 2217, RTT, or MQTT 3.1.1 / 5.0. |
 | Protocols and waveforms | Bind a decoder to a device, plot parsed data live, and record CSV files. Import local UTF-8 files containing CSV data for comparison. |
 | Automation | Save commands and send sequences, schedule sends, set up automatic replies, or use the optional Lua script runner. |
 | Appearance and workspace | Choose full-window artwork and material, and adjust component opacity independently. Supports detached windows and light/dark appearance. |
 | Local AI access | Connect local MCP clients with explicit permission levels and capabilities. |
 | Device tools | Prepare updates and check the result in the SMP / MCUmgr or Goodix OTA workspace. Verify firmware and device compatibility before upgrading. |
+
+RTT supports a local J-Link bridge and direct USB probe access, automatic control-block location, chip/debug-speed selection, and multiple Up channels. The status bar distinguishes active from inactive channels. See the [RTT guide](../help/modules/rtt.en.md). Physical acceptance to date uses Windows and an nRF54L15 DK / J-Link; other platforms and probes require their applicable drivers.
 
 MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start, session expiry, and advanced subscriptions. It can recover a session within the same process, but not across an app restart.
 

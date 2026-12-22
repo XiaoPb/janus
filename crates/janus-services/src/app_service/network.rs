@@ -15,6 +15,9 @@ use std::{
 
 pub enum NetworkTarget {
     Tcp(SocketAddr),
+    /// Raw channel 0 of an already running, local J-Link RTT bridge.
+    RttBridge(SocketAddr),
+    RttUsb(janus_transports::rtt::Config),
     TcpScoped {
         host: String,
         port: u16,
@@ -79,6 +82,7 @@ pub struct PreparedNetwork {
     started: Instant,
     pub endpoint: String,
     pub peer_endpoint: Option<SocketAddr>,
+    pub rtt_channels: Option<janus_transports::rtt::Catalog>,
     identity: Option<crate::automation_plans::DeviceIdentity>,
     mqtt_ready: Option<MqttReady>,
     mqtt_version: MqttVersion,
@@ -175,6 +179,7 @@ impl NetworkTarget {
         let mut rfc_probe = None;
         let mut peer_probe = None;
         let rfc = matches!(&self, Self::Rfc2217 { .. });
+        let mut rtt_catalog = None;
         let (session, kind, endpoint) = match self {
             Self::MqttTcp {
                 host,
@@ -322,6 +327,19 @@ impl NetworkTarget {
                 rfc_probe = Some(connected_peer);
                 (session, TransportType::Tcp, probe.endpoint())
             }
+            Self::RttUsb(config) => {
+                let endpoint = config.chip.trim().to_owned();
+                let (session, catalog) = janus_transports::rtt::into_session(config);
+                rtt_catalog = Some(catalog);
+                (session, TransportType::Rtt, endpoint)
+            }
+            Self::RttBridge(addr) => {
+                let bridge = TcpTransport::jlink_rtt_bridge(addr)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                let (session, probe) = bridge.into_session_with_peer();
+                peer_probe = Some(probe);
+                (session, TransportType::Rtt, addr.to_string())
+            }
             target => {
                 let tcp = match target {
                     Self::Tcp(addr) => TcpTransport::new(addr),
@@ -348,7 +366,7 @@ impl NetworkTarget {
         let peer_endpoint = rfc_probe
             .and_then(|probe| probe.get().copied())
             .or_else(|| peer_probe.and_then(|probe| probe.get().copied()));
-        let identity = if echo.is_some() || rfc {
+        let identity = if echo.is_some() || rfc || kind == TransportType::Rtt {
             None
         } else {
             mqtt.or_else(|| {
@@ -380,6 +398,7 @@ impl NetworkTarget {
             started,
             endpoint,
             peer_endpoint,
+            rtt_channels: rtt_catalog.and_then(|catalog| catalog.get().cloned()),
             identity,
             mqtt_ready,
             mqtt_version,
@@ -397,13 +416,17 @@ impl AppService {
             epoch: 1,
         };
         self.next_device_id += 1;
-        let mqtt = ready.kind == TransportType::Mqtt;
+        let stream_kind = match ready.kind {
+            TransportType::Mqtt => "mqtt",
+            TransportType::Rtt => "rtt",
+            _ => "tcp",
+        };
         self.devices.register_opened(key, ready.handle);
         self.connections.insert(
             key.session_id,
             Connection::Hardware {
                 generation: Arc::new(AtomicU64::new(0)),
-                stream: PlainStream::new(if mqtt { "mqtt" } else { "tcp" }, ready.started),
+                stream: PlainStream::new(stream_kind, ready.started),
             },
         );
         if let Some(identity) = ready.identity {
@@ -477,6 +500,7 @@ impl LuaAcceptedSocket {
                 started: self.watermark,
                 endpoint: self.endpoint.to_string(),
                 peer_endpoint: Some(self.endpoint),
+                rtt_channels: None,
                 identity: None,
                 mqtt_ready: None,
                 mqtt_version: MqttVersion::V311,
@@ -702,6 +726,7 @@ impl AppService {
                 started: Instant::now(),
                 endpoint: endpoint.to_string(),
                 peer_endpoint: Some(endpoint),
+                rtt_channels: None,
                 // Ephemeral remote ports cannot identify a durable automation target.
                 identity: None,
                 mqtt_ready: None,

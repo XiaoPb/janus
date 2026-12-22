@@ -297,6 +297,7 @@ impl SessionManager {
         let topics = handle.session.capabilities().topics;
         if let Event::Data { packet, .. } = &event
             && !topics
+            && !matches!(packet.route, crate::Route::RttUp(_))
         {
             let legacy = DataPacket {
                 timestamp: packet.timestamp,
@@ -589,6 +590,46 @@ mod tests {
         );
         assert!(
             matches!(&events[..], [DeviceEvent::Text { line, direction: Direction::Rx }, DeviceEvent::Packet(p), DeviceEvent::Transport(k, 1, Event::Data { .. })] if line == "hello" && p.payload == b"hello\n" && *k == key)
+        );
+    }
+
+    #[test]
+    fn auxiliary_rtt_routes_do_not_enter_legacy_protocol_feed() {
+        let mut handle = DeviceHandle {
+            key: SessionKey {
+                session_id: 3,
+                epoch: 1,
+            },
+            session: Session::from(SerialTransport::new(SerialConfig::default())),
+            events: flume::bounded(1).1,
+            protocol: PlainTextProtocol::default(),
+            sequence: 0,
+            startup: VecDeque::new(),
+            closed: false,
+            ble: false,
+        };
+        let packet = Packet {
+            timestamp: Instant::now(),
+            direction: Direction::Rx,
+            route: Route::RttUp(3),
+            boundary: Boundary::Stream,
+            payload: Arc::from(&b"distinct\n"[..]),
+            retain: false,
+            mqtt_qos: None,
+        };
+        let mut events = Vec::new();
+        SessionManager::translate(
+            &mut handle,
+            1,
+            Event::Data {
+                packet,
+                request_id: None,
+            },
+            &mut events,
+        );
+        assert!(
+            matches!(events.as_slice(), [DeviceEvent::Transport(_, 1, Event::Data { packet, .. })]
+            if packet.route == Route::RttUp(3) && packet.payload.as_ref() == b"distinct\n")
         );
     }
 

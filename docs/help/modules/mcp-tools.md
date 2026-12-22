@@ -94,6 +94,21 @@
 
 成功结果的 JSON 位于 MCP 的 `content` 文本项内；失败返回 `isError` 与原因文本。用原客户端、原设备和非负整数请求编号轮询；回执 30 秒过期，每路最多保留 32 项。完成回执只说明本地操作完成，不代表对端设备已执行。
 
+### RTT 已连接会话
+
+在客户端权限中启用 **访问已连接的 RTT**，并按需开启读取或发送权限。先在 Janus 的 RTT 页打开 J-Link 本机桥接或 USB 直连，再调用下列工具；MCP 不扫描或接管物理探针，不替用户开启、关闭或重绑定该会话。
+
+| 工具 | 参数 | 结果 |
+| --- | --- | --- |
+| `rtt_discover` | `{}` | Janus 已打开的本机 RTT 会话与下行是否可写。 |
+| `rtt_attach` | `{session}` | 返回本客户端的 `device` 句柄，不重新连接。 |
+| `rtt_status` | `{device}` | 字节计数。 |
+| `rtt_read` | `{device}` | 授权后主 Up 通道的最近字节，HEX 格式。 |
+| `rtt_send` | `{device, hex}` | 向已选 Down 通道排队写入，只读会话不写入。 |
+| `rtt_poll` | `{device, id}` | 查询刚才写请求的处理结果，不代表固件 ACK。 |
+
+额外 Up 监看通道不进入 MCP 主通道缓存。关闭会话或撤销 RTT 权限会使设备句柄失效；普通 TCP 权限不会自动授予 RTT。
+
 ### MQTT 高级能力
 
 - `mqtt_open` 可用 `subscription: {"qos":1}` 为精确 `rx_topic` 设置 MQTT 3.1.1 或 5 的订阅 QoS。MQTT 5 另支持 `identifier`（1–268435455）、`no_local`、`retain_as_published`、`retain_handling`（`always`、`new_only`、`never`）、最多 16 个有序的 `user_properties`（`{"name":"key","value":"value"}`，每个字段最多 256 UTF-8 字节，可重名）。

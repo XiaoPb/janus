@@ -214,10 +214,10 @@ mod tests {
         assert_eq!(full_json(data).as_deref(), Some(expected));
         assert_eq!(Format::Hex.preview(&[0xab, 0xcd], text), "AB CD");
         assert_eq!(Format::Base64.preview(b"test", text), "dGVzdA==");
-        let value: Value = serde_json::from_slice(data).unwrap();
-        let mut cbor = Vec::new();
-        ciborium::into_writer(&value, &mut cbor).unwrap();
-        let msg_pack = rmp_serde::to_vec(&value).unwrap();
+        // Real wire fixtures, independent of serde_json's private Number
+        // serialization when arbitrary_precision is enabled by another crate.
+        let mut cbor = vec![0xa2, 0x62, b'o', b'k', 0xf5, 0x62, b'r', b'x', 0x18, 42];
+        let msg_pack = vec![0x82, 0xa2, b'o', b'k', 0xc3, 0xa2, b'r', b'x', 42];
         assert_eq!(Format::Cbor.preview(&cbor, text), expected);
         assert_eq!(Format::MsgPack.preview(&msg_pack, text), expected);
         cbor.push(255);
@@ -225,6 +225,23 @@ mod tests {
         let mut msg_extra = msg_pack;
         msg_extra.push(0xc0);
         assert!(Format::MsgPack.preview(&msg_extra, text).ends_with(" C0"));
+    }
+
+    #[test]
+    fn mqtt_binary_wire_numbers_remain_scalars() {
+        let encoding = TerminalEncoding::default();
+        // Three values: -33, 1.5 (IEEE754 f32), and u64::MAX.
+        let cbor = [
+            0x83, 0x38, 0x20, 0xfa, 0x3f, 0xc0, 0, 0, 0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        let msg_pack = [
+            0x93, 0xd0, 0xdf, 0xca, 0x3f, 0xc0, 0, 0, 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        let expected = "[\n  -33,\n  1.5,\n  18446744073709551615\n]";
+        assert_eq!(Format::Cbor.preview(&cbor, encoding), expected);
+        assert_eq!(Format::MsgPack.preview(&msg_pack, encoding), expected);
     }
 
     #[test]

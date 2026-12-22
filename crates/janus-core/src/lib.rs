@@ -21,6 +21,7 @@ pub enum TransportType {
     BleNative,
     BleAt,
     Tcp,
+    Rtt,
     Mqtt,
     CsvReplay,
 }

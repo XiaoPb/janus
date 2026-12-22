@@ -113,6 +113,7 @@ fn chosen_rx(selected: Option<&Wire>, candidates: &[Wire]) -> Option<Wire> {
 }
 fn route_label(r: &Wire) -> String {
     match r {
+        Wire::RttUp(n) => format!("Up {n}"),
         Wire::Default => "TX / RX".into(),
         Wire::Topic(t) => t.clone(),
         Wire::Gatt {

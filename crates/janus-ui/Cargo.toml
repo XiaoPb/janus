@@ -15,6 +15,7 @@ fixture-driver = ["gpui-kit/driver"]
 frame-timing = ["gpui-kit/profiler"]
 
 [dependencies]
+defmt-decoder = "=1.2.0"
 regex = "1"
 janus-automation-lua = { path = "../janus-automation-lua" }
 janus-core.workspace = true

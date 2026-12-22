@@ -26,6 +26,7 @@ The guides describe the current 0.3-series implementation. Earlier builds withou
 - [Serial and VT100](modules/uart.en.md)
 - [Bluetooth LE](modules/ble.en.md)
 - [TCP client and server](modules/tcp.en.md)
+- [RTT](modules/rtt.en.md)
 - [RFC 2217](modules/rfc2217.en.md)
 - [MQTT connections and messages](modules/mqtt.en.md)
 

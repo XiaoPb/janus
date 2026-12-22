@@ -9,12 +9,17 @@ on:
         type: boolean
         default: false
       with_lua:
-        description: Include the optional Lua automation worker in both desktop packages
+        description: Include the Lua automation worker in manually built desktop packages
         type: boolean
         default: false
 
 permissions:
   contents: read
+
+# Official version tags always include the Lua worker. Manual preflights may
+# still exercise a core-only build. Use one flag for test and packaging jobs.
+env:
+  JANUS_WITH_LUA: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.with_lua) && 'true' || 'false' }}
 
 jobs:
   third_party_licenses:
@@ -160,7 +165,6 @@ jobs:
     timeout-minutes: 90
     env:
       JANUS_EXPANDED_PACKAGES: 'true'
-      JANUS_WITH_LUA: ${{ inputs.with_lua && 'true' || 'false' }}
       JANUS_REQUIRE_SIGNED_UPDATES: ${{ needs.release_preflight.outputs.legacy_unsigned == 'false' && 'true' || 'false' }}
       JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.release_preflight.outputs.minisign_public_key }}
     steps:
@@ -215,7 +219,7 @@ jobs:
           $nsis >> $env:GITHUB_PATH
       - run: rustup show
       - run: cargo build --locked --release -p janus-ui --bin janus-ui
-      - name: Build optional Lua worker
+      - name: Build Lua worker
         if: env.JANUS_WITH_LUA == 'true'
         run: cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
       - name: Reclaim macOS packaging runner build intermediates

@@ -79,6 +79,7 @@ pub(crate) enum Event {
 pub(crate) enum Transport {
     Ble,
     Tcp,
+    Rtt,
     Mqtt,
     Other,
 }
@@ -88,6 +89,7 @@ impl Transport {
         match kind {
             "ble" => Self::Ble,
             "tcp" => Self::Tcp,
+            "rtt" => Self::Rtt,
             "mqtt" => Self::Mqtt,
             _ => Self::Other,
         }
@@ -97,6 +99,7 @@ impl Transport {
         match self {
             Self::Ble => "ble",
             Self::Tcp => "tcp",
+            Self::Rtt => "rtt",
             Self::Mqtt => "mqtt",
             Self::Other => "other",
         }

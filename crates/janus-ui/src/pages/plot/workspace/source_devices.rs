@@ -50,6 +50,7 @@ impl Source {
             TransportType::Serial => return app.live_configs.get(&id).map(|c| c.port_name.clone()),
             TransportType::BleNative | TransportType::BleAt => "ble",
             TransportType::Tcp => "tcp",
+            TransportType::Rtt => "rtt",
             TransportType::Mqtt => "mqtt",
             TransportType::CsvReplay => return None,
         };
@@ -79,6 +80,7 @@ fn transport(kind: TransportType) -> &'static str {
         TransportType::BleAt => "BLE AT",
         TransportType::Tcp => "TCP",
         TransportType::Mqtt => "MQTT",
+        TransportType::Rtt => "RTT",
         TransportType::CsvReplay => "CSV",
     }
 }

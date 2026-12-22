@@ -21,7 +21,7 @@ impl JanusApp {
         let title = route.title(self.language);
         let status = match route {
             Route::Home => {
-                let count = ["uart", "ble", "tcp", "mqtt"]
+                let count = ["uart", "ble", "tcp", "rtt", "mqtt"]
                     .into_iter()
                     .map(|kind| self.devices_ui.online_count(kind))
                     .sum::<usize>();
@@ -171,7 +171,7 @@ impl JanusApp {
             return;
         }
         if !self.searching {
-            self.retire_primary_uart_ime();
+            self.retire_primary_stream_ime();
         }
         self.searching = !self.searching;
         if self.searching {
@@ -273,7 +273,7 @@ impl JanusApp {
 
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
         if self.route == Route::Uart && self.devices_ui.active_terminal_id("uart") != id {
-            self.retire_primary_uart_ime();
+            self.retire_primary_stream_ime();
         }
         self.dismiss_search_for_navigation();
         if self.route == Route::Tools {
@@ -336,7 +336,7 @@ impl JanusApp {
 
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
-            Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
+            Route::Uart | Route::Ble | Route::Tcp | Route::Rtt | Route::Mqtt => {
                 return self.render_device_workspace(t, cx);
             }
             Route::Protocols if !self.is_mock() => {
@@ -377,6 +377,7 @@ impl JanusApp {
         &self,
         t: ui::Tokens,
         window: &Window,
+        cx: &App,
     ) -> impl IntoElement + use<> {
         let status = self.tab_status();
         let uart_modem = if !self.is_mock() && self.route == Route::Uart {
@@ -415,7 +416,26 @@ impl JanusApp {
                 format!("{clock} {zone}")
             });
         let mut parts = status.split("    ");
-        let message = parts.next().unwrap_or_default().to_owned();
+        let mut message = parts.next().unwrap_or_default().to_owned();
+        let rtt = self
+            .rtt_setup_status(cx)
+            .or_else(|| self.rtt_connected_status());
+        if let Some(detail) = rtt.as_ref().and_then(|rtt| rtt.detail.as_ref()) {
+            if !message.is_empty() {
+                message.push_str(" · ");
+            }
+            message.push_str(detail);
+        }
+        let full_message = rtt.as_ref().map_or_else(
+            || message.clone(),
+            |rtt| {
+                format!(
+                    "{message} · {}",
+                    rtt.summary(self.language == Language::English)
+                )
+            },
+        );
+        let channel_indicators = rtt.map(|rtt| rtt.render(t, self.language == Language::English));
         let metrics: Vec<_> = parts.map(str::to_owned).collect();
         let show_detail = !message.is_empty();
         let mode = if crate::synthetic_gh_plot() {
@@ -463,15 +483,16 @@ impl JanusApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .aria_label(message.clone())
+                            .aria_label(full_message.clone())
                             .child(message.clone())
                             .when(show_detail, |el| {
                                 el.tooltip(move |w, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(message.clone())
+                                    gpui_kit::component::tooltip::Tooltip::new(full_message.clone())
                                         .build(w, cx)
                                 })
                             }),
                     )
+                    .children(channel_indicators)
                     .children(metrics.into_iter().map(|value| {
                         let glyph = if value.starts_with("RX ") {
                             IconId::Export
@@ -669,7 +690,7 @@ impl JanusApp {
                                 cx,
                                 glass.with_parent(t, crate::theme::glass::Layer::Workspace),
                             )))
-                            .child(self.workspace_status(t, window))
+                            .child(self.workspace_status(t, window, cx))
                             .children(self.searching.then(|| self.search_backdrop(t, cx))),
                     ),
             )

@@ -230,7 +230,9 @@ pub(super) fn execute(
         };
     }
     let (tx, rx, gatt) = match &state.scope {
-        Scope::Uart | Scope::Tcp => (Route::Default, Some(Route::Default), None),
+        Scope::Uart | Scope::Tcp | Scope::Rtt { .. } => {
+            (Route::Default, Some(Route::Default), None)
+        }
         Scope::Ble { rx, tx, mode } => ((*tx).into(), Some((*rx).into()), Some(*mode)),
         Scope::Mqtt { rx, tx } if !tx.is_empty() => (
             Route::Topic(tx.clone()),

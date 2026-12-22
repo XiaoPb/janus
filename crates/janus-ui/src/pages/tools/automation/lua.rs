@@ -43,6 +43,15 @@ struct ExtraGrant {
 }
 
 fn device_transport(service: &AppService, key: SessionKey) -> Option<&'static str> {
+    if service
+        .live_session(key)
+        .is_some_and(|live| live.state == janus_services::TransportState::Open)
+        && service
+            .stream_binding(key.session_id)
+            .is_ok_and(|binding| binding.transport == janus_services::TransportType::Rtt)
+    {
+        return Some("rtt");
+    }
     Some(match service.live_device_identity(key)? {
         DeviceIdentity::Uart { .. } => "uart",
         DeviceIdentity::Ble { .. } => "ble",
@@ -1300,10 +1309,14 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         }
         let targets = app.devices_ui.automation_targets(&app.service);
         let build_meta = |key, id, read, write| {
+            let transport = device_transport(&app.service, key)?;
+            if transport == "rtt" && write && !app.devices_ui.rtt_automation_write_allowed(key) {
+                return None;
+            }
             Some(Device {
                 id,
                 name: targets.iter().find(|(k, _)| *k == key)?.1.clone(),
-                transport: device_transport(&app.service, key)?.into(),
+                transport: transport.into(),
                 read,
                 write,
             })
@@ -2303,6 +2316,16 @@ janus.finish(true, "uart_pair")
     #[test]
     #[ignore = "requires the separately built Lua worker and local TCP loopback"]
     fn two_tcp_sessions_are_isolated_through_the_worker() {
+        two_stream_sessions_through_worker(false);
+    }
+
+    #[test]
+    #[ignore = "requires the separately built Lua worker and local TCP loopback"]
+    fn rtt_and_tcp_sessions_are_isolated_through_the_worker() {
+        two_stream_sessions_through_worker(true);
+    }
+
+    fn two_stream_sessions_through_worker(primary_rtt: bool) {
         use super::*;
         use std::{
             io::{Read, Write},
@@ -2313,9 +2336,17 @@ janus.finish(true, "uart_pair")
         let path = std::path::PathBuf::from(std::env::var_os("JANUS_TEST_LUA_WORKER").unwrap());
         let mut app = AppService::new();
         let mut pairs = Vec::new();
-        for _ in 0..2 {
+        for index in 0..2 {
             let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let id = app.connect_tcp(socket.local_addr().unwrap()).unwrap();
+            let addr = socket.local_addr().unwrap();
+            let id = if primary_rtt && index == 0 {
+                let target = janus_services::NetworkTarget::RttBridge(addr)
+                    .open()
+                    .unwrap();
+                app.attach_network(target).unwrap().session_id
+            } else {
+                app.connect_tcp(addr).unwrap()
+            };
             let (peer, _) = socket.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
             pairs.push((app.session_key(id).unwrap(), peer));
@@ -2363,18 +2394,26 @@ janus.finish(true, "uart_pair")
             .into_iter()
             .collect(),
         };
-        let device = |id: &str, name: &str| Device {
+        let transport = device_transport(&app, pairs[0].0).unwrap();
+        assert_eq!(transport, if primary_rtt { "rtt" } else { "tcp" });
+        if primary_rtt {
+            assert!(app.live_device_identity(pairs[0].0).is_none());
+        }
+        let device = |id: &str, name: &str, transport: &str| Device {
             id: id.to_owned(),
             name: name.to_owned(),
-            transport: "tcp".to_owned(),
+            transport: transport.to_owned(),
             read: true,
             write: true,
         };
         let options = Options {
             read: true,
             write: true,
-            transport: "tcp".into(),
-            devices: vec![device("current", "primary"), device("1", "secondary")],
+            transport: transport.into(),
+            devices: vec![
+                device("current", "primary", transport),
+                device("1", "secondary", "tcp"),
+            ],
             ..Options::default()
         };
         let script = r#"

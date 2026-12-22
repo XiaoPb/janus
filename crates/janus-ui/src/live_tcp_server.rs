@@ -1045,7 +1045,9 @@ impl JanusApp {
                     && s.hardware
                     && s.online
                     && s.epoch == key.epoch
-                    && s.network.as_ref().is_some_and(|link| link.key == key)
+                    && s.network
+                        .as_ref()
+                        .is_some_and(|link| link.key == key && !link.rtt_bridge)
             })
             && self
                 .service

@@ -160,6 +160,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         Route::Uart,
         Route::Ble,
         Route::Tcp,
+        Route::Rtt,
         Route::Mqtt,
         Route::Plot,
     ];
@@ -184,6 +185,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 Route::Ble if wide || columns < count => word("蓝牙 BLE", "BLE"),
                 Route::Ble => "BLE",
                 Route::Tcp => "TCP",
+                Route::Rtt => "RTT",
                 Route::Mqtt => "MQTT",
                 Route::Plot if !app.is_mock() => word("绘图分析", "Plot analysis"),
                 _ if wide || columns < count => word("导入 CSV", "Import CSV"),

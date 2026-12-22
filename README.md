@@ -25,10 +25,11 @@
 在 Windows 上安装 [Rust 工具链](rust-toolchain.toml)及 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载（含 Windows SDK），然后在仓库根目录的 Developer PowerShell 运行：
 
 ```powershell
+python scripts/third-party-licenses.py
 cargo run -p janus-ui --locked
 ```
 
-打开串口、BLE、TCP 或 MQTT 页面建立连接。只想看波形时，在绘图页打开数据源并选择本地 CSV 文件，不会连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
+打开串口、BLE、TCP、RTT 或 MQTT 页面建立连接。只想看波形时，在绘图页打开数据源并选择本地 CSV 文件，不会连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
 
 [查看发布页](https://github.com/XiaoPb/janus/releases) · [构建与打包说明](scripts/packaging/README.md)
 
@@ -38,12 +39,14 @@ Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 2
 
 | 工作流 | 能做什么 |
 | --- | --- |
-| 连接与调试 | 串口、BLE GATT、TCP 客户端与服务端、RFC 2217、MQTT 3.1.1 / 5.0；支持收发、查看和记录数据。 |
+| 连接与调试 | 串口、BLE GATT、TCP 客户端与服务端、RFC 2217、RTT、MQTT 3.1.1 / 5.0；支持收发、查看和记录数据。 |
 | 协议与波形 | 将协议绑定到设备，查看解析后的实时曲线并记录 CSV；也可按 CSV 内容导入本地 UTF-8 文件进行比较。 |
 | 自动化 | 保存命令和发送序列，设置定时发送与自动回复，或使用可选的 Lua 脚本运行器。 |
 | 外观与工作区 | 可选择整窗背景图与窗口材质，独立调节组件透明度，支持独立窗口和浅色/深色外观。 |
 | 本机 AI 接入 | 本机 MCP 按访问等级和能力授权连接客户端。 |
 | 设备工具 | 使用 SMP / MCUmgr 或 Goodix OTA 页面准备升级并核对结果；升级前请确认固件与设备匹配。 |
+
+RTT 支持本地 J-Link 桥接和 USB 探针直连；可自动定位控制块、选择芯片、调试速率及多个 Up 通道，底部区分启用与未启用通道。详见 [RTT 使用说明](docs/help/modules/rtt.md)。目前实际硬件验收为 Windows nRF54L15 DK / J-Link，其他平台及探针按各自驱动要求使用。
 
 MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start、会话过期和高级订阅选项。支持在同一进程内恢复会话，不支持应用重启后接续。
 

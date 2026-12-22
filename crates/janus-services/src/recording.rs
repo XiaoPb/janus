@@ -10,7 +10,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 pub fn terminal_directory(transport: &str) -> Option<PathBuf> {
-    if !matches!(transport, "uart" | "ble" | "tcp" | "mqtt") {
+    if !matches!(transport, "uart" | "ble" | "tcp" | "rtt" | "mqtt") {
         return None;
     }
     let exe = std::env::current_exe().ok()?;

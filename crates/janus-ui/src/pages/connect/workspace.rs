@@ -588,6 +588,31 @@ impl DeviceWorkspace {
 
     /// Snapshot real TCP streams. A listener tab is not itself a stream.
     /// The service validates the exact session generation again on dispatch.
+    pub(crate) fn mcp_rtt_sessions(
+        &self,
+        service: &janus_services::AppService,
+    ) -> Vec<(janus_services::SessionKey, String, bool)> {
+        self.mock
+            .sessions
+            .values()
+            .filter_map(|session| {
+                let link = session.network.as_ref()?;
+                let key = service.session_key(session.id)?;
+                (session.kind == "rtt"
+                    && session.hardware
+                    && session.online
+                    && session.epoch == key.epoch
+                    && service
+                        .live_session(key)
+                        .is_some_and(|live| live.state == janus_services::TransportState::Open)
+                    && service.stream_binding(key.session_id).is_ok_and(|binding| {
+                        binding.transport == janus_services::TransportType::Rtt
+                    }))
+                .then(|| (key, link.label.clone(), !link.rtt_read_only))
+            })
+            .collect()
+    }
+
     pub(crate) fn mcp_tcp_sessions(&self) -> Vec<(janus_services::SessionKey, String)> {
         self.mock
             .sessions
@@ -602,7 +627,7 @@ impl DeviceWorkspace {
             .filter_map(|s| {
                 let link = s.network.as_ref()?;
                 let key = link.session_key();
-                if key.session_id != s.id || key.epoch != s.epoch {
+                if link.rtt_bridge || key.session_id != s.id || key.epoch != s.epoch {
                     return None;
                 }
                 let label = if s.hidden_tcp_peer {
@@ -1007,8 +1032,11 @@ impl DeviceWorkspace {
         self.fields.insert(
             id,
             Fields {
-                tcp_next: (fixture.hardware && k == "tcp" && !fixture.hidden_tcp_peer)
-                    .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
+                tcp_next: (fixture.hardware
+                    && k == "tcp"
+                    && !fixture.hidden_tcp_peer
+                    && !fixture.network.as_ref().is_some_and(|link| link.rtt_bridge))
+                .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
                 sidebar: session_sidebar::Sidebar::initial(fixture.initial_sidebar_open),
                 capture: None,
                 repeat_open: false,
@@ -1107,7 +1135,7 @@ impl DeviceWorkspace {
             Action::Clear => s.clear(),
             Action::Display(hex) => s.display_hex = hex,
             Action::TerminalScreen => {
-                if s.kind == "uart" && !s.display_hex && s.panel.is_none() {
+                if s.screen_route().is_some() && !s.display_hex && s.panel.is_none() {
                     f.input_mode_revision = f.input_mode_revision.wrapping_add(1);
                     if s.screen.is_some() {
                         s.screen = None;
@@ -1553,6 +1581,9 @@ fn tcp_tab_label(s: &Session, language: Language) -> String {
             return format!("Server {endpoint}");
         }
         if let Some(link) = &s.network {
+            if link.rtt_bridge {
+                return link.label.clone();
+            }
             return if let Some(endpoint) = link.tcp_tab_endpoint {
                 format!("Client {endpoint}")
             } else {
@@ -1564,9 +1595,9 @@ fn tcp_tab_label(s: &Session, language: Language) -> String {
 }
 
 #[test]
-fn mcp_tcp_candidates_accept_rfc_and_exclude_listeners_or_stale_sessions() {
+fn mcp_tcp_candidates_accept_rfc_and_exclude_rtt_listeners_and_stale_sessions() {
     let mut ui = DeviceWorkspace::default();
-    for id in 1..=7 {
+    for id in 1..=8 {
         let mut session = Session::new(id, if id == 7 { "uart" } else { "tcp" }, 0);
         session.epoch = 12;
         session.hardware = true;
@@ -1581,6 +1612,7 @@ fn mcp_tcp_candidates_accept_rfc_and_exclude_listeners_or_stale_sessions() {
         };
         let mut link = network::Link::new(key, "127.0.0.1:9000".into());
         link.rfc2217 = id == 5;
+        link.rtt_bridge = id == 8;
         session.network = Some(link);
         ui.mock.sessions.insert(id, session);
     }
@@ -1602,6 +1634,53 @@ fn mcp_tcp_candidates_accept_rfc_and_exclude_listeners_or_stale_sessions() {
                 "RFC 2217 Client 127.0.0.1:9000".to_owned(),
             )
         ]
+    );
+}
+
+#[test]
+fn rtt_monitor_rows_do_not_mutate_the_primary_vt100_screen() {
+    let mut session = Session::new(2, "rtt", 0);
+    session.online = true;
+    session.screen = Some(Box::new(terminal_screen::TerminalScreen::new(
+        session.epoch,
+        session.effective_encoding(),
+    )));
+    session.ingest(session.epoch, false, b"main".to_vec(), 1, "stream".into());
+    session.ingest_rtt_monitor(b"aux".to_vec(), 2, "Up 3".into());
+    let screen = session.screen.as_ref().unwrap();
+    assert!(screen.smoke_starts_with("main"));
+    assert!(!screen.smoke_starts_with("mainaux"));
+    assert_eq!(session.lines.back().unwrap().route, "Up 3");
+    assert_eq!(session.lines.back().unwrap().data, b"aux");
+}
+
+#[test]
+fn rtt_and_tcp_keep_separate_tab_routes() {
+    let mut ui = DeviceWorkspace::default();
+    let mut rtt = Session::new(2, "rtt", 0);
+    let key = janus_services::SessionKey {
+        session_id: 2,
+        epoch: 1,
+    };
+    let mut link = network::Link::new(key, "RTT 127.0.0.1:19021".into());
+    link.rtt_bridge = true;
+    rtt.network = Some(link);
+    ui.mock.sessions.insert(1, Session::new(1, "tcp", 0));
+    ui.mock.sessions.insert(2, rtt);
+    ui.select_tab("tcp", Some(1));
+    ui.select_tab("rtt", Some(2));
+    assert_eq!(ui.active_terminal_id("tcp"), Some(1));
+    assert_eq!(ui.active_terminal_id("rtt"), Some(2));
+    assert_eq!(
+        ui.tabs("rtt", Language::English),
+        vec![(2, "RTT 127.0.0.1:19021".into())]
+    );
+    assert_eq!(
+        ui.tabs("tcp", Language::English)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        vec![1]
     );
 }
 
@@ -3797,6 +3876,11 @@ fn terminal(
         .unwrap_or_default()
         .for_session();
     let supported = session_sidebar::supported(s.kind);
+    let decoded = s
+        .network
+        .as_ref()
+        .filter(|link| link.show_rtt_defmt && !s.display_hex && !s.screen_visible())
+        .and_then(|link| link.rtt_defmt.as_ref());
     let width = f.sidebar.visible_width(ui.workspace_width);
     let expanded = supported && width.is_some();
     let probe = ui.composer_probe.as_ref();
@@ -3837,7 +3921,42 @@ fn terminal(
                 ),
         );
     let mut bar = bar.child(div().flex_1());
-    if !expanded {
+    if !s.screen_visible()
+        && !s.display_hex
+        && let Some(link) = s.network.as_ref().filter(|link| link.rtt_defmt.is_some())
+    {
+        let (id, epoch) = (s.id, s.epoch);
+        let decode = crate::ui::regular_button(Button::new(("rtt-defmt-view", id))).label("defmt");
+        let decode = if link.show_rtt_defmt {
+            decode.primary()
+        } else {
+            decode.ghost()
+        };
+        bar = bar.child(decode.on_click(JanusApp::window_listener(
+            cx,
+            move |app, _, window, cx| {
+                app.with_session_window(window, cx, |app, _, cx| {
+                    if app.route == crate::Route::Rtt
+                        && app.devices_ui.active_terminal_id("rtt") == Some(id)
+                        && let Some(s) = app
+                            .devices_ui
+                            .mock
+                            .sessions
+                            .get_mut(&id)
+                            .filter(|s| s.epoch == epoch)
+                        && let Some(link) =
+                            s.network.as_mut().filter(|link| link.rtt_defmt.is_some())
+                    {
+                        link.show_rtt_defmt = !link.show_rtt_defmt;
+                        cx.notify();
+                    }
+                });
+            },
+        )));
+    }
+    if decoded.is_some() {
+        bar = bar.child(tool(Action::Connection, "断开", !s.online, cx));
+    } else if !expanded {
         bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
     }
     let card = || {
@@ -4112,6 +4231,9 @@ fn terminal(
         let row_height = px((typography.size * 1.4).ceil());
         let id = s.id;
         let epoch = s.epoch;
+        let Some(screen_route) = s.screen_route() else {
+            unreachable!("screen requires a stream terminal")
+        };
         let rendered = screen.grid_size();
         let observation = screen.observation.clone();
         let native_probe = ui.toolbar_probe.clone();
@@ -4127,19 +4249,15 @@ fn terminal(
                   cx| {
                 let handle = window.window_handle();
                 if *measured_window != handle
-                    || app.route != crate::Route::Uart
-                    || app.devices_ui.active_terminal_id("uart") != Some(id)
-                    || app.terminal_input_window(crate::Route::Uart, id) != Some((handle, None))
+                    || app.route != screen_route
+                    || app.devices_ui.active_terminal_id(screen_route.key()) != Some(id)
+                    || app.terminal_input_window(screen_route, id) != Some((handle, None))
                 {
                     return;
                 }
-                let Some(session) = app
-                    .devices_ui
-                    .mock
-                    .sessions
-                    .get_mut(&id)
-                    .filter(|s| s.kind == "uart" && s.epoch == epoch && s.screen_visible())
-                else {
+                let Some(session) = app.devices_ui.mock.sessions.get_mut(&id).filter(|s| {
+                    s.screen_route() == Some(screen_route) && s.epoch == epoch && s.screen_visible()
+                }) else {
                     return;
                 };
                 if let Some(screen) = session.screen.as_mut()
@@ -4265,7 +4383,7 @@ fn terminal(
                             crate::ui::design::corner::LG,
                             0.8,
                         ))
-                        .id(("uart-terminal-input", id))
+                        .id(("stream-terminal-input", id))
                         .aria_label(terminal_screen::screen_label(en))
                         .track_focus(&f.screen_focus)
                         .focus(|style| style.border_color(rgb(terminal_surface::FOCUS_EDGE)))
@@ -4365,6 +4483,26 @@ fn terminal(
                         }
                     }),
             );
+    } else if let Some(log) = decoded {
+        page = page.child(
+            col()
+                .id(("rtt-defmt-log", s.id))
+                .flex_1()
+                .min_h(px(min_height))
+                .overflow_y_scroll()
+                .p(px(space::MD))
+                .font_family(typography.family.clone())
+                .text_size(px(typography.size))
+                .children(
+                    log.lines()
+                        .rev()
+                        .take(200)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|row| text(row.to_owned(), t.ink)),
+                ),
+        );
     } else {
         page = page.child(
             f.log
@@ -4886,6 +5024,7 @@ fn render_workspace_inner(
         "uart" => "uart",
         "ble" => "ble",
         "tcp" => "tcp",
+        "rtt" => "rtt",
         "mqtt" => "mqtt",
         _ => return text("未知介质", t.danger).into_any_element(),
     };
@@ -4920,10 +5059,99 @@ fn render_workspace_inner(
             cx,
         );
     }
+    if k == "rtt" {
+        return rtt_landing(ui, &t, language == Language::English, cx);
+    }
     if k == "mqtt" && ui.network.is_some() {
         return network::mqtt::landing(ui, &t, language == Language::English, cx);
     }
     landing(ui, k, &t, language == Language::English, None, cx)
+}
+
+fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let button = if en { "Connect RTT" } else { "连接 RTT" };
+    let (port, busy, error) = ui
+        .network
+        .as_ref()
+        .map_or((None, true, None), |net| net.rtt_entry(en));
+    let port_label = if en { "Port" } else { "端口" };
+    let usb = ui.network.as_ref().and_then(|net| net.rtt_usb.as_ref());
+    let use_usb = usb.is_some_and(|draft| draft.mode_usb);
+    let mode = |id, label, selected, want_usb| {
+        let button = crate::ui::regular_button(Button::new(id)).label(label);
+        let button = if selected { button.primary() } else { button };
+        button
+            .disabled(busy)
+            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                app.set_rtt_usb_mode(want_usb, cx)
+            }))
+    };
+    let bridge = mode(
+        "rtt-mode-bridge",
+        if en { "J-Link Bridge" } else { "J-Link 桥接" },
+        !use_usb,
+        false,
+    );
+    let direct = mode(
+        "rtt-mode-usb",
+        if en { "USB Direct" } else { "USB 直连" },
+        use_usb,
+        true,
+    );
+    col()
+        .size_full()
+        .p(px(space::MD))
+        .child(
+            col()
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .rounded(crate::ui::design::corner::LG)
+                .gap(px(space::FORM_GAP))
+                .p(px(space::LG))
+                .child(
+                    line()
+                        .child(
+                            Icon::new(IconId::Terminal)
+                                .size(px(control::INLINE_ICON))
+                                .text_color(rgb(t.accent)),
+                        )
+                        .child(text("RTT", t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD)),
+                )
+                .child(line().gap(px(space::SM)).child(bridge).child(direct))
+                .children(
+                    usb.filter(|draft| draft.mode_usb)
+                        .map(|draft| draft.page(busy, t, en, cx)),
+                )
+                .children((!use_usb).then(|| {
+                    line()
+                        .w_full()
+                        .justify_between()
+                        .child(text("J-Link · 127.0.0.1", t.ink))
+                        .children(port.map(|port| {
+                            line()
+                                .gap(px(space::SM))
+                                .child(text(port_label, t.ink_muted))
+                                .child(
+                                    div().w(px(control::COMFORTABLE * 2.)).child(
+                                        crate::ui::regular_input(port)
+                                            .aria_label(port_label)
+                                            .disabled(busy),
+                                    ),
+                                )
+                        }))
+                        .child(
+                            crate::ui::regular_button(Button::new("network-rtt-bridge"))
+                                .label(button)
+                                .disabled(busy || port.is_none())
+                                .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
+                                    app.connect_network(crate::Route::Rtt, false, cx)
+                                })),
+                        )
+                }))
+                .children(error.map(|error| text(error, t.danger))),
+        )
+        .into_any_element()
 }
 
 fn screen_ime_hooks(
@@ -4976,23 +5204,28 @@ impl JanusApp {
     }
 
     fn screen_owner(&self, id: u64, epoch: u64, w: &Window) -> bool {
-        self.route == crate::Route::Uart
-            && !self.searching
-            && self.devices_ui.active_terminal_id("uart") == Some(id)
-            && self.terminal_input_window(crate::Route::Uart, id) == Some((w.window_handle(), None))
-            && self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
-                s.kind == "uart" && s.epoch == epoch && s.screen_visible() && s.panel.is_none()
+        self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+            s.screen_route().is_some_and(|route| {
+                self.route == route
+                    && !self.searching
+                    && self.devices_ui.active_terminal_id(route.key()) == Some(id)
+                    && self.terminal_input_window(route, id) == Some((w.window_handle(), None))
+                    && s.epoch == epoch
+                    && s.screen_visible()
+                    && s.panel.is_none()
             })
+        })
     }
 
-    pub(crate) fn retire_primary_uart_ime(&self) {
-        if self.route != crate::Route::Uart || self.in_session_window() {
+    pub(crate) fn retire_primary_stream_ime(&self) {
+        let route = self.route;
+        if !matches!(route, crate::Route::Uart | crate::Route::Rtt) || self.in_session_window() {
             return;
         }
-        let Some(id) = self.devices_ui.active_terminal_id("uart") else {
+        let Some(id) = self.devices_ui.active_terminal_id(route.key()) else {
             return;
         };
-        if self.session_windows.away(crate::Route::Uart, id) {
+        if self.session_windows.away(route, id) {
             return;
         }
         if let Some(screen) = self
@@ -5001,7 +5234,7 @@ impl JanusApp {
             .sessions
             .get(&id)
             .and_then(|s| s.screen.as_ref())
-            && let Some((window, None)) = self.terminal_input_window(crate::Route::Uart, id)
+            && let Some((window, None)) = self.terminal_input_window(route, id)
         {
             screen.ime.retire(window);
         }
@@ -5016,21 +5249,20 @@ impl JanusApp {
         incarnation: &terminal_ime::ImeState,
         w: &Window,
     ) -> bool {
-        let scoped = self.session_windows.away(crate::Route::Uart, id)
-            || (self.route == crate::Route::Uart
-                && !self.searching
-                && self.devices_ui.active_terminal_id("uart") == Some(id));
-        scoped
-            && self.terminal_input_window(crate::Route::Uart, id) == Some((w.window_handle(), None))
-            && self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
-                s.kind == "uart"
-                    && s.epoch == epoch
-                    && s.screen_visible()
-                    && s.panel.is_none()
-                    && s.screen
-                        .as_ref()
-                        .is_some_and(|screen| screen.ime.same_incarnation(incarnation))
-            })
+        self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+            s.screen_route().is_some_and(|route| {
+                let scoped = self.session_windows.away(route, id)
+                    || (self.route == route
+                        && !self.searching
+                        && self.devices_ui.active_terminal_id(route.key()) == Some(id));
+                scoped && self.terminal_input_window(route, id) == Some((w.window_handle(), None))
+            }) && s.epoch == epoch
+                && s.screen_visible()
+                && s.panel.is_none()
+                && s.screen
+                    .as_ref()
+                    .is_some_and(|screen| screen.ime.same_incarnation(incarnation))
+        })
     }
 
     fn screen_copy_text(
@@ -5136,7 +5368,16 @@ impl JanusApp {
         let s = self.devices_ui.mock.sessions.get_mut(&id).unwrap();
         match bytes {
             Ok(bytes) if s.hardware => {
-                if self.service.send(id, &bytes).is_err() {
+                let sent = self
+                    .service
+                    .session_key(id)
+                    .filter(|key| key.epoch == epoch)
+                    .is_some_and(|key| {
+                        self.service
+                            .send_request(key, janus_services::SendRequest::bytes(bytes))
+                            .is_ok()
+                    });
+                if !sent {
                     self.set_last_error(if self.language == Language::English {
                         "Write failed; draft preserved"
                     } else {

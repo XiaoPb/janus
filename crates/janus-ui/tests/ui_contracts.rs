@@ -13,6 +13,7 @@ fn module_entry_and_glyph_stay_paired_in_both_languages() {
         (Route::Uart, "连接串口", "Connect serial"),
         (Route::Ble, "扫描与连接", "Scan and connect"),
         (Route::Tcp, "新建连接", "New connection"),
+        (Route::Rtt, "新建连接", "New connection"),
         (Route::Mqtt, "连接代理", "Connect broker"),
         (Route::Plot, "打开数据源", "Open dataset"),
     ];
@@ -32,6 +33,7 @@ fn module_entry_and_glyph_stay_paired_in_both_languages() {
             IconId::Uart,
             IconId::Ble,
             IconId::Tcp,
+            IconId::Terminal,
             IconId::Mqtt,
             IconId::Protocols,
             IconId::Plot,

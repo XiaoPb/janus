@@ -26,6 +26,7 @@
 - [串口与 VT100](modules/uart.md)
 - [蓝牙 BLE](modules/ble.md)
 - [TCP 客户端与服务端](modules/tcp.md)
+- [RTT](modules/rtt.md)
 - [RFC 2217](modules/rfc2217.md)
 - [MQTT 连接与消息](modules/mqtt.md)
 

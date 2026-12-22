@@ -40,6 +40,8 @@ fn source(path: &str) -> Option<&'static str> {
         "help/modules/protocols.md",
         "help/modules/rfc2217.en.md",
         "help/modules/rfc2217.md",
+        "help/modules/rtt.en.md",
+        "help/modules/rtt.md",
         "help/modules/settings.en.md",
         "help/modules/settings.md",
         "help/modules/tcp.en.md",
@@ -552,12 +554,12 @@ mod tests {
     #[test]
     fn bilingual_help_catalog_registers_compile_time_sources() {
         let c = catalog().unwrap();
-        assert_eq!(c.pages().count(), 19);
+        assert_eq!(c.pages().count(), 20);
         for p in c.pages().filter(|p| p.id != "home") {
-            // A data-only reference should not duplicate the guide screenshot.
+            // References and RTT omit duplicated screenshots.
             assert_eq!(
                 p.screenshots.is_empty(),
-                p.id == "protocol-tests.guide",
+                matches!(p.id.as_str(), "protocol-tests.guide" | "rtt.guide"),
                 "{}",
                 p.id
             );
@@ -579,6 +581,7 @@ mod tests {
         for (query, page) in [
             ("VT100", "uart.guide"),
             ("RFC 2217", "rfc2217.guide"),
+            ("RTT", "rtt.guide"),
             ("绘图与 CSV", "plot.guide"),
         ] {
             assert_eq!(c.results(query, false)[0].page, page);

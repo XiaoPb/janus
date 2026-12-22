@@ -97,6 +97,7 @@ pub enum Route {
     Uart,
     Ble,
     Tcp,
+    Rtt,
     Mqtt,
     Protocols,
     Plot,
@@ -104,11 +105,12 @@ pub enum Route {
     Settings,
 }
 impl Route {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Home,
         Self::Uart,
         Self::Ble,
         Self::Tcp,
+        Self::Rtt,
         Self::Mqtt,
         Self::Protocols,
         Self::Plot,
@@ -121,6 +123,7 @@ impl Route {
             Self::Uart => "uart",
             Self::Ble => "ble",
             Self::Tcp => "tcp",
+            Self::Rtt => "rtt",
             Self::Mqtt => "mqtt",
             Self::Protocols => "protocols",
             Self::Plot => "plot",
@@ -134,6 +137,7 @@ impl Route {
             Self::Uart => IconId::Uart,
             Self::Ble => IconId::Ble,
             Self::Tcp => IconId::Tcp,
+            Self::Rtt => IconId::Terminal,
             Self::Mqtt => IconId::Mqtt,
             Self::Protocols => IconId::Protocols,
             Self::Plot => IconId::Plot,
@@ -142,7 +146,10 @@ impl Route {
         }
     }
     pub fn is_device(self) -> bool {
-        matches!(self, Self::Uart | Self::Ble | Self::Tcp | Self::Mqtt)
+        matches!(
+            self,
+            Self::Uart | Self::Ble | Self::Tcp | Self::Rtt | Self::Mqtt
+        )
     }
     pub fn title(self, language: Language) -> String {
         let locale = locale_id(language);
@@ -173,7 +180,7 @@ mod tests {
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            9
+            10
         );
         for lang in [Language::English, Language::SimplifiedChinese] {
             for route in Route::ALL {

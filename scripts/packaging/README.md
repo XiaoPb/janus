@@ -106,12 +106,16 @@ Uninstall leaves all scripts intact and removes the program directory only when
 empty; recordings, logs and preferences remain. The Linux and macOS packages
 contain no cleanup scripts.
 
-## Optional Lua worker
+## Lua worker
 
-Manual Actions builds can enable **Include the optional Lua automation worker**
-together with **Build portable and installer artifacts**. The default and tag
-packages exclude the worker even when an old binary exists in target/release.
-For local packaging, build the UI as above, then run:
+Official version-tag packages include the Lua worker on all three platforms.
+Manual Actions builds can enable **Include the Lua automation worker** together
+with **Build portable and installer artifacts**; manual core-only builds exclude
+it even if an old binary exists in target/release. The workflow uses the same
+flag for test-time license disclosure and packaging; every worker-enabled
+package must contain the real worker executable. For local packaging, set
+`JANUS_WITH_LUA=true` before building the UI to embed the matching third-party
+license inventory, then run:
 
     cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
 

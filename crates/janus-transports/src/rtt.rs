@@ -1,0 +1,2534 @@
+//! Native RTT owns a single probe and never exposes general memory operations.
+use crate::{
+    TransportError,
+    session::{Boundary, Capabilities, Command, Output, Route, Session},
+};
+use probe_rs::{
+    Permissions,
+    architecture::arm::{ArmError, DapError},
+    config::MemoryRegion,
+    probe::{DebugProbeError, DebugProbeInfo, WireProtocol, list::Lister},
+    rtt::Rtt,
+};
+use std::{
+    collections::HashSet,
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, LazyLock, OnceLock},
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, TransportError>;
+const IDLE: Duration = Duration::from_millis(10);
+const MAX_ACTIVE_POLLS: usize = 16;
+pub const DEFAULT_SPEED_KHZ: u32 = 0; // Auto; manual input must be nonzero.
+const OTHER_AUTO_SPEED_KHZ: u32 = 1_000;
+const AUTO_STABLE_CAP_KHZ: u32 = 4_000;
+pub const MIN_SPEED_KHZ: u32 = 100;
+pub const MAX_SPEED_KHZ: u32 = 50_000;
+const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_FIRMWARE: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ProbeId {
+    vendor: u16,
+    product: u16,
+    serial: Option<String>,
+    interface: Option<u8>,
+    kind: String,
+}
+impl From<&DebugProbeInfo> for ProbeId {
+    fn from(info: &DebugProbeInfo) -> Self {
+        Self {
+            vendor: info.vendor_id,
+            product: info.product_id,
+            serial: info.serial_number.clone(),
+            interface: info.interface,
+            kind: info.probe_type(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeChoice {
+    pub id: ProbeId,
+    pub name: String,
+}
+
+/// Ignore indistinguishable entries rather than opening a different unit.
+pub fn list_probes() -> Vec<ProbeChoice> {
+    let probes = Lister::new().list_all();
+    let ids: Vec<_> = probes.iter().map(ProbeId::from).collect();
+    probes
+        .into_iter()
+        .zip(&ids)
+        .filter(|(_, id)| ids.iter().filter(|other| *other == *id).count() == 1)
+        .map(|(probe, id)| ProbeChoice {
+            id: id.clone(),
+            name: probe.to_string(),
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Location {
+    Auto,
+    Quick,
+    Address(u64),
+    Elf(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub probe: ProbeId,
+    pub chip: String,
+    pub core: usize,
+    /// Requested debug interface rate in kHz; zero selects Auto.
+    pub speed_khz: u32,
+    pub location: Location,
+    pub up: Option<u8>,
+    pub additional_up: Vec<u8>,
+    pub down: Option<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelInfo {
+    pub number: usize,
+    pub name: Option<String>,
+    pub capacity: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RateInfo {
+    /// Zero selects Auto.
+    pub requested_khz: u32,
+    /// Probe-reported configured rate used for RTT.
+    pub actual_khz: u32,
+    /// Highest accepted J-Link rate within application limits, only in Auto.
+    pub maximum_khz: Option<u32>,
+    pub maximum_at_ceiling: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub address: u64,
+    pub up: Vec<ChannelInfo>,
+    pub down: Vec<ChannelInfo>,
+    pub rate: RateInfo,
+}
+
+static OPEN: LazyLock<parking_lot::Mutex<HashSet<ProbeId>>> = LazyLock::new(Default::default);
+
+struct Claim(ProbeId);
+impl Claim {
+    fn take(id: &ProbeId) -> Result<Self> {
+        if !OPEN.lock().insert(id.clone()) {
+            return Err(TransportError::AlreadyOpen);
+        }
+        Ok(Self(id.clone()))
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        OPEN.lock().remove(&self.0);
+    }
+}
+
+fn address(location: &Location) -> Result<u64> {
+    let addr = match location {
+        Location::Auto | Location::Quick => {
+            return Err(invalid("RTT discovery requires a connected target"));
+        }
+        Location::Address(addr) => *addr,
+        Location::Elf(path) => {
+            let file = std::fs::File::open(path).map_err(open_error)?;
+            let mut data = Vec::new();
+            file.take(MAX_FIRMWARE + 1)
+                .read_to_end(&mut data)
+                .map_err(open_error)?;
+            if data.len() as u64 > MAX_FIRMWARE || !data.starts_with(b"\x7fELF") {
+                return Err(invalid("expected an ELF file of at most 128 MiB"));
+            }
+            probe_rs::rtt::find_rtt_control_block_in_raw_file(&data)
+                .map_err(open_error)?
+                .ok_or_else(|| invalid("ELF has no _SEGGER_RTT symbol"))?
+        }
+    };
+    if addr == 0 || addr % 4 != 0 || addr.checked_add(Rtt::control_block_size() as u64).is_none() {
+        return Err(invalid("invalid RTT control block address"));
+    }
+    Ok(addr)
+}
+
+/// Find useful completion choices without rendering thousands of items.
+pub fn chip_choices(query: &str) -> Vec<String> {
+    static CHIPS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+        let registry = probe_rs::config::Registry::from_builtin_families();
+        let mut chips = registry
+            .families()
+            .iter()
+            .flat_map(|family| &family.variants)
+            .flat_map(|chip| std::iter::once(&chip.name).chain(chip.package_variants.iter()))
+            .map(|name| (name.to_ascii_lowercase(), name.clone()))
+            .collect::<Vec<_>>();
+        chips.sort_unstable();
+        chips.dedup_by(|a, b| a.0 == b.0);
+        chips
+    });
+    let query = query.trim().to_ascii_lowercase();
+    CHIPS
+        .iter()
+        .filter(|(key, _)| key == &query)
+        .chain(
+            CHIPS
+                .iter()
+                .filter(|(key, _)| key != &query && key.starts_with(&query)),
+        )
+        .chain(
+            CHIPS
+                .iter()
+                .filter(|(key, _)| !key.starts_with(&query) && key.contains(&query)),
+        )
+        .take(48)
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+fn invalid(message: &str) -> TransportError {
+    TransportError::InvalidConfiguration(message.into())
+}
+fn open_error(e: impl std::fmt::Display) -> TransportError {
+    TransportError::OpenFailed(e.to_string())
+}
+fn io_error(e: impl std::fmt::Display) -> TransportError {
+    TransportError::Operation(e.to_string())
+}
+
+pub fn into_session(config: Config) -> (Session, Arc<OnceLock<Catalog>>) {
+    let cache = Arc::new(OnceLock::new());
+    let worker_cache = Arc::clone(&cache);
+    let session = Session::new(
+        Capabilities {
+            boundary: Boundary::Stream,
+            rx: Route::Default,
+            tx: Route::Default,
+            topics: false,
+        },
+        move |commands, out| run(&config, &worker_cache, commands, out),
+    );
+    (session, cache)
+}
+
+struct Native<'a> {
+    core: probe_rs::Core<'a>,
+    rtt: Rtt,
+    up: Vec<(usize, Route)>,
+    next_up: usize,
+    down: Option<usize>,
+}
+
+trait ChannelIo {
+    fn can_write(&self) -> bool;
+    fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)>;
+    fn write(&mut self, buf: &[u8]) -> Result<usize>;
+}
+
+impl ChannelIo for Native<'_> {
+    fn can_write(&self) -> bool {
+        self.down.is_some()
+    }
+    fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)> {
+        // Give each enabled ring one turn before consulting it again.
+        for _ in 0..self.up.len().min(4) {
+            let (index, route) = &self.up[self.next_up];
+            self.next_up = (self.next_up + 1) % self.up.len();
+            let n = self.rtt.up_channels()[*index]
+                .read(&mut self.core, buf)
+                .map_err(io_error)?;
+            if n != 0 {
+                return Ok((route.clone(), n));
+            }
+        }
+        Ok((Route::Default, 0))
+    }
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        let i = self.down.ok_or(TransportError::Unsupported)?;
+        self.rtt.down_channels()[i]
+            .write(&mut self.core, buf)
+            .map_err(io_error)
+    }
+}
+
+fn channel_index(channels: &[ChannelInfo], requested: Option<u8>) -> Result<Option<usize>> {
+    requested
+        .map(|number| {
+            channels
+                .iter()
+                .position(|c| c.number == usize::from(number))
+                .ok_or_else(|| invalid("selected RTT channel is not available"))
+        })
+        .transpose()
+}
+
+fn selected_ups(
+    channels: &[ChannelInfo],
+    primary: Option<u8>,
+    extra: &[u8],
+) -> Result<Vec<(usize, Route)>> {
+    let mut used = HashSet::new();
+    let mut result = Vec::new();
+    for (n, route) in primary
+        .into_iter()
+        .map(|n| (n, Route::Default))
+        .chain(extra.iter().copied().map(|n| (n, Route::RttUp(n))))
+    {
+        if !used.insert(n) {
+            return Err(invalid("duplicate RTT Up channel"));
+        }
+        let index =
+            channel_index(channels, Some(n))?.ok_or_else(|| invalid("missing Up channel"))?;
+        result.push((index, route));
+    }
+    Ok(result)
+}
+
+fn run(
+    config: &Config,
+    cache: &OnceLock<Catalog>,
+    commands: flume::Receiver<Command>,
+    out: Output,
+) -> Result<()> {
+    if config.up.is_none() && config.additional_up.is_empty() && config.down.is_none() {
+        return Err(invalid("at least one RTT channel is required"));
+    }
+    with_rtt(config, |core, rtt, catalog| {
+        let up = selected_ups(&catalog.up, config.up, &config.additional_up)?;
+        let down = channel_index(&catalog.down, config.down)?;
+        let _ = cache.set(catalog);
+        out.opened();
+        pump(
+            &mut Native {
+                core,
+                rtt,
+                up,
+                next_up: 0,
+                down,
+            },
+            commands,
+            out,
+        )
+    })
+}
+
+/// Enumerates channel metadata without consuming Up bytes or writing Down data.
+pub fn inspect(config: &Config) -> Result<Catalog> {
+    with_rtt(config, |_, _, catalog| Ok(catalog))
+}
+
+enum SpeedTrial {
+    Unsupported(u32),
+    Fatal(TransportError),
+}
+impl SpeedTrial {
+    fn into_error(self) -> TransportError {
+        match self {
+            Self::Unsupported(rate) => {
+                open_error(format!("probe does not support debug speed {rate} kHz"))
+            }
+            Self::Fatal(error) => error,
+        }
+    }
+}
+
+fn trial_result(
+    requested: u32,
+    result: std::result::Result<u32, DebugProbeError>,
+) -> std::result::Result<u32, SpeedTrial> {
+    result.map_err(|error| match error {
+        DebugProbeError::UnsupportedSpeed(_) => SpeedTrial::Unsupported(requested),
+        error => SpeedTrial::Fatal(open_error(format!(
+            "set debug speed {requested} kHz: {error}"
+        ))),
+    })
+}
+
+fn require_exact(requested: u32, actual: u32) -> Result<u32> {
+    if requested == actual {
+        Ok(actual)
+    } else {
+        Err(open_error(format!(
+            "probe selected {actual} kHz instead of {requested} kHz; enter a supported rate"
+        )))
+    }
+}
+
+fn manual_rate(
+    rate: u32,
+    mut set: impl FnMut(u32) -> std::result::Result<u32, SpeedTrial>,
+) -> Result<u32> {
+    require_exact(rate, set(rate).map_err(SpeedTrial::into_error)?)
+}
+
+/// probe-rs J-Link SWD exposes a monotonic UnsupportedSpeed check based on
+/// GET_SPEEDS. This search sets the probe clock only, never reads target data.
+/// The application cap is not a claim about a probe's unrestricted maximum.
+fn detect_jlink_max(
+    mut set: impl FnMut(u32) -> std::result::Result<u32, SpeedTrial>,
+) -> Result<u32> {
+    let (mut low, mut high, mut best) = (MIN_SPEED_KHZ, MAX_SPEED_KHZ, None);
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        match set(mid) {
+            Ok(actual) => {
+                require_exact(mid, actual)?;
+                best = Some(mid);
+                low = mid + 1;
+            }
+            Err(SpeedTrial::Unsupported(_)) => high = mid - 1,
+            Err(error) => return Err(error.into_error()),
+        }
+    }
+    best.ok_or_else(|| invalid("no J-Link debug rate supported within 100..50000 kHz"))
+}
+
+fn preferred_auto_rate(maximum: u32) -> u32 {
+    (maximum / 2).clamp(MIN_SPEED_KHZ, AUTO_STABLE_CAP_KHZ)
+}
+
+/// Other probes have no common maximum-query API. Start conservatively and
+/// try lower rates only when the probe explicitly rejects a request.
+fn other_auto_rate(
+    mut set: impl FnMut(u32) -> std::result::Result<u32, SpeedTrial>,
+) -> Result<u32> {
+    for rate in [OTHER_AUTO_SPEED_KHZ, 400, 200, MIN_SPEED_KHZ] {
+        match set(rate) {
+            Ok(actual) if (MIN_SPEED_KHZ..=rate).contains(&actual) => return Ok(actual),
+            Ok(actual) => {
+                return Err(open_error(format!(
+                    "invalid negotiated debug rate {actual} kHz for {rate} kHz request"
+                )));
+            }
+            Err(SpeedTrial::Unsupported(_)) => {}
+            Err(error) => return Err(error.into_error()),
+        }
+    }
+    Err(invalid("no supported conservative automatic debug rate"))
+}
+
+#[derive(Debug)]
+enum MetadataFailure {
+    Retry(TransportError),
+    Fatal(TransportError),
+}
+impl MetadataFailure {
+    fn into_error(self) -> TransportError {
+        match self {
+            Self::Retry(error) | Self::Fatal(error) => error,
+        }
+    }
+}
+
+fn stable_auto_rate<T>(
+    maximum: u32,
+    mut attempt: impl FnMut(u32) -> std::result::Result<T, MetadataFailure>,
+) -> Result<(u32, T)> {
+    let mut rate = preferred_auto_rate(maximum);
+    loop {
+        match attempt(rate) {
+            Ok(value) => return Ok((rate, value)),
+            Err(MetadataFailure::Retry(_)) if rate > MIN_SPEED_KHZ => {
+                rate = (rate / 2).max(MIN_SPEED_KHZ)
+            }
+            Err(error) => return Err(error.into_error()),
+        }
+    }
+}
+
+/// Recognize only explicit transport/wait/parity/timeout errors as recoverable.
+/// Never retry an inaccessible target, permission denial, malformed block, or
+/// address/configuration error by changing the debug clock.
+fn recoverable_probe_read(error: &probe_rs::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut retry = false;
+    while let Some(e) = current {
+        if let Some(e) = e.downcast_ref::<probe_rs::Error>() {
+            match e {
+                probe_rs::Error::MissingPermissions(_) => return false,
+                probe_rs::Error::Timeout => retry = true,
+                _ => {}
+            }
+        }
+        if let Some(e) = e.downcast_ref::<ArmError>() {
+            match e {
+                ArmError::MissingPermissions(_) => return false,
+                ArmError::Timeout => retry = true,
+                _ => {}
+            }
+        }
+        if let Some(e) = e.downcast_ref::<DebugProbeError>() {
+            match e {
+                DebugProbeError::Timeout => retry = true,
+                DebugProbeError::TargetNotFound | DebugProbeError::ProbeCouldNotBeCreated(_) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = e.downcast_ref::<DapError>() {
+            match e {
+                DapError::Protocol(_)
+                | DapError::NoAcknowledge
+                | DapError::WaitResponse
+                | DapError::IncorrectParity => retry = true,
+                DapError::FaultResponse => return false,
+            }
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound => {
+                    return false;
+                }
+                std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock => retry = true,
+                _ => {}
+            }
+        }
+        current = e.source();
+    }
+    retry
+}
+
+fn metadata_error(addr: u64, error: probe_rs::rtt::Error) -> MetadataFailure {
+    let retry = match &error {
+        probe_rs::rtt::Error::Probe(error) => recoverable_probe_read(error),
+        probe_rs::rtt::Error::MemoryRead(_) => true,
+        _ => false,
+    };
+    let message = open_error(format!("attach RTT control block {addr:#x}: {error}"));
+    if retry {
+        MetadataFailure::Retry(message)
+    } else {
+        MetadataFailure::Fatal(message)
+    }
+}
+
+fn channel_catalog(rtt: &mut Rtt) -> Catalog {
+    Catalog {
+        address: rtt.ptr(),
+        up: rtt
+            .up_channels()
+            .iter()
+            .map(|c| ChannelInfo {
+                number: c.number(),
+                name: c.name().map(str::to_owned),
+                capacity: c.buffer_size(),
+            })
+            .collect(),
+        down: rtt
+            .down_channels()
+            .iter()
+            .map(|c| ChannelInfo {
+                number: c.number(),
+                name: c.name().map(str::to_owned),
+                capacity: c.buffer_size(),
+            })
+            .collect(),
+        rate: RateInfo::default(),
+    }
+}
+
+/// attach_at reads the already validated control block and channel descriptors.
+/// It neither drains a ring nor writes Down data. Compare static metadata only.
+fn read_metadata(
+    core: &mut probe_rs::Core<'_>,
+    addr: u64,
+    twice: bool,
+) -> std::result::Result<(Rtt, Catalog), MetadataFailure> {
+    let mut rtt = Rtt::attach_at(core, addr).map_err(|e| metadata_error(addr, e))?;
+    let catalog = channel_catalog(&mut rtt);
+    if twice {
+        let mut second = Rtt::attach_at(core, addr).map_err(|e| metadata_error(addr, e))?;
+        let other = channel_catalog(&mut second);
+        if catalog.up != other.up || catalog.down != other.down {
+            return Err(MetadataFailure::Fatal(invalid(
+                "RTT channel metadata changed during validation; inspect again",
+            )));
+        }
+        rtt = second;
+    }
+    Ok((rtt, catalog))
+}
+
+// The probe-rs RTT layout uses a 24-byte header plus one descriptor per
+// advertised channel. Check the length before allowing descriptor reads.
+fn validate_rtt_extent(
+    core: &mut probe_rs::Core<'_>,
+    addr: u64,
+    limit: u64,
+) -> std::result::Result<(), MetadataFailure> {
+    use probe_rs::MemoryInterface;
+    let mut counts = [0u32; 2];
+    core.read_32(addr + 16, &mut counts)
+        .map_err(|e| metadata_error(addr, e.into()))?;
+    let descriptor_size = if core.is_64_bit() { 32 } else { 24 };
+    if counts.into_iter().any(|n| n > 255)
+        || limit - addr < 24 + descriptor_size * (u64::from(counts[0]) + u64::from(counts[1]))
+    {
+        return Err(MetadataFailure::Fatal(invalid(
+            "RTT channel descriptors exceed the valid RAM range",
+        )));
+    }
+    Ok(())
+}
+
+const MAX_AUTO_CANDIDATES: usize = 8;
+const MAX_ADDRESS_HINTS: usize = 32;
+const RTT_HEADER_BYTES: u64 = 24;
+const VTOR_ADDRESS: u64 = 0xE000_ED08;
+const RTT_VECTOR_OFFSET: u64 = 0x20;
+
+type AddressHint = (ProbeId, String, usize, u64);
+static ADDRESS_HINTS: LazyLock<parking_lot::Mutex<Vec<AddressHint>>> =
+    LazyLock::new(Default::default);
+
+fn remembered_address(config: &Config) -> Option<u64> {
+    config.probe.serial.as_ref()?;
+    ADDRESS_HINTS
+        .lock()
+        .iter()
+        .find(|(probe, chip, core, _)| {
+            probe == &config.probe
+                && chip.eq_ignore_ascii_case(config.chip.trim())
+                && *core == config.core
+        })
+        .map(|(_, _, _, addr)| *addr)
+}
+
+fn remember_address(config: &Config, addr: u64) {
+    if config.probe.serial.is_none() {
+        return;
+    }
+    let mut hints = ADDRESS_HINTS.lock();
+    hints.retain(|(probe, chip, core, _)| {
+        probe != &config.probe
+            || !chip.eq_ignore_ascii_case(config.chip.trim())
+            || *core != config.core
+    });
+    hints.truncate(MAX_ADDRESS_HINTS - 1);
+    hints.insert(
+        0,
+        (
+            config.probe.clone(),
+            config.chip.trim().to_owned(),
+            config.core,
+            addr,
+        ),
+    );
+}
+
+fn rtt_ram_end(ram: &[std::ops::Range<u64>], addr: u64) -> Option<u64> {
+    if addr == 0 || !addr.is_multiple_of(4) {
+        return None;
+    }
+    let end = addr.checked_add(RTT_HEADER_BYTES)?;
+    ram.iter()
+        .filter(|r| r.start <= addr && end <= r.end)
+        .map(|r| r.end)
+        .max()
+}
+
+fn decode_rtt_vector(value: u32) -> Option<u64> {
+    (value & 3 == 2).then(|| u64::from(value - 2))
+}
+
+fn vtor_slot(vtor: u32) -> Option<u64> {
+    // VTOR is aligned to at least 128 bytes on supported Cortex-M cores.
+    vtor.is_multiple_of(128)
+        .then(|| u64::from(vtor) + RTT_VECTOR_OFFSET)
+}
+
+fn auto_candidates(
+    ram: &[std::ops::Range<u64>],
+    hints: [Option<u64>; 3],
+    starts: impl IntoIterator<Item = u64>,
+) -> Vec<(u64, u64)> {
+    let mut result = Vec::with_capacity(MAX_AUTO_CANDIDATES);
+    for addr in hints.into_iter().flatten().chain(starts) {
+        if let Some(end) = rtt_ram_end(ram, addr)
+            && !result.iter().any(|(prior, _)| *prior == addr)
+        {
+            result.push((addr, end));
+            if result.len() == MAX_AUTO_CANDIDATES {
+                break;
+            }
+        }
+    }
+    result
+}
+
+/// The SEGGER vector-table hint is optional. Do not infer a hint from an
+/// unmarked reserved slot or dereference a vector address outside this core's
+/// mapped RAM/flash. This reads at most two words and never modifies VTOR.
+fn rtt_vector_hint(core: &mut probe_rs::Core<'_>, index: usize) -> Option<u64> {
+    use probe_rs::{CoreType, MemoryInterface};
+    if !matches!(
+        core.core_type(),
+        CoreType::Armv7m | CoreType::Armv7em | CoreType::Armv8m
+    ) {
+        return None;
+    }
+    let slot = vtor_slot(core.read_word_32(VTOR_ADDRESS).ok()?)?;
+    let target = core.target();
+    let name = &target.cores[index].name;
+    let aligned_mapped = target.memory_map.iter().any(|r| match r {
+        MemoryRegion::Ram(r) => {
+            !r.is_alias
+                && r.cores.contains(name)
+                && r.range.start <= slot
+                && slot + 4 <= r.range.end
+        }
+        MemoryRegion::Nvm(r) => {
+            !r.is_alias
+                && r.cores.contains(name)
+                && r.range.start <= slot
+                && slot + 4 <= r.range.end
+        }
+        _ => false,
+    });
+    if !aligned_mapped {
+        return None;
+    }
+    decode_rtt_vector(core.read_word_32(slot).ok()?)
+}
+
+fn confirm_auto_candidates<T>(
+    candidates: Vec<(u64, u64)>,
+    mut confirm: impl FnMut(u64, u64) -> std::result::Result<Option<T>, MetadataFailure>,
+) -> std::result::Result<Option<T>, MetadataFailure> {
+    let mut found = None;
+    for (addr, end) in candidates {
+        if let Some(candidate) = confirm(addr, end)? {
+            if found.is_some() {
+                return Err(MetadataFailure::Fatal(invalid(
+                    "Multiple Auto RTT candidates matched; select ELF/AXF or enter the address",
+                )));
+            }
+            found = Some(candidate);
+        }
+    }
+    Ok(found)
+}
+
+const RTT_SCAN_FIRST_CHUNK: usize = 4 * 1024;
+const RTT_SCAN_FIRST_CHUNKS: usize = 2;
+const RTT_SCAN_CHUNK: usize = 16 * 1024;
+const RTT_SCAN_OVERLAP: usize = Rtt::RTT_ID.len() - 1;
+
+/// The scan reads each eligible byte once. Keep the last fifteen bytes in the
+/// host buffer so subsequent USB reads start at the natural chunk boundary.
+struct ScanWindow {
+    bytes: Vec<u8>,
+    prefix: usize,
+}
+
+impl ScanWindow {
+    fn new() -> Self {
+        Self {
+            bytes: vec![0; RTT_SCAN_CHUNK + RTT_SCAN_OVERLAP],
+            prefix: 0,
+        }
+    }
+
+    fn input(&mut self, len: usize) -> &mut [u8] {
+        &mut self.bytes[self.prefix..self.prefix + len]
+    }
+
+    fn view(&self, pos: u64, len: usize) -> (u64, &[u8]) {
+        (pos - self.prefix as u64, &self.bytes[..self.prefix + len])
+    }
+
+    fn advance(&mut self, len: usize) {
+        let end = self.prefix + len;
+        self.prefix = end.min(RTT_SCAN_OVERLAP);
+        self.bytes.copy_within(end - self.prefix..end, 0);
+    }
+
+    fn reset(&mut self) {
+        self.prefix = 0;
+    }
+}
+
+fn auto_search_ranges(
+    ram: &[std::ops::Range<u64>],
+    scan: &probe_rs::rtt::ScanRegion,
+) -> Vec<std::ops::Range<u64>> {
+    use probe_rs::rtt::ScanRegion;
+    let mut eligible = Vec::new();
+    for r in ram {
+        let mut region = Vec::<std::ops::Range<u64>>::new();
+        let mut add = |start: u64, end: u64| {
+            // Core::read can round transfers to 32-bit words. Restrict reads
+            // to complete words strictly inside the applicable memory map.
+            let Some(start) = start.checked_next_multiple_of(4) else {
+                return;
+            };
+            let end = end - end % 4;
+            if start < end {
+                region.push(start..end);
+            }
+        };
+        match scan {
+            ScanRegion::Ram => add(r.start, r.end),
+            ScanRegion::Ranges(ranges) => {
+                for s in ranges {
+                    add(r.start.max(s.start), r.end.min(s.end));
+                }
+            }
+            ScanRegion::Exact(_) => {}
+        }
+        region.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<std::ops::Range<u64>> = Vec::new();
+        for range in region {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        eligible.extend(
+            merged
+                .into_iter()
+                .filter(|r| r.end - r.start >= RTT_HEADER_BYTES),
+        );
+    }
+    eligible.sort_by_key(|r| (r.start, r.end));
+    eligible.dedup();
+    eligible
+}
+
+fn use_address_fallback<T>(
+    mode: &Location,
+    confirmed: std::result::Result<Option<T>, MetadataFailure>,
+    fallback: impl FnOnce() -> std::result::Result<T, MetadataFailure>,
+) -> std::result::Result<T, MetadataFailure> {
+    match confirmed? {
+        Some(value) => Ok(value),
+        None if *mode == Location::Auto => fallback(),
+        None => Err(MetadataFailure::Fatal(invalid(
+            "No Quick locate RTT address candidate matched; use Auto, select a matching ELF/AXF, or enter the control block address",
+        ))),
+    }
+}
+
+/// Try validated hints first; only default Auto may search known mapped RAM.
+fn resolve_metadata(
+    core: &mut probe_rs::Core<'_>,
+    config: &Config,
+    exact: Option<u64>,
+    twice: bool,
+) -> std::result::Result<(Rtt, Catalog), MetadataFailure> {
+    use probe_rs::{MemoryInterface, rtt::ScanRegion};
+    let fail = |message| MetadataFailure::Fatal(invalid(message));
+    let target = core.target();
+    let name = &target.cores[config.core].name;
+    let mut ram = target
+        .memory_map
+        .iter()
+        .filter_map(|region| match region {
+            MemoryRegion::Ram(r) if !r.is_alias && r.cores.contains(name) => Some(r.range.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if let Some(addr) = exact {
+        let end = rtt_ram_end(&ram, addr)
+            .ok_or_else(|| fail("RTT address is outside the selected core's RAM"))?;
+        validate_rtt_extent(core, addr, end)?;
+        return read_metadata(core, addr, twice);
+    }
+    let region = target.rtt_scan_regions.clone();
+    ram.sort_by_key(|r| r.start);
+    let exact_hint = match region {
+        ScanRegion::Exact(addr) => Some(addr),
+        _ => None,
+    };
+    let starts = ram.iter().filter_map(|r| match &region {
+        ScanRegion::Ram => Some(r.start),
+        ScanRegion::Ranges(ranges)
+            if ranges.iter().any(|s| {
+                s.start <= r.start
+                    && r.start
+                        .checked_add(RTT_HEADER_BYTES)
+                        .is_some_and(|end| end <= s.end)
+            }) =>
+        {
+            Some(r.start)
+        }
+        _ => None,
+    });
+    #[cfg(test)]
+    let started = Instant::now();
+    let hints = [
+        exact_hint,
+        rtt_vector_hint(core, config.core),
+        remembered_address(config),
+    ];
+    let candidates = auto_candidates(&ram, hints, starts);
+    #[cfg(test)]
+    let total = candidates.len();
+    let result = confirm_auto_candidates(candidates, |addr, limit| {
+        let mut magic = [0; Rtt::RTT_ID.len()];
+        core.read(addr, &mut magic)
+            .map_err(|e| metadata_error(addr, e.into()))?;
+        if magic != Rtt::RTT_ID {
+            return Ok(None);
+        }
+        validate_rtt_extent(core, addr, limit)?;
+        read_metadata(core, addr, true).map(Some)
+    });
+    #[cfg(test)]
+    eprintln!(
+        "RTT address candidates: {total} checked in {:.3} ms",
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    use_address_fallback(&config.location, result, || {
+        search_rtt_ram(core, auto_search_ranges(&ram, &region))
+    })
+}
+
+fn search_rtt_ram(
+    core: &mut probe_rs::Core<'_>,
+    ranges: Vec<std::ops::Range<u64>>,
+) -> std::result::Result<(Rtt, Catalog), MetadataFailure> {
+    use probe_rs::MemoryInterface;
+    scan_rtt_ram(
+        core,
+        ranges,
+        |core, pos, bytes| {
+            core.read(pos, bytes)
+                .map_err(|e| MetadataFailure::Fatal(open_error(e)))
+        },
+        |core, addr, end| {
+            validate_rtt_extent(core, addr, end)?;
+            read_metadata(core, addr, true)
+        },
+    )
+}
+
+fn scan_rtt_ram<S, T>(
+    state: &mut S,
+    ranges: Vec<std::ops::Range<u64>>,
+    mut read: impl FnMut(&mut S, u64, &mut [u8]) -> std::result::Result<(), MetadataFailure>,
+    mut validate: impl FnMut(&mut S, u64, u64) -> std::result::Result<T, MetadataFailure>,
+) -> std::result::Result<T, MetadataFailure> {
+    let fail = |message| MetadataFailure::Fatal(invalid(message));
+    #[cfg(test)]
+    let scan_start = std::time::Instant::now();
+    #[cfg(test)]
+    let (mut read_time, mut metadata_time, mut scanned) =
+        (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
+    let mut budget = 4 * 1024 * 1024;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut found = None;
+    let mut window = ScanWindow::new();
+    let magic = &Rtt::RTT_ID;
+    'ranges: for range in ranges {
+        if range.end.saturating_sub(range.start) < magic.len() as u64 {
+            continue;
+        }
+        window.reset();
+        let mut pos = range.start;
+        let mut short_reads = RTT_SCAN_FIRST_CHUNKS;
+        while pos < range.end {
+            let chunk = if short_reads > 0 {
+                short_reads -= 1;
+                RTT_SCAN_FIRST_CHUNK
+            } else {
+                RTT_SCAN_CHUNK
+            };
+            let len = (range.end - pos).min(chunk as u64) as usize;
+            if len > budget || std::time::Instant::now() >= deadline {
+                return Err(fail(
+                    "Auto RTT scan limit reached; select ELF/AXF or enter the address",
+                ));
+            }
+            budget -= len;
+            #[cfg(test)]
+            let read_start = std::time::Instant::now();
+            read(state, pos, window.input(len))?;
+            #[cfg(test)]
+            {
+                read_time += read_start.elapsed();
+                scanned += len;
+            }
+            let (start, bytes) = window.view(pos, len);
+            // RTT headers are word aligned. Check only candidate positions;
+            // the overlap retains every possible cross-chunk header.
+            let first_aligned = ((4 - start % 4) % 4) as usize;
+            for (i, bytes) in bytes
+                .windows(magic.len())
+                .enumerate()
+                .skip(first_aligned)
+                .step_by(4)
+            {
+                let addr = start + i as u64;
+                if bytes != magic || range.end - addr < RTT_HEADER_BYTES {
+                    continue;
+                }
+                #[cfg(test)]
+                let metadata_start = std::time::Instant::now();
+                let candidate = validate(state, addr, range.end)?;
+                #[cfg(test)]
+                {
+                    metadata_time += metadata_start.elapsed();
+                }
+                // Do not read more RAM solely to prove uniqueness. Users who
+                // know they have multiple blocks should specify ELF/address.
+                found = Some(candidate);
+                break 'ranges;
+            }
+            window.advance(len);
+            pos += len as u64;
+        }
+    }
+    #[cfg(test)]
+    eprintln!(
+        "RTT scan: {} bytes, total {:.3} ms, reads {:.3} ms, descriptors {:.3} ms",
+        scanned,
+        scan_start.elapsed().as_secs_f64() * 1000.,
+        read_time.as_secs_f64() * 1000.,
+        metadata_time.as_secs_f64() * 1000.
+    );
+    found.ok_or_else(|| {
+        fail("Auto found no RTT block in the permitted selected-core RAM ranges; select ELF/AXF or enter the address")
+    })
+}
+
+fn set_jlink_attached_rate(
+    session: &mut probe_rs::Session,
+    requested: u32,
+) -> std::result::Result<u32, SpeedTrial> {
+    let arm = session
+        .get_arm_interface()
+        .map_err(|e| SpeedTrial::Fatal(open_error(e)))?;
+    let dap = arm.try_dap_probe_mut().ok_or_else(|| {
+        SpeedTrial::Fatal(invalid(
+            "attached J-Link SWD does not expose debug speed control",
+        ))
+    })?;
+    let configured = trial_result(requested, dap.set_speed(requested))?;
+    let reported = dap.speed_khz();
+    if reported != configured {
+        return Err(SpeedTrial::Fatal(open_error(format!(
+            "debug rate mismatch: requested {requested} kHz, configured {configured} kHz, reported {reported} kHz"
+        ))));
+    }
+    Ok(reported)
+}
+
+fn with_rtt<T>(
+    config: &Config,
+    run: impl FnOnce(probe_rs::Core<'_>, Rtt, Catalog) -> Result<T>,
+) -> Result<T> {
+    if config.chip.trim().is_empty() {
+        return Err(invalid("target chip is required"));
+    }
+    if config.speed_khz != 0 && !(MIN_SPEED_KHZ..=MAX_SPEED_KHZ).contains(&config.speed_khz) {
+        return Err(invalid("RTT debug speed must be Auto or 100..50000 kHz"));
+    }
+    let addr = match config.location {
+        Location::Auto | Location::Quick => None,
+        _ => Some(address(&config.location)?),
+    };
+    #[cfg(test)]
+    eprintln!(
+        "RTT resolved control block {addr:x?}, target {}, core {}",
+        config.chip, config.core
+    );
+    let _owner = Claim::take(&config.probe)?;
+    let lister = Lister::new();
+    let probes = lister.list_all();
+    let mut matches = probes.iter().filter(|p| ProbeId::from(*p) == config.probe);
+    let Some(info) = matches.next() else {
+        return Err(open_error("selected USB probe is no longer available"));
+    };
+    if matches.next().is_some() {
+        return Err(open_error("selected USB probe identity is ambiguous"));
+    }
+    let mut probe = info
+        .open()
+        .map_err(|e| open_error(format!("open probe: {e}")))?;
+    // The actual physical interface is selected only during normal attach.
+    let jlink_swd = probe.get_name() == "J-Link" && probe.protocol() == Some(WireProtocol::Swd);
+    let auto = config.speed_khz == 0;
+    let initial_speed = if jlink_swd {
+        None
+    } else if auto {
+        Some(other_auto_rate(|rate| {
+            trial_result(rate, probe.set_speed(rate))
+        })?)
+    } else {
+        Some(manual_rate(config.speed_khz, |rate| {
+            trial_result(rate, probe.set_speed(rate))
+        })?)
+    };
+    #[cfg(test)]
+    let attach_start = std::time::Instant::now();
+    let mut session = probe
+        .attach(config.chip.trim(), Permissions::default())
+        .map_err(|e| open_error(format!("attach target: {e:#?}")))?;
+    #[cfg(test)]
+    eprintln!(
+        "RTT target attach {:.3} ms",
+        attach_start.elapsed().as_secs_f64() * 1000.
+    );
+    let mut maximum = None;
+    let (actual_speed_khz, (rtt, mut catalog)) = if jlink_swd && auto {
+        #[cfg(test)]
+        let rate_start = std::time::Instant::now();
+        let max = detect_jlink_max(|rate| set_jlink_attached_rate(&mut session, rate))?;
+        maximum = Some(max);
+        #[cfg(test)]
+        eprintln!(
+            "RTT rate negotiation {:.3} ms",
+            rate_start.elapsed().as_secs_f64() * 1000.
+        );
+        stable_auto_rate(max, |rate| {
+            let configured = set_jlink_attached_rate(&mut session, rate)
+                .map_err(|e| MetadataFailure::Fatal(e.into_error()))?;
+            require_exact(rate, configured).map_err(MetadataFailure::Fatal)?;
+            let mut core = session
+                .core(config.core)
+                .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
+            resolve_metadata(&mut core, config, addr, true)
+        })?
+    } else {
+        let actual = if let Some(rate) = initial_speed {
+            rate
+        } else {
+            manual_rate(config.speed_khz, |rate| {
+                set_jlink_attached_rate(&mut session, rate)
+            })?
+        };
+        let mut core = session.core(config.core).map_err(open_error)?;
+        (
+            actual,
+            resolve_metadata(&mut core, config, addr, auto).map_err(MetadataFailure::into_error)?,
+        )
+    };
+    remember_address(config, catalog.address);
+    catalog.rate = RateInfo {
+        requested_khz: config.speed_khz,
+        actual_khz: actual_speed_khz,
+        maximum_khz: maximum,
+        maximum_at_ceiling: maximum == Some(MAX_SPEED_KHZ),
+    };
+    #[cfg(test)]
+    eprintln!("RTT rate {:?} (post-attach={jlink_swd})", catalog.rate);
+    let core = session.core(config.core).map_err(open_error)?;
+    run(core, rtt, catalog)
+}
+
+fn pump(io: &mut impl ChannelIo, commands: flume::Receiver<Command>, out: Output) -> Result<()> {
+    pump_inner(io, commands, out, true)
+}
+
+// The legacy policy is used only by the explicitly gated physical A/B test.
+// Normal sessions always use adaptive polling.
+fn pump_inner(
+    io: &mut impl ChannelIo,
+    commands: flume::Receiver<Command>,
+    out: Output,
+    adaptive: bool,
+) -> Result<()> {
+    let mut buf = [0; 4096];
+    let mut active = false;
+    let mut active_polls = 0;
+    let mut pending: Option<(
+        crate::session::RequestId,
+        crate::session::SendRequest,
+        usize,
+        Instant,
+    )> = None;
+    loop {
+        // Never drain an unbounded RX backlog ahead of a write or close.
+        if out.is_closing() {
+            return Ok(());
+        }
+        let command = if pending.is_some() {
+            Ok(None)
+        } else if adaptive && active {
+            match commands.try_recv() {
+                Ok(command) => Ok(Some(command)),
+                Err(flume::TryRecvError::Empty) => Ok(None),
+                Err(flume::TryRecvError::Disconnected) => {
+                    Err(flume::RecvTimeoutError::Disconnected)
+                }
+            }
+        } else {
+            commands.recv_timeout(IDLE).map(Some)
+        };
+        match command {
+            Ok(Some(Command::Close)) | Err(flume::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Some(Command::Send(id, request))) => {
+                if !io.can_write() {
+                    out.sent(id, request, Err(TransportError::Unsupported));
+                } else {
+                    pending = Some((id, request, 0, Instant::now() + WRITE_TIMEOUT));
+                }
+            }
+            Ok(Some(Command::MqttPublish(id, request, _))) => {
+                out.sent(id, request, Err(TransportError::Unsupported))
+            }
+            #[cfg(feature = "ble-native")]
+            Ok(Some(Command::GattWrite(id, request, _))) => {
+                out.sent(id, request, Err(TransportError::Unsupported))
+            }
+            Ok(Some(
+                Command::Subscribe(id, _, _)
+                | Command::Mqtt5Subscribe(id, _, _)
+                | Command::Unsubscribe(id, _)
+                | Command::ConfigureSerial(id, _)
+                | Command::SetSerialLine(id, _)
+                | Command::ReadSerialLines(id),
+            )) => {
+                out.completed(id, Err(TransportError::Unsupported));
+            }
+            Ok(None) | Err(flume::RecvTimeoutError::Timeout) => {}
+        }
+        let mut write_progress = false;
+        if let Some((id, request, offset, deadline)) = pending.take() {
+            let length = request.payload.len();
+            if adaptive && Instant::now() >= deadline {
+                out.sent(
+                    id,
+                    request,
+                    Err(io_error(format!(
+                        "RTT write timed out ({offset}/{length} bytes)"
+                    ))),
+                );
+            } else {
+                let written = io.write(&request.payload[offset..]);
+                write_progress = written.as_ref().is_ok_and(|n| *n > 0);
+                match written {
+                    Ok(n) if offset + n == length => out.sent(id, request, Ok(())),
+                    Ok(n) if Instant::now() < deadline => {
+                        pending = Some((id, request, offset + n, deadline))
+                    }
+                    Ok(n) => out.sent(
+                        id,
+                        request,
+                        Err(io_error(format!(
+                            "RTT write timed out ({}/{} bytes)",
+                            offset + n,
+                            length
+                        ))),
+                    ),
+                    Err(error) => {
+                        out.sent(id, request, Err(error.clone()));
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let (route, n) = io.read(&mut buf)?;
+        if n > 0 {
+            out.rx(route, buf[..n].to_vec(), false);
+        }
+        active = n > 0 || write_progress;
+        if adaptive && active {
+            active_polls += 1;
+            if active_polls >= MAX_ACTIVE_POLLS {
+                // Probe operations perform actual I/O; periodically yield for
+                // fair scheduling even when a ring never becomes empty.
+                active_polls = 0;
+                std::thread::yield_now();
+            }
+        } else {
+            active_polls = 0;
+            if n == 0 && pending.is_some() {
+                std::thread::sleep(IDLE);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{Event, SendRequest, Transport};
+    use janus_core::Direction;
+
+    struct Fake {
+        inbound: Option<Vec<u8>>,
+        outbound: Arc<parking_lot::Mutex<Vec<u8>>>,
+        writable: bool,
+    }
+    impl ChannelIo for Fake {
+        fn can_write(&self) -> bool {
+            self.writable
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)> {
+            let packet = self.inbound.take().unwrap_or_default();
+            buf[..packet.len()].copy_from_slice(&packet);
+            Ok((Route::Default, packet.len()))
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let n = buf.len().min(2);
+            self.outbound.lock().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    fn fake_session(writable: bool) -> (Session, Arc<parking_lot::Mutex<Vec<u8>>>) {
+        let outbound = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&outbound);
+        let session = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                out.opened();
+                pump(
+                    &mut Fake {
+                        inbound: Some(vec![0, 255, 13]),
+                        outbound: captured.clone(),
+                        writable,
+                    },
+                    commands,
+                    out,
+                )
+            },
+        );
+        (session, outbound)
+    }
+
+    #[test]
+    fn simulated_rtt_preserves_binary_and_partially_written_requests_in_order() {
+        let (mut session, bytes) = fake_session(true);
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        let Event::Data { packet, .. } = next() else {
+            panic!("expected incoming RTT bytes")
+        };
+        assert_eq!(packet.direction, Direction::Rx);
+        assert_eq!(packet.payload.as_ref(), &[0, 255, 13]);
+        let sent = [
+            session
+                .send(SendRequest::bytes(vec![1, 2, 3, 4, 5]))
+                .unwrap(),
+            session.send(SendRequest::bytes(vec![6, 7, 8])).unwrap(),
+        ];
+        for id in sent {
+            assert!(
+                matches!(next(), Event::Data { request_id: Some(request), .. } if request == id)
+            );
+        }
+        assert_eq!(*bytes.lock(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        session.close().unwrap();
+        assert_eq!(next(), Event::Closing);
+        assert!(matches!(next(), Event::Closed { .. }));
+    }
+
+    #[test]
+    fn read_only_native_session_rejects_tx_without_writing() {
+        let (mut session, bytes) = fake_session(false);
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        let id = session.send(SendRequest::bytes(vec![1])).unwrap();
+        loop {
+            if let Event::SendFailed { request_id, error } = next() {
+                assert_eq!(request_id, id);
+                assert_eq!(error, TransportError::Unsupported);
+                break;
+            }
+        }
+        assert!(bytes.lock().is_empty());
+    }
+
+    struct Backlog {
+        next: usize,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ChannelIo for Backlog {
+        fn can_write(&self) -> bool {
+            false
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.next >= 160 {
+                return Ok((Route::Default, 0));
+            }
+            let route = if self.next % 2 == 0 {
+                Route::Default
+            } else {
+                Route::RttUp(2)
+            };
+            buf[0] = self.next as u8;
+            self.next += 1;
+            Ok((route, 1))
+        }
+        fn write(&mut self, _: &[u8]) -> Result<usize> {
+            Err(TransportError::Unsupported)
+        }
+    }
+
+    #[test]
+    fn continuous_rx_drains_without_waiting_for_commands() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_reads = Arc::clone(&reads);
+        let mut session = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                out.opened();
+                pump(
+                    &mut Backlog {
+                        next: 0,
+                        reads: worker_reads.clone(),
+                    },
+                    commands,
+                    out,
+                )
+            },
+        );
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opening
+        );
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opened
+        );
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(800);
+        let mut count = 0usize;
+        while count < 160 {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(wait) {
+                Ok(Event::Data { packet, .. }) => {
+                    assert_eq!(packet.payload.as_ref(), &[count as u8]);
+                    let expected = if count % 2 == 0 {
+                        Route::Default
+                    } else {
+                        Route::RttUp(2)
+                    };
+                    assert_eq!(packet.route, expected);
+                    count += 1;
+                }
+                _ => break,
+            }
+        }
+        session.close().unwrap();
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
+            if matches!(event, Event::Closed { .. }) {
+                break;
+            }
+        }
+        assert_eq!(
+            count,
+            160,
+            "received only {count} chunks in {:?}",
+            start.elapsed()
+        );
+    }
+
+    struct HotRx {
+        writes: Arc<parking_lot::Mutex<Vec<u8>>>,
+        stall: bool,
+    }
+    impl ChannelIo for HotRx {
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)> {
+            buf[0] = 0x5a;
+            Ok((Route::Default, 1))
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            if self.stall {
+                return Ok(0);
+            }
+            let n = buf.len().min(2);
+            self.writes.lock().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+    #[test]
+    fn hot_rx_does_not_starve_writes_or_close() {
+        let writes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let received = Arc::clone(&writes);
+        let mut s = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                out.opened();
+                pump(
+                    &mut HotRx {
+                        writes: received.clone(),
+                        stall: false,
+                    },
+                    commands,
+                    out,
+                )
+            },
+        );
+        let events = s.take_events().unwrap();
+        s.open().unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opening
+        );
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opened
+        );
+        let id = s.send(SendRequest::bytes(vec![1, 2, 3, 4, 5])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut confirmed = false;
+        while Instant::now() < deadline {
+            if matches!(events.recv_timeout(Duration::from_millis(20)),Ok(Event::Data{request_id:Some(i),..}) if i==id)
+            {
+                confirmed = true;
+                break;
+            }
+        }
+        s.close().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut closed = false;
+        while Instant::now() < deadline {
+            if matches!(
+                events.recv_timeout(Duration::from_millis(20)),
+                Ok(Event::Closed { .. })
+            ) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(confirmed && closed);
+        assert_eq!(*writes.lock(), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn full_down_ring_times_out_even_while_rx_is_busy() {
+        let writes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let received = Arc::clone(&writes);
+        let mut s = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                out.opened();
+                pump(
+                    &mut HotRx {
+                        writes: received.clone(),
+                        stall: true,
+                    },
+                    commands,
+                    out,
+                )
+            },
+        );
+        let events = s.take_events().unwrap();
+        s.open().unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opening
+        );
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opened
+        );
+        let id = s.send(SendRequest::bytes(vec![1, 2, 3])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut error = None;
+        while Instant::now() < deadline {
+            if let Ok(Event::SendFailed {
+                request_id,
+                error: e,
+            }) = events.recv_timeout(Duration::from_millis(20))
+            {
+                if request_id == id {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        s.close().unwrap();
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
+            if matches!(event, Event::Closed { .. }) {
+                break;
+            }
+        }
+        assert!(
+            matches!(error,Some(TransportError::Operation(message)) if message.contains("0/3 bytes"))
+        );
+        assert!(writes.lock().is_empty());
+    }
+
+    #[test]
+    fn empty_rtt_rings_do_not_busy_spin() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let mut s = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                out.opened();
+                pump(
+                    &mut Backlog {
+                        next: 160,
+                        reads: counted.clone(),
+                    },
+                    commands,
+                    out,
+                )
+            },
+        );
+        let events = s.take_events().unwrap();
+        s.open().unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opening
+        );
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Opened
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        s.close().unwrap();
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
+            if matches!(event, Event::Closed { .. }) {
+                break;
+            }
+        }
+        let polls = reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=40).contains(&polls), "unexpected idle polls: {polls}");
+    }
+
+    #[test]
+    fn sparse_channel_ids_are_not_array_indices() {
+        let channels = [
+            ChannelInfo {
+                number: 2,
+                name: None,
+                capacity: 32,
+            },
+            ChannelInfo {
+                number: 4,
+                name: None,
+                capacity: 32,
+            },
+        ];
+        assert_eq!(channel_index(&channels, Some(4)).unwrap(), Some(1));
+        assert!(channel_index(&channels, Some(0)).is_err());
+        assert_eq!(channel_index(&channels, None).unwrap(), None);
+        assert_eq!(
+            selected_ups(&channels, Some(4), &[2]).unwrap(),
+            [(1, Route::Default), (0, Route::RttUp(2))]
+        );
+        assert!(selected_ups(&channels, Some(4), &[4]).is_err());
+    }
+
+    #[derive(Debug)]
+    struct FixtureStatus {
+        ms: u32,
+        counters: [(u32, u32); 3],
+        missed: u32,
+    }
+
+    fn fixture_status(bytes: &[u8], event: &str) -> Option<FixtureStatus> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter_map(|line| {
+                let field = |key: &str| line.split_whitespace().find_map(|s| s.strip_prefix(key));
+                if !line.starts_with("RTT0 ") || field("event=")? != event {
+                    return None;
+                }
+                let counts = |key| {
+                    let (ok, drop) = field(key)?.split_once('/')?;
+                    Some((ok.parse().ok()?, drop.parse().ok()?))
+                };
+                Some(FixtureStatus {
+                    ms: field("ms=")?.parse().ok()?,
+                    counters: [counts("u0=")?, counts("u1=")?, counts("u2=")?],
+                    missed: field("missed=")?.parse().ok()?,
+                })
+            })
+            .last()
+    }
+
+    fn wave_records(bytes: &[u8]) -> Vec<(u32, u32)> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter_map(|line| {
+                let values = line.split(',').collect::<Vec<_>>();
+                if values.len() != 7
+                    || values[2..6].iter().any(|s| s.parse::<i32>().is_err())
+                    || values[6].parse::<u32>().is_err()
+                {
+                    return None;
+                }
+                Some((values[0].parse().ok()?, values[1].parse().ok()?))
+            })
+            .collect()
+    }
+
+    fn binary_records(bytes: &[u8]) -> Vec<(u32, u32)> {
+        let mut records = Vec::new();
+        let mut i = 0;
+        while i + 24 <= bytes.len() {
+            if bytes[i..i + 4] != [0xff, 0, 0xa5, 0x5a] {
+                i += 1;
+                continue;
+            }
+            let len = usize::from(bytes[i + 5]);
+            let end = i + 24 + len;
+            if bytes[i + 4] != 1 || len != 8 || end > bytes.len() {
+                i += 1;
+                continue;
+            }
+            let checksum = bytes[i..end - 2]
+                .iter()
+                .fold(0u16, |sum, b| sum.wrapping_add(u16::from(*b)));
+            if checksum != u16::from_le_bytes(bytes[end - 2..end].try_into().unwrap()) {
+                i += 1;
+                continue;
+            }
+            records.push((
+                u32::from_le_bytes(bytes[i + 6..i + 10].try_into().unwrap()),
+                u32::from_le_bytes(bytes[i + 10..i + 14].try_into().unwrap()),
+            ));
+            i = end;
+        }
+        records
+    }
+
+    fn sequence_gaps(records: &[(u32, u32)]) -> u64 {
+        records
+            .windows(2)
+            .map(|w| u64::from(w[1].0.wrapping_sub(w[0].0).saturating_sub(1)))
+            .sum()
+    }
+
+    #[test]
+    fn fixture_frame_analysis_detects_sequence_gaps_and_bad_checksums() {
+        let mut bytes = Vec::new();
+        for seq in [1u32, 3] {
+            let mut f = vec![0xff, 0, 0xa5, 0x5a, 1, 8];
+            f.extend(seq.to_le_bytes());
+            f.extend(100u32.to_le_bytes());
+            f.extend([0; 8]);
+            f.extend([0, 255, 1, 2, 3, 4, 5, 6]);
+            let sum = f
+                .iter()
+                .fold(0u16, |sum, b| sum.wrapping_add(u16::from(*b)));
+            f.extend(sum.to_le_bytes());
+            bytes.extend(f);
+        }
+        assert_eq!(sequence_gaps(&binary_records(&bytes)), 1);
+        bytes[31] ^= 1;
+        assert_eq!(binary_records(&bytes), [(3, 100)]);
+        assert_eq!(
+            wave_records(
+                b"1,100,-1,2,3,4,0
+3,102,4,5,6,7,1
+bad"
+            ),
+            [(1, 100), (3, 102)]
+        );
+        let s = fixture_status(
+            b"RTT0 seq=1 ms=123 event=FAST u0=1/2 u1=3/4 u2=5/6 d0=0 d1=0 overflow=0 missed=7
+",
+            "FAST",
+        )
+        .unwrap();
+        assert_eq!(
+            (s.ms, s.counters, s.missed),
+            (123, [(1, 2), (3, 4), (5, 6)], 7)
+        );
+    }
+
+    fn fixture_collect(
+        events: &flume::Receiver<Event>,
+        raw: &mut [Vec<u8>; 3],
+        duration: Duration,
+        until: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let end = Instant::now() + duration;
+        while Instant::now() < end {
+            match events.recv_timeout(
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            ) {
+                Ok(Event::Data { packet, .. }) if packet.direction == Direction::Rx => {
+                    let ch = match packet.route {
+                        Route::Default => 0,
+                        Route::RttUp(1) => 1,
+                        Route::RttUp(2) => 2,
+                        route => return Err(format!("unexpected route {route:?}")),
+                    };
+                    raw[ch].extend_from_slice(&packet.payload);
+                    if ch == 0
+                        && until.is_some_and(|event| fixture_status(&raw[0], event).is_some())
+                    {
+                        return Ok(());
+                    }
+                }
+                Ok(Event::SendFailed { error, .. }) => return Err(error.to_string()),
+                Ok(Event::Error(error)) => return Err(format!("RTT transport error: {error}")),
+                Ok(Event::Closed { reason }) => {
+                    return Err(format!("RTT session unexpectedly closed: {reason}"));
+                }
+                Ok(_) | Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    return Err("RTT receiver disconnected".into());
+                }
+            }
+        }
+        if let Some(event) = until {
+            Err(format!("timed out waiting for fixture {event}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    // Explicitly gated: not part of CI and never automatically opens an arbitrary probe.
+    // The approved Nordic fixture recognizes only benign mode/status commands.
+    #[test]
+    fn auto_candidates_are_bounded_aligned_and_inside_selected_ram() {
+        let ram = vec![0x2000_0000..0x2000_1000, 0x2000_2000..0x2000_3000];
+        let preferred = 0x2000_0100;
+        let candidates = auto_candidates(
+            &ram,
+            [Some(0x0800_0040), Some(preferred), Some(preferred)],
+            [0, 0x2000_1000, 0x2000_0ffc, 0x2000_0001, 0x2000_2000]
+                .into_iter()
+                .chain((0..10).map(|i| 0x2000_0000 + i * 4)),
+        );
+        assert_eq!(candidates.len(), MAX_AUTO_CANDIDATES);
+        assert_eq!(candidates[0], (preferred, 0x2000_1000));
+        assert_eq!(candidates[1], (0x2000_2000, 0x2000_3000));
+        assert_eq!(rtt_ram_end(&ram, 0x2000_0fe8), Some(0x2000_1000));
+        assert_eq!(rtt_ram_end(&ram, u64::MAX - 3), None);
+    }
+
+    #[test]
+    fn auto_checks_beyond_first_hit_and_reports_ambiguity_or_miss() {
+        let candidates = vec![(4, 80), (32, 80)];
+        let mut seen = Vec::new();
+        let ambiguity = confirm_auto_candidates(candidates.clone(), |a, _| {
+            seen.push(a);
+            Ok(Some(a))
+        })
+        .unwrap_err()
+        .into_error()
+        .to_string();
+        assert_eq!(seen, vec![4, 32]);
+        assert!(ambiguity.contains("Multiple Auto RTT candidates matched"));
+        let absent = confirm_auto_candidates::<u64>(candidates, |_, _| Ok(None));
+        assert_eq!(absent.unwrap(), None);
+    }
+
+    #[test]
+    fn auto_fallback_only_runs_on_clean_auto_miss() {
+        assert_eq!(
+            use_address_fallback(&Location::Auto, Ok(None), || Ok(0x1100)).unwrap(),
+            0x1100
+        );
+        assert_eq!(
+            use_address_fallback(&Location::Auto, Ok(Some(0x1040)), || panic!(
+                "already found"
+            ))
+            .unwrap(),
+            0x1040
+        );
+        let miss =
+            use_address_fallback::<u64>(&Location::Quick, Ok(None), || panic!("Quick cannot scan"))
+                .unwrap_err()
+                .into_error()
+                .to_string();
+        assert!(miss.contains("Quick locate") && miss.contains("ELF/AXF"));
+        let error = use_address_fallback::<u64>(
+            &Location::Auto,
+            Err(MetadataFailure::Fatal(invalid("ambiguous"))),
+            || panic!("failures cannot scan"),
+        )
+        .unwrap_err()
+        .into_error()
+        .to_string();
+        assert!(error.contains("ambiguous"));
+    }
+
+    #[test]
+    fn auto_fallback_only_reads_whole_words_in_permitted_ranges() {
+        use probe_rs::rtt::ScanRegion;
+        let ram = [0x1000..0x2000, 0x3000..0x4000];
+        let explicit = ScanRegion::Ranges(vec![0x0f13..0x1205, 0x1158..0x1403, 0x2500..0x3102]);
+        assert_eq!(
+            auto_search_ranges(&ram, &explicit),
+            [0x1000..0x1400, 0x3000..0x3100]
+        );
+        assert!(auto_search_ranges(&ram, &ScanRegion::Ranges(Vec::new())).is_empty());
+        assert!(auto_search_ranges(&ram, &ScanRegion::Exact(0x1040)).is_empty());
+        assert_eq!(auto_search_ranges(&ram, &ScanRegion::Ram), ram);
+    }
+
+    #[test]
+    fn auto_ram_search_stops_after_first_validated_block() {
+        let ram = 0x2000_0000..0x2004_0000;
+        let first = ram.start + 0x1100;
+        let later = ram.start + 0x9000;
+        let mut reads = Vec::new();
+        let mut validated = Vec::new();
+        let resolved = scan_rtt_ram(
+            &mut (),
+            std::iter::once(ram.clone()).collect(),
+            |_, addr, buf| {
+                reads.push((addr, buf.len()));
+                buf.fill(0);
+                for (i, out) in buf.iter_mut().enumerate() {
+                    let pos = addr + i as u64;
+                    if let Some(offset) = [first, later]
+                        .iter()
+                        .filter_map(|candidate| pos.checked_sub(*candidate))
+                        .find(|offset| *offset < Rtt::RTT_ID.len() as u64)
+                    {
+                        *out = Rtt::RTT_ID[offset as usize];
+                    }
+                }
+                Ok(())
+            },
+            |_, addr, end| {
+                assert_eq!(end, ram.end);
+                validated.push(addr);
+                Ok(addr)
+            },
+        );
+        assert_eq!(resolved.unwrap(), first);
+        assert_eq!(validated, [first]);
+        assert_eq!(reads, [(ram.start, 4096), (ram.start + 4096, 4096)]);
+    }
+
+    #[test]
+    fn auto_ram_search_handles_a_split_header_when_growing_reads() {
+        let range = 0x2000_0000..0x2001_0000;
+        let expected = range.start + 8192 - 8;
+        let mut reads = Vec::new();
+        let got = scan_rtt_ram(
+            &mut (),
+            std::iter::once(range.clone()).collect(),
+            |_, addr, buf| {
+                reads.push((addr, buf.len()));
+                buf.fill(0);
+                for (i, out) in buf.iter_mut().enumerate() {
+                    if let Some(value) = (addr + i as u64)
+                        .checked_sub(expected)
+                        .and_then(|offset| Rtt::RTT_ID.get(offset as usize))
+                    {
+                        *out = *value;
+                    }
+                }
+                Ok(())
+            },
+            |_, addr, end| {
+                assert_eq!(end, range.end);
+                Ok(addr)
+            },
+        );
+        assert_eq!(got.unwrap(), expected);
+        assert_eq!(
+            reads,
+            [
+                (range.start, 4096),
+                (range.start + 4096, 4096),
+                (range.start + 8192, 16384),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_ram_search_preserves_invalid_metadata_error() {
+        let got = scan_rtt_ram(
+            &mut (),
+            std::iter::once(0x2000_0000..0x2004_0000).collect(),
+            |_, addr, bytes| {
+                assert_eq!(addr, 0x2000_0000, "must not read after validation failed");
+                bytes.fill(0);
+                bytes[..Rtt::RTT_ID.len()].copy_from_slice(&Rtt::RTT_ID);
+                Ok(())
+            },
+            |_, _, _| Err::<(), _>(MetadataFailure::Fatal(invalid("malformed metadata"))),
+        );
+        assert!(
+            got.unwrap_err()
+                .into_error()
+                .to_string()
+                .contains("malformed metadata")
+        );
+    }
+
+    #[test]
+    fn scan_carries_fifteen_bytes_without_overlapping_usb_reads() {
+        let mut scan = ScanWindow::new();
+        let chunk = RTT_SCAN_CHUNK;
+        let base = 0x2000_0000u64;
+        let offset = chunk - 8;
+        let mut ram = vec![0u8; 2 * chunk + 3];
+        ram[offset..offset + Rtt::RTT_ID.len()].copy_from_slice(&Rtt::RTT_ID);
+        let mut found = vec![];
+        let mut reads = vec![];
+        for (step, input) in ram.chunks(chunk).enumerate() {
+            let pos = base + (step * chunk) as u64;
+            reads.push((pos, input.len()));
+            scan.input(input.len()).copy_from_slice(input);
+            let (start, bytes) = scan.view(pos, input.len());
+            found.extend(
+                bytes
+                    .windows(Rtt::RTT_ID.len())
+                    .enumerate()
+                    .filter(|(_, bytes)| *bytes == Rtt::RTT_ID)
+                    .map(|(i, _)| start + i as u64),
+            );
+            scan.advance(input.len());
+        }
+        assert_eq!(found, vec![base + offset as u64]);
+        assert_eq!(
+            reads,
+            vec![
+                (base, chunk),
+                (base + chunk as u64, chunk),
+                (base + (2 * chunk) as u64, 3)
+            ]
+        );
+        scan.reset();
+        assert_eq!(scan.view(base, 0), (base, [].as_slice()));
+    }
+
+    #[test]
+    fn segger_vector_hint_requires_tag_and_vtor_alignment() {
+        assert_eq!(decode_rtt_vector(0x2000_1102), Some(0x2000_1100));
+        assert_eq!(decode_rtt_vector(0x2000_1100), None);
+        assert_eq!(decode_rtt_vector(0x2000_1103), None);
+        assert_eq!(vtor_slot(0x100000), Some(0x100020));
+        assert_eq!(vtor_slot(0x100040), None);
+    }
+
+    #[test]
+    fn chip_completion_limits_suggestions_and_prioritizes_exact_matches() {
+        let results = chip_choices(" nRf54L15 ");
+        assert!(
+            results
+                .first()
+                .is_some_and(|name| name.eq_ignore_ascii_case("nRF54L15"))
+        );
+        assert_eq!(chip_choices("").len(), 48);
+        assert!(!chip_choices("54L15").is_empty());
+        assert!(chip_choices("not_a_real_chip").is_empty());
+    }
+
+    #[test]
+    #[ignore = "physical nRF54L15 RTT fixture; explicit probe/ELF/output/duration permission required"]
+    fn physical_rtt_fixture_benchmark() {
+        assert_eq!(
+            std::env::var("JANUS_RTT_PHYSICAL").as_deref(),
+            Ok("approved")
+        );
+        let serial = std::env::var("JANUS_RTT_SERIAL").expect("explicit probe serial");
+        assert!(!serial.is_empty());
+        let requested = std::env::var("JANUS_RTT_SPEED_KHZ").unwrap();
+        let speed: u32 = if requested.eq_ignore_ascii_case("auto") {
+            0
+        } else {
+            requested.parse().unwrap()
+        };
+        assert!(speed == 0 || (MIN_SPEED_KHZ..=MAX_SPEED_KHZ).contains(&speed));
+        let seconds: u64 = std::env::var("JANUS_RTT_DURATION_SECS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((5..=30).contains(&seconds));
+        let mode = std::env::var("JANUS_RTT_PUMP").unwrap();
+        assert!(matches!(mode.as_str(), "legacy" | "adaptive"));
+        let waveform_fixture =
+            PathBuf::from(std::env::var_os("JANUS_RTT_ELF").expect("matching ELF"));
+        assert!(waveform_fixture.is_absolute());
+        let expected_address = address(&Location::Elf(waveform_fixture.clone())).unwrap();
+        let output =
+            PathBuf::from(std::env::var_os("JANUS_RTT_OUTPUT").expect("new output directory"));
+        assert!(output.is_absolute() && !output.exists());
+        std::fs::create_dir(&output).unwrap();
+        let matches = list_probes()
+            .into_iter()
+            .filter(|p| p.id.serial.as_deref() == Some(serial.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "exactly one matching probe required");
+        let config = Config {
+            probe: matches[0].id.clone(),
+            chip: std::env::var("JANUS_RTT_CHIP").expect("exact target chip"),
+            core: 0,
+            speed_khz: speed,
+            location: match std::env::var("JANUS_RTT_LOCATION").as_deref() {
+                Ok("auto") => Location::Auto,
+                Ok("quick") => Location::Quick,
+                Ok("manual") => {
+                    Location::Address(address(&Location::Elf(waveform_fixture)).unwrap())
+                }
+                _ => Location::Elf(waveform_fixture),
+            },
+            up: Some(0),
+            additional_up: vec![1, 2],
+            down: Some(0),
+        };
+        let total_start = Instant::now();
+        if config.location == Location::Auto {
+            let started = Instant::now();
+            assert_eq!(
+                inspect(&config).expect("cold Auto").address,
+                expected_address
+            );
+            eprintln!(
+                "cold Auto inspect total {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+            let started = Instant::now();
+            let quick = Config {
+                location: Location::Quick,
+                ..config.clone()
+            };
+            assert_eq!(
+                inspect(&quick).expect("warm Quick").address,
+                expected_address
+            );
+            eprintln!(
+                "warm Quick inspect total {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        if config.location == Location::Quick {
+            let started = Instant::now();
+            let error = inspect(&config)
+                .expect_err("fixture has no cold Quick hint")
+                .to_string();
+            assert!(
+                error.contains("No Quick locate RTT address candidate matched"),
+                "{error}"
+            );
+            eprintln!(
+                "cold Quick explicit miss total {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+            let elf = Config {
+                location: Location::Elf(PathBuf::from(std::env::var_os("JANUS_RTT_ELF").unwrap())),
+                ..config.clone()
+            };
+            assert_eq!(
+                inspect(&elf).expect("seed with matching ELF").address,
+                expected_address
+            );
+        }
+        eprintln!(
+            "RTT fixture setup total {:.3} ms",
+            total_start.elapsed().as_secs_f64() * 1000.
+        );
+        let adaptive = mode == "adaptive";
+        let (mut session, cache) = if adaptive {
+            into_session(config)
+        } else {
+            let cache = Arc::new(OnceLock::new());
+            let c = Arc::clone(&cache);
+            let session = Session::new(
+                Capabilities {
+                    boundary: Boundary::Stream,
+                    rx: Route::Default,
+                    tx: Route::Default,
+                    topics: false,
+                },
+                move |commands, out| {
+                    with_rtt(&config, |core, rtt, catalog| {
+                        let up = selected_ups(&catalog.up, config.up, &config.additional_up)?;
+                        let down = channel_index(&catalog.down, config.down)?;
+                        let _ = c.set(catalog);
+                        out.opened();
+                        pump_inner(
+                            &mut Native {
+                                core,
+                                rtt,
+                                up,
+                                next_up: 0,
+                                down,
+                            },
+                            commands,
+                            out,
+                            false,
+                        )
+                    })
+                },
+            );
+            (session, cache)
+        };
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        // Do not panic before the cleanup path; a failed benchmark must attempt normal.
+        let mut raw: [Vec<u8>; 3] = Default::default();
+        let mut fixture_confirmed = false;
+        let mut rate_info = RateInfo::default();
+        let result = (|| -> std::result::Result<(), String> {
+            fixture_collect(&events, &mut raw, Duration::from_secs(20), Some("TICK"))?;
+            let c = cache.get().ok_or("no native channel catalog")?;
+            if c.address != expected_address {
+                return Err(format!(
+                    "resolved {:#x}, expected {expected_address:#x}",
+                    c.address
+                ));
+            }
+            eprintln!("RTT control block verified at {:#x}", c.address);
+            let matches =
+                |channels: &[ChannelInfo], expected: &[(&str, usize)]| {
+                    channels.len() == expected.len()
+                        && channels.iter().zip(expected).enumerate().all(
+                            |(i, (ch, (name, size)))| {
+                                ch.number == i
+                                    && ch.name.as_deref() == Some(*name)
+                                    && ch.capacity == *size
+                            },
+                        )
+                };
+            if !matches(
+                &c.up,
+                &[("Terminal", 4096), ("wave_csv", 8192), ("binary", 8192)],
+            ) || !matches(&c.down, &[("Terminal", 256), ("binary_echo", 512)])
+                || fixture_status(&raw[0], "TICK").is_none()
+            {
+                return Err(
+                    "unexpected fixture channel layout or heartbeat; refusing to send".into(),
+                );
+            }
+            fixture_confirmed = true;
+            session
+                .send(SendRequest::bytes(b"ping\n".to_vec()))
+                .map_err(|e| e.to_string())?;
+            fixture_collect(&events, &mut raw, Duration::from_secs(5), Some("PONG"))?;
+            eprintln!("verified RTT PONG");
+            rate_info = c.rate.clone();
+            session
+                .send(SendRequest::bytes(b"normal\nstats\n".to_vec()))
+                .map_err(|e| e.to_string())?;
+            fixture_collect(&events, &mut raw, Duration::from_secs(5), Some("NORMAL"))?;
+            // Exclude the initial drain, including rings filled while disconnected.
+            raw = Default::default();
+            session
+                .send(SendRequest::bytes(b"fast\n".to_vec()))
+                .map_err(|e| e.to_string())?;
+            fixture_collect(&events, &mut raw, Duration::from_secs(5), Some("FAST"))?;
+            fixture_collect(&events, &mut raw, Duration::from_secs(seconds), None)
+        })();
+        // On failure restore normal only after verifying the known fixture.
+        // Never send cleanup bytes to an unrecognized target.
+        let cleanup = if fixture_confirmed {
+            session
+                .send(SendRequest::bytes(b"normal\nstats\n".to_vec()))
+                .map_err(|e| e.to_string())
+                .and_then(|_| {
+                    fixture_collect(&events, &mut raw, Duration::from_secs(5), Some("NORMAL"))
+                })
+                .and_then(|_| fixture_collect(&events, &mut raw, Duration::from_secs(1), None))
+        } else {
+            Ok(())
+        };
+        let _ = session.close();
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        let mut closed = false;
+        while Instant::now() < close_deadline {
+            if let Ok(Event::Closed { .. }) = events.recv_timeout(Duration::from_millis(100)) {
+                closed = true;
+                break;
+            }
+        }
+        for (i, bytes) in raw.iter().enumerate() {
+            std::fs::write(output.join(format!("up{i}.bin")), bytes).unwrap();
+        }
+        result.expect("fixture benchmark");
+        cleanup.expect("restore normal mode");
+        assert!(closed, "transport did not close");
+        let first = fixture_status(&raw[0], "FAST").unwrap();
+        let last = fixture_status(&raw[0], "NORMAL").unwrap();
+        let duration = last.ms.wrapping_sub(first.ms);
+        let in_window = |ms: u32| ms.wrapping_sub(first.ms) < duration;
+        let wave = wave_records(&raw[1])
+            .into_iter()
+            .filter(|r| in_window(r.1))
+            .collect::<Vec<_>>();
+        let binary = binary_records(&raw[2])
+            .into_iter()
+            .filter(|r| in_window(r.1))
+            .collect::<Vec<_>>();
+        let delta = |i: usize, j: usize| {
+            let a = first.counters[i];
+            let b = last.counters[i];
+            if j == 0 {
+                b.0.wrapping_sub(a.0)
+            } else {
+                b.1.wrapping_sub(a.1)
+            }
+        };
+        let accepted = [delta(1, 0), delta(2, 0)];
+        let dropped = [delta(0, 1), delta(1, 1), delta(2, 1)];
+        let gaps = [sequence_gaps(&wave), sequence_gaps(&binary)];
+        let count = [wave.len(), binary.len()];
+        let missed = last.missed.wrapping_sub(first.missed);
+        let report=format!("mode={mode} requested_khz={speed} actual_khz={} maximum_khz={:?} target_duration_ms={duration} accepted={accepted:?} observed={count:?} firmware_drops={dropped:?} internal_sequence_gaps={gaps:?} scheduler_skips={missed}
+",rate_info.actual_khz,rate_info.maximum_khz);
+        std::fs::write(output.join("report.txt"), &report).unwrap();
+        println!("{report}");
+        assert!(
+            duration >= seconds as u32 * 1000 - 200,
+            "insufficient measurement window"
+        );
+        assert!(count.iter().all(|n| *n > 0), "no measured frames");
+        if adaptive && (speed == 0 || speed == 1000 || speed == 2000 || speed == 4000) {
+            if speed == 0 {
+                assert_eq!(
+                    rate_info.maximum_khz,
+                    Some(2000),
+                    "known PCA10156 J-Link acceptance fixture"
+                );
+                assert_eq!(
+                    rate_info.actual_khz, 1000,
+                    "expected half-rate on known fixture"
+                );
+            }
+            assert_eq!(
+                dropped, [0; 3],
+                "firmware refused writes during measured window"
+            );
+            assert_eq!(gaps, [0; 2], "host sequence gaps");
+            assert_eq!(missed, 0, "firmware scheduler skips");
+            // Frames emitted in the same millisecond as mode transitions may
+            // straddle the observation boundary. Internal gaps remain exact.
+            assert!(
+                count
+                    .iter()
+                    .zip(accepted)
+                    .all(|(actual, expected)| actual.abs_diff(expected as usize) <= 2),
+                "host accepted count mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn jlink_auto_discovery_is_bounded_and_selects_half_the_known_ob_rate() {
+        let mut attempts = Vec::new();
+        let maximum = detect_jlink_max(|rate| {
+            attempts.push(rate);
+            if rate <= 2000 {
+                Ok(rate)
+            } else {
+                Err(SpeedTrial::Unsupported(rate))
+            }
+        })
+        .unwrap();
+        assert_eq!(maximum, 2000);
+        assert!(attempts.len() <= 16, "{attempts:?}");
+        assert_eq!(preferred_auto_rate(maximum), 1000);
+        let mut attempts = 0usize;
+        let maximum = detect_jlink_max(|rate| {
+            attempts += 1;
+            Ok(rate)
+        })
+        .unwrap();
+        assert_eq!(maximum, MAX_SPEED_KHZ);
+        assert!(attempts <= 16);
+        assert_eq!(preferred_auto_rate(maximum), 4000);
+        assert_eq!(preferred_auto_rate(100), 100);
+        assert!(detect_jlink_max(|rate| Err(SpeedTrial::Unsupported(rate))).is_err());
+    }
+
+    #[test]
+    fn discovery_only_retries_unsupported_not_io_or_misreported_rates() {
+        let mut attempts = 0;
+        assert!(
+            detect_jlink_max(|_| {
+                attempts += 1;
+                Err(SpeedTrial::Fatal(open_error("USB permission denied")))
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+        let mut attempts = 0;
+        assert!(
+            detect_jlink_max(|requested| {
+                attempts += 1;
+                Ok(requested - 1)
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn automatic_metadata_validation_only_retries_recoverable_reads() {
+        let mut attempted = Vec::new();
+        let chosen = stable_auto_rate(2000, |rate| {
+            attempted.push(rate);
+            if rate == 1000 {
+                Err(MetadataFailure::Retry(open_error("read timeout")))
+            } else {
+                Ok("consistent metadata")
+            }
+        })
+        .unwrap();
+        assert_eq!(attempted, [1000, 500]);
+        assert_eq!(chosen, (500, "consistent metadata"));
+        let mut attempted = Vec::new();
+        assert!(
+            stable_auto_rate(2000, |rate| {
+                attempted.push(rate);
+                Err::<(), _>(MetadataFailure::Fatal(invalid("control block not found")))
+            })
+            .is_err()
+        );
+        assert_eq!(attempted, [1000]);
+        let mut attempted = Vec::new();
+        assert!(
+            stable_auto_rate(2000, |rate| {
+                attempted.push(rate);
+                Err::<(), _>(MetadataFailure::Retry(open_error("timeout")))
+            })
+            .is_err()
+        );
+        assert_eq!(attempted, [1000, 500, 250, 125, 100]);
+        assert!(matches!(
+            metadata_error(0x20000000, probe_rs::rtt::Error::ControlBlockNotFound),
+            MetadataFailure::Fatal(_)
+        ));
+        assert!(matches!(
+            metadata_error(
+                0x20000000,
+                probe_rs::rtt::Error::ControlBlockCorrupted("bad".into())
+            ),
+            MetadataFailure::Fatal(_)
+        ));
+        assert!(matches!(
+            metadata_error(
+                0x20000000,
+                probe_rs::rtt::Error::Probe(probe_rs::Error::MissingPermissions("read".into()))
+            ),
+            MetadataFailure::Fatal(_)
+        ));
+        assert!(matches!(
+            metadata_error(
+                0x20000000,
+                probe_rs::rtt::Error::Probe(probe_rs::Error::Timeout)
+            ),
+            MetadataFailure::Retry(_)
+        ));
+        assert!(matches!(
+            metadata_error(
+                0x20000000,
+                probe_rs::rtt::Error::Probe(probe_rs::Error::Arm(ArmError::Dap(
+                    DapError::IncorrectParity
+                )))
+            ),
+            MetadataFailure::Retry(_)
+        ));
+        assert!(matches!(
+            metadata_error(
+                0x20000000,
+                probe_rs::rtt::Error::MemoryRead("timeout".into())
+            ),
+            MetadataFailure::Retry(_)
+        ));
+        assert!(matches!(
+            metadata_error(
+                0x20000000,
+                probe_rs::rtt::Error::Probe(probe_rs::Error::Probe(DebugProbeError::Usb(
+                    std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+                )))
+            ),
+            MetadataFailure::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn manual_rate_never_falls_back_and_other_auto_is_conservative() {
+        let mut rates = Vec::new();
+        assert!(
+            manual_rate(4000, |rate| {
+                rates.push(rate);
+                Err(SpeedTrial::Unsupported(rate))
+            })
+            .is_err()
+        );
+        assert_eq!(rates, [4000]);
+        assert!(manual_rate(4000, |_| Ok(2000)).is_err());
+        assert_eq!(manual_rate(1000, Ok).unwrap(), 1000);
+        let mut rates = Vec::new();
+        assert_eq!(
+            other_auto_rate(|rate| {
+                rates.push(rate);
+                if rate > 400 {
+                    Err(SpeedTrial::Unsupported(rate))
+                } else {
+                    Ok(rate)
+                }
+            })
+            .unwrap(),
+            400
+        );
+        assert_eq!(rates, [1000, 400]);
+        assert_eq!(other_auto_rate(|_| Ok(500)).unwrap(), 500);
+        let mut rates = Vec::new();
+        assert!(
+            other_auto_rate(|rate| {
+                rates.push(rate);
+                Err(SpeedTrial::Fatal(open_error("probe disconnected")))
+            })
+            .is_err()
+        );
+        assert_eq!(rates, [1000]);
+    }
+
+    #[test]
+    fn automatic_rate_is_the_default_not_an_unsupported_fixed_clock() {
+        assert_eq!(DEFAULT_SPEED_KHZ, 0, "zero is the automatic-rate sentinel");
+    }
+
+    #[test]
+    fn explicit_address_requires_alignment_and_header_space() {
+        assert_eq!(address(&Location::Address(0x20000000)).unwrap(), 0x20000000);
+        for addr in [0, 1, u64::MAX - 3] {
+            assert!(address(&Location::Address(addr)).is_err());
+        }
+    }
+}
