@@ -669,6 +669,17 @@ fn setup_directory_arg(root: &Path) -> io::Result<OsString> {
     arg.push(root.as_os_str());
     Ok(arg)
 }
+fn msi_directory_arg(root: &Path) -> io::Result<OsString> {
+    setup_directory_arg(root)?;
+    // Windows Installer parses public property assignments itself. Quoting the
+    // entire KEY=value argument (as Command::arg does for spaces) opens its
+    // usage UI instead of installing. Quote only the value, preserving UTF-16.
+    let root: PathBuf = root.components().collect();
+    let mut arg = OsString::from("JANUSFOLDER=\"");
+    arg.push(root.as_os_str());
+    arg.push("\"");
+    Ok(arg)
+}
 fn run_installer(kind: Kind, path: &Path, root: &Path) -> io::Result<InstallerOutcome> {
     let status = match kind {
         Kind::Setup => Command::new(path)
@@ -686,12 +697,7 @@ fn run_installer(kind: Kind, path: &Path, root: &Path) -> io::Result<InstallerOu
                 .arg("/i")
                 .arg(path)
                 .args(["/quiet", "/norestart"])
-                .arg({
-                    setup_directory_arg(root)?;
-                    let mut arg = OsString::from("JANUSFOLDER=");
-                    arg.push(root.as_os_str());
-                    arg
-                })
+                .raw_arg(msi_directory_arg(root)?)
                 .status()?
         }
         _ => return Err(invalid()),
@@ -999,6 +1005,16 @@ mod tests {
         assert!(setup_directory_arg(Path::new(r"relative\folder")).is_err());
         assert!(setup_directory_arg(Path::new(r"D:\")).is_err());
         assert!(setup_directory_arg(Path::new("D:\\bad\"path")).is_err());
+    }
+    #[test]
+    fn msi_directory_argument_quotes_only_property_value() {
+        let path = Path::new(r"D:\Custom dir 中文\Janus");
+        assert_eq!(
+            msi_directory_arg(path).unwrap(),
+            OsString::from(r#"JANUSFOLDER="D:\Custom dir 中文\Janus""#)
+        );
+        assert!(msi_directory_arg(Path::new(r"relative\folder")).is_err());
+        assert!(msi_directory_arg(Path::new("D:\\bad\"path")).is_err());
     }
     #[test]
     fn installer_ownership_cannot_fallback_to_another_channel() {

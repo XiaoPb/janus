@@ -208,6 +208,7 @@ class Packaging(unittest.TestCase):
         try:
             setup1, msi1 = prepare("0.0.1")
             setup2, msi2 = prepare("0.0.2")
+            _, msi3 = prepare("0.0.3")
             setup_call(setup1, setup_root)
             msi_call("/i", msi1, f"JANUSFOLDER={msi_root}")
             registered(setup_key, winreg.KEY_WOW64_32KEY, setup_root)
@@ -228,9 +229,14 @@ class Packaging(unittest.TestCase):
                 self.assertEqual((root / "janus-ui.exe").read_bytes(), b"0.0.2")
             registered(setup_key, winreg.KEY_WOW64_32KEY, setup_root)
             registered(msi_key, winreg.KEY_WOW64_64KEY, msi_root)
+            # Match the automatic updater's explicit, quoted MSI property as
+            # well as the preceding implicit-location major upgrade.
+            msi_call("/i", msi3, f"JANUSFOLDER={msi_root}")
+            self.assertEqual((msi_root / "janus-ui.exe").read_bytes(), b"0.0.3")
+            registered(msi_key, winreg.KEY_WOW64_64KEY, msi_root)
             run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}')
             setup_call(setup1, msi_root, expected=5)
-            self.assertEqual((msi_root / "janus-ui.exe").read_bytes(), b"0.0.2")
+            self.assertEqual((msi_root / "janus-ui.exe").read_bytes(), b"0.0.3")
             msi_call("/x", products[-1])
             for root in (setup_root, msi_root):
                 self.assertFalse((root / "janus-ui.exe").exists())
@@ -239,15 +245,23 @@ class Packaging(unittest.TestCase):
             # Fresh MSI must also refuse the same directory once a Setup is
             # registered. Do this after the positive installation lifecycle so
             # a Windows Installer infrastructure failure cannot hide success.
-            setup_call(setup1, setup_root)
-            msi_call("/i", msi2, f"JANUSFOLDER={setup_root}", expected=None)
-            self.assertEqual((setup_root / "janus-ui.exe").read_bytes(), b"0.0.1")
-            run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}')
+            # _?= runs the test uninstaller in place for deterministic waiting;
+            # that process cannot delete its own EXE. Use a genuinely new folder
+            # instead of expecting the fresh-install guard to overwrite it.
+            conflict_root = self.root / "new Setup conflict 中文"
+            setup_call(setup1, conflict_root)
+            try:
+                msi_call("/i", msi2, f"JANUSFOLDER={conflict_root}", expected=None)
+                self.assertEqual((conflict_root / "janus-ui.exe").read_bytes(), b"0.0.1")
+                self.assertEqual((conflict_root / "janus-delivery-kind").read_bytes(), b"setup\n")
+            finally:
+                if (conflict_root / "Uninstall.exe").exists():
+                    run(f'"{conflict_root / "Uninstall.exe"}" /S _?={conflict_root}')
         finally:
             # Only exact fixture products and the fixture uninstaller are used.
             for product in reversed(products):
                 subprocess.run([str(msiexec), "/x", product, "/qn", "/norestart"], timeout=120, check=False)
-            if (setup_root / "Uninstall.exe").exists():
+            if (setup_root / "janus-delivery-kind").exists() and (setup_root / "Uninstall.exe").exists():
                 subprocess.run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}', timeout=120, check=False)
 
     def test_windows_packages(self):
