@@ -110,3 +110,5 @@
 - Historical USB RTT measurements for the previous scan-only Auto: at 1000 kHz on the Windows nRF54L15 DK, the aligned 256 KiB scan had a 6.293 s median, about 98% from RAM transfers. Do not apply old scan results to a Quick locate or an Auto candidate hit.
 
 - RTT USB probe discovery runs asynchronously on the switch to USB Direct or explicit refresh, not on render/navigation. Enumerate without attaching; skip while already scanning, reading channels, or connecting. Preserve a still-present probe or select a sole remaining probe, and invalidate the channel catalog when selection changes.
+
+- RTT RAM fallback starts with two 4 KiB reads per range then uses 16 KiB; retain 15 bytes locally across chunks. Stop after the first fully validated block, avoiding extra probe reads just to establish uniqueness. Short-list ambiguity and validation errors still fail closed, and users with multiple blocks should specify ELF/AXF/manual for a particular one. Measure RAM phase separately from attach/UI.

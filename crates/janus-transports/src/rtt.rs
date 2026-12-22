@@ -720,6 +720,8 @@ fn confirm_auto_candidates<T>(
     Ok(found)
 }
 
+const RTT_SCAN_FIRST_CHUNK: usize = 4 * 1024;
+const RTT_SCAN_FIRST_CHUNKS: usize = 2;
 const RTT_SCAN_CHUNK: usize = 16 * 1024;
 const RTT_SCAN_OVERLAP: usize = Rtt::RTT_ID.len() - 1;
 
@@ -901,6 +903,26 @@ fn search_rtt_ram(
     ranges: Vec<std::ops::Range<u64>>,
 ) -> std::result::Result<(Rtt, Catalog), MetadataFailure> {
     use probe_rs::MemoryInterface;
+    scan_rtt_ram(
+        core,
+        ranges,
+        |core, pos, bytes| {
+            core.read(pos, bytes)
+                .map_err(|e| MetadataFailure::Fatal(open_error(e)))
+        },
+        |core, addr, end| {
+            validate_rtt_extent(core, addr, end)?;
+            read_metadata(core, addr, true)
+        },
+    )
+}
+
+fn scan_rtt_ram<S, T>(
+    state: &mut S,
+    ranges: Vec<std::ops::Range<u64>>,
+    mut read: impl FnMut(&mut S, u64, &mut [u8]) -> std::result::Result<(), MetadataFailure>,
+    mut validate: impl FnMut(&mut S, u64, u64) -> std::result::Result<T, MetadataFailure>,
+) -> std::result::Result<T, MetadataFailure> {
     let fail = |message| MetadataFailure::Fatal(invalid(message));
     #[cfg(test)]
     let scan_start = std::time::Instant::now();
@@ -909,17 +931,24 @@ fn search_rtt_ram(
         (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
     let mut budget = 4 * 1024 * 1024;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut found: Option<(Rtt, Catalog)> = None;
+    let mut found = None;
     let mut window = ScanWindow::new();
     let magic = &Rtt::RTT_ID;
-    for range in ranges {
+    'ranges: for range in ranges {
         if range.end.saturating_sub(range.start) < magic.len() as u64 {
             continue;
         }
         window.reset();
         let mut pos = range.start;
+        let mut short_reads = RTT_SCAN_FIRST_CHUNKS;
         while pos < range.end {
-            let len = (range.end - pos).min(RTT_SCAN_CHUNK as u64) as usize;
+            let chunk = if short_reads > 0 {
+                short_reads -= 1;
+                RTT_SCAN_FIRST_CHUNK
+            } else {
+                RTT_SCAN_CHUNK
+            };
+            let len = (range.end - pos).min(chunk as u64) as usize;
             if len > budget || std::time::Instant::now() >= deadline {
                 return Err(fail(
                     "Auto RTT scan limit reached; select ELF/AXF or enter the address",
@@ -928,8 +957,7 @@ fn search_rtt_ram(
             budget -= len;
             #[cfg(test)]
             let read_start = std::time::Instant::now();
-            core.read(pos, window.input(len))
-                .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
+            read(state, pos, window.input(len))?;
             #[cfg(test)]
             {
                 read_time += read_start.elapsed();
@@ -946,26 +974,20 @@ fn search_rtt_ram(
                 .step_by(4)
             {
                 let addr = start + i as u64;
-                if bytes != magic
-                    || range.end - addr < RTT_HEADER_BYTES
-                    || found.as_ref().is_some_and(|(_, c)| c.address == addr)
-                {
+                if bytes != magic || range.end - addr < RTT_HEADER_BYTES {
                     continue;
                 }
                 #[cfg(test)]
                 let metadata_start = std::time::Instant::now();
-                validate_rtt_extent(core, addr, range.end)?;
-                let candidate = read_metadata(core, addr, true)?;
+                let candidate = validate(state, addr, range.end)?;
                 #[cfg(test)]
                 {
                     metadata_time += metadata_start.elapsed();
                 }
-                if found.is_some() {
-                    return Err(fail(
-                        "Multiple RTT blocks found; select ELF/AXF or enter the address",
-                    ));
-                }
+                // Do not read more RAM solely to prove uniqueness. Users who
+                // know they have multiple blocks should specify ELF/address.
                 found = Some(candidate);
+                break 'ranges;
             }
             window.advance(len);
             pos += len as u64;
@@ -1880,6 +1902,100 @@ bad"
         assert!(auto_search_ranges(&ram, &ScanRegion::Ranges(Vec::new())).is_empty());
         assert!(auto_search_ranges(&ram, &ScanRegion::Exact(0x1040)).is_empty());
         assert_eq!(auto_search_ranges(&ram, &ScanRegion::Ram), ram);
+    }
+
+    #[test]
+    fn auto_ram_search_stops_after_first_validated_block() {
+        let ram = 0x2000_0000..0x2004_0000;
+        let first = ram.start + 0x1100;
+        let later = ram.start + 0x9000;
+        let mut reads = Vec::new();
+        let mut validated = Vec::new();
+        let resolved = scan_rtt_ram(
+            &mut (),
+            std::iter::once(ram.clone()).collect(),
+            |_, addr, buf| {
+                reads.push((addr, buf.len()));
+                buf.fill(0);
+                for (i, out) in buf.iter_mut().enumerate() {
+                    let pos = addr + i as u64;
+                    if let Some(offset) = [first, later]
+                        .iter()
+                        .filter_map(|candidate| pos.checked_sub(*candidate))
+                        .find(|offset| *offset < Rtt::RTT_ID.len() as u64)
+                    {
+                        *out = Rtt::RTT_ID[offset as usize];
+                    }
+                }
+                Ok(())
+            },
+            |_, addr, end| {
+                assert_eq!(end, ram.end);
+                validated.push(addr);
+                Ok(addr)
+            },
+        );
+        assert_eq!(resolved.unwrap(), first);
+        assert_eq!(validated, [first]);
+        assert_eq!(reads, [(ram.start, 4096), (ram.start + 4096, 4096)]);
+    }
+
+    #[test]
+    fn auto_ram_search_handles_a_split_header_when_growing_reads() {
+        let range = 0x2000_0000..0x2001_0000;
+        let expected = range.start + 8192 - 8;
+        let mut reads = Vec::new();
+        let got = scan_rtt_ram(
+            &mut (),
+            std::iter::once(range.clone()).collect(),
+            |_, addr, buf| {
+                reads.push((addr, buf.len()));
+                buf.fill(0);
+                for (i, out) in buf.iter_mut().enumerate() {
+                    if let Some(value) = (addr + i as u64)
+                        .checked_sub(expected)
+                        .and_then(|offset| Rtt::RTT_ID.get(offset as usize))
+                    {
+                        *out = *value;
+                    }
+                }
+                Ok(())
+            },
+            |_, addr, end| {
+                assert_eq!(end, range.end);
+                Ok(addr)
+            },
+        );
+        assert_eq!(got.unwrap(), expected);
+        assert_eq!(
+            reads,
+            [
+                (range.start, 4096),
+                (range.start + 4096, 4096),
+                (range.start + 8192, 16384),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_ram_search_preserves_invalid_metadata_error() {
+        let got = scan_rtt_ram(
+            &mut (),
+            std::iter::once(0x2000_0000..0x2004_0000).collect(),
+            |_, addr, bytes| {
+                assert_eq!(addr, 0x2000_0000, "must not read after validation failed");
+                bytes.fill(0);
+                bytes[..Rtt::RTT_ID.len()].copy_from_slice(&Rtt::RTT_ID);
+                Ok(())
+            },
+            |_, _, _| Err::<(), _>(MetadataFailure::Fatal(invalid("malformed metadata"))),
+        );
+        assert!(
+            got.unwrap_err()
+                .into_error()
+                .to_string()
+                .contains("malformed metadata")
+        );
     }
 
     #[test]
