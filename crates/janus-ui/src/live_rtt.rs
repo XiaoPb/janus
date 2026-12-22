@@ -259,6 +259,7 @@ impl Draft {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
                 let current = parse_location(location_input.read(cx).value().trim());
                 let auto = location_input.clone();
+                let quick = location_input.clone();
                 let manual = location_input.clone();
                 let file = open_file.clone();
                 menu = menu.item(
@@ -266,6 +267,14 @@ impl Draft {
                         .checked(current == Some(Location::Auto))
                         .on_click(move |_, window, cx| {
                             auto.update(cx, |input, cx| input.set_value("Auto", window, cx))
+                        }),
+                );
+                let quick_label = w("快速定位", "Quick locate");
+                menu = menu.item(
+                    PopupMenuItem::new(quick_label)
+                        .checked(current == Some(Location::Quick))
+                        .on_click(move |_, window, cx| {
+                            quick.update(cx, |input, cx| input.set_value(quick_label, window, cx))
                         }),
                 );
                 menu = menu.item(
@@ -456,6 +465,7 @@ impl Draft {
             let source = match parse_location(self.location.read(cx).value().trim()) {
                 Some(Location::Elf(_)) => "ELF/AXF",
                 Some(Location::Address(_)) => w("手动", "Manual"),
+                Some(Location::Quick) => w("快速定位", "Quick locate"),
                 _ => "Auto",
             };
             text(
@@ -663,6 +673,9 @@ fn optional_channel(value: &str) -> Option<Option<u8>> {
 fn parse_location(value: &str) -> Option<Location> {
     if value.is_empty() || value.eq_ignore_ascii_case("auto") {
         return Some(Location::Auto);
+    }
+    if value == "快速定位" || value.eq_ignore_ascii_case("Quick locate") {
+        return Some(Location::Quick);
     }
     if let Some(hex) = value
         .strip_prefix("0x")
@@ -936,6 +949,8 @@ mod tests {
         assert_eq!(parse_location("Auto"), Some(Location::Auto));
         assert_eq!(parse_location(""), Some(Location::Auto));
         assert_eq!(parse_location("aUtO"), Some(Location::Auto));
+        assert_eq!(parse_location("快速定位"), Some(Location::Quick));
+        assert_eq!(parse_location("quick LOCATE"), Some(Location::Quick));
         assert!(parse_location("0xZZ").is_none());
         assert!(parse_location("relative.elf").is_none());
         assert_eq!(optional_channel(""), Some(None));

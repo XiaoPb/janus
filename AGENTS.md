@@ -105,8 +105,8 @@
 - Auto physical repeatability: the test J-Link OB reported max 2000 kHz, Auto selected 1000 twice; two fresh 30-second connections matched host/target counts for 60084 total waveform/binary frames with no new drops/gaps/skips. Manual 2000 succeeded; manual 4000 rejected without sending.
 
 
-- USB RTT Auto checks only bounded exact candidates (selected-core non-alias RAM, optional SEGGER vector hint, chip metadata, validated per-process hint); it must never scan memory or assume that a firmware-specific address is a chip default. Fallback is explicit ELF/AXF or manual entry. ELF and AXF both contain ELF objects for `_SEGGER_RTT`, regardless of extension.
+- USB RTT Auto and Quick locate both check bounded exact candidates (selected-core non-alias RAM, optional SEGGER vector hint, chip metadata, validated per-process hint). Quick locate never scans. Only a clean Auto miss may search mapped selected-core RAM allowed by probe-rs; never scan on errors or ambiguity. Explicit empty/exact-only metadata does not allow a RAM fallback. Preserve aligned chunk bounds, host overlap and limits; never assume a firmware-specific address is a chip default. ELF/AXF and manual entry remain exact. ELF and AXF both contain ELF objects for `_SEGGER_RTT`, regardless of extension.
 
-- Historical USB RTT measurements before the full scanner was removed: at 1000 kHz on the Windows nRF54L15 DK, the aligned 256 KiB scan had a 6.293 s median, about 98% from RAM transfers. Do not apply that old full-scan result to current candidate-only Auto.
+- Historical USB RTT measurements for the previous scan-only Auto: at 1000 kHz on the Windows nRF54L15 DK, the aligned 256 KiB scan had a 6.293 s median, about 98% from RAM transfers. Do not apply old scan results to a Quick locate or an Auto candidate hit.
 
 - RTT USB probe discovery runs asynchronously on the switch to USB Direct or explicit refresh, not on render/navigation. Enumerate without attaching; skip while already scanning, reading channels, or connecting. Preserve a still-present probe or select a sole remaining probe, and invalidate the channel catalog when selection changes.
