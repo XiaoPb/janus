@@ -578,54 +578,158 @@ fn validate_rtt_extent(
     Ok(())
 }
 
-const RTT_SCAN_CHUNK: usize = 16 * 1024;
-const RTT_SCAN_OVERLAP: usize = Rtt::RTT_ID.len() - 1;
+const MAX_AUTO_CANDIDATES: usize = 8;
+const MAX_ADDRESS_HINTS: usize = 32;
+const RTT_HEADER_BYTES: u64 = 24;
+const VTOR_ADDRESS: u64 = 0xE000_ED08;
+const RTT_VECTOR_OFFSET: u64 = 0x20;
 
-/// The scan reads each eligible byte once. Keep the last fifteen bytes in the
-/// host buffer so subsequent USB reads start at the natural chunk boundary.
-struct ScanWindow {
-    bytes: Vec<u8>,
-    prefix: usize,
+type AddressHint = (ProbeId, String, usize, u64);
+static ADDRESS_HINTS: LazyLock<parking_lot::Mutex<Vec<AddressHint>>> =
+    LazyLock::new(Default::default);
+
+fn remembered_address(config: &Config) -> Option<u64> {
+    config.probe.serial.as_ref()?;
+    ADDRESS_HINTS
+        .lock()
+        .iter()
+        .find(|(probe, chip, core, _)| {
+            probe == &config.probe
+                && chip.eq_ignore_ascii_case(config.chip.trim())
+                && *core == config.core
+        })
+        .map(|(_, _, _, addr)| *addr)
 }
 
-impl ScanWindow {
-    fn new() -> Self {
-        Self {
-            bytes: vec![0; RTT_SCAN_CHUNK + RTT_SCAN_OVERLAP],
-            prefix: 0,
+fn remember_address(config: &Config, addr: u64) {
+    if config.probe.serial.is_none() {
+        return;
+    }
+    let mut hints = ADDRESS_HINTS.lock();
+    hints.retain(|(probe, chip, core, _)| {
+        probe != &config.probe
+            || !chip.eq_ignore_ascii_case(config.chip.trim())
+            || *core != config.core
+    });
+    hints.truncate(MAX_ADDRESS_HINTS - 1);
+    hints.insert(
+        0,
+        (
+            config.probe.clone(),
+            config.chip.trim().to_owned(),
+            config.core,
+            addr,
+        ),
+    );
+}
+
+fn rtt_ram_end(ram: &[std::ops::Range<u64>], addr: u64) -> Option<u64> {
+    if addr == 0 || !addr.is_multiple_of(4) {
+        return None;
+    }
+    let end = addr.checked_add(RTT_HEADER_BYTES)?;
+    ram.iter()
+        .filter(|r| r.start <= addr && end <= r.end)
+        .map(|r| r.end)
+        .max()
+}
+
+fn decode_rtt_vector(value: u32) -> Option<u64> {
+    (value & 3 == 2).then(|| u64::from(value - 2))
+}
+
+fn vtor_slot(vtor: u32) -> Option<u64> {
+    // VTOR is aligned to at least 128 bytes on supported Cortex-M cores.
+    vtor.is_multiple_of(128)
+        .then(|| u64::from(vtor) + RTT_VECTOR_OFFSET)
+}
+
+fn auto_candidates(
+    ram: &[std::ops::Range<u64>],
+    hints: [Option<u64>; 3],
+    starts: impl IntoIterator<Item = u64>,
+) -> Vec<(u64, u64)> {
+    let mut result = Vec::with_capacity(MAX_AUTO_CANDIDATES);
+    for addr in hints.into_iter().flatten().chain(starts) {
+        if let Some(end) = rtt_ram_end(ram, addr)
+            && !result.iter().any(|(prior, _)| *prior == addr)
+        {
+            result.push((addr, end));
+            if result.len() == MAX_AUTO_CANDIDATES {
+                break;
+            }
         }
     }
-
-    fn input(&mut self, len: usize) -> &mut [u8] {
-        &mut self.bytes[self.prefix..self.prefix + len]
-    }
-
-    fn view(&self, pos: u64, len: usize) -> (u64, &[u8]) {
-        (pos - self.prefix as u64, &self.bytes[..self.prefix + len])
-    }
-
-    fn advance(&mut self, len: usize) {
-        let end = self.prefix + len;
-        self.prefix = end.min(RTT_SCAN_OVERLAP);
-        self.bytes.copy_within(end - self.prefix..end, 0);
-    }
-
-    fn reset(&mut self) {
-        self.prefix = 0;
-    }
+    result
 }
 
-/// Resolve a control block without draining RTT data or writing target memory.
+/// The SEGGER vector-table hint is optional. Do not infer a hint from an
+/// unmarked reserved slot or dereference a vector address outside this core's
+/// mapped RAM/flash. This reads at most two words and never modifies VTOR.
+fn rtt_vector_hint(core: &mut probe_rs::Core<'_>, index: usize) -> Option<u64> {
+    use probe_rs::{CoreType, MemoryInterface};
+    if !matches!(
+        core.core_type(),
+        CoreType::Armv7m | CoreType::Armv7em | CoreType::Armv8m
+    ) {
+        return None;
+    }
+    let slot = vtor_slot(core.read_word_32(VTOR_ADDRESS).ok()?)?;
+    let target = core.target();
+    let name = &target.cores[index].name;
+    let aligned_mapped = target.memory_map.iter().any(|r| match r {
+        MemoryRegion::Ram(r) => {
+            !r.is_alias
+                && r.cores.contains(name)
+                && r.range.start <= slot
+                && slot + 4 <= r.range.end
+        }
+        MemoryRegion::Nvm(r) => {
+            !r.is_alias
+                && r.cores.contains(name)
+                && r.range.start <= slot
+                && slot + 4 <= r.range.end
+        }
+        _ => false,
+    });
+    if !aligned_mapped {
+        return None;
+    }
+    decode_rtt_vector(core.read_word_32(slot).ok()?)
+}
+
+fn confirm_auto_candidates<T>(
+    candidates: Vec<(u64, u64)>,
+    mut confirm: impl FnMut(u64, u64) -> std::result::Result<Option<T>, MetadataFailure>,
+) -> std::result::Result<T, MetadataFailure> {
+    let mut found = None;
+    for (addr, end) in candidates {
+        if let Some(candidate) = confirm(addr, end)? {
+            if found.is_some() {
+                return Err(MetadataFailure::Fatal(invalid(
+                    "Multiple Auto RTT candidates matched; select ELF/AXF or enter the address",
+                )));
+            }
+            found = Some(candidate);
+        }
+    }
+    found.ok_or_else(|| MetadataFailure::Fatal(invalid(
+        "No Auto RTT address candidate matched; select a matching ELF/AXF or enter the control block address",
+    )))
+}
+
+/// Confirm familiar addresses only. An Auto miss must never escalate into a
+/// RAM scan or silently reuse an address whose magic no longer matches.
 fn resolve_metadata(
     core: &mut probe_rs::Core<'_>,
-    index: usize,
+    config: &Config,
     exact: Option<u64>,
     twice: bool,
 ) -> std::result::Result<(Rtt, Catalog), MetadataFailure> {
     use probe_rs::{MemoryInterface, rtt::ScanRegion};
     let fail = |message| MetadataFailure::Fatal(invalid(message));
     let target = core.target();
-    let name = &target.cores[index].name;
+    let name = &target.cores[config.core].name;
     let mut ram = target
         .memory_map
         .iter()
@@ -634,119 +738,58 @@ fn resolve_metadata(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let scan = target.rtt_scan_regions.clone();
-    let exact = exact.or(match scan {
-        ScanRegion::Exact(addr) => Some(addr),
-        _ => None,
-    });
     if let Some(addr) = exact {
-        let end = ram
-            .iter()
-            .filter(|r| r.start <= addr && addr.checked_add(24).is_some_and(|end| end <= r.end))
-            .map(|r| r.end)
-            .max()
+        let end = rtt_ram_end(&ram, addr)
             .ok_or_else(|| fail("RTT address is outside the selected core's RAM"))?;
         validate_rtt_extent(core, addr, end)?;
         return read_metadata(core, addr, twice);
     }
-    if let ScanRegion::Ranges(ranges) = scan {
-        ram = ram
-            .iter()
-            .flat_map(|r| {
-                ranges.iter().filter_map(move |s| {
-                    let start = r.start.max(s.start);
-                    let end = r.end.min(s.end);
-                    (start < end).then_some(start..end)
-                })
-            })
-            .collect();
-    }
+    let region = target.rtt_scan_regions.clone();
     ram.sort_by_key(|r| r.start);
+    let exact_hint = match region {
+        ScanRegion::Exact(addr) => Some(addr),
+        _ => None,
+    };
+    let starts = ram.iter().filter_map(|r| match &region {
+        ScanRegion::Ram => Some(r.start),
+        ScanRegion::Ranges(ranges)
+            if ranges.iter().any(|s| {
+                s.start <= r.start
+                    && r.start
+                        .checked_add(RTT_HEADER_BYTES)
+                        .is_some_and(|end| end <= s.end)
+            }) =>
+        {
+            Some(r.start)
+        }
+        _ => None,
+    });
     #[cfg(test)]
-    let scan_start = std::time::Instant::now();
+    let started = Instant::now();
+    let hints = [
+        exact_hint,
+        rtt_vector_hint(core, config.core),
+        remembered_address(config),
+    ];
+    let candidates = auto_candidates(&ram, hints, starts);
+    #[cfg(test)]
+    let total = candidates.len();
+    let result = confirm_auto_candidates(candidates, |addr, limit| {
+        let mut magic = [0; Rtt::RTT_ID.len()];
+        core.read(addr, &mut magic)
+            .map_err(|e| metadata_error(addr, e.into()))?;
+        if magic != Rtt::RTT_ID {
+            return Ok(None);
+        }
+        validate_rtt_extent(core, addr, limit)?;
+        read_metadata(core, addr, true).map(Some)
+    });
     #[cfg(test)]
     eprintln!(
-        "RTT native 64-bit transfers: {}",
-        core.supports_native_64bit_access()
+        "RTT Auto checked {total} configured candidates in {:.3} ms (no memory scan)",
+        started.elapsed().as_secs_f64() * 1000.
     );
-    #[cfg(test)]
-    let (mut read_time, mut metadata_time, mut scanned) =
-        (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
-    let mut budget = 4 * 1024 * 1024;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut found: Option<(Rtt, Catalog)> = None;
-    let mut window = ScanWindow::new();
-    let magic = &Rtt::RTT_ID;
-    for range in ram {
-        if range.end.saturating_sub(range.start) < magic.len() as u64 {
-            continue;
-        }
-        window.reset();
-        let mut pos = range.start;
-        while pos < range.end {
-            let len = (range.end - pos).min(RTT_SCAN_CHUNK as u64) as usize;
-            if len > budget || std::time::Instant::now() >= deadline {
-                return Err(fail(
-                    "Auto RTT scan limit reached; select ELF/AXF or enter the address",
-                ));
-            }
-            budget -= len;
-            #[cfg(test)]
-            let read_start = std::time::Instant::now();
-            core.read(pos, window.input(len))
-                .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
-            #[cfg(test)]
-            {
-                read_time += read_start.elapsed();
-                scanned += len;
-            }
-            let (start, bytes) = window.view(pos, len);
-            // RTT headers are word aligned. Check only candidate positions;
-            // the overlap retains every possible cross-chunk header.
-            let first_aligned = ((4 - start % 4) % 4) as usize;
-            for (i, bytes) in bytes
-                .windows(magic.len())
-                .enumerate()
-                .skip(first_aligned)
-                .step_by(4)
-            {
-                let addr = start + i as u64;
-                if bytes != magic
-                    || range.end - addr < 24
-                    || found.as_ref().is_some_and(|(_, c)| c.address == addr)
-                {
-                    continue;
-                }
-                #[cfg(test)]
-                let metadata_start = std::time::Instant::now();
-                validate_rtt_extent(core, addr, range.end)?;
-                let candidate = read_metadata(core, addr, true)?;
-                #[cfg(test)]
-                {
-                    metadata_time += metadata_start.elapsed();
-                }
-                if found.is_some() {
-                    return Err(fail(
-                        "Multiple RTT blocks found; select ELF/AXF or enter the address",
-                    ));
-                }
-                found = Some(candidate);
-            }
-            window.advance(len);
-            pos += len as u64;
-        }
-    }
-    #[cfg(test)]
-    eprintln!(
-        "RTT scan: {} bytes, total {:.3} ms, reads {:.3} ms, descriptors {:.3} ms",
-        scanned,
-        scan_start.elapsed().as_secs_f64() * 1000.,
-        read_time.as_secs_f64() * 1000.,
-        metadata_time.as_secs_f64() * 1000.
-    );
-    found.ok_or_else(|| {
-        fail("Auto could not locate RTT in selected-core RAM; select ELF/AXF or enter the address")
-    })
+    result
 }
 
 fn set_jlink_attached_rate(
@@ -845,7 +888,7 @@ fn with_rtt<T>(
             let mut core = session
                 .core(config.core)
                 .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
-            resolve_metadata(&mut core, config.core, addr, true)
+            resolve_metadata(&mut core, config, addr, true)
         })?
     } else {
         let actual = if let Some(rate) = initial_speed {
@@ -858,10 +901,10 @@ fn with_rtt<T>(
         let mut core = session.core(config.core).map_err(open_error)?;
         (
             actual,
-            resolve_metadata(&mut core, config.core, addr, auto)
-                .map_err(MetadataFailure::into_error)?,
+            resolve_metadata(&mut core, config, addr, auto).map_err(MetadataFailure::into_error)?,
         )
     };
+    remember_address(config, catalog.address);
     catalog.rate = RateInfo {
         requested_khz: config.speed_khz,
         actual_khz: actual_speed_khz,
@@ -1569,40 +1612,50 @@ bad"
     // Explicitly gated: not part of CI and never automatically opens an arbitrary probe.
     // The approved Nordic fixture recognizes only benign mode/status commands.
     #[test]
-    fn scan_carries_fifteen_bytes_without_overlapping_usb_reads() {
-        let mut scan = ScanWindow::new();
-        let chunk = RTT_SCAN_CHUNK;
-        let base = 0x2000_0000u64;
-        let offset = chunk - 8;
-        let mut ram = vec![0u8; 2 * chunk + 3];
-        ram[offset..offset + Rtt::RTT_ID.len()].copy_from_slice(&Rtt::RTT_ID);
-        let mut found = vec![];
-        let mut reads = vec![];
-        for (step, input) in ram.chunks(chunk).enumerate() {
-            let pos = base + (step * chunk) as u64;
-            reads.push((pos, input.len()));
-            scan.input(input.len()).copy_from_slice(input);
-            let (start, bytes) = scan.view(pos, input.len());
-            found.extend(
-                bytes
-                    .windows(Rtt::RTT_ID.len())
-                    .enumerate()
-                    .filter(|(_, bytes)| *bytes == Rtt::RTT_ID)
-                    .map(|(i, _)| start + i as u64),
-            );
-            scan.advance(input.len());
-        }
-        assert_eq!(found, vec![base + offset as u64]);
-        assert_eq!(
-            reads,
-            vec![
-                (base, chunk),
-                (base + chunk as u64, chunk),
-                (base + (2 * chunk) as u64, 3)
-            ]
+    fn auto_candidates_are_bounded_aligned_and_inside_selected_ram() {
+        let ram = vec![0x2000_0000..0x2000_1000, 0x2000_2000..0x2000_3000];
+        let preferred = 0x2000_0100;
+        let candidates = auto_candidates(
+            &ram,
+            [Some(0x0800_0040), Some(preferred), Some(preferred)],
+            [0, 0x2000_1000, 0x2000_0ffc, 0x2000_0001, 0x2000_2000]
+                .into_iter()
+                .chain((0..10).map(|i| 0x2000_0000 + i * 4)),
         );
-        scan.reset();
-        assert_eq!(scan.view(base, 0), (base, [].as_slice()));
+        assert_eq!(candidates.len(), MAX_AUTO_CANDIDATES);
+        assert_eq!(candidates[0], (preferred, 0x2000_1000));
+        assert_eq!(candidates[1], (0x2000_2000, 0x2000_3000));
+        assert_eq!(rtt_ram_end(&ram, 0x2000_0fe8), Some(0x2000_1000));
+        assert_eq!(rtt_ram_end(&ram, u64::MAX - 3), None);
+    }
+
+    #[test]
+    fn auto_checks_beyond_first_hit_and_reports_ambiguity_or_miss() {
+        let candidates = vec![(4, 80), (32, 80)];
+        let mut seen = Vec::new();
+        let ambiguity = confirm_auto_candidates(candidates.clone(), |a, _| {
+            seen.push(a);
+            Ok(Some(a))
+        })
+        .unwrap_err()
+        .into_error()
+        .to_string();
+        assert_eq!(seen, vec![4, 32]);
+        assert!(ambiguity.contains("Multiple Auto RTT candidates matched"));
+        let missing = confirm_auto_candidates::<u64>(candidates, |_, _| Ok(None))
+            .unwrap_err()
+            .into_error()
+            .to_string();
+        assert!(missing.contains("matching ELF/AXF"));
+    }
+
+    #[test]
+    fn segger_vector_hint_requires_tag_and_vtor_alignment() {
+        assert_eq!(decode_rtt_vector(0x2000_1102), Some(0x2000_1100));
+        assert_eq!(decode_rtt_vector(0x2000_1100), None);
+        assert_eq!(decode_rtt_vector(0x2000_1103), None);
+        assert_eq!(vtor_slot(0x100000), Some(0x100020));
+        assert_eq!(vtor_slot(0x100040), None);
     }
 
     #[test]
@@ -1670,6 +1723,33 @@ bad"
             additional_up: vec![1, 2],
             down: Some(0),
         };
+        if matches!(config.location, Location::Auto) {
+            match inspect(&config) {
+                Ok(catalog) => {
+                    assert_eq!(catalog.address, expected_address);
+                    eprintln!("cold Auto resolved a known address");
+                }
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("No Auto RTT address candidate matched"),
+                        "{error}"
+                    );
+                    eprintln!("cold Auto gave the explicit ELF/AXF fallback");
+                    let elf = Config {
+                        location: Location::Elf(PathBuf::from(
+                            std::env::var_os("JANUS_RTT_ELF").unwrap(),
+                        )),
+                        ..config.clone()
+                    };
+                    assert_eq!(
+                        inspect(&elf).expect("seed with matching ELF").address,
+                        expected_address
+                    );
+                }
+            }
+        }
         let adaptive = mode == "adaptive";
         let (mut session, cache) = if adaptive {
             into_session(config)

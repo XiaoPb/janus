@@ -19,7 +19,7 @@
 
 ## 后续实施
 
-1. **定位：**支持 Auto 受控 RAM 扫描、ELF/AXF 和手工地址。
+1. **定位：**支持 Auto 地址候选验证、ELF/AXF 和手工地址，不遍历 RAM。
 2. **多通道：**同一探针多 Up 监看已由单一后端轮询并按通道分发；下行一次指定一个通道，后续硬件验收需覆盖稀疏编号和大流量。
 3. **上层接入：**以设备会话复用收发和录制；协议、波形与 VT100 复用会话路径；USB defmt 使用 ELF 解码视图，原始数据不被替换；Lua 可按手动授权使用已连接会话；MCP 使用独立权限接入已打开的会话，不继承 TCP 授权，也不替代操作者打开探针，不因 L0 可收发就视为全部已支持。
 4. **平台：**桥接用系统 TCP；直连逐台确认 Windows USB 驱动适配、Linux udev 权限和 macOS 真机行为。Janus 不自动替换 J-Link 驱动或申请管理员权限。
@@ -96,6 +96,7 @@ Final Release regression: transport 83 passed / 8 ignored; services 223 passed /
 
 ### USB control block discovery
 
-Auto is the default. The scan uses selected-core non-alias RAM, intersects explicit chip RTT ranges and rejects empty ranges. Limit scanning to 4 MiB, 16 KiB chunks with magic overlap, and a soft 15 s deadline. Require a unique candidate and two consistent static catalog reads; manual and ELF/AXF remain exact and never silently fall back.
+Auto is the default and does not scan RAM. Check at most eight distinct candidates in selected-core non-alias RAM: exact chip metadata, the optional SEGGER Cortex-M vector hint (VTOR table offset `0x20`, encoded address plus two), the last successfully validated address for the same serial-identifiable probe/chip/core in this process, and applicable RAM bases. Read each candidate magic, require two consistent descriptor reads for matches, and reject multiple matches among candidates. Unlisted addresses are not examined. Manual and ELF/AXF remain exact and never silently fall back. Firmware-linked addresses are not chip-wide defaults. See [SEGGER RTT detection](https://kb.segger.com/RTT#Control_block_detection) and [J-Link RTT Viewer](https://kb.segger.com/J-Link_RTT_Viewer). Unlike official automatic detection, Janus deliberately omits the RAM scan fallback.
 
-Windows nRF54L15 DK USB acceptance: the native setup page resolved Auto, ELF, AXF (same fixture ELF contents with an AXF extension), and manual `0x20001100` to the same verified block. Each hardware benchmark enumerated 3 Up / 2 Down, received PONG, and compared accepted versus observed high-rate frames for approximately five seconds. Across all four runs, 20,143 frames matched with zero new firmware drops, sequence gaps, or scheduler skips. The fixture was returned to its normal rate and the probe released.
+Historical Windows nRF54L15 DK USB acceptance (before removing the Auto RAM scan): the native setup page resolved Auto, ELF, AXF (same fixture ELF contents with an AXF extension), and manual `0x20001100` to the same verified block. Each hardware benchmark enumerated 3 Up / 2 Down, received PONG, and compared accepted versus observed high-rate frames for approximately five seconds. Across all four runs, 20,143 frames matched with zero new firmware drops, sequence gaps, or scheduler skips. The fixture was returned to its normal rate and the probe released.
+Candidate-only Windows nRF54L15 DK acceptance at the original Auto SWD rate (1000 kHz): three fresh processes each checked one candidate and gave the fallback because this fixture links the block at `0x20001100` without a usable vector hint. Candidate validation took 6.042–6.627 ms, excluding probe attachment and speed setup. After a matching ELF was validated in the same process, Auto checked two candidates, resolved `0x20001100` in 127.063–131.586 ms, and received PONG in all three runs. Independent ELF, AXF (the same ELF bytes with an .axf extension), and manual-address runs also received PONG. Across the six measured windows, 30,265 frames matched with zero new drops, gaps, or scheduler skips. No firmware was changed. A fresh process does not retain the address.
