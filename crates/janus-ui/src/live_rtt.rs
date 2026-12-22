@@ -413,7 +413,11 @@ impl Draft {
             cx,
         );
         let scan = crate::ui::regular_button(Button::new("rtt-scan-usb"))
-            .label(w("扫描探针", "Scan probes"))
+            .label(if self.scanning {
+                w("扫描中…", "Scanning…")
+            } else {
+                w("扫描探针", "Scan probes")
+            })
             .disabled(busy || self.scanning)
             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                 app.scan_rtt_probes(cx)
@@ -671,6 +675,17 @@ fn parse_location(value: &str) -> Option<Location> {
     }
 }
 
+fn probe_selection<'a, T: PartialEq>(
+    selected: Option<&T>,
+    mut probes: impl ExactSizeIterator<Item = &'a T>,
+) -> Option<&'a T> {
+    if probes.len() == 1 {
+        probes.next()
+    } else {
+        selected.and_then(|current| probes.find(|id| *id == current))
+    }
+}
+
 impl JanusApp {
     pub(crate) fn set_rtt_usb_mode(&mut self, usb: bool, cx: &mut Cx<'_>) {
         if self.route != Route::Rtt || self.devices_ui.active_tab("rtt").is_some() {
@@ -682,11 +697,18 @@ impl JanusApp {
         if net.busy.contains(&Route::Rtt) {
             return;
         }
-        if let Some(draft) = net.rtt_usb.as_mut() {
-            draft.mode_usb = usb;
-            net.errors.remove(&Route::Rtt);
-            cx.notify();
+        let Some(draft) = net.rtt_usb.as_mut() else {
+            return;
+        };
+        if draft.mode_usb == usb || draft.reading_channels {
+            return;
         }
+        draft.mode_usb = usb;
+        net.errors.remove(&Route::Rtt);
+        if usb {
+            self.scan_rtt_probes(cx);
+        }
+        cx.notify();
     }
 
     fn pick_rtt_elf(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
@@ -805,7 +827,11 @@ impl JanusApp {
         let Some(draft) = net.rtt_usb.as_mut() else {
             return;
         };
-        if !draft.mode_usb || draft.scanning || net.busy.contains(&Route::Rtt) {
+        if !draft.mode_usb
+            || draft.scanning
+            || draft.reading_channels
+            || net.busy.contains(&Route::Rtt)
+        {
             return;
         }
         draft.scanning = true;
@@ -826,13 +852,11 @@ impl JanusApp {
                 };
                 draft.scanning = false;
                 draft.scanned = true;
-                if draft
-                    .probe
-                    .as_ref()
-                    .is_some_and(|selected| !probes.iter().any(|p| &p.id == selected))
-                {
-                    draft.probe = None;
+                let next = probe_selection(draft.probe.as_ref(), probes.iter().map(|p| &p.id));
+                if draft.probe.as_ref() != next {
+                    draft.catalog = None;
                 }
+                draft.probe = next.cloned();
                 draft.probes = probes;
                 cx.notify();
             });
@@ -844,6 +868,17 @@ impl JanusApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn probe_refresh_retains_current_or_selects_only_the_single_available_probe() {
+        assert_eq!(probe_selection(None, [].iter()), None::<&u8>);
+        assert_eq!(probe_selection(None, [1].iter()), Some(&1));
+        assert_eq!(probe_selection(None, [1, 2].iter()), None);
+        assert_eq!(probe_selection(Some(&2), [1, 2].iter()), Some(&2));
+        assert_eq!(probe_selection(Some(&3), [1, 2].iter()), None);
+        assert_eq!(probe_selection(Some(&3), [2].iter()), Some(&2));
+        assert_eq!(probe_selection(Some(&3), [].iter()), None);
+    }
+
     #[test]
     fn extra_up_selection_preserves_order_without_duplicates_or_primary() {
         assert_eq!(distinct_extra_up(vec![3, 0, 2, 3], Some(0)), vec![3, 2]);
