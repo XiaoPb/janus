@@ -155,3 +155,7 @@
 
 - The RTT bridge and USB Direct connection cards use the same `connection_landing_card` Panel material helper as other device discovery cards. A raw theme surface token alone is opaque and hides the whole-window artwork, even at maximum component transparency. Test the real GPUI background refinement under window-scoped light/dark, ordinary translucent and Glass materials, preserving the no-artwork default; keep child controls on shared theme paths.
 - Collapsed navigation tiles must expose their existing localized accessible name through the GPUI Kit native themed hover tooltip (including fixed Settings and update-ready text); expanded tiles retain visible text only. Do not simulate a custom popup in the status bar or duplicate route strings. Verify hover delay, pointer exit and removal on expansion in the real tile render for every route, both languages and themes.
+
+- Bound protocol tabs place commands before live plots and CSV capture; command history remains last. Preserve the original simple-schema and invalid-binding layouts. Verify the order through the same section planner used to render the tabs.
+
+- GH live charts use one strictly increasing decoded-record ordinal per frame, never the repeating wire Frame ID as X. For hover regression, compare exact source column values at the same projected X, including positive/negative offsets, independent Y axes, real zeros and absent fields. Do not treat a curve's displayed height as its raw value or search for nonzero readings to replace genuine zero or missing samples.

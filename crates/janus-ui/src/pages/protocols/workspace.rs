@@ -522,30 +522,68 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
     }
     card
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Commands,
+    LivePlots,
+    Capture,
+    Simple,
+    History,
+}
+
+fn sections(valid: bool, gh: bool, simple: bool, declared: bool) -> &'static [Section] {
+    use Section::*;
+    if !valid {
+        return &[History];
+    }
+    match (gh, simple, declared) {
+        (true, true, _) => &[LivePlots, Capture, Simple],
+        (false, true, _) => &[Capture, Simple],
+        (true, false, true) => &[Commands, LivePlots, Capture, History],
+        (false, false, true) => &[Commands, Capture, History],
+        (true, false, false) => &[LivePlots],
+        (false, false, false) => &[],
+    }
+}
+
 pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
     let b = tab.lease.binding;
     let mut root = stack().w_full().gap(px(space::MD));
-    if !tab.lease.valid(app) {
-        return root.child(commands::history(app, tab, t, cx));
-    }
-    let declared = app.service.bound_profile(b).ok();
-    if b.protocol.id == "gh-uprotocol" {
-        root = root.child(
-            panel(t)
+    let valid = tab.lease.valid(app);
+    let declared = valid.then(|| app.service.bound_profile(b).ok()).flatten();
+    let form = simple_schema::builtin(b.protocol.id);
+    for &section in sections(
+        valid,
+        b.protocol.id == "gh-uprotocol",
+        form.is_some(),
+        declared.is_some(),
+    ) {
+        root = root.child(match section {
+            Section::Commands => commands::render(
+                app,
+                tab,
+                declared.as_deref().expect("declared protocol"),
+                t,
+                cx,
+            ),
+            Section::LivePlots => panel(t)
                 .child(heading(w("实时绘图", "Live plots")))
                 .child(app.function_buttons(b, app.language == Language::English, cx)),
-        );
-    }
-    if let Some(form) = simple_schema::builtin(b.protocol.id) {
-        root = root
-            .child(capture(app, tab, None, t, cx))
-            .child(simple::render(app, tab, form, t, cx));
-    } else if let Some(profile) = declared {
-        root = root
-            .child(capture(app, tab, Some(&profile), t, cx))
-            .child(commands::render(app, tab, &profile, t, cx))
-            .child(commands::history(app, tab, t, cx));
+            Section::Capture => capture(
+                app,
+                tab,
+                if form.is_some() {
+                    None
+                } else {
+                    declared.as_deref()
+                },
+                t,
+                cx,
+            ),
+            Section::Simple => simple::render(app, tab, form.expect("simple protocol"), t, cx),
+            Section::History => commands::history(app, tab, t, cx),
+        });
     }
     root
 }
@@ -790,6 +828,24 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_sections_precede_live_plots_and_csv_without_reordering_unbound_or_simple() {
+        use Section::*;
+        assert_eq!(
+            sections(true, true, false, true),
+            [Commands, LivePlots, Capture, History]
+        );
+        assert_eq!(
+            sections(true, false, false, true),
+            [Commands, Capture, History]
+        );
+        assert_eq!(sections(true, false, true, true), [Capture, Simple]);
+        assert_eq!(sections(true, false, true, false), [Capture, Simple]);
+        assert_eq!(sections(true, true, false, false), [LivePlots]);
+        assert_eq!(sections(false, true, false, true), [History]);
+        assert!(sections(true, false, false, false).is_empty());
+    }
 
     #[test]
     fn capture_actions_explain_failures_before_the_worker_starts() {
