@@ -477,44 +477,43 @@ impl Draft {
             )
             .child(
                 line()
+                    .items_start()
                     .gap(px(space::MD))
-                    .child(chip)
-                    .child(field(w("核编号", "Core index"), &self.core))
-                    .child(speed),
-            )
-            .children(invalid_speed.then(|| {
-                text(
-                    w(
-                        "调试速率：Auto 或 100–50000 kHz",
-                        "Debug speed: Auto or 100–50000 kHz",
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(space::FORM_GAP))
+                            .child(chip)
+                            .child(field(w("核编号", "Core index"), &self.core))
+                            .child(speed)
+                            .children(invalid_speed.then(|| {
+                                text(
+                                    w(
+                                        "调试速率：Auto 或 100–50000 kHz",
+                                        "Debug speed: Auto or 100–50000 kHz",
+                                    ),
+                                    t.danger,
+                                )
+                            })),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(space::FORM_GAP))
+                            .child(location)
+                            .child(up)
+                            .child(down)
+                            .child(extra),
                     ),
-                    t.danger,
-                )
-            }))
-            .child(
-                line().items_end().gap(px(space::MD)).child(location).child(
-                    crate::ui::regular_button(Button::new("rtt-open-elf"))
-                        .label(w("选择 ELF/AXF", "Choose ELF/AXF"))
-                        .disabled(busy)
-                        .on_click(JanusApp::window_listener(cx, |app, _, window, cx| {
-                            app.pick_rtt_elf(window, cx)
-                        })),
-                ),
             )
-            .child(
-                line()
-                    .items_end()
-                    .gap(px(space::MD))
-                    .child(div().flex_1().min_w_0().child(up))
-                    .child(div().flex_1().min_w_0().child(down))
-                    .child(inspect),
-            )
-            .child(extra)
             .child(
                 line()
                     .justify_end()
                     .gap(px(space::SM))
                     .child(div().flex_1().min_w_0().children(summary))
+                    .child(inspect)
                     .child(decode)
                     .child(
                         crate::ui::regular_button(Button::new("network-rtt-usb"))
