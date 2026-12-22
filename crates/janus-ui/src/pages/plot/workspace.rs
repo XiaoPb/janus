@@ -3090,7 +3090,7 @@ fn zoom_overlay(
     domain: (i64, i64),
     range: (i64, i64),
     brush: Option<(i64, i64)>,
-    cursor: Option<(i64, f32)>,
+    cursor: Option<(i64, Option<f32>)>,
     t: Tokens,
 ) -> impl gpui_kit::Element {
     canvas(
@@ -3153,7 +3153,9 @@ fn zoom_overlay(
                     }
                 };
                 append(dash(bounds.size.height), &|f| position(x, f));
-                append(dash(bounds.size.width), &|f| position(f, y));
+                if let Some(y) = y {
+                    append(dash(bounds.size.width), &|f| position(f, y));
+                }
                 if let Ok(guide) = guide.build() {
                     win.paint_path(guide, rgb(t.ink_muted));
                 }
@@ -3161,6 +3163,43 @@ fn zoom_overlay(
         },
     )
     .size_full()
+}
+
+fn is_gh_algorithm_chart(data: &Dataset, chart: &Chart) -> bool {
+    let Axis::Frames { function_id, .. } = data.axis else {
+        return false;
+    };
+    let prefix = format!("f{function_id}.algo[");
+    !chart.lines.is_empty()
+        && chart
+            .lines
+            .iter()
+            .all(|line| data.names[line.col].starts_with(&prefix))
+}
+
+// Only an actual hovered curve has a Y pointer. Linked algorithm siblings
+// use its exact ordinal without inventing a Y coordinate on another scale.
+fn chart_readout_cursor(
+    doc: &Document,
+    id: usize,
+    tab: usize,
+    hover: Option<(usize, usize, usize, f32)>,
+    range: (i64, i64),
+) -> Option<(i64, Option<f32>)> {
+    let (hover_tab, source, number, y) = hover?;
+    let source_chart = doc.charts.get(source)?;
+    if hover_tab != tab || source_chart.number != number {
+        return None;
+    }
+    let related = id == source
+        || (doc.linked
+            && is_gh_algorithm_chart(&doc.data, source_chart)
+            && doc
+                .charts
+                .get(id)
+                .is_some_and(|chart| is_gh_algorithm_chart(&doc.data, chart)));
+    let x = source_chart.cursor?;
+    (related && (range.0..range.1).contains(&x)).then_some((x, (id == source).then_some(y)))
 }
 
 fn chart_canvas(
@@ -3181,13 +3220,9 @@ fn chart_canvas(
     let tab = w.pane.active;
     let number = c.number;
     let anchor = c.range;
-    let curs = c.cursor.filter(|&x| !overview && (a..b).contains(&x));
-    let cursor = w
-        .pane
-        .chart_hover
-        .filter(|&(tab_id, index, chart_no, _)| (tab_id, index, chart_no) == (tab, id, number))
-        .and_then(|(_, _, _, y)| curs.map(|x| (x, y)))
-        .filter(|_| w.pane.drag.is_none());
+    let cursor = (!overview && w.pane.drag.is_none())
+        .then(|| chart_readout_cursor(doc, id, tab, w.pane.chart_hover, (a, b)))
+        .flatten();
     let brush = w
         .pane
         .drag
@@ -3566,11 +3601,13 @@ fn chart_canvas(
     if let Some((x, y)) = cursor {
         let time = data.axis.display_at(x, style.zone);
         let readout = reading_axis
-            .map(|axis| format!("{time}   Y {}", y_tick_label(axis.value_at(f64::from(y)))))
-            .unwrap_or(time);
+            .zip(y)
+            .map(|(axis, y)| format!("{time}   Y {}", y_tick_label(axis.value_at(f64::from(y)))))
+            .unwrap_or_else(|| time.clone());
         let mut tip = div()
             .absolute()
             .top_1()
+            .max_w_full()
             .rounded(crate::ui::design::corner::MD)
             .px(px(space::SM))
             .py(px(space::XS))
@@ -3588,11 +3625,20 @@ fn chart_canvas(
         };
         for l in doc.ordered_lines(c).into_iter().filter(|l| l.visible) {
             let sample = hover_sample(data, l, x, style.zone);
-            let name = trace_label(doc, l.col, 16);
+            let name = trace_label(doc, l.col, usize::MAX);
+            let (value, stamp) = sample.split_once("   ·   ").unwrap_or((&sample, ""));
+            let stamp = if stamp == time { "" } else { stamp };
             tip = tip.child(
                 div()
+                    .flex()
+                    .min_w_0()
+                    .gap(px(space::XS))
                     .text_color(rgb(channel_color(&t, l.color)))
-                    .child(format!("{name}   {sample}")),
+                    .child(div().min_w_0().flex_1().truncate().child(name))
+                    .child(div().flex_none().child(value.to_owned()))
+                    .when(!stamp.is_empty(), |row| {
+                        row.child(div().min_w_0().truncate().child(stamp.to_owned()))
+                    }),
             );
         }
         return pane.child(tip).into_any_element();
@@ -3790,14 +3836,24 @@ fn live_unit(d: &Document, col: usize) -> Option<&'static str> {
 }
 
 fn trace_label(d: &Document, col: usize, limit: usize) -> String {
-    let name = functions::column_label(&d.data, col)
-        .chars()
-        .take(limit)
-        .collect::<String>();
+    let name = compact_trace_name(&functions::column_label(&d.data, col), limit);
     match live_unit(d, col) {
         Some(unit) => format!("{name} [{unit}]"),
         None => name,
     }
+}
+
+fn compact_trace_name(name: &str, limit: usize) -> String {
+    if name.chars().count() <= limit {
+        return name.to_owned();
+    }
+    if limit == 0 {
+        return String::new();
+    }
+    name.chars()
+        .take(limit - 1)
+        .chain(std::iter::once('…'))
+        .collect()
 }
 
 fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
@@ -3813,7 +3869,7 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
             "{} {}  {}",
             if en { "Chart" } else { "图" },
             d.charts[id].number,
-            trace_label(d, line.col, 18),
+            trace_label(d, line.col, usize::MAX),
         );
     }
     let gh_group = match d.data.axis {
@@ -3823,7 +3879,25 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
         }),
         _ => None,
     };
-    let tag = if gh_group == Some("raw") {
+    let hrv_rri = matches!(d.data.axis, Axis::Frames { function_id: 2, .. })
+        && !labels.is_empty()
+        && labels
+            .iter()
+            .all(|name| ["f2.algo[0]", "f2.algo[1]", "f2.algo[2]", "f2.algo[3]"].contains(name));
+    let hrv_quality = matches!(d.data.axis, Axis::Frames { function_id: 2, .. })
+        && !labels.is_empty()
+        && labels
+            .iter()
+            .all(|name| ["f2.algo[4]", "f2.algo[5]"].contains(name));
+    let tag = if hrv_rri {
+        "RRI"
+    } else if hrv_quality {
+        if en {
+            "HRV confidence / count"
+        } else {
+            "HRV 置信度 / 数量"
+        }
+    } else if gh_group == Some("raw") {
         if en { "Raw data" } else { "原始数据" }
     } else if gh_group == Some("gs") {
         if en {
@@ -3860,7 +3934,7 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
         "{} {}  {}",
         if en { "Chart" } else { "图" },
         d.charts[id].number,
-        tag.chars().take(18).collect::<String>()
+        tag
     )
 }
 fn y_tick_label(value: f64) -> String {
@@ -4064,7 +4138,23 @@ fn y_ticks_are_compact_signed_and_fit_four_lanes() {
     assert_eq!(y_scale_coefficient(-0.012346, None), "-0.0123");
     assert_eq!(y_gutters(1), (Y_LANE_WIDTH, 0.));
     assert_eq!(y_gutters(4), (112., 112.));
-    assert_eq!(y_gutters(5), (168., 112.));
+}
+
+#[test]
+fn legend_names_keep_normal_labels_and_bound_only_long_names() {
+    for name in [
+        "ALGO4 · HRV confidence  Y1",
+        "ALGO5 · RRI count  Y2",
+        "通道 1 · 信号幅值  Y1",
+    ] {
+        assert_eq!(compact_trace_name(name, 36), name);
+    }
+    let long = "这是一个非常长的信号通道名称专门用于测试显示宽度与可读性".repeat(4);
+    let compact = compact_trace_name(&long, 36);
+    assert_eq!(compact.chars().count(), 36);
+    assert!(compact.ends_with('…'));
+    assert_eq!(compact_trace_name(&long, 0), "");
+    assert_eq!(compact_trace_name(&long, 1), "…");
 }
 
 #[test]
@@ -4092,7 +4182,7 @@ fn visible_y_axes(chart: &Chart) -> usize {
     if chart.shared || chart.fixed.is_some() {
         return usize::from(visible.count() > 0);
     }
-    let mut groups = [(false, 0); 5];
+    let mut groups = [(false, 0); MAX_TRACES];
     let mut count = 0;
     for line in visible {
         let key = chart
@@ -4358,13 +4448,14 @@ fn render_chart(
     } else {
         false
     };
+    let full_title = title_for_chart(d, id, en);
     let title = div()
         .min_w_0()
         .max_w_full()
         .truncate()
         .font_weight(FontWeight::SEMIBOLD)
         .text_sm()
-        .child(title_for_chart(d, id, en));
+        .child(full_title.clone());
     let title = if algo_waiting {
         title
             .id(format!("{prefix}-title"))
@@ -4378,7 +4469,12 @@ fn render_chart(
             })
             .into_any_element()
     } else {
-        title.into_any_element()
+        title
+            .id(format!("{prefix}-title"))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(full_title.clone()).build(window, cx)
+            })
+            .into_any_element()
     };
     let chart_channels = choices::channels(d, c, Some(id), en, cx);
     let mut header = plot_toolbar()
@@ -4598,6 +4694,7 @@ fn render_chart(
         .w(px(ANALYSIS_MIN_WIDTH));
     let mut inline_legend = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_center()
         .w_full()
@@ -4647,7 +4744,7 @@ fn render_chart(
         let display_name = if analysis {
             name.clone()
         } else {
-            format!("{name}  Y{}", group_index + 1)
+            format!("{}  Y{}", compact_trace_name(&name, 36), group_index + 1)
         };
         let trace = Button::new(format!("analysis-{tag}-toggle"))
             .with_size(Size::XSmall)
@@ -4668,16 +4765,11 @@ fn render_chart(
             }));
         if !analysis {
             inline_legend = inline_legend.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(ANALYSIS_TRACE_WIDTH))
-                    .child(
-                        trace
-                            .w_full()
-                            .px(px(space::XS))
-                            .child(div().min_w_0().truncate().child(display_name)),
-                    ),
+                div().flex_none().min_w_0().max_w_full().child(
+                    trace
+                        .px(px(space::XS))
+                        .child(div().min_w_0().truncate().child(display_name)),
+                ),
             );
             continue;
         }

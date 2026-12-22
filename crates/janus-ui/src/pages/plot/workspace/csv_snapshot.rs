@@ -274,7 +274,7 @@ fn chart_snapshot_preserves_explicit_seconds_and_aligns_offsets_by_source_row() 
 
 #[test]
 fn chart_preview_reserves_more_room_for_the_original_x() {
-    let columns = 6; // X plus up to five plots on a live chart.
+    let columns = 5; // X plus up to four traces on any chart.
     let total_weight: f32 = (0..columns).map(column_weight).sum();
     let x_width = (DIALOG_WIDTH - 2. * space::LG) * column_weight(0) / total_weight;
     let sample = "000001.040000000";

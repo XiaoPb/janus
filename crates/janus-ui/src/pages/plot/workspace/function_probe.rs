@@ -186,13 +186,13 @@ impl JanusApp {
             w.select_tab(id);
             let d = w.current().unwrap();
             let sizes = d.charts.iter().map(|c| c.lines.len()).collect::<Vec<_>>();
-            assert_eq!(sizes, [4, 3, 5]);
-            for (i, trace) in d.charts[2].lines.iter().enumerate() {
+            assert_eq!(sizes, [4, 3, 4, 1]);
+            for (i, trace) in d.charts[2..].iter().flat_map(|c| &c.lines).enumerate() {
                 assert_eq!(d.data.names[trace.col], format!("f6.algo[{i}]"));
                 assert!(d.data.values[trace.col].iter().flatten().count() > 1);
             }
             eprintln!(
-                "JANUS_GH_PLOT defaults=4/3/5 function=SPO2 observed_algo=5 frames={}",
+                "JANUS_GH_PLOT defaults=4/3/4/1 function=SPO2 observed_algo=5 frames={}",
                 d.data.x.len()
             );
         }
@@ -260,7 +260,7 @@ mod tests {
         let (other, b) = fixture(6, 3, 2);
         tab.update(other, b, defaults());
         assert_eq!(tab.doc.data.x, [1]);
-        assert_eq!(tab.doc.data.names.len(), 18);
+        assert_eq!(tab.doc.data.names.len(), 19);
         assert!(tab.doc.data.names.iter().any(|name| name == GH_FRAME_ID));
         assert_eq!(
             tab.doc
@@ -268,7 +268,7 @@ mod tests {
                 .iter()
                 .map(|c| c.lines.len())
                 .collect::<Vec<_>>(),
-            [4, 3, 5]
+            [4, 3, 4, 2]
         );
         let mut foreign = g.clone();
         foreign.session.epoch += 1;
@@ -319,12 +319,12 @@ mod tests {
         tab.doc.draft.as_mut().unwrap().lines =
             Chart::new(&tab.doc.data, [0, 1, 2].into_iter()).lines;
         assert!(tab.doc.commit_chart());
-        assert_eq!(tab.doc.charts[3].lines.len(), 3);
+        assert_eq!(tab.doc.charts[4].lines.len(), 3);
         assert_eq!(
             measurement(
                 &tab.doc,
-                &tab.doc.charts[3],
-                &tab.doc.charts[3].lines[0],
+                &tab.doc.charts[4],
+                &tab.doc.charts[4].lines[0],
                 (255, 257)
             )
             .split_whitespace()
@@ -352,15 +352,95 @@ mod tests {
             .revision = g.revision;
         tab.update(g, b, defaults());
         assert_eq!(tab.doc.data.x, [1]);
-        assert_eq!(tab.doc.data.names.len(), 13);
+        assert_eq!(tab.doc.data.names.len(), 14);
+    }
+    #[test]
+    fn hrv_presets_keep_four_rri_and_two_quality_metrics_without_losing_a_field() {
+        let (mut g, mut b) = fixture(2, 4, 2725);
+        let r = Arc::make_mut(&mut b.records[0]);
+        for (i, value) in [800., 0., 0., 0., 100., 1.].into_iter().enumerate() {
+            let key = format!("f2.algo[{i}]");
+            g.fields.push(key.clone());
+            r.fields.push((key, value));
+        }
+        let mut tab = FunctionTab::create(g, b, defaults()).unwrap();
+        let d = &mut tab.doc;
+        assert_eq!(
+            d.charts.iter().map(|c| c.lines.len()).collect::<Vec<_>>(),
+            [4, 3, 4, 2]
+        );
+        let lines: Vec<_> = d.charts[2..].iter().flat_map(|c| &c.lines).collect();
+        for (i, (line, value)) in lines
+            .into_iter()
+            .zip([800., 0., 0., 0., 100., 1.])
+            .enumerate()
+        {
+            assert_eq!(d.data.names[line.col], format!("f2.algo[{i}]"));
+            assert_eq!(d.data.values[line.col], [Some(value)]);
+            assert!(
+                hover_sample(&d.data, line, 2725, &jiff::tz::TimeZone::UTC)
+                    .starts_with(&format!("{value:?}   "))
+            );
+        }
+        assert!(title_for_chart(d, 2, true).ends_with("RRI"));
+        assert!(title_for_chart(d, 3, true).ends_with("HRV confidence / count"));
+        assert_eq!(visible_y_axes(&d.charts[2]), 4);
+        assert_eq!(visible_y_axes(&d.charts[3]), 2);
+        d.set_linked(true);
+        d.charts[2].cursor = Some(2725);
+        let hover = Some((17, 2, d.charts[2].number, 0.25));
+        assert_eq!(
+            chart_readout_cursor(d, 2, 17, hover, (2725, 2726)),
+            Some((2725, Some(0.25)))
+        );
+        assert_eq!(
+            chart_readout_cursor(d, 3, 17, hover, (2725, 2726)),
+            Some((2725, None))
+        );
+        assert_eq!(chart_readout_cursor(d, 1, 17, hover, (2725, 2726)), None);
+        assert_eq!(chart_readout_cursor(d, 3, 18, hover, (2725, 2726)), None);
+        assert_eq!(chart_readout_cursor(d, 3, 17, hover, (2726, 2727)), None);
+        assert_eq!(chart_readout_cursor(d, 3, 17, None, (2725, 2726)), None);
+        d.set_linked(false);
+        assert_eq!(chart_readout_cursor(d, 3, 17, hover, (2725, 2726)), None);
+    }
+    #[test]
+    fn every_gh_function_default_preserves_algorithm_presets_under_four_trace_limit() {
+        for id in 0..=u8::MAX {
+            let (g, b) = fixture(id, 4, 1);
+            let mut tab = FunctionTab::create(g, b, defaults()).unwrap();
+            let d = &mut tab.doc;
+            assert!(
+                d.charts
+                    .iter()
+                    .all(|c| c.lines.len() <= 4 && c.trace_limit == 4)
+            );
+            let keys: Vec<_> = d.charts[2..]
+                .iter()
+                .flat_map(|c| &c.lines)
+                .map(|l| d.data.names[l.col].clone())
+                .collect();
+            assert_eq!(
+                keys,
+                (0..if id == 2 { 6 } else { 5 })
+                    .map(|i| format!("f{id}.algo[{i}]"))
+                    .collect::<Vec<_>>()
+            );
+            assert!(d.begin_chart());
+            let draft = d.draft.as_mut().unwrap();
+            for col in 0..5 {
+                draft.assign(col);
+            }
+            assert_eq!(draft.lines.len(), 4);
+        }
     }
     #[test]
     fn spo2_algorithm_results_appear_in_presets_when_first_packet_is_raw_only() {
         let (g, b) = fixture(6, 4, 1);
         let mut tab = FunctionTab::create(g.clone(), b, defaults()).unwrap();
-        let algorithm = tab.doc.charts[2]
-            .lines
+        let algorithm = tab.doc.charts[2..]
             .iter()
+            .flat_map(|c| &c.lines)
             .map(|t| t.col)
             .collect::<Vec<_>>();
         assert_eq!(algorithm.len(), 5);
@@ -378,9 +458,9 @@ mod tests {
             .channel_mask = update.channel_mask;
         tab.update(update, b, defaults());
         assert_eq!(
-            tab.doc.charts[2]
-                .lines
+            tab.doc.charts[2..]
                 .iter()
+                .flat_map(|c| &c.lines)
                 .map(|t| t.col)
                 .collect::<Vec<_>>(),
             algorithm

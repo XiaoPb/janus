@@ -618,7 +618,7 @@ pub(super) fn channels(
             list = list.child(
                 div().flex_none().child(
                     Checkbox::new(format!("{key}-{col}"))
-                        .label(format!("{} · {}", rank + 1, trace_label(d, col, 21)))
+                        .label(format!("{} · {}", rank + 1, trace_label(d, col, 32)))
                         .tooltip(functions::column_hint(&d.data, col, en))
                         .accessibility_label(format!("{} · {name}", rank + 1))
                         .checked(checked)

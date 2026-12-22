@@ -135,12 +135,21 @@ fn default_charts(doc: &mut Document, id: u8) {
     };
     let raw = ["raw[0]", "raw[1]", "raw[2]", "raw[3]"].map(&mut index);
     let acc = ["gs[x]", "gs[y]", "gs[z]"].map(&mut index);
-    let algo = ["algo[0]", "algo[1]", "algo[2]", "algo[3]", "algo[4]"].map(index);
+    // Keep the legacy five result slots for every function, plus HRV's count.
+    // A default plot obeys the same four-trace limit as user-created plots.
+    let algo_count = if id == 2 { 6 } else { 5 };
+    let algo: Vec<_> = (0..algo_count)
+        .map(|i| index(&format!("algo[{i}]")))
+        .collect();
     doc.charts = vec![
         Chart::new(data, raw.into_iter()),
         Chart::new(data, acc.into_iter()).numbered(2),
-        Chart::live_algorithm(data, algo).numbered(3),
     ];
+    doc.charts.extend(
+        algo.chunks(MAX_TRACES)
+            .enumerate()
+            .map(|(i, cols)| Chart::new(data, cols.iter().copied()).numbered(3 + i)),
+    );
     for chart in &mut doc.charts {
         for (i, trace) in chart.lines.iter_mut().enumerate() {
             trace.color = i;
@@ -604,7 +613,12 @@ pub(super) fn column_hint(d: &Dataset, col: usize, en: bool) -> String {
             }
         );
     }
-    key.clone()
+    let name = column_label(d, col);
+    if name == *key {
+        name
+    } else {
+        format!("{name} · {key}")
+    }
 }
 
 /// When all charts are removed, columns can seed a new editable chart.

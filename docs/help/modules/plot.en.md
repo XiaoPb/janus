@@ -10,6 +10,8 @@
 
 *Open a data source and choose a local CSV file or a bound device protocol.*
 
+Every chart, including GH live presets, displays at most four traces. HRV uses a four-channel RRI chart and a separate confidence/count chart, with independent Y axes. With linked X enabled, hovering either algorithm chart reads the same source sample on both; only the hovered chart displays a mouse Y value. Normal-length legend names remain complete; unusually long names are shortened with their full names available on hover.
+
 ## Things to know
 
 A local file must be UTF-8 (BOM allowed), at most 8 MiB, with up to 100,000 sample rows, 256 columns, and 2,000,000 cells (whichever limit applies first). Data columns accept finite numbers. Blank cells are gaps; enable the missing-value option to also treat the literal N/A as missing. Text, NaN, and Infinity are not plot values. Import, playback, preview, and export never send bytes to the device.

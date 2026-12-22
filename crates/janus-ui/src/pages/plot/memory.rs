@@ -1031,14 +1031,6 @@ impl Chart {
             scale: 1.0,
         }
     }
-    /// Only the predefined live algorithm chart has a fifth slot.
-    pub fn live_algorithm(data: &Dataset, cols: [usize; 5]) -> Self {
-        debug_assert!(matches!(data.axis, Axis::Frames { .. }));
-        let mut chart = Self::new(data, std::iter::empty());
-        chart.trace_limit = cols.len();
-        chart.lines = cols.into_iter().map(Line::new).collect();
-        chart
-    }
     pub fn numbered(mut self, number: usize) -> Self {
         self.number = number;
         self
