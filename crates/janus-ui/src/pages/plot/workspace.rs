@@ -3202,6 +3202,18 @@ fn chart_readout_cursor(
     (related && (range.0..range.1).contains(&x)).then_some((x, (id == source).then_some(y)))
 }
 
+fn chart_readout_background(t: Tokens) -> gpui_kit::Rgba {
+    // The readout overlays the existing plot; keep grid, curves and wallpaper visible.
+    gpui_kit::rgba(t.surface << 8)
+}
+
+#[test]
+fn chart_readout_never_masks_the_existing_plot_background() {
+    for tokens in [Tokens::LIGHT, Tokens::DARK] {
+        assert_eq!(chart_readout_background(tokens).a, 0.);
+    }
+}
+
 fn chart_canvas(
     doc: &Document,
     id: usize,
@@ -3612,7 +3624,7 @@ fn chart_canvas(
             .px(px(space::SM))
             .py(px(space::XS))
             .text_size(px(METRIC_TEXT_SIZE))
-            .bg(rgb(t.surface))
+            .bg(chart_readout_background(t))
             .border_1()
             .border_color(rgb(t.line))
             .flex()
