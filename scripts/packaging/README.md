@@ -100,6 +100,14 @@ run, not a fully static build: Linux needs compatible desktop libraries, a worki
 graphics driver and Bluetooth stack for BLE. On installed builds use a writable
 user storage location, not /usr/bin or the signed macOS app bundle.
 
+### Installation destinations
+
+- Windows Setup EXE: select a dedicated writable folder on the Directory page; default is `%LOCALAPPDATA%\Programs\Janus`. Existing installations retain the registered directory. For unattended first-time setup, `/S /D=C:\My Janus` must end with the unquoted `/D=` path, including spaces.
+- Windows MSI: standard Windows Installer directory dialog; default is `%LOCALAPPDATA%\Janus MSI`. The package remains per-user, not elevated. For unattended installation, `msiexec /i Janus.msi /quiet /norestart "JANUSFOLDER=C:\My Janus MSI"`. Upgrades preserve the previous installation directory; do not specify a different folder for an installed product.
+- Choose a dedicated empty folder for a new Setup or MSI installation, separate from any portable ZIP or other Janus installation. Never install MSI over a portable copy. Custom installed paths remain eligible for the corresponding verified updater only if registration matches the running executable. Unknown or moved installations retain manual updates.
+- macOS PKG: the Distribution custom location defaults to `/Applications`; native Installer customization exposes the destination. DMG and ZIP let you place `Janus.app` into any suitable writable app folder. Close Janus before installing or replacing it. macOS automatic upgrade remains manual.
+- Linux DEB: system package manager tracks the standard `/usr/bin` and `/usr/share` paths; not relocatable. To choose any writable directory use AppImage (mark executable) or extract TAR.GZ. Linux automatic upgrade remains manual.
+
 NSIS updates only application executables, licenses, the shipped source examples,
 shortcut and uninstall metadata. Close Janus before upgrading. Existing Lua sources are not overwritten.
 Uninstall leaves all scripts intact and removes the program directory only when

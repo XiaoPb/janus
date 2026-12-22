@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import tomllib
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 PACKAGING = Path(__file__).resolve().parent
@@ -169,7 +170,7 @@ def windows(tmp):
     expect_zip_files(archive, [path.relative_to(tmp).as_posix() for path in [*staged, *examples, source / "janus-delivery-kind"]])
     (source / "janus-delivery-kind").write_bytes(b"setup\n")
     installer = OUT / f"{STEM}-setup.exe"
-    subprocess.run(["makensis", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
+    subprocess.run(["makensis", "/INPUTCHARSET", "UTF8", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
                     *(["/DWITH_LUA"] if with_lua() else []), f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
                     f"/DICONFILE={ICON / 'app_icon.ico'}", PACKAGING / "windows.nsi"], check=True)
     if sign:
@@ -237,6 +238,33 @@ def macos_dmg(tmp, app):
     return image
 
 
+def macos_distribution(path, bundle_id, component_name):
+    # The native Installer customization panel supports a destination per choice.
+    # A component-only PKG does not provide that UI.
+    root = ET.Element("installer-gui-script", minSpecVersion="2")
+    ET.SubElement(root, "title").text = "Janus"
+    ET.SubElement(root, "options", customize="always", **{"require-scripts": "false"})
+    outline = ET.SubElement(root, "choices-outline")
+    ET.SubElement(outline, "line", choice="janus")
+    choice = ET.SubElement(root, "choice", id="janus", title="Janus",
+                           description="Janus desktop application", customLocation="/Applications",
+                           customLocationAllowAlternateVolumes="true")
+    ET.SubElement(choice, "pkg-ref", id=bundle_id)
+    ET.SubElement(root, "pkg-ref", id=bundle_id, version=NUMERIC).text = component_name
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def verify_macos_distribution(distribution, bundle_id):
+    root = ET.parse(distribution).getroot()
+    choice = root.find("choice[@id='janus']")
+    options = root.find("options")
+    if (choice is None or options is None or choice.get("customLocation") != "/Applications"
+            or choice.get("customLocationAllowAlternateVolumes") != "true"
+            or choice.find(f"pkg-ref[@id='{bundle_id}']") is None
+            or options.get("customize") != "always"):
+        raise ValueError("Missing macOS Installer location customization")
+
+
 def macos(tmp):
     app = tmp / "Janus.app"
     contents = app / "Contents"
@@ -271,11 +299,23 @@ def macos(tmp):
     installer = OUT / f"{STEM}.pkg"
     run("ditto", "-c", "-k", "--keepParent", app, archive)
     expect_zip_files(archive, [path.relative_to(tmp).as_posix() for path in [*staged, *examples]])
+    component = tmp / "Janus-component.pkg"
+    distribution = tmp / "Distribution.xml"
+    macos_distribution(distribution, bundle_id, component.name)
     run("pkgbuild", "--component", app, "--identifier", bundle_id, "--version", NUMERIC,
-        "--install-location", "/Applications", installer)
-    payload = run("pkgutil", "--payload-files", installer)
+        "--install-location", "/Applications", component)
+    payload = run("pkgutil", "--payload-files", component)
     if any(path.relative_to(tmp).as_posix() not in payload for path in [*staged, *examples]):
         raise ValueError("Missing executable or Lua source example in PKG")
+    run("productbuild", "--distribution", distribution, "--package-path", tmp, installer)
+    expanded = tmp / "verified-pkg"
+    run("pkgutil", "--expand-full", installer, expanded)
+    verify_macos_distribution(expanded / "Distribution", bundle_id)
+    # Verify the final product archive, not merely its input component.
+    for path in [*staged, *examples]:
+        final = expanded / component.name / "Payload" / path.relative_to(tmp)
+        if not final.is_file() or not filecmp.cmp(path, final, shallow=False):
+            raise ValueError(f"Missing or changed product PKG payload: {path.name}")
     return (archive, installer, macos_dmg(tmp, app)) if expanded_formats() else (archive, installer)
 
 

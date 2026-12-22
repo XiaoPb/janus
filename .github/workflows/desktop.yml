@@ -245,6 +245,9 @@ jobs:
           du -sh target/release
           df -h . "$RUNNER_TEMP"
       - run: python scripts/packaging/test_build.py
+        env:
+          # This job is a disposable runner, never a user's machine.
+          JANUS_NATIVE_INSTALLERS: ${{ runner.os == 'Windows' && 'true' || 'false' }}
       - run: python scripts/packaging/build.py
         env:
           JANUS_WINDOWS_SIGNING: ${{ needs.release_preflight.outputs.legacy_unsigned == 'false' && 'minisign' || 'unsigned' }}

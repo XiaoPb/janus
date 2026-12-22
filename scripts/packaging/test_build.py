@@ -2,6 +2,7 @@
 import os
 import re
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -65,6 +66,114 @@ class Packaging(unittest.TestCase):
         self.assertTrue(any(cmd[:2] == ("hdiutil", "verify") for cmd in calls))
         self.assertTrue(any(cmd[:2] == ("codesign", "--verify") for cmd in calls))
         self.assertEqual(calls[-1][:2], ("hdiutil", "detach"))
+
+    def test_macos_distribution_has_custom_application_location(self):
+        distribution = self.root / "Distribution.xml"
+        build.macos_distribution(distribution, "test.janus", "component.pkg")
+        build.verify_macos_distribution(distribution, "test.janus")
+        tree = ET.parse(distribution)
+        choice = tree.find("choice")
+        del choice.attrib["customLocation"]
+        tree.write(distribution)
+        with self.assertRaisesRegex(ValueError, "location customization"):
+            build.verify_macos_distribution(distribution, "test.janus")
+
+    def test_native_installers_offer_location_and_retain_registration(self):
+        nsis = (build.PACKAGING / "windows.nsi").read_text("utf8")
+        self.assertIn("MUI_PAGE_DIRECTORY", nsis)
+        self.assertIn("InstallDirRegKey", nsis)
+        self.assertIn('"InstallLocation"', nsis)
+        wxs = ET.parse(build.PACKAGING / "windows-msi.wxs")
+        ns = {"w": windows_msi.WIX_NS}
+        self.assertEqual(wxs.find(".//w:UIRef", ns).get("Id"), "WixUI_InstallDir")
+        self.assertEqual(wxs.find(".//w:Property[@Id='WIXUI_INSTALLDIR']", ns).get("Value"), "JANUSFOLDER")
+        self.assertIsNotNone(wxs.find(".//w:RegistrySearch[@Name='InstallLocation']", ns))
+        self.assertIsNotNone(wxs.find(".//w:RegistryValue[@Name='InstallLocation']", ns))
+
+    @unittest.skipUnless(os.name == "nt" and os.getenv("JANUS_NATIVE_INSTALLERS") == "true",
+                         "requires a disposable native Windows packaging runner")
+    def test_native_windows_install_upgrade_uninstall(self):
+        import winreg
+        setup_key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\XiaoPb.Janus"
+        msi_key = windows_msi.REGISTRY
+        for key in (setup_key, msi_key):
+            for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | view):
+                        self.fail("Native installer tests require a clean disposable user")
+                except FileNotFoundError:
+                    pass
+        setup_root = self.root / "Setup space 中文"
+        msi_root = self.root / "MSI space 中文"
+        alternate = self.root / "must not relocate"
+        products = []
+        def run(args, expected=0):
+            result = subprocess.run(args, timeout=120, check=False)
+            if expected is None:
+                self.assertNotEqual(result.returncode, 0)
+            else:
+                self.assertEqual(result.returncode, expected)
+        def msi_call(action, target, *args, expected=0):
+            run(["msiexec.exe", action, str(target), "/qn", "/norestart", *map(str, args)], expected)
+        def setup_call(installer, target, expected=0):
+            # NSIS requires its final /D= argument unquoted, even with spaces.
+            run(f'"{installer}" /S /D={target}', expected)
+        def registered(key, view, root):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | view) as handle:
+                self.assertEqual(Path(winreg.QueryValueEx(handle, "InstallLocation")[0]).resolve(), root.resolve())
+        def prepare(version):
+            stage = self.root / version
+            stage.mkdir()
+            # Real installer/container, inert fixture executable (never launched).
+            build.stage_executables(stage)
+            (stage / "janus-ui.exe").write_bytes(version.encode())
+            build.licenses(stage)
+            build.stage_lua_examples(stage)
+            setup = self.root / f"{version}-setup.exe"
+            marker = stage / "janus-delivery-kind"
+            marker.write_bytes(b"setup\n")
+            run(["makensis", "/INPUTCHARSET", "UTF8", "/V2", f"/DSOURCE={stage}",
+                 f"/DOUTPUT={setup}", "/DWITH_LUA", f"/DVERSION={version}",
+                 f"/DNUMERIC={version}", f"/DICONFILE={build.ICON / 'app_icon.ico'}",
+                 str(build.PACKAGING / "windows.nsi")])
+            marker.write_bytes(b"msi\n")
+            msi = self.root / f"{version}.msi"
+            windows_msi.build_msi(stage, msi, version, True)
+            products.append("{" + str(windows_msi.uuid5(windows_msi.MSI_NAMESPACE, f"product:{version}")) + "}")
+            return setup, msi
+        try:
+            setup1, msi1 = prepare("0.0.1")
+            setup2, msi2 = prepare("0.0.2")
+            setup_call(setup1, setup_root)
+            msi_call("/i", msi1, f"JANUSFOLDER={msi_root}")
+            registered(setup_key, winreg.KEY_WOW64_32KEY, setup_root)
+            registered(msi_key, winreg.KEY_WOW64_64KEY, msi_root)
+            for root in (setup_root, msi_root):
+                self.assertEqual((root / "janus-ui.exe").read_bytes(), b"0.0.1")
+                (root / "scripts/lua/preview-ping.lua").write_bytes(b"user edited")
+                (root / "user-data.txt").write_bytes(b"preserve")
+            setup_call(setup2, alternate, expected=None)
+            msi_call("/i", msi2, f"JANUSFOLDER={alternate}", expected=None)
+            self.assertFalse(alternate.exists())
+            setup_call(setup2, setup_root)
+            # Omit the directory explicitly to verify registry-based MSI upgrade.
+            msi_call("/i", msi2)
+            for root in (setup_root, msi_root):
+                self.assertEqual((root / "janus-ui.exe").read_bytes(), b"0.0.2")
+            registered(setup_key, winreg.KEY_WOW64_32KEY, setup_root)
+            registered(msi_key, winreg.KEY_WOW64_64KEY, msi_root)
+            msi_call("/x", products[-1])
+            run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}')
+            for root in (setup_root, msi_root):
+                self.assertFalse((root / "janus-ui.exe").exists())
+                self.assertEqual((root / "scripts/lua/preview-ping.lua").read_bytes(), b"user edited")
+                self.assertEqual((root / "user-data.txt").read_bytes(), b"preserve")
+        finally:
+            # Only exact fixture products and the fixture uninstaller are used.
+            for product in reversed(products):
+                subprocess.run(["msiexec.exe", "/x", product, "/qn", "/norestart"], timeout=120, check=False)
+            if (setup_root / "Uninstall.exe").exists():
+                subprocess.run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}', timeout=120, check=False)
 
     def test_windows_packages(self):
         for enabled in (False, True):
@@ -282,6 +391,14 @@ class Packaging(unittest.TestCase):
                         for item in app.rglob("*"):
                             if item.is_file():
                                 out.write(item, item.relative_to(app.parent).as_posix())
+                case ["pkgutil", "--expand-full", _, destination]:
+                    destination.mkdir()
+                    (destination / "Distribution").write_bytes((stage / "Distribution.xml").read_bytes())
+                    for item in (stage / "Janus.app").rglob("*"):
+                        if item.is_file():
+                            final = destination / "Janus-component.pkg/Payload" / item.relative_to(stage)
+                            final.parent.mkdir(parents=True, exist_ok=True)
+                            final.write_bytes(item.read_bytes())
                 case ["pkgutil", "--payload-files", _]:
                     return "\n".join(x.relative_to(stage).as_posix()
                                      for x in (stage / "Janus.app").rglob("*") if x.is_file())

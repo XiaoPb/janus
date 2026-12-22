@@ -11,6 +11,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    os::windows::process::CommandExt,
     os::windows::{
         ffi::OsStringExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -107,9 +108,7 @@ fn detect_at(exe: &Path, local: &Path) -> io::Result<Kind> {
     // Inspect authoritative per-user installation locations, not another
     // unrelated Janus instance registered in the same account.
     let setup = same_path(root, &local.join("Programs/Janus"));
-    if setup && !file_exists(&root.join("Uninstall.exe"))? {
-        return Err(invalid());
-    }
+    let uninstaller = file_exists(&root.join("Uninstall.exe"))?;
     let msi = same_path(root, &local.join("Janus MSI"));
     let marker = root.join(MARKER);
     let declared = if file_exists(&marker)? {
@@ -124,21 +123,17 @@ fn detect_at(exe: &Path, local: &Path) -> io::Result<Kind> {
     } else {
         None
     };
-    let detected = if setup {
-        Kind::Setup
-    } else if msi {
-        Kind::Msi
-    } else {
-        // Do not reinterpret a relocated/unknown installer as a portable tree.
-        if file_exists(&root.join("Uninstall.exe"))? {
-            return Err(invalid());
-        }
-        Kind::Portable
-    };
-    if declared.is_some_and(|kind| kind != detected) {
-        return Err(invalid());
+    // A declared installer may use any registered custom directory, even the
+    // other delivery's former default. An unmarked legacy installation may not.
+    match declared {
+        Some(Kind::Setup) if uninstaller => Ok(Kind::Setup),
+        Some(Kind::Msi) if !uninstaller => Ok(Kind::Msi),
+        Some(Kind::Portable) if !setup && !msi && !uninstaller => Ok(Kind::Portable),
+        None if setup && uninstaller => Ok(Kind::Setup),
+        None if msi && !uninstaller => Ok(Kind::Msi),
+        None if !setup && !msi && !uninstaller => Ok(Kind::Portable),
+        _ => Err(invalid()),
     }
-    Ok(detected)
 }
 
 fn registered(
@@ -156,7 +151,9 @@ fn registered(
 
 fn detect_registered(exe: &Path, local: &Path) -> io::Result<Kind> {
     let kind = detect_at(exe, local)?;
-    if !registered(kind, exe, setup_registration, msi_registration) {
+    if !registered(kind, exe, setup_registration, || {
+        msi_registration(exe, local)
+    }) {
         // Failed ownership detection does not turn it into another channel.
         return Err(invalid());
     }
@@ -209,20 +206,27 @@ fn setup_registration() -> Option<PathBuf> {
     matches.pop()
 }
 
-fn msi_registration() -> bool {
+fn msi_path_matches(exe: &Path, local: &Path, registered: Option<&Path>) -> bool {
+    match registered {
+        Some(root) => root.is_absolute() && same_path(exe, &root.join("janus-ui.exe")),
+        None => same_path(exe, &local.join("Janus MSI/janus-ui.exe")),
+    }
+}
+
+fn msi_registration(exe: &Path, local: &Path) -> bool {
     use windows::Win32::{
-        Foundation::ERROR_SUCCESS,
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
         System::Registry::{
-            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
         },
     };
+    let key = w!(r"Software\XiaoPb\JanusMsi\Components");
     let mut value = 0u32;
     let mut bytes = std::mem::size_of::<u32>() as u32;
-    // WiX's JanusShortcut component is explicitly Win64/per-user.
     let code = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            w!(r"Software\XiaoPb\JanusMsi\Components"),
+            key,
             w!("Shortcut"),
             RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
             None,
@@ -230,7 +234,37 @@ fn msi_registration() -> bool {
             Some(&mut bytes),
         )
     };
-    code == ERROR_SUCCESS && bytes == 4 && value == 1
+    if code != ERROR_SUCCESS || bytes != 4 || value != 1 {
+        return false;
+    }
+    let mut buf = vec![0u16; 32768];
+    let mut bytes = (buf.len() * 2) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            w!("InstallLocation"),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    // Old products never registered a path and could only install to this default.
+    if code == ERROR_FILE_NOT_FOUND {
+        return msi_path_matches(exe, local, None);
+    }
+    if code != ERROR_SUCCESS || bytes < 2 || !bytes.is_multiple_of(2) {
+        return false;
+    }
+    let Some(chars) = buf.get(..(bytes / 2) as usize) else {
+        return false;
+    };
+    if chars.last() != Some(&0) || chars[..chars.len() - 1].contains(&0) {
+        return false;
+    }
+    let root = PathBuf::from(OsString::from_wide(&chars[..chars.len() - 1]));
+    msi_path_matches(exe, local, Some(&root))
 }
 
 pub(crate) fn current_kind() -> Option<Kind> {
@@ -515,10 +549,14 @@ fn apply(pid: u32) -> io::Result<()> {
             kind @ (Kind::Setup | Kind::Msi) => {
                 safe_script_dirs(root)?;
                 let mut backup = Backup::capture(root)?;
-                match run_installer(kind, &dir.join(job.package.name())) {
+                match run_installer(kind, &dir.join(job.package.name()), root) {
                     Ok(InstallerOutcome::Applied) => {
                         // Native metadata now belongs to the new version.
                         // Don't restore old executables over a successful installation.
+                        if detect_registered(&job.exe, &local_app_data()?).ok() != Some(kind) {
+                            backup.preserve();
+                            return Err(io::Error::other(DoNotRestart));
+                        }
                         restart(&job.exe, dir).map_err(|_| {
                             backup.preserve();
                             io::Error::other(DoNotRestart)
@@ -618,9 +656,25 @@ enum InstallerOutcome {
     NeedsRestart,
 }
 
-fn run_installer(kind: Kind, path: &Path) -> io::Result<InstallerOutcome> {
+fn setup_directory_arg(root: &Path) -> io::Result<OsString> {
+    use std::os::windows::ffi::OsStrExt;
+    // NSIS /D= must be the final argument, without quotes even for spaces.
+    if !root.is_absolute()
+        || root.parent().is_none()
+        || root.as_os_str().encode_wide().any(|c| c < 32 || c == 34)
+    {
+        return Err(invalid());
+    }
+    let mut arg = OsString::from("/D=");
+    arg.push(root.as_os_str());
+    Ok(arg)
+}
+fn run_installer(kind: Kind, path: &Path, root: &Path) -> io::Result<InstallerOutcome> {
     let status = match kind {
-        Kind::Setup => Command::new(path).arg("/S").status()?,
+        Kind::Setup => Command::new(path)
+            .arg("/S")
+            .raw_arg(setup_directory_arg(root)?)
+            .status()?,
         Kind::Msi => {
             // Use the known system executable rather than PATH search.
             let msiexec = std::env::var_os("SystemRoot")
@@ -632,6 +686,12 @@ fn run_installer(kind: Kind, path: &Path) -> io::Result<InstallerOutcome> {
                 .arg("/i")
                 .arg(path)
                 .args(["/quiet", "/norestart"])
+                .arg({
+                    setup_directory_arg(root)?;
+                    let mut arg = OsString::from("JANUSFOLDER=");
+                    arg.push(root.as_os_str());
+                    arg
+                })
                 .status()?
         }
         _ => return Err(invalid()),
@@ -894,6 +954,51 @@ mod tests {
             fs::write(dir.join(MARKER), "unknown").unwrap();
             assert!(detect_at(&dir.join("janus-ui.exe"), &local).is_err());
         }
+    }
+    #[test]
+    fn custom_installations_require_matching_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("Local");
+        let installation = tmp.path().join("custom path 中文");
+        fs::create_dir_all(&installation).unwrap();
+        for name in REQUIRED {
+            fs::write(installation.join(name), b"test").unwrap();
+        }
+        let exe = installation.join("janus-ui.exe");
+        fs::write(installation.join(MARKER), "msi").unwrap();
+        assert_eq!(detect_at(&exe, &local).unwrap(), Kind::Msi);
+        fs::write(installation.join(MARKER), "setup").unwrap();
+        assert!(detect_at(&exe, &local).is_err());
+        fs::write(installation.join("Uninstall.exe"), "test").unwrap();
+        assert_eq!(detect_at(&exe, &local).unwrap(), Kind::Setup);
+    }
+    #[test]
+    fn msi_registration_must_belong_to_exact_installation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("Local");
+        let default = local.join("Janus MSI");
+        let custom = tmp.path().join("custom path");
+        for root in [&default, &custom] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("janus-ui.exe"), b"fixture").unwrap();
+        }
+        let old_exe = default.join("janus-ui.exe");
+        let new_exe = custom.join("janus-ui.exe");
+        assert!(msi_path_matches(&old_exe, &local, None));
+        assert!(!msi_path_matches(&new_exe, &local, None));
+        assert!(msi_path_matches(&new_exe, &local, Some(&custom)));
+        assert!(!msi_path_matches(&old_exe, &local, Some(&custom)));
+    }
+    #[test]
+    fn nsis_directory_argument_is_unquoted_final_value() {
+        let path = Path::new(r"D:\Custom dir 中文\Janus");
+        assert_eq!(
+            setup_directory_arg(path).unwrap(),
+            OsString::from(r"/D=D:\Custom dir 中文\Janus")
+        );
+        assert!(setup_directory_arg(Path::new(r"relative\folder")).is_err());
+        assert!(setup_directory_arg(Path::new(r"D:\")).is_err());
+        assert!(setup_directory_arg(Path::new("D:\\bad\"path")).is_err());
     }
     #[test]
     fn installer_ownership_cannot_fallback_to_another_channel() {

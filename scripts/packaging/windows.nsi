@@ -1,4 +1,6 @@
 Unicode true
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
 RequestExecutionLevel user
 Name "Janus"
 OutFile "${OUTPUT}"
@@ -11,6 +13,11 @@ VIAddVersionKey "FileDescription" "Janus Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "XiaoPb"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\XiaoPb.Janus"
+; Existing releases register DisplayIcon, which NSIS converts to its parent.
+InstallDirRegKey HKCU "${KEY}" "DisplayIcon"
+Var PreviousDir
+Var OtherDir
+
 
 ; The data root may be the installation root. Treat these as user-owned once present.
 !macro LuaExamples Action
@@ -26,11 +33,78 @@ VIAddVersionKey "LegalCopyright" "XiaoPb"
   File "${SOURCE}\scripts\lua\${Name}"
 !macroend
 
-Page instfiles
-UninstPage uninstConfirm
-UninstPage instfiles
+!insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPre
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE ValidateDirectory
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
+LangString InvalidDirectory ${LANG_ENGLISH} "Choose a writable, separate Janus folder. An existing installation must be updated in place."
+LangString InvalidDirectory ${LANG_SIMPCHINESE} "请选择可写的独立 Janus 目录。已安装的版本必须在原目录升级。"
+
+Function .onInit
+  ; Keep silent setup non-interactive; choose the operating-system language.
+  System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'
+  StrCmp $0 ${LANG_SIMPCHINESE} 0 +2
+  StrCpy $LANGUAGE ${LANG_SIMPCHINESE}
+  ReadRegStr $0 HKCU "${KEY}" "DisplayIcon"
+  StrCmp $0 "" +3
+  ${GetParent} "$0" $PreviousDir
+  GetFullPathName $PreviousDir "$PreviousDir"
+  SetRegView 64
+  ReadRegStr $OtherDir HKCU "Software\XiaoPb\JanusMsi\Components" "InstallLocation"
+  SetRegView 32
+  StrCmp $OtherDir "" 0 +2
+  StrCpy $OtherDir "$LOCALAPPDATA\Janus MSI"
+  GetFullPathName $OtherDir "$OtherDir"
+FunctionEnd
+
+Function DirectoryPre
+  StrCmp $PreviousDir "" +3
+  StrCpy $INSTDIR $PreviousDir
+  Abort ; An upgrade is deliberately not a relocation operation.
+FunctionEnd
+
+Function ValidateDirectory
+  GetFullPathName $INSTDIR "$INSTDIR"
+  ${GetRoot} "$INSTDIR" $0
+  StrCmp $INSTDIR $0 invalid
+  StrCmp $INSTDIR "$0\" invalid
+  StrCmp $PreviousDir "" fresh
+  StrCmp $INSTDIR $PreviousDir checkOther invalid
+  fresh:
+  IfFileExists "$INSTDIR\janus-ui.exe" invalid
+  IfFileExists "$INSTDIR\janus-delivery-kind" invalid
+  IfFileExists "$INSTDIR\Uninstall.exe" invalid
+  checkOther:
+  StrCmp $INSTDIR $OtherDir invalid
+  Return
+  invalid:
+  SetErrorLevel 2
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "$(InvalidDirectory)"
+  Abort
+FunctionEnd
 
 Section
+  Call ValidateDirectory
+  ClearErrors
+  CreateDirectory "$INSTDIR"
+  IfErrors directoryFailure
+  GetTempFileName $0 "$INSTDIR"
+  IfErrors directoryFailure
+  Delete "$0"
+  IfErrors directoryFailure
+  Goto directoryReady
+  directoryFailure:
+  SetErrorLevel 2
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "$(InvalidDirectory)"
+  Abort
+  directoryReady:
   SetOutPath "$INSTDIR"
   File "${SOURCE}\janus-ui.exe"
   File "${SOURCE}\janus-delivery-kind"
@@ -55,6 +129,7 @@ Section
   CreateShortcut "$SMPROGRAMS\Janus.lnk" "$INSTDIR\janus-ui.exe"
   WriteRegStr HKCU "${KEY}" "DisplayName" "Janus"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\janus-ui.exe"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd
