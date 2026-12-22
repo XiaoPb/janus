@@ -13,6 +13,7 @@ mod labels;
 mod local;
 mod measurements;
 mod ota;
+mod replay;
 mod results;
 mod simulation;
 use super::PageContext;
@@ -111,6 +112,7 @@ pub struct Toolbox {
     sim: simulation::Sim,
     segment: Option<Segment>,
     frame: Option<usize>,
+    replay: replay::Workspace,
 }
 pub(crate) struct SearchTool {
     pub id: u64,
@@ -126,6 +128,7 @@ impl Toolbox {
     #[cfg(windows)]
     pub(crate) fn busy_for_restart(&self, cx: &App) -> bool {
         self.record_selecting
+            || self.replay.busy()
             || self.ota.busy(Ota)
             || self.ota.busy(Goodix)
             || self.factory.busy_for_restart()
@@ -243,6 +246,9 @@ impl Toolbox {
             return;
         };
         let closed = self.open_tabs.remove(index);
+        if closed == Record {
+            self.replay.close();
+        }
         if closed == Factory {
             self.factory.close();
         }
@@ -364,6 +370,9 @@ impl Toolbox {
         self.remember_tab(tool);
         self.modes_by_tool.entry(tool).or_insert(mode);
         self.activate(tool);
+        if tool == Record {
+            self.replay.init(window, cx);
+        }
         if tool == Goodix {
             self.ota.init_address(window, cx);
         }
@@ -739,6 +748,11 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                         .flex_shrink_0(),
                 )
                 .into_any_element();
+        }
+        Record if hardware => {
+            body = body
+                .child(record_picker(en, cx))
+                .child(replay::view(&tb.replay, t, en, cx));
         }
         Record => {
             body = body
