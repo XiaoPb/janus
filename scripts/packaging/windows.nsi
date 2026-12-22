@@ -48,24 +48,28 @@ LangString InvalidDirectory ${LANG_SIMPCHINESE} "请选择可写的独立 Janus 
 Function .onInit
   ; Keep silent setup non-interactive; choose the operating-system language.
   System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'
-  StrCmp $0 ${LANG_SIMPCHINESE} 0 +2
+  StrCmp $0 ${LANG_SIMPCHINESE} 0 readPrevious
   StrCpy $LANGUAGE ${LANG_SIMPCHINESE}
+  readPrevious:
   ReadRegStr $0 HKCU "${KEY}" "DisplayIcon"
-  StrCmp $0 "" +3
+  StrCmp $0 "" readOther
   ${GetParent} "$0" $PreviousDir
   GetFullPathName $PreviousDir "$PreviousDir"
+  readOther:
   SetRegView 64
   ReadRegStr $OtherDir HKCU "Software\XiaoPb\JanusMsi\Components" "InstallLocation"
   SetRegView 32
-  StrCmp $OtherDir "" 0 +2
+  StrCmp $OtherDir "" 0 normalizeOther
   StrCpy $OtherDir "$LOCALAPPDATA\Janus MSI"
+  normalizeOther:
   GetFullPathName $OtherDir "$OtherDir"
 FunctionEnd
 
 Function DirectoryPre
-  StrCmp $PreviousDir "" +3
+  StrCmp $PreviousDir "" freshInstall
   StrCpy $INSTDIR $PreviousDir
   Abort ; An upgrade is deliberately not a relocation operation.
+  freshInstall:
 FunctionEnd
 
 Function ValidateDirectory
@@ -84,8 +88,9 @@ Function ValidateDirectory
   Return
   invalid:
   SetErrorLevel 2
-  IfSilent +2
+  IfSilent abortInvalid
   MessageBox MB_OK|MB_ICONSTOP "$(InvalidDirectory)"
+  abortInvalid:
   Abort
 FunctionEnd
 
@@ -100,9 +105,10 @@ Section
   IfErrors directoryFailure
   Goto directoryReady
   directoryFailure:
-  SetErrorLevel 2
-  IfSilent +2
+  SetErrorLevel 3
+  IfSilent abortUnwritable
   MessageBox MB_OK|MB_ICONSTOP "$(InvalidDirectory)"
+  abortUnwritable:
   Abort
   directoryReady:
   SetOutPath "$INSTDIR"

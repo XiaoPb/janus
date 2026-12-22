@@ -149,11 +149,34 @@ jobs:
               print(f"minisign_public_key={key}", file=output)
           PY
 
+  windows_installer_fixtures:
+    # Native installers are tested before any expensive Rust packaging build.
+    # This runner is disposable, and test_build refuses pre-existing Janus registrations.
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      JANUS_NATIVE_INSTALLERS: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Locate or install NSIS
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "$nsis\makensis.exe")) { throw "NSIS not found" }
+          $nsis >> $env:GITHUB_PATH
+      - run: python scripts/packaging/test_build.py Packaging.test_native_windows_install_upgrade_uninstall
+
   package:
-    needs: [third_party_licenses, desktop, release_preflight]
+    needs: [third_party_licenses, desktop, release_preflight, windows_installer_fixtures]
     if: >-
       ${{ !cancelled() && needs.third_party_licenses.result == 'success' &&
       needs.desktop.result == 'success' &&
+      needs.windows_installer_fixtures.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
         needs.release_preflight.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.build_packages)) }}
@@ -245,9 +268,6 @@ jobs:
           du -sh target/release
           df -h . "$RUNNER_TEMP"
       - run: python scripts/packaging/test_build.py
-        env:
-          # This job is a disposable runner, never a user's machine.
-          JANUS_NATIVE_INSTALLERS: ${{ runner.os == 'Windows' && 'true' || 'false' }}
       - run: python scripts/packaging/build.py
         env:
           JANUS_WINDOWS_SIGNING: ${{ needs.release_preflight.outputs.legacy_unsigned == 'false' && 'minisign' || 'unsigned' }}

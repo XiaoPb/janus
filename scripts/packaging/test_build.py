@@ -3,6 +3,7 @@ import os
 import re
 import struct
 import subprocess
+import time
 import tarfile
 import tempfile
 import unittest
@@ -90,6 +91,12 @@ class Packaging(unittest.TestCase):
         self.assertIsNotNone(wxs.find(".//w:RegistrySearch[@Name='InstallLocation']", ns))
         self.assertIsNotNone(wxs.find(".//w:RegistryValue[@Name='InstallLocation']", ns))
 
+    def test_nsis_fresh_install_skips_entire_parent_macro(self):
+        source = (build.PACKAGING / "windows.nsi").read_text("utf8")
+        init = source.split("Function .onInit", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertRegex(init, r'StrCmp \$0 "" [A-Za-z_]+\s+\$\{GetParent\}')
+        self.assertNotRegex(init, r'StrCmp \$0 "" [+-][0-9]+')
+
     @unittest.skipUnless(os.name == "nt" and os.getenv("JANUS_NATIVE_INSTALLERS") == "true",
                          "requires a disposable native Windows packaging runner")
     def test_native_windows_install_upgrade_uninstall(self):
@@ -109,15 +116,23 @@ class Packaging(unittest.TestCase):
         products = []
         def run(args, expected=0):
             result = subprocess.run(args, timeout=120, check=False)
+            print(f"Native fixture exit {result.returncode}: {args}", flush=True)
             if expected is None:
-                self.assertNotEqual(result.returncode, 0)
+                self.assertNotEqual(result.returncode, 0, str(args))
             else:
-                self.assertEqual(result.returncode, expected)
+                self.assertEqual(result.returncode, expected, str(args))
         def msi_call(action, target, *args, expected=0):
-            run(["msiexec.exe", action, str(target), "/qn", "/norestart", *map(str, args)], expected)
-        def setup_call(installer, target, expected=0):
+            log = self.root / f"msiexec-{time.monotonic_ns()}.log"
+            try:
+                run(["msiexec.exe", action, str(target), "/qn", "/norestart", "/l*v", str(log), *map(str, args)], expected)
+            except AssertionError:
+                if log.is_file():
+                    print("\n".join(log.read_text(encoding="utf-16", errors="replace").splitlines()[-150:]), flush=True)
+                raise
+        def setup_call(installer, target=None, expected=0):
             # NSIS requires its final /D= argument unquoted, even with spaces.
-            run(f'"{installer}" /S /D={target}', expected)
+            args = f'"{installer}" /S' + (f" /D={target}" if target is not None else "")
+            run(args, expected)
         def registered(key, view, root):
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | view) as handle:
                 self.assertEqual(Path(winreg.QueryValueEx(handle, "InstallLocation")[0]).resolve(), root.resolve())
@@ -152,10 +167,12 @@ class Packaging(unittest.TestCase):
                 self.assertEqual((root / "janus-ui.exe").read_bytes(), b"0.0.1")
                 (root / "scripts/lua/preview-ping.lua").write_bytes(b"user edited")
                 (root / "user-data.txt").write_bytes(b"preserve")
-            setup_call(setup2, alternate, expected=None)
+            setup_call(setup2, alternate, expected=2)
             msi_call("/i", msi2, f"JANUSFOLDER={alternate}", expected=None)
             self.assertFalse(alternate.exists())
             setup_call(setup2, setup_root)
+            # A manually opened Setup also remembers its last install folder.
+            setup_call(setup2)
             # Omit the directory explicitly to verify registry-based MSI upgrade.
             msi_call("/i", msi2)
             for root in (setup_root, msi_root):
