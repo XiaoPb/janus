@@ -1982,19 +1982,7 @@ fn landing(
             )
             .child(text(label, t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
     };
-    let card = || {
-        col()
-            .border_1()
-            .border_color(rgb(t.line))
-            .bg(rgb(t.surface))
-            .rounded(crate::ui::design::corner::LG)
-            .when(true, |el| {
-                crate::theme::glass::surface(el, *t, crate::theme::glass::Layer::Panel)
-            })
-            .gap(px(space::FORM_GAP))
-            .p(px(space::LG))
-            .min_w_0()
-    };
+    let card = || connection_landing_card(t).min_w_0();
     let grid = panel_grid(ui.workspace_width, k);
     let right = details_width(grid, k);
     let compact = right.is_none();
@@ -5068,6 +5056,19 @@ fn render_workspace_inner(
     landing(ui, k, &t, language == Language::English, None, cx)
 }
 
+fn connection_landing_card(t: &Tokens) -> Div {
+    col()
+        .border_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.surface))
+        .rounded(crate::ui::design::corner::LG)
+        .when(true, |el| {
+            crate::theme::glass::surface(el, *t, crate::theme::glass::Layer::Panel)
+        })
+        .gap(px(space::FORM_GAP))
+        .p(px(space::LG))
+}
+
 fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let button = if en { "Connect RTT" } else { "连接 RTT" };
     let (port, busy, error) = ui
@@ -5102,13 +5103,7 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         .size_full()
         .p(px(space::MD))
         .child(
-            col()
-                .border_1()
-                .border_color(rgb(t.line))
-                .bg(rgb(t.surface))
-                .rounded(crate::ui::design::corner::LG)
-                .gap(px(space::FORM_GAP))
-                .p(px(space::LG))
+            connection_landing_card(t)
                 .child(
                     line()
                         .child(
@@ -5404,6 +5399,41 @@ fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
 #[cfg(test)]
 mod defaults_tests {
     use super::*;
+    #[test]
+    fn rtt_landing_card_respects_scoped_material_fill() {
+        use crate::theme::glass::{Glass, Layer};
+        for t in [Tokens::LIGHT, Tokens::DARK, Tokens::DARK_GRAY] {
+            for glass in [
+                Glass::default(),
+                Glass {
+                    component_transparency: 65,
+                    ..Default::default()
+                },
+                Glass {
+                    component_transparency: 100,
+                    ..Default::default()
+                },
+                Glass {
+                    enabled: true,
+                    component_transparency: 65,
+                    ..Default::default()
+                },
+            ] {
+                glass.scope(t, 1, || {
+                    let expected = if glass.translucent() {
+                        glass.fill(t, Layer::Panel)
+                    } else {
+                        rgb(t.surface)
+                    };
+                    assert_eq!(
+                        connection_landing_card(&t).style().background,
+                        Some(expected.into())
+                    );
+                });
+            }
+        }
+    }
+
     #[test]
     fn automation_serial_labels_ignore_fixture_name_and_editable_port() {
         use janus_services::automation_plans::DeviceIdentity;
