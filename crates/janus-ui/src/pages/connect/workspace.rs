@@ -4724,45 +4724,6 @@ fn terminal(
     } else {
         terminal
     };
-    let terminal = if let Some(catalog) = s
-        .network
-        .as_ref()
-        .and_then(|link| link.rtt_channels.as_ref())
-    {
-        let summary = |label, channels: &[janus_services::rtt::ChannelInfo]| {
-            let contents: Vec<_> = channels
-                .iter()
-                .map(
-                    |c| match c.name.as_deref().filter(|name| !name.is_empty()) {
-                        Some(name) => format!("{}: {} ({} B)", c.number, name, c.capacity),
-                        None => format!("{} ({} B)", c.number, c.capacity),
-                    },
-                )
-                .collect();
-            format!(
-                "{label}: {}",
-                if contents.is_empty() {
-                    "—".into()
-                } else {
-                    contents.join(", ")
-                }
-            )
-        };
-        col()
-            .size_full()
-            .child(div().flex_1().min_h_0().child(terminal))
-            .child(
-                line()
-                    .px(px(space::MD))
-                    .gap(px(space::MD))
-                    .flex_shrink_0()
-                    .child(text(summary("Up", &catalog.up), t.ink_muted).truncate())
-                    .child(text(summary("Down", &catalog.down), t.ink_muted).truncate()),
-            )
-            .into_any_element()
-    } else {
-        terminal
-    };
     session_with_panel(terminal, s, f, t, en, cx)
 }
 

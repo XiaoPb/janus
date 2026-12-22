@@ -406,7 +406,10 @@ impl JanusApp {
             });
         let mut parts = status.split("    ");
         let mut message = parts.next().unwrap_or_default().to_owned();
-        if let Some(rtt) = self.rtt_setup_status(cx) {
+        if let Some(rtt) = self
+            .rtt_setup_status(cx)
+            .or_else(|| self.rtt_connected_status())
+        {
             if !message.is_empty() {
                 message.push_str(" · ");
             }

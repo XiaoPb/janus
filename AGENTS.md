@@ -112,3 +112,5 @@
 - RTT USB probe discovery runs asynchronously on the switch to USB Direct or explicit refresh, not on render/navigation. Enumerate without attaching; skip while already scanning, reading channels, or connecting. Preserve a still-present probe or select a sole remaining probe, and invalidate the channel catalog when selection changes.
 
 - RTT RAM fallback starts with two 4 KiB reads per range then uses 16 KiB; retain 15 bytes locally across chunks. Stop after the first fully validated block, avoiding extra probe reads just to establish uniqueness. Short-list ambiguity and validation errors still fail closed, and users with multiple blocks should specify ELF/AXF/manual for a particular one. Measure RAM phase separately from attach/UI.
+
+- RTT channel fields must retain the same labeled form column and regular control height when detected selectors replace manual inputs. Channel catalog summaries belong only to the shared session status bar (setup and connected, including detached tabs); keep names and capacities in channel choices and avoid an extra terminal row.

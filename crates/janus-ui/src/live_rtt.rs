@@ -430,12 +430,20 @@ impl Draft {
             }));
         let up_label = w("Up 通道", "Up channel");
         let down_label = w("Down 通道", "Down channel");
+        let channel_input = |label: &'static str, value: &Entity<InputState>| {
+            crate::ui::regular_input(value)
+                .aria_label(label)
+                .disabled(busy)
+                .into_any_element()
+        };
         let up = self
             .channel_select(up_label, true, en, cx)
-            .unwrap_or_else(|| field(up_label, &self.up));
+            .map(IntoElement::into_any_element)
+            .unwrap_or_else(|| channel_input(up_label, &self.up));
         let down = self
             .channel_select(down_label, false, en, cx)
-            .unwrap_or_else(|| field(down_label, &self.down));
+            .map(IntoElement::into_any_element)
+            .unwrap_or_else(|| channel_input(down_label, &self.down));
         let decode = crate::ui::regular_button(Button::new("rtt-defmt-config")).label("defmt");
         let decode = if self.defmt { decode.primary() } else { decode };
         let decode =
@@ -498,8 +506,8 @@ impl Draft {
                             .min_w_0()
                             .gap(px(space::FORM_GAP))
                             .child(location)
-                            .child(up)
-                            .child(down)
+                            .child(input_column(up_label, t).child(up))
+                            .child(input_column(down_label, t).child(down))
                             .child(extra),
                     ),
             )
@@ -602,6 +610,10 @@ fn channel_label(channel: &janus_services::rtt::ChannelInfo) -> String {
     }
 }
 
+fn channel_counts(catalog: &Catalog) -> String {
+    format!("Up {} / Down {}", catalog.up.len(), catalog.down.len())
+}
+
 fn catalog_status(catalog: &Catalog, location: &Location, en: bool) -> String {
     let source = match location {
         Location::Auto => "Auto",
@@ -612,9 +624,8 @@ fn catalog_status(catalog: &Catalog, location: &Location, en: bool) -> String {
         Location::Address(_) => "手动",
     };
     format!(
-        "Up {} / Down {} · {} · {source}: {:#X}",
-        catalog.up.len(),
-        catalog.down.len(),
+        "{} · {} · {source}: {:#X}",
+        channel_counts(catalog),
         short_rate_summary(&catalog.rate),
         catalog.address
     )
@@ -678,6 +689,23 @@ fn probe_selection<'a, T: PartialEq>(
 }
 
 impl JanusApp {
+    pub(crate) fn rtt_connected_status(&self) -> Option<String> {
+        if self.route != Route::Rtt || self.is_mock() {
+            return None;
+        }
+        let session = self
+            .devices_ui
+            .active_tab("rtt")
+            .and_then(|id| self.devices_ui.mock.sessions.get(&id))
+            .filter(|s| s.kind == "rtt" && s.online)?;
+        session
+            .network
+            .as_ref()?
+            .rtt_channels
+            .as_ref()
+            .map(channel_counts)
+    }
+
     pub(crate) fn rtt_setup_status(&self, cx: &App) -> Option<String> {
         if self.route != Route::Rtt || self.is_mock() || self.devices_ui.active_tab("rtt").is_some()
         {
@@ -878,6 +906,26 @@ impl JanusApp {
 mod tests {
     use super::*;
     #[test]
+    fn channel_form_layout_keeps_visible_labels_in_both_states() {
+        // This checks the form's render topology; the hardware acceptance
+        // exercises the corresponding visible native controls.
+        let source = include_str!("live_rtt.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(source.contains("input_column(up_label, t).child(up)"));
+        assert!(source.contains("input_column(down_label, t).child(down)"));
+    }
+
+    #[test]
+    fn connected_rtt_catalog_is_only_in_shared_footer() {
+        let workspace = include_str!("pages/connect/workspace.rs");
+        let shell = include_str!("shell.rs");
+        assert!(!workspace.contains("summary(\"Up\", &catalog.up)"));
+        assert!(shell.contains("rtt_connected_status()"));
+    }
+
+    #[test]
     fn probe_refresh_retains_current_or_selects_only_the_single_available_probe() {
         assert_eq!(probe_selection(None, [].iter()), None::<&u8>);
         assert_eq!(probe_selection(None, [1].iter()), Some(&1));
@@ -944,7 +992,9 @@ mod tests {
         );
         catalog.up[0].name = None;
         assert_eq!(channel_label(&catalog.up[0]), "17 · 34567 B");
+        assert_eq!(channel_counts(&catalog), "Up 1 / Down 0");
         catalog.down = catalog.up.clone();
+        assert_eq!(channel_counts(&catalog), "Up 1 / Down 1");
         assert_eq!(
             catalog_status(&catalog, &Location::Address(0x1234), false),
             "Up 1 / Down 1 · 1234 kHz · 手动: 0x1234"
