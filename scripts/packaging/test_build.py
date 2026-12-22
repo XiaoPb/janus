@@ -121,7 +121,9 @@ class Packaging(unittest.TestCase):
         msi_root = self.root / "MSI space 中文"
         alternate = self.root / "must not relocate"
         products = []
+        msiexec = Path(os.environ["SystemRoot"]) / "System32/msiexec.exe"
         def run(args, expected=0):
+            print(f"Native fixture start: {args!a}", flush=True)
             result = subprocess.run(args, timeout=120, check=False)
             print(f"Native fixture exit {result.returncode}: {args!a}", flush=True)
             if expected is None:
@@ -131,13 +133,15 @@ class Packaging(unittest.TestCase):
         def msi_call(action, target, *args, expected=0):
             log = self.root / f"msiexec-{time.monotonic_ns()}.log"
             try:
-                run(["msiexec.exe", action, str(target), "/qn", "/norestart", "/l*v", str(log), *map(str, args)], expected)
-            except AssertionError:
+                run([str(msiexec), action, str(target), "/qn", "/norestart", "/l*v", str(log), *map(str, args)], expected)
+            except (AssertionError, subprocess.TimeoutExpired):
                 if log.is_file():
                     data = log.read_bytes()
                     encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
                     tail = "\n".join(data.decode(encoding, errors="replace").splitlines()[-150:])
                     print(tail.encode("ascii", errors="backslashreplace").decode("ascii"), flush=True)
+                else:
+                    print(f"No Windows Installer log created: {str(log)!a}", flush=True)
                 raise
         def setup_call(installer, target=None, expected=0):
             # NSIS requires its final /D= argument unquoted, even with spaces.
@@ -197,8 +201,6 @@ class Packaging(unittest.TestCase):
             setup1, msi1 = prepare("0.0.1")
             setup2, msi2 = prepare("0.0.2")
             setup_call(setup1, setup_root)
-            msi_call("/i", msi1, f"JANUSFOLDER={setup_root}", expected=None)
-            self.assertEqual((setup_root / "janus-ui.exe").read_bytes(), b"0.0.1")
             msi_call("/i", msi1, f"JANUSFOLDER={msi_root}")
             registered(setup_key, winreg.KEY_WOW64_32KEY, setup_root)
             registered(msi_key, winreg.KEY_WOW64_64KEY, msi_root)
@@ -226,10 +228,17 @@ class Packaging(unittest.TestCase):
                 self.assertFalse((root / "janus-ui.exe").exists())
                 self.assertEqual((root / "scripts/lua/preview-ping.lua").read_bytes(), b"user edited")
                 self.assertEqual((root / "user-data.txt").read_bytes(), b"preserve")
+            # Fresh MSI must also refuse the same directory once a Setup is
+            # registered. Do this after the positive installation lifecycle so
+            # a Windows Installer infrastructure failure cannot hide success.
+            setup_call(setup1, setup_root)
+            msi_call("/i", msi2, f"JANUSFOLDER={setup_root}", expected=None)
+            self.assertEqual((setup_root / "janus-ui.exe").read_bytes(), b"0.0.1")
+            run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}')
         finally:
             # Only exact fixture products and the fixture uninstaller are used.
             for product in reversed(products):
-                subprocess.run(["msiexec.exe", "/x", product, "/qn", "/norestart"], timeout=120, check=False)
+                subprocess.run([str(msiexec), "/x", product, "/qn", "/norestart"], timeout=120, check=False)
             if (setup_root / "Uninstall.exe").exists():
                 subprocess.run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}', timeout=120, check=False)
 
