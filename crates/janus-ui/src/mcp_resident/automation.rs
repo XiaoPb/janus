@@ -459,6 +459,188 @@ mod tests {
         );
     }
 
+    fn wait_lifecycle(
+        app: &mut AppService,
+        keys: &[SessionKey],
+        context: &str,
+        until: impl Fn(&AppService) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !until(app) {
+            assert!(
+                Instant::now() < deadline,
+                "{context}: {:?}",
+                keys.iter()
+                    .map(|key| app.automation_snapshot(*key))
+                    .collect::<Vec<_>>()
+            );
+            app.pump();
+            let now = Instant::now();
+            app.automation_tick_timers(now);
+            app.automation_tick_non_timers(now);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[test]
+    fn silent_trust_expiry_and_revocation_stop_existing_automation_without_clearing_other_owner() {
+        for (mode, revoked) in [
+            ("timer", false),
+            ("timer", true),
+            ("sequence", false),
+            ("sequence", true),
+            ("reply", false),
+            ("reply", true),
+        ] {
+            let now = Instant::now();
+            let mut auth = LocalAuth::default();
+            let (owner, secret) = auth.issue(now).unwrap();
+            let (other, other_secret) = auth.issue(now).unwrap();
+            for (id, token) in [(owner, &secret), (other, &other_secret)] {
+                assert_eq!(
+                    auth.authorize(&format!("Bearer {}", token.expose()), now),
+                    Decision::FirstUse(id)
+                );
+                assert!(auth.approve(id, now));
+            }
+            // Real random local credentials, with test-only fake wall times
+            // reconstructed from the public persistence format.
+            let approved = 1_800_000_000_000u64;
+            let expiry = approved + 15 * 24 * 60 * 60 * 1000;
+            let records = auth
+                .records()
+                .map(|record| {
+                    let mut encoded = serde_json::to_value(record).unwrap();
+                    encoded["approved_unix_ms"] =
+                        json!(approved + if record.id() == owner { 0 } else { 1000 });
+                    serde_json::from_value(encoded).unwrap()
+                })
+                .collect();
+            let auth = LocalAuth::from_records(records, now).unwrap();
+            let mut resident = Resident::default();
+            resident.grants = Some(Arc::new(Mutex::new(auth)));
+            resident.admit_client(owner);
+            resident.admit_client(other);
+            for client in [owner, other] {
+                let response = resident.rpc.handle(client, None,
+                    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}),
+                    now, &json!([]), |_, _| unreachable!());
+                assert_eq!(response.status, 200);
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut app = AppService::with_mode(ServiceMode::Hardware);
+            let mut peers = Vec::new();
+            let mut keys = Vec::new();
+            for client in &mut resident.clients {
+                let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+                let (peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let key = app.session_key(id).unwrap();
+                let mut route = RouteState::new(key, Scope::Tcp, Level::Advanced.permissions());
+                route.owned = true;
+                let (method, args) = match mode {
+                    "timer" => (
+                        "automation_start_timer",
+                        json!({"hex":"41","every_ms":1000,"count":5}),
+                    ),
+                    "sequence" => (
+                        "automation_run_sequence",
+                        json!({"steps":[{"kind":"send","hex":"41"},{"kind":"wait","ms":1000},{"kind":"send","hex":"41"}]}),
+                    ),
+                    "reply" => (
+                        "automation_start_reply",
+                        json!({"rules":[{"mode":"text","pattern":"query","hex":"41","limit":5}],"duration_ms":5000}),
+                    ),
+                    _ => unreachable!(),
+                };
+                let reply = data(call(&mut app, &mut route, method, args));
+                assert_eq!(reply["status"], "running");
+                client.devices.push(DeviceGrant {
+                    id: 1,
+                    label: "fixture".into(),
+                    route,
+                });
+                keys.push(key);
+                peers.push(peer);
+            }
+            if mode == "reply" {
+                for peer in &mut peers {
+                    peer.write_all(b"query").unwrap();
+                }
+            }
+            wait_lifecycle(
+                &mut app,
+                &keys,
+                &format!("{mode} revoked={revoked} initial write"),
+                |app| {
+                    keys.iter().all(|key| {
+                        app.automation_snapshot(*key)
+                            .is_some_and(|s| s.written == 1)
+                    })
+                },
+            );
+            for peer in &mut peers {
+                let mut byte = [0];
+                peer.read_exact(&mut byte).unwrap();
+                assert_eq!(&byte, b"A");
+            }
+            resident.expire_pending_connections_at(Some(expiry - 1));
+            assert_eq!(resident.clients[0].devices.len(), 1);
+            assert!(resident.rpc.has_client_sessions(owner));
+            if revoked {
+                assert!(
+                    resident
+                        .grants
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .revoke(owner)
+                );
+            }
+            resident.expire_pending_connections_at(Some(if revoked { expiry - 1 } else { expiry }));
+            assert!(!resident.rpc.has_client_sessions(owner));
+            assert!(resident.rpc.has_client_sessions(other));
+            assert!(
+                resident.clients[0].devices.is_empty(),
+                "expired or revoked client still owns a route"
+            );
+            assert_eq!(resident.clients[1].devices.len(), 1);
+            // Timers and sequences reach their next write; reply mode receives
+            // another matching request on both sockets. The only remaining
+            // authorized write must come from the other client.
+            if mode == "reply" {
+                // Default reply-rule cooldown is 250ms. A second query inside
+                // it is intentionally ignored by the still-trusted client.
+                std::thread::sleep(Duration::from_millis(300));
+                for peer in &mut peers {
+                    peer.write_all(b"query").unwrap();
+                }
+            }
+            wait_lifecycle(
+                &mut app,
+                &keys,
+                &format!("{mode} revoked={revoked} after trust loss"),
+                |app| {
+                    app.automation_snapshot(keys[0])
+                        .is_some_and(|s| s.state == AutomationState::Stopped)
+                        && app
+                            .automation_snapshot(keys[1])
+                            .is_some_and(|s| s.written >= 2)
+                },
+            );
+            peers[0].set_nonblocking(true).unwrap();
+            let mut byte = [0];
+            assert_eq!(
+                peers[0].read(&mut byte).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            peers[1].read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"A");
+            // The manually created fixture sessions are not closed by token expiry.
+            assert!(keys.iter().all(|key| app.is_connected(key.session_id)));
+        }
+    }
     #[test]
     fn capability_requires_explicit_send_and_receive_for_replies() {
         let global = Level::Advanced.permissions();

@@ -7,12 +7,12 @@ Start **Settings → MCP** in the running Janus desktop app. The listener is off
 | Level | Capabilities |
 | --- | --- |
 | Trusted only (initial default) | Pair the client; no device tools are available. |
-| Read only | List granted devices, see status and read received data. |
-| Device debugging | Read-only capabilities plus send data and open or close locally approved connection profiles. |
+| Read only | List already granted devices, see status and read received data; no direct discovery or opening. |
+| Device debugging | Read-only capabilities plus send data and manage connections, subject to per-client permissions. |
 | Advanced | Device debugging capabilities plus reading UART modem inputs and changing UART DTR/RTS. |
 | Custom | Choose capabilities individually; the tool list reflects the enabled switches. |
 
-An access level limits what clients may do. Enable capabilities separately for each trusted client. Changing or revoking access blocks later calls; a command already handed to a device cannot be recalled. Refresh the client tool list or reconnect after changing levels.
+An access level limits what clients may do. Enable the required direct discovery, connection and data capabilities separately for each trusted client. Enabling a global level alone does not grant device access. Changing or revoking access blocks later calls; a command already handed to a device cannot be recalled. Refresh the client tool list or reconnect after changing levels.
 
 ## Connect an AI client
 
@@ -21,7 +21,7 @@ The status card counts trusted clients. Copy instructions and Copy endpoint do n
 1. Enable MCP, select an access level, and click the client button. Merge the result into the client's local personal configuration. Preserve unrelated servers and remove old authentication fields from the same Janus entry.
 2. Start or reload the client and approve first use in Janus within two minutes, then reconnect. If the invitation expires, copy a fresh configuration to replace it. Select the client and enable only the capabilities it needs.
 3. The copied configuration contains a plaintext token. Do not paste it into chats, command lines, logs, shared settings, or repositories. The separate token button is for manual configuration; copied instructions remain token-free.
-4. A trusted token works across restarts. After 15 days from the last approval, the next request is blocked until you confirm renewal in Janus. Renewal keeps the same token and permissions for another 15 days; declining does not renew it. The client may need to retry or reconnect after approval.
+4. A trusted token works across restarts. After 15 days from the last approval, the next request is blocked until you confirm renewal in Janus. Renewal keeps the same token and permissions for another 15 days; declining does not renew it. The client may need to retry or reconnect after approval. At expiry or revocation, existing automation stops admitting new device writes even if the client is silent or Janus is in the tray. Writes already admitted may settle; other clients and manually opened sessions are not closed. Renewal does not restart prior automation.
 5. Switching MCP off pauses access without deleting trusted clients. Revoke this client token or Revoke all client tokens permanently removes access for the affected tokens. On Windows, minimizing to the tray keeps the listener running; restore the window to approve a first-time request or renewal. Restarting never reopens devices automatically.
 
 | Client | Merge the copied configuration into |
@@ -34,19 +34,23 @@ The status card counts trusted clients. Copy instructions and Copy endpoint do n
 
 *Choose the access level under Local MCP before connecting a client; do not share the invitation token.*
 
+## MCP protocol session lifecycle
+
+A trusted client may maintain up to eight MCP protocol sessions; the listener allows 32 sessions in total. These sessions are distinct from the device handles below. Each session expires after 30 minutes of inactivity. On normal shutdown, a compatible client can release its session by sending a bodyless HTTP `DELETE` to `/mcp`, with its own bearer authorization and the `Mcp-Session-Id` returned at initialization. The response is HTTP 204 on success, 404 for an unknown, expired or other client's session, or 401 when authorization is no longer valid. A 429 initialization response means the client or listener session limit has been reached; close an unused session or wait for idle expiry before retrying. Ending a protocol session does not close devices, cancel their owner leases, or revoke the client token. Use `connection_close` for devices owned by the client and the Janus settings for token revocation.
+
 ## Direct discovery and connections
 
-Under the selected trusted client, enable **Direct discovery and connections**. The global Manage connections switch is still required. Discovery, opening, and direct read/send/line control are separate. When enabled, a capability does not require ticking individual ports or hosts. The settings page does not have a per-device approval list; use the enabled capability to open a new connection. RFC 2217 uses the TCP switch and accepts an IP address or localhost.
+Under the selected trusted client, enable **Direct discovery and connections**. The global Manage connections switch is still required. Discovery, opening, direct read/send/line control, protocol bindings, protocol queries, automation and existing RTT access are separate capabilities. When enabled, a capability does not require ticking individual ports or hosts. The settings page does not have a per-device approval list; use the enabled capability to open a new connection. RFC 2217 uses the TCP switch and accepts an IP address or localhost.
 
 - Serial: discover local ports, then choose one exact port and optional settings (115200, 8N1 by default).
-- BLE (Windows native): scan, poll results, and optionally run GATT inspection for one result. Inspection does not subscribe or write. Open with exact RX/TX characteristic UUIDs or leave both blank for one unambiguous route. Scan results expire after 60 seconds; an inspection result is available for one read.
+- BLE: scan and poll results using an available native adapter. MCP GATT inspection and direct connection currently require Windows (the peripheral-occupancy safety check is unavailable on macOS/Linux and fails closed). Inspection does not subscribe or write. Open with both exact characteristic UUIDs, one UUID plus a unique same-service counterpart, or omit both for the resolver's unambiguous default pair. Scan results expire after 60 seconds; an inspection result is available for one read.
 - TCP/RFC 2217/MQTT: loopback and private addresses by default. Public access needs the separate public-network capability. DNS results are filtered before dialing; TLS still authenticates the original host. Direct public MQTT requires TLS/WSS. MQTT TCP/WS accepts an explicit broker and a single optional WebSocket path; TLS/WSS uses a unique local saved profile for the CA and TLS identity. Choose at least one exact RX or TX topic. TX and RX require their corresponding direct permissions. A new RX connection is not available before a positive SUBACK.
 - For authenticated MQTT, select the saved TLS/WSS profile in the MQTT editor, fill the masked credential fields, then click **Grant current MQTT credentials** for the chosen MCP client. Call mqtt_open with profile_name and authenticated=true. Credentials stay in Janus memory, are scoped to that profile and never returned by MCP. Revoking the grant retires connections using it.
-- For every direct open, poll with the returned profile handle. On success, use the device handle with the existing data tools. Close with connection_close. Removing a capability retires only the relevant client-owned connections; bytes already submitted cannot be recalled. Agent-created profiles are not saved.
+- For every direct open, poll with the returned profile handle. On success, use the device handle with the existing data tools. Close with `connection_close` using the original profile handle, not the device handle. The current settings page uses direct capabilities rather than a per-device approval list. `connection_profiles` lists established or pending profiles; `connection_open` is retained for compatibility and can report an existing open, but creating a new direct connection requires its transport's open tool. Removing a capability retires only the relevant client-owned connections; bytes already submitted cannot be recalled. Agent-created profiles are not saved.
 
 ## Tools and arguments
 
-Each argument list below describes a JSON object. No unknown fields are allowed. A `device` is a positive integer from `devices_list`. It is optional only when the client has exactly one granted route. A `profile` is a positive integer from `connection_profiles`; it is not a device handle. Handles are local to the client and invalidated by revocation, regrant or device reconnection. Every transport tool must match the selected handle's transport.
+Each argument list below describes a JSON object. No unknown fields are allowed. A `device` is a positive integer from `devices_list`. For tools marked `{device?}` or whose arguments include `device?`, it may be omitted only when the client has exactly one granted route. Always supply `device` where the table lists it without `?`. A `profile` is a positive integer returned by a direct open or `connection_profiles`; it is not a device handle. Handles are local to the client and invalidated by revocation, regrant or device reconnection. Every transport tool must match the selected handle's transport.
 
 | Tool | Capability | Arguments | Result |
 | --- | --- | --- | --- |
@@ -77,8 +81,8 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `automation_status` | Run device automation | `{device, run}` | Read your run status and write/match counters on the original device. |
 | `automation_stop` | Run device automation | `{device, run}` | Stop this run; already admitted transport writes may settle. |
 | `devices_list` | Any device capability | `{}` | `devices` array of the caller’s live grants: `device`, `name`, `transport`, `status`, `owned`. |
-| `connection_profiles` | Manage connections | `{}` | `profiles` array: `profile`, `name`, `transport`, `status` (`available`, `connecting`, `connected`), `device` (number or null). |
-| `connection_open` | Manage connections | `{profile}` | `status: "connecting"` (or the already connected handle). |
+| `connection_profiles` | Manage connections | `{}` | Client-owned profiles: `profiles` array: `profile`, `name`, `transport`, `status` (`available`, `connecting`, `connected`), `device` (number or null). |
+| `connection_open` | Manage connections | `{profile}` | Compatibility tool to inspect an existing open; the current settings page does not create individually approved profiles. Direct connections start with their transport's open tool. Returns `status: "connecting"` or the already connected handle. |
 | `connection_poll` | Manage connections | `{profile}` | `status: "connecting"` or `status: "connected"` with `device`. |
 | `connection_close` | Manage connections | `{profile}` | Cancels a pending connection or closes the client-owned session; returns `status: "disconnected"`. |
 | `uart_status`, `tcp_status` | Receive and status | `{device?}` | `rx_bytes`, `tx_bytes` for the live stream. |
@@ -96,16 +100,16 @@ Tool success is wrapped in MCP `content`; the text item contains JSON. A tool fa
 
 ### Connected RTT sessions
 
-Enable **Access connected RTT sessions** for the client, and enable receive and/or send as needed. Open a local J-Link bridge or USB Direct session in Janus first. MCP does not scan or take over a USB probe, or open, close, or rebind this session on the operator’s behalf.
+Enable global **Manage connections** and **Access connected RTT sessions** for the client. For reads or sends, also enable the corresponding global permission and the client's **Read direct connections** or **Send on direct connections**. Open a local J-Link bridge or USB Direct session in Janus first. MCP does not scan or take over a USB probe, or open, close, or rebind this session on the operator’s behalf.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `rtt_discover` | `{}` | Live RTT sessions opened in Janus and their write availability. |
 | `rtt_attach` | `{session}` | This client's `device` handle, without reconnecting. |
-| `rtt_status` | `{device}` | Byte counters. |
-| `rtt_read` | `{device}` | Recent primary Up bytes after authorization, in HEX. |
-| `rtt_send` | `{device, hex}` | Queue a write to the selected Down channel; denied for read-only sessions. |
-| `rtt_poll` | `{device, id}` | Poll the write result; it is not a firmware acknowledgment. |
+| `rtt_status` | `{device?}` | Byte counters. |
+| `rtt_read` | `{device?}` | Recent primary Up bytes after authorization, in HEX. |
+| `rtt_send` | `{device?, hex}` | Queue a write to the selected Down channel; denied for read-only sessions. |
+| `rtt_poll` | `{device?, id}` | Poll the write result; it is not a firmware acknowledgment. |
 
 Extra Up monitors do not feed the MCP primary-channel buffer. Closing the local session or revoking RTT access invalidates its handle. Ordinary TCP permissions do not grant RTT access.
 
@@ -123,26 +127,31 @@ The protocol tools work on a UART, TCP/RFC 2217, BLE or MQTT connection opened b
 
 For MQTT, `protocol_bind` requires the exact RX `topic` acknowledged by the broker. Example: `{"device":1,"topic":"sensor/in","protocol":"json-lines","rule":{"pointer":"/temperature","channel":"temperature"}}`. Each message is decoded independently; text needs no trailing newline, and binary data must contain complete protocol frames. Messages over 2 KiB are counted as `oversized` rather than truncated. Each topic handle keeps 24 decoded records. The decoder adds no subscriptions, never joins multiple messages, and cannot issue typed GH commands over MQTT.
 
-For JSON Lines, set pointer (a JSON Pointer) and channel. For delimiter or regex rules, supply field entries with index/name and optional text=true. Column indices are zero-based and regex captures are one-based. For waveform regex set pattern; for binary waveform set layout and sync. Pass the returned generation to reads and queries. If the cursor expired, use oldest_after to resume explicitly. Only use command IDs from protocol_commands. Firmware/version and register queries for GH3220, and link/register queries for GH RPC, do not include register writes, start/stop or OTA. A transmitted query is not a matched device reply.
+For JSON Lines, set pointer (a JSON Pointer) and channel. For delimiter or regex rules, supply field entries with index/name and optional text=true. Column indices are zero-based and regex captures are one-based. For waveform regex set pattern; for binary waveform set layout and sync. Pass the returned generation to reads and queries. If the cursor expired, use oldest_after to resume explicitly. Only use command IDs from protocol_commands. Read-only command IDs are `gh3220.version` (optional `kind`, default 1), `gh3220.max_len`, `gh3220.opened_func`, `gh3220.reg_read` and `gh3036.link_status`, `gh3036.reg_read`; register reads require `address` and accept optional `count` (1–16, default 1). They do not include register writes, start/stop or OTA. A transmitted query is not a matched device reply.
+
+### Device automation
+
+Enable global **Manage connections** and **Send data**, and the client's **Send on direct connections** and **Run device automation**. Auto-replies and sequence `expect` steps also require global receive and **Read direct connections** with an active matching receive route. Automation runs only on a writable connection opened by this client; it does not attach to borrowed sessions (including RTT) or replace a running app/Lua task. Runs have a bounded lifetime and scope: timer/sequence under the tool limits above, reply duration 100–600000 ms. Reply matching modes are `text`, `hex` and `regex`; each rule has a finite match limit (1–100), cooldown 100–60000 ms (default 250 ms), delay 0–60000 ms (default 0 ms). Revoking the route or releasing the connection drops its automation lease; admitted writes may still settle.
 
 ## Route and connection limits
 
-- **UART:** grant one live stream or approve a local UART configuration. Changing DTR or RTS can affect hardware; only enable Advanced when necessary.
-- **TCP:** grant a client stream, one accepted server peer, or an RFC 2217 client data stream. An accepted peer does not grant its listener or other peers. Approved TCP and RFC 2217 client profiles can open without a prior connection. For RFC 2217, prepare the draft in Janus’s TCP/RFC 2217 page and approve it in MCP settings. Use `tcp_*` for data only; remote serial control and server administration are not exposed.
-- **BLE (Windows):** grant exact RX/TX characteristic paths for a live connection, or approve a profile from Janus’s discovery cache. First scan in Janus and explicitly select both RX and TX characteristic UUIDs. Approval freezes the native device identity and requested UUIDs. On open, Janus resolves the full service/characteristic paths and prefers write with response when supported, otherwise write without response. The receive tool returns only the latest complete packet on the granted RX path. MCP does not autonomously scan.
-- **MQTT:** borrowed routes keep their confirmed exact RX and configured exact TX, with QoS 0 and no retained publishing. Client-owned routes support the advanced options above. Subscribe/unsubscribe only toggles the original receive filter; changing it requires a new connection.
+- **UART:** use `uart_discover` and `uart_open` to establish a client-owned stream. Changing DTR or RTS can affect hardware; only enable Advanced when necessary.
+- **TCP:** use `tcp_open` or `rfc2217_open` to establish a client-owned connection, then `tcp_*` for data only. Remote serial line control and listener/server administration are not exposed. Existing GUI-opened TCP sessions and accepted peers cannot be attached through the current MCP settings.
+- **BLE (native scan; inspection and direct connection currently Windows only):** with **Scan BLE** and **Connect BLE** enabled for the client, call `ble_scan`, poll `ble_scan_results`, optionally inspect GATT with `ble_inspect` / `ble_inspect_result`, then `ble_open` using that client's scan/peer IDs. Supply exact UUIDs, or leave one blank only when its same-service counterpart can be resolved uniquely. Omitting both requires the resolver's unambiguous default pair. Janus resolves the full service/characteristic paths and prefers write with response when supported, otherwise write without response. The receive tool returns only the latest complete packet on the selected RX path. Direct scanning does not require a prior scan in Janus's UI.
+- **MQTT:** create a client-owned connection with `mqtt_open`; existing GUI-opened MQTT connections are not attachable through the current settings. Client-owned routes use the advanced options above. Subscribe/unsubscribe only toggles the original receive filter; changing it requires a new connection.
 - Each client can hold up to eight live handles. A pending open has a 15-second budget; an owned connection lease lasts at most 24 hours. Closing by profile cannot close sessions manually opened in Janus.
-- Protocol binding/decoding and protocol commands, MCP automation, plot access, factory and OTA are not in this catalog. The MCP endpoint exposes neither generic OS commands nor arbitrary files or device endpoints.
+- Protocol binding, decoding, listed read-only queries and bounded device automation are available under the permissions and route restrictions described above. Plot access, recording/replay, Lua execution, factory and OTA tools are not in this resident catalog. The MCP endpoint exposes neither generic OS commands nor arbitrary file operations, and connections are restricted by the enabled capabilities and network scope.
 
 ## Local test and troubleshooting
 
-Use an isolated local TCP echo server or explicitly approved virtual serial pair, not a production device. With the Device debugging level and a locally approved profile, call `connection_profiles`, `connection_open` and `connection_poll`. Using the returned handle, send only a fixture payload such as `{"device":1,"hex":"50494e47"}` via `tcp_send` (replace 1 with the returned handle). Poll the receipt and call `tcp_read` to look for the echo. Close the fixture using the original profile handle.
+Use an isolated local TCP echo server or explicitly approved virtual serial pair, not a production device. With the Device debugging level, enable **Connect TCP**, **Read direct connections** and **Send on direct connections** for the client. Call `tcp_open` (for example `{"host":"127.0.0.1","port":20550}` if your test server listens there), then poll `connection_poll` with the returned `profile`. Using the returned `device`, send only a fixture payload such as `{"device":1,"hex":"50494e47"}` via `tcp_send` (replace 1 with the returned device handle). Poll `tcp_poll` and call `tcp_read` to look for the echo. Close with `connection_close` using the original profile handle. Use `connection_profiles` to list the caller's existing or pending profile handles.
 
 | Symptom | Action |
 | --- | --- |
 | Connection refused | Open Janus and start Local MCP. Check that the client uses the exact loopback URL above. |
 | Unauthorized | Open the Janus window to approve first use or renewal, then retry. A never-approved invitation expires in two minutes and must be replaced; a previously trusted token can renew in place unless revoked. |
+| HTTP 429 on initialize | Release an unused MCP protocol session or wait for idle expiry; do not repeatedly initialize without closing old sessions. |
 | No tools or unknown tool | Check the current level/switches and refresh the tool list. |
 | Unauthorized or stale device/profile | Confirm the calling client's grants; list the current handles again and specify the correct one. |
 | Request not found or empty receive data | Poll promptly with the same client and handle; verify the actual route and whether data arrived after the grant. |
-| Opening hangs or fails | Poll within 15 seconds; check endpoint availability, port ownership and the locally approved profile. |
+| Opening hangs or fails | Poll within 15 seconds; check endpoint availability, port ownership, network scope and the client's enabled capabilities. |

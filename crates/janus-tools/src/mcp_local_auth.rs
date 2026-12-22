@@ -259,10 +259,16 @@ impl LocalAuth {
     }
 
     pub fn is_trusted(&self, id: ClientId) -> bool {
+        self.is_trusted_at(id, unix_ms())
+    }
+
+    /// Evaluate every grant against one wall-clock observation. The resident
+    /// scheduler uses this before submitting autonomous device operations.
+    pub fn is_trusted_at(&self, id: ClientId, wall_ms: Option<u64>) -> bool {
         self.grants.iter().any(|g| {
             g.id == id
                 && g.state == State::Trusted
-                && g.saved.as_ref().is_some_and(|r| r.valid_at(unix_ms()))
+                && g.saved.as_ref().is_some_and(|r| r.valid_at(wall_ms))
         })
     }
 

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 pub const VERSION: &str = "2025-11-25";
 const MAX_SESSIONS: usize = 32;
+const MAX_SESSIONS_PER_CLIENT: usize = 8;
 const MAX_TOOL_NAME: usize = 128;
 const MAX_IDLE: Duration = Duration::from_secs(30 * 60);
 
@@ -83,7 +84,10 @@ impl LocalRpc {
             {
                 return error(id, -32602, "Invalid initialize parameters");
             }
-            if self.sessions.len() >= MAX_SESSIONS {
+            if self.sessions.len() >= MAX_SESSIONS
+                || self.sessions.iter().filter(|s| s.client == client).count()
+                    >= MAX_SESSIONS_PER_CLIENT
+            {
                 return response(429, None);
             }
             let mut bytes = [0u8; 32];
@@ -166,6 +170,10 @@ impl LocalRpc {
         }
     }
 
+    pub fn has_client_sessions(&self, client: ClientId) -> bool {
+        self.sessions.iter().any(|s| s.client == client)
+    }
+
     pub fn revoke_client(&mut self, client: ClientId) {
         self.sessions.retain(|s| s.client != client);
     }
@@ -193,6 +201,89 @@ mod tests {
     use super::*;
     use crate::mcp_local_auth::LocalAuth;
 
+    #[test]
+    fn one_client_cannot_exhaust_global_session_capacity() {
+        let now = Instant::now();
+        let mut auth = LocalAuth::default();
+        let (client, _) = auth.issue(now).unwrap();
+        let (other, _) = auth.issue(now).unwrap();
+        let mut rpc = LocalRpc::default();
+        let init = || {
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}
+            }})
+        };
+        let mut sessions = Vec::new();
+        for _ in 0..8 {
+            let reply = rpc.handle(client, None, init(), now, &json!([]), |_, _| unreachable!());
+            assert_eq!(reply.status, 200);
+            sessions.push(reply.session_id.unwrap());
+        }
+        let excess = rpc.handle(client, None, init(), now, &json!([]), |_, _| unreachable!());
+        assert_eq!(excess.status, 429);
+        let second = rpc.handle(other, None, init(), now, &json!([]), |_, _| unreachable!());
+        assert_eq!(second.status, 200);
+        assert_eq!(rpc.delete(other, &sessions[0], now), 404);
+        assert_eq!(rpc.delete(client, &sessions[0], now), 204);
+        assert_eq!(
+            rpc.handle(client, None, init(), now, &json!([]), |_, _| unreachable!())
+                .status,
+            200
+        );
+
+        let before_idle = now + MAX_IDLE - Duration::from_millis(1);
+        let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"});
+        assert_eq!(
+            rpc.handle(
+                client,
+                Some(&sessions[1]),
+                ping.clone(),
+                before_idle,
+                &json!([]),
+                |_, _| unreachable!()
+            )
+            .status,
+            200
+        );
+        let after_idle = now + MAX_IDLE;
+        assert_eq!(
+            rpc.handle(
+                client,
+                Some(&sessions[2]),
+                ping.clone(),
+                after_idle,
+                &json!([]),
+                |_, _| unreachable!()
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            rpc.handle(
+                client,
+                Some(&sessions[1]),
+                ping.clone(),
+                after_idle,
+                &json!([]),
+                |_, _| unreachable!()
+            )
+            .status,
+            200
+        );
+        rpc.revoke_client(client);
+        assert_eq!(
+            rpc.handle(
+                client,
+                Some(&sessions[1]),
+                ping,
+                after_idle,
+                &json!([]),
+                |_, _| unreachable!()
+            )
+            .status,
+            404
+        );
+    }
     #[test]
     fn initialize_authorized_owner_and_allow_only_registered_tools() {
         let mut auth = LocalAuth::default();

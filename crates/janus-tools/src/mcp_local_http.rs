@@ -31,6 +31,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Call {
     pub body: serde_json::Value,
     pub session_id: Option<String>,
+    /// A bodyless, authenticated HTTP DELETE, not a JSON-RPC tool call.
+    pub delete_session: bool,
 }
 
 pub struct Reply {
@@ -149,11 +151,12 @@ where
     {
         return empty(StatusCode::NOT_FOUND);
     }
-    if request.method() != Method::POST {
+    let delete_session = request.method() == Method::DELETE;
+    if request.method() != Method::POST && !delete_session {
         let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
         response.headers_mut().insert(
             hyper::header::ALLOW,
-            hyper::header::HeaderValue::from_static("POST"),
+            hyper::header::HeaderValue::from_static("POST, DELETE"),
         );
         return response;
     }
@@ -171,23 +174,27 @@ where
         );
         return response;
     };
-    if !one(CONTENT_TYPE).is_some_and(|v| {
-        v.split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("application/json")
-    }) {
+    if !delete_session
+        && !one(CONTENT_TYPE).is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+    {
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    if !one(ACCEPT).is_some_and(|v| {
-        ["application/json", "text/event-stream"]
-            .iter()
-            .all(|media| {
-                v.split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case(media))
-            })
-    }) {
+    if !delete_session
+        && !one(ACCEPT).is_some_and(|v| {
+            ["application/json", "text/event-stream"]
+                .iter()
+                .all(|media| {
+                    v.split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case(media))
+                })
+        })
+    {
         return empty(StatusCode::NOT_ACCEPTABLE);
     }
     let protocol = hyper::header::HeaderName::from_static("mcp-protocol-version");
@@ -207,6 +214,36 @@ where
     } else {
         None
     };
+    // DELETE carries only the validated session header. Reject any body and
+    // route through the same authenticated application dispatcher as POST.
+    if delete_session {
+        if session_id.is_none() {
+            return empty(StatusCode::BAD_REQUEST);
+        }
+        if Limited::new(request.into_body(), 0)
+            .collect()
+            .await
+            .is_err()
+        {
+            return empty(StatusCode::BAD_REQUEST);
+        }
+        return match handler(
+            principal,
+            Call {
+                body: serde_json::Value::Null,
+                session_id,
+                delete_session,
+            },
+        )
+        .await
+        {
+            Ok(reply) if reply.body.is_none() && reply.session_id.is_none() => {
+                empty(StatusCode::NO_CONTENT)
+            }
+            Ok(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
+            Err(error) => empty(error),
+        };
+    }
     if one(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|len| len > MAX_BODY as u64)
@@ -222,7 +259,16 @@ where
     if !body.is_object() {
         return empty(StatusCode::BAD_REQUEST);
     }
-    match handler(principal, Call { body, session_id }).await {
+    match handler(
+        principal,
+        Call {
+            body,
+            session_id,
+            delete_session,
+        },
+    )
+    .await
+    {
         Err(error) => empty(error),
         Ok(reply) => {
             let mut response = if let Some(body) = reply.body {
@@ -324,6 +370,19 @@ mod tests {
                 make("POST", "/mcp?extra", &host, "test-key", "", body),
             ),
             ("405", make("GET", "/mcp", &host, "test-key", "", body)),
+            ("400", make("DELETE", "/mcp", &host, "test-key", "", body)),
+            ("401", make("DELETE", "/mcp", &host, "wrong", "", "")),
+            (
+                "400",
+                make(
+                    "DELETE",
+                    "/mcp",
+                    &host,
+                    "test-key",
+                    "Mcp-Session-Id: duplicate\r\n",
+                    "",
+                ),
+            ),
             ("401", make("POST", "/mcp", &host, "wrong", "", body)),
             (
                 "400",

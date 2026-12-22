@@ -1075,6 +1075,13 @@
               }
             },
             {
+              "id": "mcp-session-lifecycle",
+              "headings": {
+                "zh-CN": "MCP 协议会话生命周期",
+                "en": "MCP protocol session lifecycle"
+              }
+            },
+            {
               "id": "direct-connections",
               "headings": {
                 "zh-CN": "主动发现与连接",

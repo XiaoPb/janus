@@ -679,6 +679,39 @@ impl Resident {
     }
 
     pub(crate) fn expire_pending_connections(&mut self) {
+        self.expire_pending_connections_at(janus_core::time::try_unix_now_ms());
+    }
+    fn expire_pending_connections_at(&mut self, wall_ms: Option<u64>) {
+        // This runs from the app's background entity tick and before each
+        // timer/automation scheduler tick, independent of window rendering.
+        // A silent client must stop submitting new operations at expiry too.
+        // Dropping its route/run lease cancels future writes; transport writes
+        // already admitted can still settle. Do not revoke other owners.
+        if let Some(grants) = self.grants.clone() {
+            let expired = {
+                let auth = grants.lock().ok();
+                self.clients
+                    .iter()
+                    .filter(|client| {
+                        let active = !client.profiles.is_empty()
+                            || !client.devices.is_empty()
+                            || client.scan.is_some()
+                            || client.inspect.is_some()
+                            || client.mqtt_login.is_some()
+                            || self.rpc.has_client_sessions(client.id);
+                        active
+                            && !auth
+                                .as_ref()
+                                .is_some_and(|auth| auth.is_trusted_at(client.id, wall_ms))
+                    })
+                    .map(|client| client.id)
+                    .collect::<Vec<_>>()
+            };
+            // Never hold the auth mutex while retiring owned devices.
+            for owner in expired {
+                self.suspend_client(owner);
+            }
+        }
         for p in self.clients.iter_mut().flat_map(|c| &mut c.profiles) {
             if p.job.as_ref().is_some_and(connection::Job::expired) {
                 p.job = None;
@@ -2265,6 +2298,20 @@ fn start(
                                 let _ = response.send(Err(StatusCode::UNAUTHORIZED));
                                 return true;
                             }
+                            if call.delete_session {
+                                let status = call.session_id.as_deref().map_or(
+                                    StatusCode::BAD_REQUEST.as_u16(),
+                                    |session| app.preferences.mcp_resident.rpc.delete(id, session, Instant::now()),
+                                );
+                                let reply = if status == StatusCode::NO_CONTENT.as_u16() {
+                                    Ok(Reply { body: None, session_id: None })
+                                } else {
+                                    Err(StatusCode::from_u16(status)
+                                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+                                };
+                                let _ = response.send(reply);
+                                return true;
+                            }
                             let mut rpc = std::mem::take(&mut app.preferences.mcp_resident.rpc);
                             let resident = &app.preferences.mcp_resident;
                             let manifest = tools_for(resident.permissions, resident.clients.iter()
@@ -2838,27 +2885,69 @@ mod tests {
 
     #[test]
     fn bilingual_help_catalog_matches_every_shipped_resident_tool() {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
         let catalog = tools_for(Level::Advanced.permissions(), u16::MAX);
-        let names: BTreeSet<_> = catalog
+        let expected: BTreeMap<_, _> = catalog
             .as_array()
             .unwrap()
             .iter()
-            .map(|definition| definition["name"].as_str().unwrap())
+            .map(|definition| {
+                let schema = &definition["inputSchema"];
+                let required: BTreeSet<_> = schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|value| value.as_str().unwrap())
+                    .collect();
+                let optional: BTreeSet<_> = schema["properties"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|properties| properties.keys())
+                    .map(String::as_str)
+                    .filter(|name| !required.contains(name))
+                    .collect();
+                (definition["name"].as_str().unwrap(), (required, optional))
+            })
             .collect();
         for help in [
             include_str!("../../../docs/help/modules/mcp-tools.md"),
             include_str!("../../../docs/help/modules/mcp-tools.en.md"),
         ] {
-            let documented: BTreeSet<_> = help
-                .lines()
-                .filter_map(|line| line.strip_prefix("| `"))
-                .filter_map(|line| line.split('|').next())
-                .flat_map(|cell| cell.split('`').step_by(2))
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .collect();
-            assert_eq!(documented, names);
+            let mut documented = BTreeMap::new();
+            for line in help.lines().filter(|line| line.starts_with("| `")) {
+                let mut columns = line.strip_prefix("| ").unwrap().split('|');
+                // Grouped tools share a row; Chinese/English punctuation differs.
+                let names = columns.next().unwrap().split('`').skip(1).step_by(2);
+                let arguments = columns
+                    .find_map(|cell| cell.trim().strip_prefix("`{")?.strip_suffix("}`"))
+                    .expect("tool row must contain its top-level argument list");
+                let mut required = BTreeSet::new();
+                let mut optional = BTreeSet::new();
+                for argument in arguments
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (destination, name) = if let Some(name) = argument.strip_suffix('?') {
+                        (&mut optional, name)
+                    } else {
+                        (&mut required, argument)
+                    };
+                    assert!(
+                        destination.insert(name),
+                        "duplicate documented argument: {name}"
+                    );
+                }
+                for name in names {
+                    assert!(
+                        documented
+                            .insert(name, (required.clone(), optional.clone()))
+                            .is_none(),
+                        "duplicate documented tool: {name}"
+                    );
+                }
+            }
+            assert_eq!(documented, expected);
         }
     }
 
