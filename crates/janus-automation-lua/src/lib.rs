@@ -202,7 +202,10 @@ impl Host for Preview {
     }
 }
 pub fn worker_path() -> Option<PathBuf> {
-    let p = std::env::current_exe().ok()?.with_file_name(format!(
+    worker_path_for_executable(&std::env::current_exe().ok()?)
+}
+fn worker_path_for_executable(exe: &Path) -> Option<PathBuf> {
+    let p = exe.with_file_name(format!(
         "janus-automation-lua{}",
         std::env::consts::EXE_SUFFIX
     ));
@@ -835,6 +838,31 @@ fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absent_worker_is_disabled_and_only_adjacent_regular_file_is_discovered() {
+        let root = std::env::temp_dir().join(format!(
+            "janus-worker-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let app = root.join(format!("janus-ui{}", std::env::consts::EXE_SUFFIX));
+        let worker = root.join(format!(
+            "janus-automation-lua{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert!(worker_path_for_executable(&app).is_none());
+        std::fs::create_dir(&worker).unwrap();
+        assert!(worker_path_for_executable(&app).is_none());
+        std::fs::remove_dir(&worker).unwrap();
+        std::fs::File::create_new(&worker).unwrap();
+        assert_eq!(worker_path_for_executable(&app), Some(worker.clone()));
+        std::fs::remove_file(worker).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn no_source_or_grants_before_matching_handshake() {
         for peer in ["", "janus/lua-worker/1.0", "janus/lua-host/1.1", READY] {
