@@ -3203,14 +3203,14 @@ fn chart_readout_cursor(
 }
 
 fn chart_readout_background(t: Tokens) -> gpui_kit::Rgba {
-    // The readout overlays the existing plot; keep grid, curves and wallpaper visible.
-    gpui_kit::rgba(t.surface << 8)
+    // Use one translucent theme surface so lines remain visible without overpowering text.
+    gpui_kit::rgba((t.surface << 8) | 160)
 }
 
 #[test]
-fn chart_readout_never_masks_the_existing_plot_background() {
+fn chart_readout_uses_a_translucent_theme_surface() {
     for tokens in [Tokens::LIGHT, Tokens::DARK] {
-        assert_eq!(chart_readout_background(tokens).a, 0.);
+        assert_eq!(chart_readout_background(tokens).a, 160. / 255.);
     }
 }
 

@@ -170,4 +170,4 @@
 
 - GH live plot preset construction must use the ordinary four-trace cap: split the five legacy algorithm slots over two charts, and reserve HRV algorithm slots 0–5 as four RRI traces plus confidence/count. Never infer nonzero values from nearby samples or convert live missing values into zero. Linked algorithm-chart readout shares only the exact source ordinal; the sibling gets a vertical guide and no synthetic pointer Y. Normal legend text is measured by layout and can wrap; bound extreme labels with ellipsis and retain full-name tooltips. Verified against the user's private HRV recording at the source frame; never commit recording data.
 
-- The in-chart cursor readout overlays the plot: use zero-alpha background in both themes rather than a second opaque surface. Keep trace colors, raw values, cursor coordinates, and linked-X behavior unchanged.
+- The in-chart cursor readout overlays the plot: use one translucent theme surface (alpha 160/255) rather than an opaque surface or a fully transparent readout over crossing curves. Keep trace colors, raw values, cursor coordinates, and linked-X behavior unchanged.
