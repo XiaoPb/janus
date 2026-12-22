@@ -1,7 +1,7 @@
 //! Explicit setup for a native RTT session. Rendering never scans or opens a probe.
 use super::*;
 use gpui_kit::{
-    Anchor,
+    Anchor, App,
     component::{
         checkbox::Checkbox,
         menu::{DropdownMenu, PopupMenuItem},
@@ -78,7 +78,7 @@ impl Draft {
         }
     }
 
-    fn target(&self, cx: &Cx<'_>) -> Option<Config> {
+    fn target(&self, cx: &App) -> Option<Config> {
         let chip = self.chip.read(cx).value().trim().to_owned();
         if chip.is_empty() {
             return None;
@@ -108,7 +108,7 @@ impl Draft {
             .then_some(target)
     }
 
-    fn channel_catalog(&self, cx: &Cx<'_>) -> Option<&Catalog> {
+    fn channel_catalog(&self, cx: &App) -> Option<&Catalog> {
         let (key, catalog) = self.catalog.as_ref()?;
         self.target(cx)
             .as_ref()
@@ -130,8 +130,7 @@ impl Draft {
         let options = std::iter::once((None, skip.to_owned()))
             .chain(channels.iter().filter_map(|channel| {
                 let n = u8::try_from(channel.number).ok()?;
-                let name = channel.name.as_deref().unwrap_or("");
-                Some((Some(n), format!("{n} · {name} · {} B", channel.capacity)))
+                Some((Some(n), channel_label(channel)))
             }))
             .collect::<Vec<_>>();
         let selected = optional_channel(field.read(cx).value().trim())
@@ -339,12 +338,10 @@ impl Draft {
                 let Ok(number) = u8::try_from(ch.number) else {
                     continue;
                 };
-                let name = ch.name.as_deref().unwrap_or("");
-                let label = if primary == Some(number) {
-                    format!("{number} · {name} · {}", w("主通道", "Primary"))
-                } else {
-                    format!("{number} · {name}")
-                };
+                let mut label = channel_label(ch);
+                if primary == Some(number) {
+                    label.push_str(w(" · 主通道", " · Primary"));
+                }
                 options = options.child(
                     Checkbox::new(format!("rtt-extra-up-{number}"))
                         .label(label)
@@ -461,22 +458,6 @@ impl Draft {
             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                 app.inspect_rtt_channels(cx)
             }));
-        let summary = self.channel_catalog(cx).map(|catalog| {
-            let source = match parse_location(self.location.read(cx).value().trim()) {
-                Some(Location::Elf(_)) => "ELF/AXF",
-                Some(Location::Address(_)) => w("手动", "Manual"),
-                Some(Location::Quick) => w("快速定位", "Quick locate"),
-                _ => "Auto",
-            };
-            text(
-                format!(
-                    "{} · {source}: {:#X}",
-                    rate_summary(&catalog.rate, en),
-                    catalog.address
-                ),
-                t.ink_muted,
-            )
-        });
         col()
             .gap(px(space::FORM_GAP))
             .child(
@@ -526,7 +507,6 @@ impl Draft {
                 line()
                     .justify_end()
                     .gap(px(space::SM))
-                    .child(div().flex_1().min_w_0().children(summary))
                     .child(inspect)
                     .child(decode)
                     .child(
@@ -608,38 +588,36 @@ pub(super) fn short_rate_summary(rate: &RateInfo) -> String {
     }
 }
 
-fn rate_summary(rate: &RateInfo, en: bool) -> String {
-    let actual = rate.actual_khz;
-    if rate.requested_khz != 0 {
-        return if en {
-            format!("Manual · Actual {actual} kHz")
-        } else {
-            format!("手动 · 实际 {actual} kHz")
-        };
+fn channel_label(channel: &janus_services::rtt::ChannelInfo) -> String {
+    let n = channel.number;
+    let bytes = channel.capacity;
+    match channel
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(name) => format!("{n} · {name} · {bytes} B"),
+        None => format!("{n} · {bytes} B"),
     }
-    match rate.maximum_khz {
-        Some(max) if rate.maximum_at_ceiling => {
-            if en {
-                format!("Auto · Actual {actual} kHz · Max ≥{max} kHz (app limit)")
-            } else {
-                format!("自动 · 实际 {actual} kHz · 上限 ≥{max} kHz（应用检测边界）")
-            }
-        }
-        Some(max) => {
-            if en {
-                format!("Auto · Actual {actual} kHz · Probe max {max} kHz")
-            } else {
-                format!("自动 · 实际 {actual} kHz · 探针上限 {max} kHz")
-            }
-        }
-        None => {
-            if en {
-                format!("Auto · Actual {actual} kHz · Probe max unavailable")
-            } else {
-                format!("自动 · 实际 {actual} kHz · 探针上限不可用")
-            }
-        }
-    }
+}
+
+fn catalog_status(catalog: &Catalog, location: &Location, en: bool) -> String {
+    let source = match location {
+        Location::Auto => "Auto",
+        Location::Quick if en => "Quick locate",
+        Location::Quick => "快速定位",
+        Location::Elf(_) => "ELF/AXF",
+        Location::Address(_) if en => "Manual",
+        Location::Address(_) => "手动",
+    };
+    format!(
+        "Up {} / Down {} · {} · {source}: {:#X}",
+        catalog.up.len(),
+        catalog.down.len(),
+        short_rate_summary(&catalog.rate),
+        catalog.address
+    )
 }
 
 fn parse_speed(value: &str) -> Option<u32> {
@@ -700,6 +678,24 @@ fn probe_selection<'a, T: PartialEq>(
 }
 
 impl JanusApp {
+    pub(crate) fn rtt_setup_status(&self, cx: &App) -> Option<String> {
+        if self.route != Route::Rtt || self.is_mock() || self.devices_ui.active_tab("rtt").is_some()
+        {
+            return None;
+        }
+        let draft = self.devices_ui.network.as_ref()?.rtt_usb.as_ref()?;
+        if !draft.mode_usb {
+            return None;
+        }
+        let catalog = draft.channel_catalog(cx)?;
+        let location = parse_location(draft.location.read(cx).value().trim())?;
+        Some(catalog_status(
+            catalog,
+            &location,
+            self.language == Language::English,
+        ))
+    }
+
     pub(crate) fn set_rtt_usb_mode(&mut self, usb: bool, cx: &mut Cx<'_>) {
         if self.route != Route::Rtt || self.devices_ui.active_tab("rtt").is_some() {
             return;
@@ -915,20 +911,44 @@ mod tests {
             maximum_at_ceiling: false,
         };
         assert_eq!(short_rate_summary(&rate), "1000/2000 kHz");
-        assert_eq!(
-            rate_summary(&rate, true),
-            "Auto · Actual 1000 kHz · Probe max 2000 kHz"
-        );
         rate.maximum_khz = Some(50000);
         rate.maximum_at_ceiling = true;
-        assert!(rate_summary(&rate, true).contains("≥50000 kHz (app limit)"));
         assert_eq!(short_rate_summary(&rate), "1000/≥50000 kHz");
         rate.maximum_khz = None;
         rate.maximum_at_ceiling = false;
-        assert!(rate_summary(&rate, true).contains("Probe max unavailable"));
         assert_eq!(short_rate_summary(&rate), "1000 kHz");
-        rate.requested_khz = 1000;
-        assert_eq!(rate_summary(&rate, true), "Manual · Actual 1000 kHz");
+    }
+
+    #[test]
+    fn setup_footer_counts_dynamic_channels_without_listing_their_descriptors() {
+        let mut catalog = Catalog {
+            address: 0x1234,
+            up: vec![janus_services::rtt::ChannelInfo {
+                number: 17,
+                name: Some("Example channel".into()),
+                capacity: 34567,
+            }],
+            down: Vec::new(),
+            rate: RateInfo {
+                actual_khz: 1234,
+                ..RateInfo::default()
+            },
+        };
+        assert_eq!(
+            catalog_status(&catalog, &Location::Quick, true),
+            "Up 1 / Down 0 · 1234 kHz · Quick locate: 0x1234"
+        );
+        assert_eq!(
+            channel_label(&catalog.up[0]),
+            "17 · Example channel · 34567 B"
+        );
+        catalog.up[0].name = None;
+        assert_eq!(channel_label(&catalog.up[0]), "17 · 34567 B");
+        catalog.down = catalog.up.clone();
+        assert_eq!(
+            catalog_status(&catalog, &Location::Address(0x1234), false),
+            "Up 1 / Down 1 · 1234 kHz · 手动: 0x1234"
+        );
     }
 
     #[test]

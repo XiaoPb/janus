@@ -366,6 +366,7 @@ impl JanusApp {
         &self,
         t: ui::Tokens,
         window: &Window,
+        cx: &App,
     ) -> impl IntoElement + use<> {
         let status = self.tab_status();
         let uart_modem = if !self.is_mock() && self.route == Route::Uart {
@@ -404,7 +405,13 @@ impl JanusApp {
                 format!("{clock} {zone}")
             });
         let mut parts = status.split("    ");
-        let message = parts.next().unwrap_or_default().to_owned();
+        let mut message = parts.next().unwrap_or_default().to_owned();
+        if let Some(rtt) = self.rtt_setup_status(cx) {
+            if !message.is_empty() {
+                message.push_str(" · ");
+            }
+            message.push_str(&rtt);
+        }
         let metrics: Vec<_> = parts.map(str::to_owned).collect();
         let show_detail = !message.is_empty();
         let mode = if crate::synthetic_gh_plot() {
@@ -649,7 +656,7 @@ impl JanusApp {
                                 t,
                                 self.workspace(t, window, cx),
                             ))
-                            .child(self.workspace_status(t, window))
+                            .child(self.workspace_status(t, window, cx))
                             .children(self.searching.then(|| self.search_backdrop(t, cx))),
                     ),
             )

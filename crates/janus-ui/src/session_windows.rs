@@ -1087,7 +1087,7 @@ impl Render for SessionView {
                                     t,
                                     app.workspace(t, window, cx),
                                 ))
-                                .child(app.workspace_status(t, window)),
+                                .child(app.workspace_status(t, window, cx)),
                         )
                         .into_any_element()
                 })
