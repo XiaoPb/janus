@@ -79,6 +79,32 @@ class Packaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "location customization"):
             build.verify_macos_distribution(distribution, "test.janus")
 
+    def test_one_matrix_runner_tests_and_packages_each_platform(self):
+        workflow = (build.ROOT / ".github/workflows/desktop.yml").read_text("utf8")
+        jobs = set(re.findall(r"(?m)^  ([a-z_]+):\s*$", workflow.split("jobs:\n", 1)[1]))
+        self.assertEqual(jobs, {"third_party_licenses", "desktop", "release_eligibility", "minisign_release", "release"})
+        desktop = workflow.split("  desktop:\n", 1)[1].split("  release_eligibility:\n", 1)[0]
+        for step in ("Compile and run noninteractive tests", "test_native_windows_install_upgrade_uninstall",
+                     "cargo build --locked --release -p janus-ui", "scripts/packaging/build.py"):
+            self.assertIn(step, desktop)
+        self.assertLess(desktop.index("test_native_windows_install_upgrade_uninstall"),
+                        desktop.index("Compile and run noninteractive tests"))
+        self.assertLess(desktop.index("Compile and run noninteractive tests"),
+                        desktop.index("cargo build --locked --release -p janus-ui"))
+        self.assertIn("JANUS_BUILD_PACKAGES == 'true'", desktop)
+        self.assertIn("janus-package-${{ github.run_id }}-${{ github.sha }}-${{ runner.os }}-${{ runner.arch }}", desktop)
+        self.assertNotIn("github.run_attempt", workflow)
+        self.assertIn("overwrite: true", desktop)
+        self.assertIn("environment: release-minisign", workflow)
+        gate = workflow.split("  release_eligibility:\n", 1)[1].split("  minisign_release:\n", 1)[0]
+        self.assertIn("actions: read", gate)
+        self.assertIn("checks: read", gate)
+        self.assertNotIn("JANUS_MINISIGN_SECRET_KEY", gate)
+        self.assertIn("!cancelled()", gate)
+        self.assertEqual(workflow.count("JANUS_RELEASE_PLATFORMS: ${{ needs.release_eligibility.outputs.platforms }}"), 2)
+        self.assertEqual(workflow.count("pattern: janus-package-${{ github.run_id }}-${{ github.sha }}-*"), 2)
+        self.assertIn("cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' }}", workflow)
+
     def test_native_installers_offer_location_and_retain_registration(self):
         nsis = (build.PACKAGING / "windows.nsi").read_text("utf8")
         self.assertIn("MUI_PAGE_DIRECTORY", nsis)
@@ -263,6 +289,20 @@ class Packaging(unittest.TestCase):
                 subprocess.run([str(msiexec), "/x", product, "/qn", "/norestart"], timeout=120, check=False)
             if (setup_root / "janus-delivery-kind").exists() and (setup_root / "Uninstall.exe").exists():
                 subprocess.run(f'"{setup_root / "Uninstall.exe"}" /S _?={setup_root}', timeout=120, check=False)
+        # This disposable runner continues with Rust tests and packaging. The
+        # permanent sample components may remain registered, but no installed
+        # Janus delivery marker/path may survive the fixture lifecycle.
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            with self.assertRaises(FileNotFoundError):
+                winreg.OpenKey(winreg.HKEY_CURRENT_USER, setup_key, 0, winreg.KEY_READ | view)
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, msi_key, 0, winreg.KEY_READ | view) as key:
+                    for name in ("Shortcut", "InstallLocation"):
+                        with self.assertRaises(FileNotFoundError):
+                            winreg.QueryValueEx(key, name)
+            except FileNotFoundError:
+                pass
+
 
     def test_windows_packages(self):
         for enabled in (False, True):

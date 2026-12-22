@@ -35,7 +35,7 @@ def verify_manifest(manifest, signature, key):
 
 def sign_manifests(root, out):
     # The artifact layout/checksums must be exact before the key is used.
-    from publish_release import LEGACY_UNSIGNED_TAGS, packages
+    from publish_release import LEGACY_UNSIGNED_TAGS, RunIdentity, packages
 
     if os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF_TYPE") != "tag":
         raise ValueError("Release signing requires a tag push")
@@ -48,7 +48,7 @@ def sign_manifests(root, out):
     if (not secret or not password or "\n" in password or "\r" in password
             or len(secret) > 4096):
         raise ValueError("Release signing credentials are missing or malformed")
-    groups = packages(root, tag[1:], os.environ["GITHUB_RUN_ATTEMPT"])
+    groups = packages(root, tag[1:], RunIdentity.from_env(), selection=os.environ["JANUS_RELEASE_PLATFORMS"])
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory() as temporary:
         key_file = Path(temporary) / "minisign.key"

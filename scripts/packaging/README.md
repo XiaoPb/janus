@@ -5,13 +5,22 @@ then enable **Build portable and installer artifacts after tests**. Branch pushe
 and pull requests only run tests. Manual branch builds can upload Actions
 artifacts, but never publish a Release. A push of a tag matching the workspace
 version (for example `v0.1.0`) runs the publishing pipeline described below.
-All three platform test jobs must pass before packaging starts.
+Each platform uses one hosted matrix job for tests and, only for an explicit
+manual package build or version-tag push, its three release package formats.
+The Ubuntu preparation job generates the shared locked license catalog and
+validates/snapshots tag policy. The Windows runner tests real installer
+lifecycles before Rust tests, then reuses that runner for release packaging.
+All three matrix jobs (including packaging when requested) normally must
+succeed before signing or publishing. The official zero-step Mac capacity
+exception below does not apply to branch or manual preflights. Automatic branch/PR checks never package; newer
+automatic runs may cancel stale checks of the same event/ref, never tag or
+manual builds.
 
 ### Publish a version tag
 
 Only the exact historical tags `v0.1.0` and `v0.2.0` remain exceptions
 for unsigned GitHub releases. Starting with `v0.3.0`, all other tag pushes, including release
-candidates, require Minisign signatures for all three platform manifests.
+candidates, require Minisign signatures for every eligible platform manifest.
 Branch pushes, pull requests, source builds, and the Store pipeline do not
 receive the private key.
 
@@ -31,18 +40,28 @@ receive the private key.
    backup separately. Review the tag SHA and exact signing workflow before
    approving; repository or environment administrators can alter policies.
 4. Push the intended tag. CI requires the tagged commit to be on
-   `origin/master` and all three test jobs to pass. Hosted builders package
-   with the public key only. The protected signer runs on a separate runner,
-   validates all package hashes, signs the three exact SHA256SUMS files, and
+   `origin/master` and the independent platform eligibility gate to pass. Hosted
+   builders package with the public key only. The protected signer runs on a
+   separate runner, validates all package hashes, signs the exact eligible
+   SHA256SUMS files, and
    uploads just their `.minisig` files. The publisher independently checks
    the signatures and every expected package and digest before creating a
    draft. It verifies GitHub's uploaded asset sizes and digests and the tag
    again before publishing. A prerelease version suffix marks the Release
    as a prerelease.
-5. On failure, no incomplete Release is made public. Re-run **all jobs**
-   on the same workflow run to regenerate all artifacts. A retry only resumes
-   its own unchanged draft and only reuses fully verified assets. The
-   workflow does not replace existing public Releases or overwrite draft assets.
+5. On failure, no incomplete Release is made public. Re-run **failed jobs** on
+   the same workflow run: successful platform artifacts from earlier attempts
+   remain valid. Artifacts are scoped by the run ID, exact event SHA and runner
+   OS/architecture; each producer records its checked-out commit, workspace
+   version/tag, platform, Lua flag, attempt and SHA-256 of its checksum manifest
+   in an internal provenance file. The signer and publisher reject mismatched
+   run, commit, version, platform, missing/extra files or invalid actual hashes.
+   A rerun may replace only its own same-run platform artifact. The signature
+   artifact is scoped to that same run/SHA, and its signatures must verify the
+   current actual manifests. Provenance is internal to Actions and is not a
+   public Release asset. A retry only resumes its own unchanged draft and
+   only reuses fully verified assets. The workflow does not replace existing
+   public Releases or overwrite draft assets.
 6. Do not rotate the public variable as a routine step: existing clients pin
    the old key. Coordinate a verified trust migration (or an explicit manual
    update if the old key is compromised) before changing it.
@@ -198,3 +217,20 @@ check the icon/version, save a preference and recording, upgrade and uninstall,
 and confirm the user data survived. Confirm OS signing/notarization expectations
 before any public release. CI checks archive structure and installer generation;
 those checks do not exercise an actual installation.
+
+### Capacity-only Mac exception / macOS 容量例外
+
+Official version tags normally build Windows, Linux and macOS. One independent
+Ubuntu eligibility job reads the exact run's latest Jobs and Checks API data.
+Mac may be omitted only when its official hosted ARM64 allocation failed before
+any runner or step was acquired, and the official annotations unambiguously
+confirm the capacity failure. User cancellation, test/build/package failure,
+ambiguous evidence, and missing Windows/Linux verification block the release.
+Legacy unsigned tags cannot use this exception. The protected signer and
+publisher each require exactly the gate's two or three platform artifact groups,
+checksum files and signatures. Public releases remain immutable: missing Mac
+packages return with a future release, never by rewriting a published tag.
+
+正式标签默认完整发布三个平台。只有 GitHub 官方 ARM64 托管机在执行任何步骤前
+明确分配失败且官方注释完全匹配时，才允许仅发布 Windows、Linux；用户取消、
+真实编译或测试失败、证据不完整，均阻断发布。签名及哈希验证保持不变。

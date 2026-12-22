@@ -1,6 +1,7 @@
 """Offline checks for package verification and the draft-only publish sequence."""
 
 import hashlib
+import json
 import os
 import subprocess
 import tempfile
@@ -8,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from publish_release import PLATFORMS, check_uploads, file_asset, main, packages, publish, release_body
+from publish_release import (PLATFORMS, PROVENANCE, RunIdentity, check_uploads, file_asset,
+                             main, packages, publish, record_provenance, release_body, write_provenance)
 from release_minisign import public_key, sign_manifests
 
 
@@ -16,7 +18,12 @@ TAG = "v0.2.0"
 SIGNED_TAG = "v0.3.0"
 SHA = "1" * 40
 TITLE = f"Janus {TAG}"
-BODY = "reviewed notes\n<!-- exact attempt marker -->"
+BODY = "reviewed notes\n<!-- exact run marker -->"
+RUN_ID = "77"
+
+
+def identity(tag=TAG, attempt=1, *, run_id=RUN_ID, event_sha=SHA, commit=SHA):
+    return RunIdentity(run_id, event_sha, commit, attempt, tag, True)
 
 
 def upload(asset):
@@ -68,13 +75,14 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.make_packages(self.root, TAG)
-        self.groups = packages(self.root, TAG[1:], "1")
+        self.groups = packages(self.root, TAG[1:], identity())
         self.expected = {a.path.name: a for _, group in self.groups for a in group}
 
     @staticmethod
-    def make_packages(root, tag):
-        for runner, platform, _, *suffixes in PLATFORMS:
-            group = root / f"janus-{runner}-1"
+    def make_packages(root, tag, attempts=(1, 1, 1)):
+        for (runner, platform, _, *suffixes), attempt in zip(PLATFORMS, attempts):
+            producer = identity(tag, attempt)
+            group = root / producer.artifact_name(runner)
             group.mkdir()
             stem = f"janus-{tag[1:]}-{platform}"
             assets = []
@@ -85,6 +93,28 @@ class ReleaseTests(unittest.TestCase):
             (group / (stem + "-SHA256SUMS")).write_text(
                 "".join(f"{a.digest}  {a.path.name}\n" for a in assets), encoding="ascii"
             )
+            write_provenance(group, tag[1:], runner, producer)
+
+    def test_trusted_partial_platform_set_is_exact_and_modern_only(self):
+        partial = self.root / "partial"
+        partial.mkdir()
+        self.make_packages(partial, SIGNED_TAG)
+        mac = partial / identity(SIGNED_TAG).artifact_name("macOS-ARM64")
+        holding = self.root / "held-mac"
+        with self.assertRaisesRegex(ValueError, "exact platform artifacts"):
+            packages(partial, SIGNED_TAG[1:], identity(SIGNED_TAG), selection="win-linux-capacity")
+        mac.rename(holding)
+        groups = packages(partial, SIGNED_TAG[1:], identity(SIGNED_TAG), selection="win-linux-capacity")
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(sum(len(items) for _, items in groups), 8)
+        body = release_body("test/janus", SIGNED_TAG, SHA, RUN_ID, "notes", groups, selection="win-linux-capacity")
+        self.assertIn("Mac users should use the previous available version", body)
+        with self.assertRaisesRegex(ValueError, "exact platform artifacts"):
+            packages(partial, SIGNED_TAG[1:], identity(SIGNED_TAG), selection="all")
+        with self.assertRaisesRegex(ValueError, "Invalid trusted release platform"):
+            packages(partial, SIGNED_TAG[1:], identity(SIGNED_TAG), selection="windows-only")
+        with self.assertRaisesRegex(ValueError, "Invalid trusted release platform"):
+            packages(self.root, TAG[1:], identity(), selection="win-linux-capacity")
 
     def run_publish(self, api):
         publish(api, TAG, SHA, TITLE, BODY, self.expected)
@@ -98,12 +128,118 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn(name, body)
             if not name.endswith("SHA256SUMS"):
                 self.assertIn(asset.digest, body)
-        with self.assertRaisesRegex(ValueError, "three platform artifacts"):
-            packages(self.root, TAG[1:], "2")
+        with self.assertRaisesRegex(ValueError, "exact platform artifacts"):
+            packages(self.root, TAG[1:], identity(run_id="78"))
         any_file = next(iter(self.expected.values())).path
         any_file.write_text("tampering")
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
-            packages(self.root, TAG[1:], "1")
+            packages(self.root, TAG[1:], identity())
+
+    def test_same_run_mixed_attempts_are_not_lost(self):
+        # One platform reruns; two prior successful attempts must survive.
+        root = self.root / "mixed"
+        root.mkdir()
+        self.make_packages(root, TAG, attempts=(1, 3, 2))
+        groups = packages(root, TAG[1:], identity(attempt=3))
+        self.assertEqual(sum(len(items) for _, items in groups), 12)
+        self.assertFalse(any(a.path.name == PROVENANCE for _, items in groups for a in items))
+        with self.assertRaisesRegex(ValueError, "producer attempt"):
+            packages(root, TAG[1:], identity(attempt=2))
+
+    def test_annotated_event_sha_and_peeled_commit_are_separate(self):
+        event_sha = "2" * 40
+        annotated = identity(event_sha=event_sha)
+        for runner, *_ in PLATFORMS:
+            previous = self.root / identity().artifact_name(runner)
+            current = self.root / annotated.artifact_name(runner)
+            previous.rename(current)
+            meta = current / PROVENANCE
+            content = json.loads(meta.read_text("utf8"))
+            content["event_sha"] = event_sha
+            meta.write_text(json.dumps(content), "utf8")
+        self.assertEqual(len(packages(self.root, TAG[1:], annotated)), 3)
+        with self.assertRaisesRegex(ValueError, "provenance mismatch"):
+            packages(self.root, TAG[1:], identity(event_sha=event_sha, commit=event_sha))
+
+    def test_reject_wrong_run_sha_commit_schema_and_manifest(self):
+        folder = self.root / identity().artifact_name(PLATFORMS[0][0])
+        path = folder / PROVENANCE
+        original = json.loads(path.read_text("utf8"))
+        for field, invalid in (("run_id", "78"), ("event_sha", "2" * 40), ("commit", "3" * 40),
+                               ("tag", "v0.9.0"), ("version", "0.9.0"), ("runner", "Linux-X64"),
+                               ("platform", "linux-x86_64"), ("with_lua", False), ("schema", 2),
+                               ("schema", True), ("manifest_sha256", "0" * 64), ("attempt", 0),
+                               ("attempt", 2), ("attempt", True)):
+            with self.subTest(field=field, invalid=invalid):
+                path.write_text(json.dumps({**original, field: invalid}), "utf8")
+                with self.assertRaises(ValueError):
+                    packages(self.root, TAG[1:], identity())
+        for invalid in ({**original, "unexpected": 1}, {k: v for k, v in original.items() if k != "commit"}):
+            path.write_text(json.dumps(invalid), "utf8")
+            with self.assertRaises(ValueError):
+                packages(self.root, TAG[1:], identity())
+        path.write_text('{"schema":1,"schema":1}', "utf8")
+        with self.assertRaisesRegex(ValueError, "Duplicate CI provenance"):
+            packages(self.root, TAG[1:], identity())
+        path.write_text(json.dumps(original), "utf8")
+        with self.assertRaisesRegex(ValueError, "exact platform artifacts"):
+            packages(self.root, TAG[1:], identity(event_sha="2" * 40))
+        with self.assertRaisesRegex(ValueError, "provenance mismatch"):
+            packages(self.root, TAG[1:], identity(commit="3" * 40))
+
+    def test_exact_artifact_group_and_internal_file_set(self):
+        runner = PLATFORMS[0][0]
+        folder = self.root / identity().artifact_name(runner)
+        provenance = folder / PROVENANCE
+        saved = provenance.read_bytes()
+        provenance.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing or unexpected release files"):
+            packages(self.root, TAG[1:], identity())
+        provenance.write_bytes(saved)
+        extra = folder / "unknown.exe"
+        extra.write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "Missing or unexpected release files"):
+            packages(self.root, TAG[1:], identity())
+        extra.unlink()
+        duplicate = self.root / (identity().artifact_name(runner) + "-duplicate")
+        duplicate.mkdir()
+        with self.assertRaisesRegex(ValueError, "exact platform artifacts"):
+            packages(self.root, TAG[1:], identity())
+        duplicate.rmdir()
+        old = self.root / f"janus-{runner}-1"
+        folder.rename(old)
+        with self.assertRaisesRegex(ValueError, "exact platform artifacts"):
+            packages(self.root, TAG[1:], identity())
+
+    def test_producer_checks_checkout_and_manual_identity(self):
+        folder = self.root / "producer"
+        folder.mkdir()
+        runner, platform, _, *suffixes = PLATFORMS[0]
+        stem = f"janus-{TAG[1:]}-{platform}"
+        assets = []
+        for suffix in suffixes:
+            package = folder / (stem + suffix)
+            package.write_bytes(b"fixture")
+            assets.append(file_asset(package))
+        (folder / (stem + "-SHA256SUMS")).write_text(
+            "".join(f"{a.digest}  {a.path.name}\n" for a in assets), encoding="ascii")
+        env = dict(GITHUB_RUN_ID=RUN_ID, GITHUB_SHA=SHA, JANUS_RELEASE_COMMIT=SHA,
+                   GITHUB_RUN_ATTEMPT="2", GITHUB_REF_TYPE="branch", GITHUB_REF_NAME="feature/test",
+                   JANUS_WITH_LUA="false", RUNNER_OS="Windows", RUNNER_ARCH="X64")
+        with patch.dict(os.environ, env), patch("publish_release.workspace_version", return_value=TAG[1:]):
+            with patch("publish_release.subprocess.check_output", return_value="3" * 40 + "\n"):
+                with self.assertRaisesRegex(ValueError, "checkout does not match"):
+                    record_provenance(folder)
+            self.assertFalse((folder / PROVENANCE).exists())
+            with patch("publish_release.subprocess.check_output", return_value=SHA + "\n"):
+                record_provenance(folder)
+        metadata = json.loads((folder / PROVENANCE).read_text("utf8"))
+        self.assertEqual(metadata["tag"], "")
+        self.assertEqual(metadata["attempt"], 2)
+        self.assertIs(metadata["with_lua"], False)
+        self.assertEqual(metadata["commit"], SHA)
+        with self.assertRaisesRegex(ValueError, "Lua policy"):
+            RunIdentity(RUN_ID, SHA, SHA, 1, TAG, False).require_version(TAG[1:])
 
     def test_each_additional_format_is_required(self):
         for suffix in (".msi", ".dmg", ".AppImage"):
@@ -113,14 +249,14 @@ class ReleaseTests(unittest.TestCase):
                 asset.path.unlink()
                 try:
                     with self.assertRaisesRegex(ValueError, "Missing or unexpected release files"):
-                        packages(self.root, TAG[1:], "1")
+                        packages(self.root, TAG[1:], identity())
                 finally:
                     asset.path.write_bytes(payload)
 
     def test_signed_release_does_not_fallback(self):
         env = dict(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME=SIGNED_TAG,
                    JANUS_RELEASE_COMMIT=SHA, GITHUB_REPOSITORY="unit/janus",
-                   GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="77")
+                   GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID=RUN_ID, GITHUB_SHA=SHA, JANUS_WITH_LUA="true", JANUS_RELEASE_PLATFORMS="all")
         with patch.dict(os.environ, env), patch("publish_release.tomllib.loads", return_value={
             "workspace": {"package": {"version": SIGNED_TAG[1:]}}
         }):
@@ -154,7 +290,8 @@ class ReleaseTests(unittest.TestCase):
             wrong, _ = keypair("wrong")
             signatures = tmp / "signatures"
             env = dict(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME=SIGNED_TAG,
-                       GITHUB_RUN_ATTEMPT="1", JANUS_UPDATE_MINISIGN_PUBLIC_KEY=key,
+                       GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID=RUN_ID, GITHUB_SHA=SHA, JANUS_RELEASE_COMMIT=SHA,
+                       JANUS_WITH_LUA="true", JANUS_RELEASE_PLATFORMS="all", JANUS_UPDATE_MINISIGN_PUBLIC_KEY=key,
                        JANUS_MINISIGN_SECRET_KEY=secret, JANUS_MINISIGN_PASSWORD=password)
             with patch.dict(os.environ, env):
                 sign_manifests(artifacts, signatures)
@@ -162,10 +299,32 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn("JANUS_MINISIGN_PASSWORD", os.environ)
 
             def verified(key_to_try=key):
-                return packages(artifacts, SIGNED_TAG[1:], "1", signatures=signatures, public_key=key_to_try)
+                return packages(artifacts, SIGNED_TAG[1:], identity(SIGNED_TAG), signatures=signatures, public_key=key_to_try)
 
             groups = verified()
             self.assertEqual(sum(len(files) for _, files in groups), 15)
+            mac_artifact = artifacts / identity(SIGNED_TAG).artifact_name("macOS-ARM64")
+            held_mac = tmp / "held-mac"
+            mac_artifact.rename(held_mac)
+            partial_signatures = tmp / "partial-signatures"
+            with patch.dict(os.environ, dict(env, JANUS_RELEASE_PLATFORMS="win-linux-capacity")):
+                sign_manifests(artifacts, partial_signatures)
+            partial = packages(artifacts, SIGNED_TAG[1:], identity(SIGNED_TAG),
+                               signatures=partial_signatures, public_key=key,
+                               selection="win-linux-capacity")
+            self.assertEqual(sum(len(files) for _, files in partial), 10)
+            with self.assertRaisesRegex(ValueError, "exact platform Minisign signatures"):
+                packages(artifacts, SIGNED_TAG[1:], identity(SIGNED_TAG),
+                         signatures=signatures, public_key=key, selection="win-linux-capacity")
+            held_mac.rename(mac_artifact)
+
+            self.assertEqual(len(packages(artifacts, SIGNED_TAG[1:], identity(SIGNED_TAG, 3),
+                                          signatures=signatures, public_key=key)), 3)
+            extra = signatures / "extra.minisig"
+            extra.write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "exact platform Minisign signatures"):
+                verified()
+            extra.unlink()
             body = release_body("unit/janus", SIGNED_TAG, SHA, "77", "signed release", groups)
             self.assertIn("Minisign:", body)
             self.assertTrue(all(files[-1].path.name in body for _, files in groups))
@@ -175,7 +334,7 @@ class ReleaseTests(unittest.TestCase):
             pkg, manifest, signature = first[0].path, first[-2].path, first[-1].path
             sig_data = signature.read_bytes()
             signature.unlink()
-            with self.assertRaisesRegex(ValueError, "exactly three platform Minisign signatures"):
+            with self.assertRaisesRegex(ValueError, "exact platform Minisign signatures"):
                 verified()
             signature.write_bytes(sig_data)
 
@@ -185,7 +344,15 @@ class ReleaseTests(unittest.TestCase):
             pkg.write_bytes(forged)
             manifest.write_bytes(manifest.read_bytes().replace(
                 original.encode(), hashlib.sha256(forged).hexdigest().encode()))
-            self.assertEqual(len(packages(artifacts, SIGNED_TAG[1:], "1")), 3)
+            # An old provenance record is rejected before signatures. Even a
+            # forged matching provenance still cannot forge the trusted key.
+            with self.assertRaisesRegex(ValueError, "provenance mismatch"):
+                packages(artifacts, SIGNED_TAG[1:], identity(SIGNED_TAG))
+            provenance = manifest.parent / PROVENANCE
+            metadata = json.loads(provenance.read_text("utf8"))
+            metadata["manifest_sha256"] = file_asset(manifest).digest
+            provenance.write_text(json.dumps(metadata), "utf8")
+            self.assertEqual(len(packages(artifacts, SIGNED_TAG[1:], identity(SIGNED_TAG))), 3)
             with self.assertRaisesRegex(ValueError, "Minisign verification failed"):
                 verified()
 

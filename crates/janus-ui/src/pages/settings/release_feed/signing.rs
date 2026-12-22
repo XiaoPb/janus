@@ -35,6 +35,47 @@ pub(super) fn candidate(
     candidate_for(release, version, target()?)
 }
 
+/// A capacity-only partial release may omit every Mac asset. Never hide a
+/// broken Mac package or missing Win/Linux artifact behind an older release.
+/// This is only availability selection; chosen release signatures are still verified.
+pub(super) fn skip_unavailable_mac(
+    release: &Release<serde_json::Value>,
+    version: &Version,
+) -> bool {
+    skip_unavailable_mac_for(release, version, target())
+}
+
+fn skip_unavailable_mac_for(
+    release: &Release<serde_json::Value>,
+    version: &Version,
+    target: Option<PackageTarget>,
+) -> bool {
+    if target != Some(PackageTarget::MacAppleSilicon) {
+        return false;
+    }
+    let Some(assets) = release.assets.as_ref().and_then(|value| value.as_array()) else {
+        return false;
+    };
+    // A recognized capacity-only release publishes exactly two sets of five
+    // assets. Unknown extra files are not a reason to bypass verification.
+    if assets.len() != 10 {
+        return false;
+    }
+    let mac_stem = format!("janus-{version}-macos-aarch64");
+    if assets.iter().any(|asset| {
+        asset
+            .get("name")
+            .and_then(|name| name.as_str())
+            .is_none_or(|name| name.starts_with(&mac_stem))
+    }) {
+        return false;
+    }
+    // A release with missing/malformed other platform metadata is not a
+    // recognized complete two-platform publication.
+    candidate_for(release, version, PackageTarget::WindowsX64).is_some()
+        && candidate_for(release, version, PackageTarget::Ubuntu2404X64).is_some()
+}
+
 fn candidate_for(
     release: &Release<serde_json::Value>,
     version: &Version,
@@ -157,6 +198,146 @@ trusted comment: test fixture only\n\
             &Version::parse("1.1.0").unwrap(),
             PackageTarget::WindowsX64,
         )
+    }
+
+    #[test]
+    fn missing_mac_is_availability_only_and_partial_mac_fails_closed() {
+        let version = Version::parse("1.1.0").unwrap();
+        let mut release = release();
+        let list = release.assets.as_mut().unwrap().as_array_mut().unwrap();
+        for (i, suffix) in [
+            "-portable.tar.gz",
+            ".deb",
+            ".AppImage",
+            "-SHA256SUMS",
+            "-SHA256SUMS.minisig",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let name = format!("janus-{version}-linux-x86_64{suffix}");
+            list.push(json!({
+                "name": name, "state": "uploaded", "size": 100, "id": i+10,
+                "digest": format!("sha256:{}", "ab".repeat(32)),
+                "browser_download_url": format!("{ASSET_ROOT}{TAG}/{name}"),
+            }));
+        }
+        let mac = Some(PackageTarget::MacAppleSilicon);
+        assert!(skip_unavailable_mac_for(&release, &version, mac));
+        release
+            .assets
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"unknown-mac-package.dmg"}));
+        assert!(!skip_unavailable_mac_for(&release, &version, mac));
+        release
+            .assets
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(!skip_unavailable_mac_for(
+            &release,
+            &version,
+            Some(PackageTarget::WindowsX64)
+        ));
+        let mut broken = release.assets.take().unwrap();
+        broken
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":format!("janus-{version}-macos-aarch64-SHA256SUMS")}));
+        release.assets = Some(broken);
+        assert!(!skip_unavailable_mac_for(&release, &version, mac));
+        release
+            .assets
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        release
+            .assets
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(!skip_unavailable_mac_for(&release, &version, mac));
+    }
+
+    #[test]
+    fn mac_selection_uses_only_latest_compatible_newer_release() {
+        use super::super::{Channel, Check, select_entries};
+        let entry = |version: &str, platforms: &[PackageTarget]| {
+            let assets: Vec<_> = PACKAGE_MATRIX
+                .iter()
+                .filter(|row| platforms.contains(&row.0))
+                .flat_map(|(_, platform, forms)| {
+                    forms
+                        .iter()
+                        .copied()
+                        .chain(["-SHA256SUMS", "-SHA256SUMS.minisig"])
+                        .map(move |suffix| {
+                            let name = format!("janus-{version}-{platform}{suffix}");
+                            json!({
+                                "name": name, "state": "uploaded", "size": 100,
+                                "id": 1, "digest": format!("sha256:{}", "ab".repeat(32)),
+                                "browser_download_url": format!("{ASSET_ROOT}v{version}/{name}"),
+                            })
+                        })
+                })
+                .enumerate()
+                .map(|(i, mut asset)| {
+                    asset["id"] = json!(i + 1);
+                    asset
+                })
+                .collect();
+            json!({"tag_name":format!("v{version}"),"html_url":format!("{TAG_ROOT}v{version}"),
+                   "draft":false,"prerelease":false,"assets":assets})
+        };
+        let mac = PackageTarget::MacAppleSilicon;
+        let partial = entry(
+            "1.2.0",
+            &[PackageTarget::WindowsX64, PackageTarget::Ubuntu2404X64],
+        );
+        let before = entry("1.1.0", &[mac]);
+        let select = |entries: serde_json::Value, installed| {
+            select_entries(
+                &serde_json::to_vec(&entries).unwrap(),
+                Channel::Stable,
+                installed,
+                Some(|r: &Release<serde_json::Value>, v: &Version| candidate_for(r, v, mac)),
+                |r, v| !skip_unavailable_mac_for(r, v, Some(mac)),
+            )
+            .unwrap()
+        };
+        let (check, candidate) = select(json!([before, partial]), "1.0.0");
+        assert!(matches!(check, Check::Available { tag, .. } if tag == "v1.1.0"));
+        assert!(candidate.is_some());
+        let (check, candidate) = select(json!([before, partial]), "1.1.0");
+        assert_eq!(check, Check::Current);
+        assert!(candidate.is_none());
+        let (check, candidate) = select(json!([partial]), "1.1.0");
+        assert_eq!(check, Check::Empty);
+        assert!(candidate.is_none());
+
+        let mut broken = partial.clone();
+        broken["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"janus-1.2.0-macos-aarch64.dmg"}));
+        let (check, candidate) = select(json!([before, broken]), "1.0.0");
+        assert!(matches!(check, Check::Available { tag, .. } if tag == "v1.2.0"));
+        assert!(
+            candidate.is_none(),
+            "partial Mac must fail closed, not choose the older Mac build"
+        );
+        let (check, candidate) = select(json!([before, partial, partial]), "1.0.0");
+        assert!(matches!(check, Check::Available { tag, .. } if tag == "v1.2.0"));
+        assert!(candidate.is_none(), "duplicate newest tag must fail closed");
     }
 
     #[test]

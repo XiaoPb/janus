@@ -121,6 +121,7 @@ async fn fetch_verified(
         channel,
         env!("CARGO_PKG_VERSION"),
         Some(signing::candidate),
+        |release, version| !signing::skip_unavailable_mac(release, version),
     )?;
     if matches!(check, Check::Available { .. }) {
         let candidate = candidate.ok_or(FeedError::UnverifiableRelease)?;
@@ -466,12 +467,14 @@ fn select_with_package(
             Some(|release: &Release<serde_json::Value>, version: &Version| {
                 advertised_package(release, version, target, form)
             }),
+            |_, _| true,
         ),
         None => select_entries::<serde::de::IgnoredAny, AdvertisedPackage>(
             body,
             channel,
             installed,
             None::<fn(&Release<serde::de::IgnoredAny>, &Version) -> Option<AdvertisedPackage>>,
+            |_, _| true,
         ),
     }
 }
@@ -481,6 +484,7 @@ fn select_entries<A: serde::de::DeserializeOwned, T>(
     channel: Channel,
     installed: &str,
     package: Option<impl FnOnce(&Release<A>, &Version) -> Option<T>>,
+    eligible: impl Fn(&Release<A>, &Version) -> bool,
 ) -> Result<(Check, Option<T>), FeedError> {
     let current = Version::parse(installed).map_err(|_| FeedError::Invalid)?;
     let entries: Vec<Release<A>> = serde_json::from_slice(body).map_err(|_| FeedError::Invalid)?;
@@ -514,6 +518,10 @@ fn select_entries<A: serde::de::DeserializeOwned, T>(
         // Only a canonical URL for this exact repository and parsed SemVer tag is trusted.
         if release.html_url != format!("{TAG_ROOT}{tag}") {
             return Err(FeedError::Invalid);
+        }
+        // An ambiguous duplicate must never become a silent fallback.
+        if !ambiguous_tags.contains(tag) && !eligible(&release, &version) {
+            continue;
         }
         if best
             .as_ref()

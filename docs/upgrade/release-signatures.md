@@ -105,3 +105,26 @@ continue signed release checks and manual download until a native installer
 adapter is independently validated.
 
 For first installation, choose an empty dedicated folder; never install over a portable copy or another delivery. Windows custom paths are accepted only with the matching current-user installer registration and delivery marker. Legacy fixed-path registrations stay compatible. Silent native updates receive the exact existing destination and must not relocate the installation.
+
+### CI partial retry and artifact identity
+
+All three platforms test and package on the same per-platform matrix runner when an explicit package build or version tag requests packages. Signing remains on a separate protected runner. Stable Actions artifact names bind the workflow run ID, exact event SHA and runner platform. An internal producer provenance record additionally binds the verified checkout commit, workspace version/tag, Lua Worker choice, producer attempt and manifest SHA-256. Older successful platform attempts may be reused only within that same run/commit; the signer and publisher independently validate the exact package sets, every actual hash and provenance, and the publisher verifies the current Minisign signatures. The provenance file is not a public release asset; public asset names and update trust rules are unchanged. Failed jobs can be retried without rebuilding already successful platforms.
+
+## macOS 托管机容量例外 / macOS runner capacity exception
+
+独立的只读发布资格门禁仅在 GitHub 官方 ARM64 托管机于执行任何步骤前明确分配失败时，
+才允许发布 Windows、Linux 两个平台。Windows、Linux 的完整签名与哈希校验仍是必需条件；
+发布标题和正文会说明 macOS 暂缺，已公开的 Release 不修改。Mac 更新器只在本版本完全没有
+Mac 资产且恰好存在 Windows、Linux 两个完整平台资产集合时跳过它。任何 Mac 资产存在但不完整，
+仍必须停止；选中的较新兼容版本继续按原规则验 Minisign 签名。已发布的旧 Mac 客户端需等到
+下一次包含 Mac 的版本才能获得这一兼容性改进。
+
+The independent read-only release eligibility gate may authorize two-platform
+publication solely for the official zero-step hosted ARM64 allocation failure.
+Windows and Linux still require the complete signed asset sets; Mac absence is
+explicitly stated in title and notes. Existing public releases are not modified.
+The Mac updater skips a release only if no Mac asset exists and the complete
+other platform asset metadata is present. Any advertised incomplete Mac assets
+still fail closed, and the chosen compatible newer release retains unchanged
+Minisign verification. Existing older Mac clients require a later Mac build
+to receive this compatibility behavior.

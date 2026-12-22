@@ -16,118 +16,49 @@ on:
 permissions:
   contents: read
 
+# Only superseded automatic branch/PR runs can be cancelled. Manual builds and
+# tags have distinct run groups; release jobs retain their own tag serialization.
+concurrency:
+  group: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && format('janus-run-{0}', github.run_id) || format('janus-ci-{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' }}
+
 # Official version tags always include the Lua worker. Manual preflights may
 # still exercise a core-only build. Use one flag for test and packaging jobs.
 env:
   JANUS_WITH_LUA: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.with_lua) && 'true' || 'false' }}
+  JANUS_BUILD_PACKAGES: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.build_packages)) && 'true' || 'false' }}
 
 jobs:
   third_party_licenses:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Fetch locked dependencies for all shipped targets
-        run: |
-          rustup show
-          cargo fetch --locked \
-            --target x86_64-pc-windows-msvc \
-            --target aarch64-apple-darwin \
-            --target x86_64-unknown-linux-gnu
-      - name: Generate the third-party license catalog
-        env:
-          CARGO_NET_OFFLINE: 'true'
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: |
-          python scripts/test_third_party_licenses.py
-          python scripts/third-party-licenses.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: janus-third-party-catalog
-          path: target/third-party/catalog.json
-          if-no-files-found: error
-          # A partial retry can reuse the successful generator's artifact; a
-          # complete retry replaces it with the same locked run's fresh result.
-          overwrite: true
-          retention-days: 30
-
-  desktop:
-    needs: third_party_licenses
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Install Linux desktop build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential clang libclang-dev pkg-config libdbus-1-dev libudev-dev libfontconfig1-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libegl1-mesa-dev libvulkan-dev
-      - name: Use the repository's pinned Rust toolchain
-        run: rustup show
-      - name: Check formatting
-        run: cargo fmt --check -p janus-core -p janus-transports -p janus-protocols -p janus-services -p janus-tools -p janus-ui
-      - name: Prepare physical temporary directory for macOS tests
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          # The recording path checks intentionally reject symlink components such as /var.
-          test_tmp="$(mktemp -d "${RUNNER_TEMP}/janus-tests.XXXXXX")"
-          test_tmp="$(cd "$test_tmp" && pwd -P)"
-          printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
-        with:
-          name: janus-third-party-catalog
-          path: ${{ runner.temp }}/janus-third-party-catalog
-      - name: Use the generated license catalog
-        env:
-          JANUS_LICENSE_CATALOG: ${{ runner.temp }}/janus-third-party-catalog/catalog.json
-        run: >-
-          python -c "import os, shutil, json, hashlib; from pathlib import Path;
-          source = Path(os.environ['JANUS_LICENSE_CATALOG']);
-          lock = Path('Cargo.lock').read_bytes().replace(bytes([13,10]), bytes([10]));
-          assert json.loads(source.read_text(encoding='utf-8'))['lock'] == hashlib.sha256(lock).hexdigest(), 'License catalog does not match Cargo.lock';
-          output = Path('target/third-party/catalog.json');
-          output.parent.mkdir(parents=True, exist_ok=True);
-          shutil.copyfile(source, output)"
-      - name: Compile and run noninteractive tests
-        run: cargo test --workspace --all-features --locked
-      - name: Install pinned Minisign for release tests
-        if: runner.os == 'Linux'
-        run: bash scripts/packaging/install_minisign.sh
-      - name: Verify release publisher offline
-        if: runner.os == 'Linux'
-        run: python3 scripts/packaging/test_publish_release.py
-
-  release_preflight:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     outputs:
+      commit: ${{ steps.identity.outputs.commit }}
       legacy_unsigned: ${{ steps.tag_policy.outputs.legacy_unsigned }}
       minisign_public_key: ${{ steps.tag_policy.outputs.minisign_public_key }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify workflow checkout identity
+        id: identity
+        run: |
+          set -euo pipefail
+          checked_out=$(git rev-parse 'HEAD^{commit}')
+          event_commit=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          test "$checked_out" = "$event_commit"
+          printf 'commit=%s\n' "$checked_out" >> "$GITHUB_OUTPUT"
       - name: Validate tag and snapshot public release key
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         id: tag_policy
         env:
           JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ vars.JANUS_UPDATE_MINISIGN_PUBLIC_KEY }}
         run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
+          git merge-base --is-ancestor "$(git rev-parse 'HEAD^{commit}')" refs/remotes/origin/master
           python3 - <<'PY'
           import os
           import re
@@ -148,38 +79,32 @@ jobs:
               print(f"legacy_unsigned={str(unsigned).lower()}", file=output)
               print(f"minisign_public_key={key}", file=output)
           PY
-
-  windows_installer_fixtures:
-    # Native installers are tested before any expensive Rust packaging build.
-    # This runner is disposable, and test_build refuses pre-existing Janus registrations.
-    runs-on: windows-latest
-    timeout-minutes: 10
-    env:
-      JANUS_NATIVE_INSTALLERS: 'true'
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Locate or install NSIS
+      - name: Fetch locked dependencies for all shipped targets
         run: |
-          $nsis = "${env:ProgramFiles(x86)}\NSIS"
-          if (!(Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
-          if (!(Test-Path "$nsis\makensis.exe")) { throw "NSIS not found" }
-          $nsis >> $env:GITHUB_PATH
-      - run: python scripts/packaging/test_build.py Packaging.test_native_windows_install_upgrade_uninstall
+          rustup show
+          cargo fetch --locked \
+            --target x86_64-pc-windows-msvc \
+            --target aarch64-apple-darwin \
+            --target x86_64-unknown-linux-gnu
+      - name: Generate the third-party license catalog
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python scripts/test_third_party_licenses.py
+          python scripts/third-party-licenses.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janus-catalog-${{ github.run_id }}-${{ github.sha }}
+          path: target/third-party/catalog.json
+          if-no-files-found: error
+          # A partial retry can reuse the successful generator's artifact; a
+          # complete retry replaces it with the same locked run's fresh result.
+          overwrite: true
+          retention-days: 30
 
-  package:
-    needs: [third_party_licenses, desktop, release_preflight, windows_installer_fixtures]
-    if: >-
-      ${{ !cancelled() && needs.third_party_licenses.result == 'success' &&
-      needs.desktop.result == 'success' &&
-      needs.windows_installer_fixtures.result == 'success' &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
-        needs.release_preflight.result == 'success') ||
-       (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.build_packages)) }}
+  desktop:
+    needs: third_party_licenses
     strategy:
       fail-fast: false
       matrix:
@@ -187,9 +112,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      JANUS_EXPANDED_PACKAGES: 'true'
-      JANUS_REQUIRE_SIGNED_UPDATES: ${{ needs.release_preflight.outputs.legacy_unsigned == 'false' && 'true' || 'false' }}
-      JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.release_preflight.outputs.minisign_public_key }}
+      JANUS_RELEASE_COMMIT: ${{ needs.third_party_licenses.outputs.commit }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -197,9 +120,36 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Verify checkout matches prepared commit
+        run: >-
+          python -c "import os, subprocess;
+          actual = subprocess.check_output(['git', 'rev-parse', 'HEAD^{commit}'], text=True).strip();
+          assert actual == os.environ['JANUS_RELEASE_COMMIT'], 'Desktop checkout does not match prepared commit'"
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          extra=()
+          if [[ "$JANUS_BUILD_PACKAGES" == "true" ]]; then
+            extra=(dpkg-dev desktop-file-utils squashfs-tools)
+          fi
+          sudo apt-get install -y "${extra[@]}" build-essential clang libclang-dev pkg-config libdbus-1-dev libudev-dev libfontconfig1-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libegl1-mesa-dev libvulkan-dev
+      - name: Use the repository's pinned Rust toolchain
+        run: rustup show
+      - name: Check formatting
+        run: cargo fmt --check -p janus-core -p janus-transports -p janus-protocols -p janus-services -p janus-tools -p janus-ui
+      - name: Prepare physical temporary directory for macOS tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # The recording path checks intentionally reject symlink components such as /var.
+          test_tmp="$(mktemp -d "${RUNNER_TEMP}/janus-tests.XXXXXX")"
+          test_tmp="$(cd "$test_tmp" && pwd -P)"
+          printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
-          name: janus-third-party-catalog
+          name: janus-catalog-${{ github.run_id }}-${{ github.sha }}
           path: ${{ runner.temp }}/janus-third-party-catalog
       - name: Use the generated license catalog
         env:
@@ -212,13 +162,46 @@ jobs:
           output = Path('target/third-party/catalog.json');
           output.parent.mkdir(parents=True, exist_ok=True);
           shutil.copyfile(source, output)"
-      - name: Install Linux build and packaging dependencies
+      - name: Locate or install NSIS
+        if: runner.os == 'Windows'
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "$nsis\makensis.exe")) { throw "NSIS not found" }
+          $nsis >> $env:GITHUB_PATH
+      - name: Verify native Windows installer lifecycle
+        if: runner.os == 'Windows'
+        env:
+          JANUS_NATIVE_INSTALLERS: 'true'
+        run: python scripts/packaging/test_build.py Packaging.test_native_windows_install_upgrade_uninstall
+      - name: Verify packaging and workflow contracts
+        run: python scripts/packaging/test_build.py
+      - name: Compile and run noninteractive tests
+        run: cargo test --workspace --all-features --locked
+      - name: Install pinned Minisign for release tests
+        if: runner.os == 'Linux'
+        run: bash scripts/packaging/install_minisign.sh
+      - name: Verify release publisher offline
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y dpkg-dev desktop-file-utils squashfs-tools build-essential clang libclang-dev pkg-config libdbus-1-dev libudev-dev libfontconfig1-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libegl1-mesa-dev libvulkan-dev
+          python3 scripts/packaging/test_publish_release.py
+          python3 scripts/packaging/test_release_eligibility.py
+      - name: Inspect macOS disk before package build
+        if: runner.os == 'macOS' && env.JANUS_BUILD_PACKAGES == 'true'
+        shell: bash
+        run: |
+          df -h . "$RUNNER_TEMP"
+          du -sh target/debug
+      - name: Reclaim runner-local debug build after tests
+        if: env.JANUS_BUILD_PACKAGES == 'true'
+        run: >-
+          python -c "import os, shutil; from pathlib import Path;
+          root = Path.cwd().resolve(); target = root / 'target/debug';
+          assert os.environ.get('GITHUB_ACTIONS') == 'true' and root == Path(os.environ['GITHUB_WORKSPACE']).resolve(), 'Not a CI workspace';
+          assert target.resolve() == target and not target.is_symlink(), 'Unexpected debug target path';
+          shutil.rmtree(target) if target.exists() else None"
       - name: Verify pinned AppImage tools
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.JANUS_BUILD_PACKAGES == 'true'
         shell: bash
         run: |
           tools="$(mktemp -d "${RUNNER_TEMP}/janus-appimage.XXXXXX")"
@@ -233,20 +216,20 @@ jobs:
           )
           chmod +x "$tools/appimagetool" "$tools/runtime"
           printf 'JANUS_APPIMAGETOOL=%s/appimagetool\nJANUS_APPIMAGE_RUNTIME=%s/runtime\n' "$tools" "$tools" >> "$GITHUB_ENV"
-      - name: Locate or install NSIS
-        if: runner.os == 'Windows'
-        run: |
-          $nsis = "${env:ProgramFiles(x86)}\NSIS"
-          if (!(Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
-          if (!(Test-Path "$nsis\makensis.exe")) { throw "NSIS not found" }
-          $nsis >> $env:GITHUB_PATH
-      - run: rustup show
-      - run: cargo build --locked --release -p janus-ui --bin janus-ui
+      - name: Build release executable
+        if: env.JANUS_BUILD_PACKAGES == 'true'
+        env:
+          JANUS_REQUIRE_SIGNED_UPDATES: ${{ needs.third_party_licenses.outputs.legacy_unsigned == 'false' && 'true' || 'false' }}
+          JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.third_party_licenses.outputs.minisign_public_key }}
+        run: cargo build --locked --release -p janus-ui --bin janus-ui
       - name: Build Lua worker
-        if: env.JANUS_WITH_LUA == 'true'
+        if: env.JANUS_BUILD_PACKAGES == 'true' && env.JANUS_WITH_LUA == 'true'
+        env:
+          JANUS_REQUIRE_SIGNED_UPDATES: ${{ needs.third_party_licenses.outputs.legacy_unsigned == 'false' && 'true' || 'false' }}
+          JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.third_party_licenses.outputs.minisign_public_key }}
         run: cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
       - name: Reclaim macOS packaging runner build intermediates
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && env.JANUS_BUILD_PACKAGES == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -267,24 +250,64 @@ jobs:
           echo "After releasing Cargo intermediates:"
           du -sh target/release
           df -h . "$RUNNER_TEMP"
-      - run: python scripts/packaging/test_build.py
-      - run: python scripts/packaging/build.py
+      - name: Build verified platform packages
+        if: env.JANUS_BUILD_PACKAGES == 'true'
         env:
-          JANUS_WINDOWS_SIGNING: ${{ needs.release_preflight.outputs.legacy_unsigned == 'false' && 'minisign' || 'unsigned' }}
-          JANUS_APPROVED_UNSIGNED_WINDOWS: ${{ needs.release_preflight.outputs.legacy_unsigned }}
+          JANUS_EXPANDED_PACKAGES: 'true'
+          JANUS_REQUIRE_SIGNED_UPDATES: ${{ needs.third_party_licenses.outputs.legacy_unsigned == 'false' && 'true' || 'false' }}
+          JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.third_party_licenses.outputs.minisign_public_key }}
+          JANUS_WINDOWS_SIGNING: ${{ needs.third_party_licenses.outputs.legacy_unsigned == 'false' && 'minisign' || 'unsigned' }}
+          JANUS_APPROVED_UNSIGNED_WINDOWS: ${{ needs.third_party_licenses.outputs.legacy_unsigned }}
+        run: python scripts/packaging/build.py
+      - name: Record exact package producer and manifest identity
+        if: env.JANUS_BUILD_PACKAGES == 'true'
+        run: python scripts/packaging/publish_release.py --record-provenance target/packages
       - uses: actions/upload-artifact@v4
+        if: env.JANUS_BUILD_PACKAGES == 'true'
         with:
-          name: janus-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
+          name: janus-package-${{ github.run_id }}-${{ github.sha }}-${{ runner.os }}-${{ runner.arch }}
           path: target/packages/*
           if-no-files-found: error
+          # Stable per run/SHA/platform: only this same trusted job replaces it.
+          overwrite: true
           compression-level: 0
 
+  release_eligibility:
+    needs: [third_party_licenses, desktop]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.third_party_licenses.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    outputs:
+      platforms: ${{ steps.eligibility.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify official release platform eligibility
+        id: eligibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JANUS_RELEASE_COMMIT: ${{ needs.third_party_licenses.outputs.commit }}
+          JANUS_LEGACY_UNSIGNED_RELEASE: ${{ needs.third_party_licenses.outputs.legacy_unsigned }}
+        run: |
+          test "$(git rev-parse 'HEAD^{commit}')" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          test "$(git rev-parse 'HEAD^{commit}')" = "$JANUS_RELEASE_COMMIT"
+          git merge-base --is-ancestor "$JANUS_RELEASE_COMMIT" refs/remotes/origin/master
+          python3 scripts/packaging/release_eligibility.py
 
   minisign_release:
-    needs: [release_preflight, package]
+    needs: [third_party_licenses, release_eligibility]
     if: >-
-      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
-      needs.release_preflight.outputs.legacy_unsigned == 'false'
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.release_eligibility.result == 'success' &&
+      needs.third_party_licenses.outputs.legacy_unsigned == 'false' }}
     runs-on: ubuntu-24.04
     environment: release-minisign
     timeout-minutes: 20
@@ -294,37 +317,43 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify release checkout
+        env:
+          JANUS_PREPARED_COMMIT: ${{ needs.third_party_licenses.outputs.commit }}
         run: |
           test "$(git rev-parse 'HEAD^{commit}')" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          test "$(git rev-parse 'HEAD^{commit}')" = "$JANUS_PREPARED_COMMIT"
           git merge-base --is-ancestor "$(git rev-parse 'HEAD^{commit}')" refs/remotes/origin/master
       - name: Install pinned Minisign
         run: bash scripts/packaging/install_minisign.sh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: janus-*-${{ github.run_attempt }}
+          pattern: janus-package-${{ github.run_id }}-${{ github.sha }}-*
+          merge-multiple: false
           path: target/release-assets
-      - name: Sign and verify three release checksum manifests
+      - name: Sign and verify eligible release checksum manifests
         env:
-          JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.release_preflight.outputs.minisign_public_key }}
+          JANUS_RELEASE_COMMIT: ${{ needs.third_party_licenses.outputs.commit }}
+          JANUS_RELEASE_PLATFORMS: ${{ needs.release_eligibility.outputs.platforms }}
+          JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.third_party_licenses.outputs.minisign_public_key }}
           JANUS_MINISIGN_SECRET_KEY: ${{ secrets.JANUS_MINISIGN_SECRET_KEY }}
           JANUS_MINISIGN_PASSWORD: ${{ secrets.JANUS_MINISIGN_PASSWORD }}
         run: python3 scripts/packaging/release_minisign.py target/release-assets target/release-signatures
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: minisign-${{ github.run_attempt }}
+          name: janus-minisign-${{ github.run_id }}-${{ github.sha }}
           path: target/release-signatures/*.minisig
           if-no-files-found: error
+          overwrite: true
 
 
   release:
-    needs: [desktop, release_preflight, package, minisign_release]
+    needs: [release_eligibility, third_party_licenses, minisign_release]
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
-      needs.desktop.result == 'success' && needs.release_preflight.result == 'success' &&
-      needs.package.result == 'success' &&
-      ((needs.release_preflight.outputs.legacy_unsigned == 'true' &&
+      needs.release_eligibility.result == 'success' && needs.third_party_licenses.result == 'success' &&
+      ((needs.third_party_licenses.outputs.legacy_unsigned == 'true' &&
         needs.minisign_release.result == 'skipped') ||
-       (needs.release_preflight.outputs.legacy_unsigned == 'false' &&
+       (needs.third_party_licenses.outputs.legacy_unsigned == 'false' &&
         needs.minisign_release.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -340,25 +369,28 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: janus-*-${{ github.run_attempt }}
+          pattern: janus-package-${{ github.run_id }}-${{ github.sha }}-*
+          merge-multiple: false
           path: target/release-assets
       - name: Install pinned Minisign
-        if: needs.release_preflight.outputs.legacy_unsigned == 'false'
+        if: needs.third_party_licenses.outputs.legacy_unsigned == 'false'
         run: bash scripts/packaging/install_minisign.sh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: needs.release_preflight.outputs.legacy_unsigned == 'false'
+        if: needs.third_party_licenses.outputs.legacy_unsigned == 'false'
         with:
-          name: minisign-${{ github.run_attempt }}
+          name: janus-minisign-${{ github.run_id }}-${{ github.sha }}
           path: target/release-signatures
       - name: Verify, compose and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.release_preflight.outputs.minisign_public_key }}
-          JANUS_LEGACY_UNSIGNED_RELEASE: ${{ needs.release_preflight.outputs.legacy_unsigned }}
+          JANUS_PREPARED_COMMIT: ${{ needs.third_party_licenses.outputs.commit }}
+          JANUS_RELEASE_PLATFORMS: ${{ needs.release_eligibility.outputs.platforms }}
+          JANUS_UPDATE_MINISIGN_PUBLIC_KEY: ${{ needs.third_party_licenses.outputs.minisign_public_key }}
+          JANUS_LEGACY_UNSIGNED_RELEASE: ${{ needs.third_party_licenses.outputs.legacy_unsigned }}
         run: |
           checked_out=$(git rev-parse 'HEAD^{commit}')
           event_commit=$(git rev-parse "${GITHUB_SHA}^{commit}")
-          if [[ "$checked_out" != "$event_commit" ]]; then
+          if [[ "$checked_out" != "$event_commit" || "$checked_out" != "$JANUS_PREPARED_COMMIT" ]]; then
             echo "Release checkout does not match the tag event commit" >&2
             exit 1
           fi
