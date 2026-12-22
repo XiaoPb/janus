@@ -17,6 +17,7 @@ use janus_services::rtt::{
 pub(crate) struct Draft {
     pub mode_usb: bool,
     pub defmt: bool,
+    initial_scan_queued: bool,
     scanning: bool,
     scanned: bool,
     reading_channels: bool,
@@ -59,8 +60,9 @@ impl Draft {
             })
             .collect();
         Self {
-            mode_usb: false,
+            mode_usb: true,
             defmt: false,
+            initial_scan_queued: false,
             scanning: false,
             scanned: false,
             reading_channels: false,
@@ -77,6 +79,22 @@ impl Draft {
             _target_inputs,
             extra_open: false,
         }
+    }
+
+    fn needs_initial_scan(&self) -> bool {
+        self.mode_usb && !self.scanning && !self.scanned && !self.reading_channels
+    }
+
+    fn queue_initial_scan(&mut self) -> bool {
+        if self.initial_scan_queued || !self.needs_initial_scan() {
+            return false;
+        }
+        self.initial_scan_queued = true;
+        true
+    }
+
+    fn take_initial_scan(&mut self) -> bool {
+        std::mem::take(&mut self.initial_scan_queued) && self.needs_initial_scan()
     }
 
     fn target(&self, cx: &App) -> Option<Config> {
@@ -846,6 +864,41 @@ fn connected_channels(session: &Session) -> Option<FooterChannels> {
     ))
 }
 impl JanusApp {
+    /// Queue the initial enumeration after the landing view has synchronized.
+    /// Repaints never enumerate directly; a pending or completed scan is not
+    /// scheduled again. Leaving the page before the callback is safe.
+    pub(super) fn schedule_initial_rtt_scan(&mut self, cx: &mut Cx<'_>) {
+        if self.is_mock()
+            || self.in_session_window()
+            || self.route != Route::Rtt
+            || self.devices_ui.active_tab("rtt").is_some()
+        {
+            return;
+        }
+        let Some(net) = self.devices_ui.network.as_mut() else {
+            return;
+        };
+        if net.busy.contains(&Route::Rtt)
+            || !net.rtt_usb.as_mut().is_some_and(Draft::queue_initial_scan)
+        {
+            return;
+        }
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |app, cx| {
+                let ready = app
+                    .devices_ui
+                    .network
+                    .as_mut()
+                    .and_then(|net| net.rtt_usb.as_mut())
+                    .is_some_and(Draft::take_initial_scan);
+                if ready && !app.in_session_window() {
+                    app.scan_rtt_probes(cx);
+                }
+            });
+        });
+    }
+
     pub(crate) fn rtt_connected_status(&self) -> Option<FooterChannels> {
         if self.route != Route::Rtt || self.is_mock() {
             return None;
@@ -1015,7 +1068,8 @@ impl JanusApp {
     }
 
     fn scan_rtt_probes(&mut self, cx: &mut Cx<'_>) {
-        if self.route != Route::Rtt || self.devices_ui.active_tab("rtt").is_some() {
+        if self.is_mock() || self.route != Route::Rtt || self.devices_ui.active_tab("rtt").is_some()
+        {
             return;
         }
         let Some(net) = self.devices_ui.network.as_mut() else {
@@ -1065,6 +1119,91 @@ impl JanusApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "fixture-driver")]
+    #[gpui_kit::test]
+    fn new_rtt_draft_defaults_to_usb_direct_without_attaching(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Render, Window, div};
+        use janus_services::{AppService, ServiceMode};
+
+        struct Probe {
+            app: Entity<JanusApp>,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| {
+                JanusApp::new(
+                    window,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            });
+            app.update(cx, |app, cx| {
+                let draft = Draft::new(window, cx);
+                app.devices_ui
+                    .network
+                    .get_or_insert_with(Default::default)
+                    .rtt_usb = Some(draft);
+            });
+            Probe { app }
+        });
+        probe.update(cx, |probe, cx| {
+            probe.app.update(cx, |app, cx| {
+                let draft = app
+                    .devices_ui
+                    .network
+                    .as_mut()
+                    .unwrap()
+                    .rtt_usb
+                    .as_mut()
+                    .unwrap();
+                assert!(draft.mode_usb, "a new setup must start with USB Direct");
+                assert!(draft.config(cx).is_none());
+                assert!(!draft.scanning && !draft.scanned && !draft.reading_channels);
+                assert!(draft.probe.is_none() && draft.catalog.is_none());
+                assert!(draft.queue_initial_scan());
+                assert!(!draft.queue_initial_scan());
+                assert!(draft.take_initial_scan());
+                assert!(!draft.take_initial_scan());
+                // A route change before the deferred callback starts may
+                // consume the queue; returning can schedule the still-unscanned draft.
+                assert!(draft.queue_initial_scan());
+                draft.mode_usb = false;
+                assert!(!draft.take_initial_scan());
+                assert!(!draft.queue_initial_scan());
+                draft.mode_usb = true;
+                assert!(draft.queue_initial_scan());
+                draft.scanning = true;
+                assert!(!draft.take_initial_scan());
+                assert!(!draft.queue_initial_scan());
+                draft.scanning = false;
+                draft.scanned = true;
+                assert!(!draft.queue_initial_scan());
+                draft.scanned = false;
+                draft.reading_channels = true;
+                assert!(!draft.queue_initial_scan());
+                draft.reading_channels = false;
+                // Mock setup must not queue native enumeration even with a fresh draft.
+                app.goto(Route::Rtt);
+                app.schedule_initial_rtt_scan(cx);
+                assert!(
+                    !app.devices_ui
+                        .network
+                        .as_ref()
+                        .unwrap()
+                        .rtt_usb
+                        .as_ref()
+                        .unwrap()
+                        .initial_scan_queued
+                );
+            });
+        });
+    }
     #[test]
     fn channel_form_layout_keeps_visible_labels_in_both_states() {
         // This checks the form's render topology; the hardware acceptance

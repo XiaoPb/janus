@@ -1525,6 +1525,9 @@ impl JanusApp {
                 ui.sync_log(k, &self.preferences, w, cx);
             }
         }
+        if k == "rtt" && !detached {
+            self.schedule_initial_rtt_scan(cx);
+        }
     }
     pub(crate) fn close_network(&mut self, id: u64, close_tab: bool) {
         if self.close_tcp_listener_tab(id, close_tab) {
