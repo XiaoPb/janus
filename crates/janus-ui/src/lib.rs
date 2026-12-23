@@ -1028,6 +1028,9 @@ impl JanusApp {
         if self.route == Route::Settings && route != Route::Settings {
             self.preferences.cancel_storage_picker();
         }
+        if self.route == Route::Protocols && route != Route::Protocols {
+            self.protocol_panel.cancel_modbus_preview(&mut self.service);
+        }
         if route != Route::Protocols {
             self.protocol_panel.from_plot = false;
             self.protocol_panel.dismiss_previews();

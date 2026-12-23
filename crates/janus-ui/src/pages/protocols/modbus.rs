@@ -1,14 +1,286 @@
-//! Local single-read Modbus tool. The service owns claims, framing and I/O.
+//! Local Modbus reader, explicitly confirmed writer, and isolated simulator. The service owns claims, framing and I/O.
 use super::parity::{heading, hint, panel, row, stack};
 use super::*;
 use crate::Route;
 use crate::pages::choice::select;
 use gpui_kit::AnyWindowHandle;
 use janus_services::{
-    ModbusMode as Mode, ModbusPhase as Phase, ModbusReadFunction as Function,
-    ModbusReadRequest as Request, ModbusReply as Reply, ModbusStatus as Status,
-    ModbusTarget as Target, SessionKey,
+    ModbusMode as Mode, ModbusOperation as Operation, ModbusPhase as Phase,
+    ModbusReadFunction as Function, ModbusReadRequest as Request, ModbusReply as Reply,
+    ModbusStatus as Status, ModbusTarget as Target, ModbusWritePreview as WritePreview,
+    ModbusWriteRequest as WriteRequest, ModbusWriteValues as WriteValues, SessionKey,
 };
+
+#[test]
+fn write_draft_is_strict_unsigned_and_bounded() {
+    use janus_services::ModbusWriteValues as Values;
+    let (single, timeout) = parse_write_fields(
+        Mode::Rtu,
+        WriteKind::Register,
+        "1",
+        "65535",
+        "0xFFFF",
+        "1000",
+    )
+    .unwrap();
+    assert_eq!(single.values, Values::SingleRegister(65535));
+    assert_eq!(timeout, 1000);
+    let (multi, _) = parse_write_fields(
+        Mode::Tcp,
+        WriteKind::Registers,
+        "1",
+        "5",
+        "1, 0x8000, 65535",
+        "1",
+    )
+    .unwrap();
+    assert_eq!(
+        multi.values,
+        Values::MultipleRegisters(vec![1, 32768, 65535])
+    );
+    assert!(parse_write_fields(Mode::Tcp, WriteKind::Registers, "1", "65535", "1,2", "1").is_err());
+    assert!(
+        parse_write_fields(
+            Mode::Tcp,
+            WriteKind::Registers,
+            "1",
+            "0",
+            &vec!["1"; 124].join(","),
+            "1"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_write_fields(
+            Mode::Tcp,
+            WriteKind::Coils,
+            "1",
+            "0",
+            &vec!["1"; 1968].join(","),
+            "60000"
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_write_fields(
+            Mode::Tcp,
+            WriteKind::Coils,
+            "1",
+            "0",
+            &vec!["1"; 1969].join(","),
+            "1"
+        )
+        .is_err()
+    );
+    for values in ["", "1,", "1,,0", "2", "true", "-1", "0x1"] {
+        assert!(parse_write_fields(Mode::Tcp, WriteKind::Coils, "1", "0", values, "1").is_err());
+    }
+    for values in ["65536", "-1", "+1", "0x10000", "NaN", "1.2", "1,2"] {
+        assert!(parse_write_fields(Mode::Tcp, WriteKind::Register, "1", "0", values, "1").is_err());
+    }
+}
+
+#[test]
+fn write_preview_exact_identity_draft_timeout_and_expiry_are_required() {
+    let key = SessionKey {
+        session_id: 7,
+        epoch: 3,
+    };
+    let now = std::time::Instant::now();
+    let (request, timeout) =
+        parse_write_fields(Mode::Tcp, WriteKind::Register, "1", "0", "65535", "1000").unwrap();
+    let preview = janus_services::ModbusWritePreview {
+        id: 8,
+        key,
+        mode: Mode::Tcp,
+        label: "fixture".into(),
+        request: request.clone(),
+        timeout_ms: timeout,
+        expires_at: now + std::time::Duration::from_secs(1),
+    };
+    assert!(preview_matches(
+        &preview,
+        8,
+        key,
+        Mode::Tcp,
+        &request,
+        timeout,
+        now
+    ));
+    assert!(!preview_matches(
+        &preview,
+        9,
+        key,
+        Mode::Tcp,
+        &request,
+        timeout,
+        now
+    ));
+    assert!(!preview_matches(
+        &preview,
+        8,
+        SessionKey { epoch: 4, ..key },
+        Mode::Tcp,
+        &request,
+        timeout,
+        now
+    ));
+    assert!(!preview_matches(
+        &preview,
+        8,
+        key,
+        Mode::Rtu,
+        &request,
+        timeout,
+        now
+    ));
+    assert!(!preview_matches(
+        &preview,
+        8,
+        key,
+        Mode::Tcp,
+        &request,
+        999,
+        now
+    ));
+    let mut changed = request.clone();
+    changed.address = 1;
+    assert!(!preview_matches(
+        &preview,
+        8,
+        key,
+        Mode::Tcp,
+        &changed,
+        timeout,
+        now
+    ));
+    assert!(!preview_matches(
+        &preview,
+        8,
+        key,
+        Mode::Tcp,
+        &request,
+        timeout,
+        preview.expires_at
+    ));
+}
+
+#[path = "modbus_simulator.rs"]
+mod simulator;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolMode {
+    Read,
+    Write,
+    Simulator,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteKind {
+    Coil,
+    Register,
+    Coils,
+    Registers,
+}
+impl WriteKind {
+    fn label(self, lang: Language) -> &'static str {
+        let (zh, en) = match self {
+            Self::Coil => ("FC05 写单线圈", "FC05 Write single coil"),
+            Self::Register => ("FC06 写单寄存器", "FC06 Write single register"),
+            Self::Coils => ("FC0F 写多个线圈", "FC0F Write multiple coils"),
+            Self::Registers => ("FC10 写多个寄存器", "FC10 Write multiple registers"),
+        };
+        wf(lang, zh, en)
+    }
+    fn bit(self) -> bool {
+        matches!(self, Self::Coil | Self::Coils)
+    }
+}
+fn unsigned_word(input: &str) -> Option<u16> {
+    if let Some(hex) = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+    {
+        if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        decimal(input)
+    }
+}
+fn parse_write_fields(
+    mode: Mode,
+    kind: WriteKind,
+    unit: &str,
+    address: &str,
+    input: &str,
+    timeout: &str,
+) -> Result<(WriteRequest, u64), Notice> {
+    if input.len() > 32 * 1024 {
+        return Err(Notice::Values);
+    }
+    let items: Vec<_> = if input.contains(',') {
+        input.split(',').map(str::trim).collect()
+    } else {
+        input.split_whitespace().collect()
+    };
+    if items.is_empty() || items.len() > 1968 || items.iter().any(|v| v.is_empty()) {
+        return Err(Notice::Values);
+    }
+    let bit = |v: &str| match v {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
+    let single = items.len() == 1;
+    let values = match kind {
+        WriteKind::Coil if single => WriteValues::SingleCoil(bit(items[0]).ok_or(Notice::Values)?),
+        WriteKind::Register if single => {
+            WriteValues::SingleRegister(unsigned_word(items[0]).ok_or(Notice::Values)?)
+        }
+        WriteKind::Coils => WriteValues::MultipleCoils(
+            items
+                .into_iter()
+                .map(bit)
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Notice::Values)?,
+        ),
+        WriteKind::Registers => WriteValues::MultipleRegisters(
+            items
+                .into_iter()
+                .map(unsigned_word)
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Notice::Values)?,
+        ),
+        _ => return Err(Notice::Values),
+    };
+    let request = WriteRequest {
+        unit: decimal(unit).ok_or(Notice::Unit)?,
+        address: decimal(address).ok_or(Notice::Address)?,
+        values,
+    };
+    let timeout = decimal(timeout)
+        .filter(|v| (1..=TIMEOUT_MAX).contains(v))
+        .ok_or(Notice::Timeout)?;
+    request.validate(mode).map_err(|_| Notice::Request)?;
+    Ok((request, timeout))
+}
+fn preview_matches(
+    preview: &WritePreview,
+    id: u64,
+    key: SessionKey,
+    mode: Mode,
+    request: &WriteRequest,
+    timeout: u64,
+    now: std::time::Instant,
+) -> bool {
+    preview.id == id
+        && preview.key == key
+        && preview.mode == mode
+        && &preview.request == request
+        && preview.timeout_ms == timeout
+        && now < preview.expires_at
+}
 
 const PAGE_ROWS: usize = 100;
 // Two equal-width form fields on normal windows, wrap at this named minimum.
@@ -29,6 +301,8 @@ enum Notice {
     Reconnect,
     RawRequired,
     Unavailable,
+    Values,
+    StalePreview,
 }
 
 #[test]
@@ -149,7 +423,7 @@ fn reply_len(reply: &Reply) -> usize {
     match reply {
         Reply::Bits(v) => v.len(),
         Reply::Registers(v) => v.len(),
-        Reply::Exception(_) => 0,
+        Reply::Exception(_) | Reply::WriteAck(_) => 0,
     }
 }
 fn result_row(request: &Request, reply: &Reply, index: usize) -> Option<(u16, String, String)> {
@@ -160,7 +434,7 @@ fn result_row(request: &Request, reply: &Reply, index: usize) -> Option<(u16, St
             let n = v.get(index)?;
             Some((address, n.to_string(), format!("{n:04X}")))
         }
-        Reply::Exception(_) => None,
+        Reply::Exception(_) | Reply::WriteAck(_) => None,
     }
 }
 fn page_bounds(count: usize, page: usize) -> (usize, usize) {
@@ -222,6 +496,7 @@ impl Notice {
                 Self::Unavailable
             }
             "Invalid Modbus timeout" | "Invalid Modbus timing" => Self::Timeout,
+            "Modbus write preview expired or changed; preview again" => Self::StalePreview,
             _ => Self::Service,
         }
     }
@@ -234,6 +509,14 @@ impl Notice {
             Self::Address => (
                 "地址必须是 0–65535 的整数",
                 "Address must be an integer (0–65535)",
+            ),
+            Self::Values => (
+                "值无效：线圈为 0/1，寄存器为 0–65535 或 0xHEX",
+                "Invalid values: coils 0/1; registers 0–65535 or 0xHEX",
+            ),
+            Self::StalePreview => (
+                "预览已失效或参数已变更，请重新预览",
+                "Preview expired or draft changed; prepare again",
             ),
             Self::Quantity => ("请输入整数数量", "Enter an integer quantity"),
             Self::Timeout => ("超时必须是 1–60000 ms", "Timeout must be 1–60000 ms"),
@@ -271,6 +554,11 @@ pub(super) struct Editor {
     revision: u64,
     target: Option<(SessionKey, Mode)>,
     function: Function,
+    tool: ToolMode,
+    write_kind: WriteKind,
+    write_values: Entity<InputState>,
+    pending_write: Option<u64>,
+    simulator: simulator::Editor,
     unit: Entity<InputState>,
     address: Entity<InputState>,
     quantity: Entity<InputState>,
@@ -281,20 +569,45 @@ pub(super) struct Editor {
 impl Editor {
     pub(super) fn new(w: &mut Window, cx: &mut Context<JanusApp>) -> Self {
         let owner = w.window_handle();
+        let simulator = simulator::Editor::new(w, cx);
         let mut input = |value| cx.new(|cx| InputState::new(w, cx).default_value(value));
-        Self {
+        let editor = Self {
             shown: false,
             owner,
             revision: 0,
             target: None,
             function: Function::HoldingRegisters,
+            tool: ToolMode::Read,
+            write_kind: WriteKind::Register,
+            write_values: input("0"),
+            pending_write: None,
+            simulator,
             unit: input("1"),
             address: input("0"),
             quantity: input("1"),
             timeout: input("1000"),
             notice: None,
             page: 0,
+        };
+        for input in [
+            &editor.write_values,
+            &editor.unit,
+            &editor.address,
+            &editor.timeout,
+        ] {
+            cx.subscribe_in(input, w, |app, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && app.protocol_panel.modbus.tool == ToolMode::Write
+                    && app.protocol_panel.modbus.pending_write.is_some()
+                {
+                    cancel_preview(app);
+                    app.protocol_panel.modbus.notice = Some(Notice::StalePreview);
+                    cx.notify();
+                }
+            })
+            .detach();
         }
+        editor
     }
     pub(super) fn retire(&mut self, id: u64) {
         if self.target.is_some_and(|(key, _)| key.session_id == id) {
@@ -307,6 +620,20 @@ impl Editor {
         self.notice = None;
         self.page = 0;
     }
+    fn parse_write(
+        &self,
+        mode: Mode,
+        cx: &Context<JanusApp>,
+    ) -> Result<(WriteRequest, u64), Notice> {
+        parse_write_fields(
+            mode,
+            self.write_kind,
+            &self.unit.read(cx).value(),
+            &self.address.read(cx).value(),
+            &self.write_values.read(cx).value(),
+            &self.timeout.read(cx).value(),
+        )
+    }
     fn parse(&self, mode: Mode, cx: &Context<JanusApp>) -> Result<(Request, u64), Notice> {
         parse_fields(
             mode,
@@ -317,6 +644,18 @@ impl Editor {
             &self.timeout.read(cx).value(),
         )
     }
+}
+
+impl ProtocolPanel {
+    pub(crate) fn cancel_modbus_preview(&mut self, service: &mut janus_services::AppService) {
+        if let Some(id) = self.modbus.pending_write.take() {
+            service.modbus_cancel_write(id);
+            self.modbus.invalidate();
+        }
+    }
+}
+fn cancel_preview(app: &mut JanusApp) {
+    app.protocol_panel.cancel_modbus_preview(&mut app.service);
 }
 
 fn context_current(app: &JanusApp, w: &Window, revision: u64, shown: bool) -> bool {
@@ -354,6 +693,7 @@ fn set_view(
     shown: bool,
 ) {
     if context_current(app, w, revision, old) && shown != old {
+        cancel_preview(app);
         let e = &mut app.protocol_panel.modbus;
         e.shown = shown;
         e.invalidate();
@@ -376,8 +716,9 @@ fn choose_target(
     {
         return;
     }
-    let e = &mut app.protocol_panel.modbus;
-    if e.target != Some(chosen) {
+    if app.protocol_panel.modbus.target != Some(chosen) {
+        cancel_preview(app);
+        let e = &mut app.protocol_panel.modbus;
         e.target = Some(chosen);
         e.invalidate();
         cx.notify();
@@ -412,6 +753,7 @@ fn read_once(
     mode: Mode,
 ) {
     if !context_current(app, w, revision, true)
+        || app.protocol_panel.modbus.tool != ToolMode::Read
         || !current_target(app, key, mode).is_some_and(|t| t.raw)
         || blocked(app.service.modbus_status(key).as_ref())
     {
@@ -443,6 +785,7 @@ fn release(
     {
         return;
     }
+    cancel_preview(app);
     let result = app.service.modbus_release(key);
     let e = &mut app.protocol_panel.modbus;
     e.invalidate();
@@ -502,7 +845,395 @@ const FUNCTIONS: [Function; 4] = [
     Function::InputRegisters,
 ];
 
+fn set_tool(
+    app: &mut JanusApp,
+    w: &Window,
+    cx: &mut Context<JanusApp>,
+    revision: u64,
+    current: ToolMode,
+    mode: ToolMode,
+) {
+    if !context_current(app, w, revision, true)
+        || app.protocol_panel.modbus.tool != current
+        || mode == current
+    {
+        return;
+    }
+    cancel_preview(app);
+    let e = &mut app.protocol_panel.modbus;
+    e.tool = mode;
+    e.invalidate();
+    cx.notify();
+}
+fn tool_modes(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
+    let lang = app.language;
+    let current = app.protocol_panel.modbus.tool;
+    let revision = app.protocol_panel.modbus.revision;
+    let mut bar = row().flex_wrap();
+    for (id, mode, label) in [
+        ("modbus-tool-read", ToolMode::Read, wf(lang, "读取", "Read")),
+        (
+            "modbus-tool-write",
+            ToolMode::Write,
+            wf(lang, "写入", "Write"),
+        ),
+        (
+            "modbus-tool-simulator",
+            ToolMode::Simulator,
+            wf(lang, "模拟器", "Simulator"),
+        ),
+    ] {
+        let b = regular_button(Button::new(id)).label(label);
+        let b = if current == mode {
+            b.primary()
+        } else {
+            b.ghost()
+        };
+        bar = bar.child(
+            b.on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                set_tool(app, w, cx, revision, current, mode);
+            })),
+        );
+    }
+    bar
+}
+fn prepare_write(
+    app: &mut JanusApp,
+    w: &Window,
+    cx: &mut Context<JanusApp>,
+    revision: u64,
+    key: SessionKey,
+    mode: Mode,
+) {
+    if !context_current(app, w, revision, true)
+        || app.protocol_panel.modbus.tool != ToolMode::Write
+        || !current_target(app, key, mode).is_some_and(|t| t.raw)
+        || blocked(app.service.modbus_status(key).as_ref())
+    {
+        return;
+    }
+    cancel_preview(app);
+    let result = app
+        .protocol_panel
+        .modbus
+        .parse_write(mode, cx)
+        .and_then(|(req, timeout)| {
+            app.service
+                .modbus_prepare_write(key, req, timeout)
+                .map_err(Notice::from_error)
+        });
+    let e = &mut app.protocol_panel.modbus;
+    e.invalidate();
+    match result {
+        Ok(preview) => e.pending_write = Some(preview.id),
+        Err(notice) => e.notice = Some(notice),
+    };
+    cx.notify();
+}
+fn confirm_write(
+    app: &mut JanusApp,
+    w: &Window,
+    cx: &mut Context<JanusApp>,
+    revision: u64,
+    key: SessionKey,
+    mode: Mode,
+    id: u64,
+) {
+    if !context_current(app, w, revision, true)
+        || app.protocol_panel.modbus.tool != ToolMode::Write
+        || app.protocol_panel.modbus.pending_write != Some(id)
+    {
+        return;
+    }
+    let matches = current_target(app, key, mode).is_some_and(|t| t.raw)
+        && !blocked(app.service.modbus_status(key).as_ref())
+        && app
+            .protocol_panel
+            .modbus
+            .parse_write(mode, cx)
+            .ok()
+            .is_some_and(|(req, timeout)| {
+                app.service.modbus_pending_write().is_some_and(|p| {
+                    preview_matches(&p, id, key, mode, &req, timeout, std::time::Instant::now())
+                })
+            });
+    if !matches {
+        cancel_preview(app);
+        app.protocol_panel.modbus.notice = Some(Notice::StalePreview);
+        cx.notify();
+        return;
+    }
+    // A single explicit user click consumes the exact service token. No retry.
+    let result = app.service.modbus_confirm_write(key, id);
+    let e = &mut app.protocol_panel.modbus;
+    e.pending_write = None;
+    e.invalidate();
+    e.notice = result.err().map(Notice::from_error);
+    cx.notify();
+}
+fn write_value_lines(request: &WriteRequest) -> Vec<String> {
+    let list: Vec<String> = match &request.values {
+        WriteValues::SingleCoil(v) => vec![u8::from(*v).to_string()],
+        WriteValues::SingleRegister(v) => vec![format!("{v} (0x{v:04X})")],
+        WriteValues::MultipleCoils(v) => v.iter().map(|v| u8::from(*v).to_string()).collect(),
+        WriteValues::MultipleRegisters(v) => v.iter().map(|v| format!("{v} (0x{v:04X})")).collect(),
+    };
+    let per_line = if matches!(
+        request.values,
+        WriteValues::SingleCoil(_) | WriteValues::MultipleCoils(_)
+    ) {
+        16
+    } else {
+        3
+    };
+    list.chunks(per_line)
+        .enumerate()
+        .map(|(idx, values)| {
+            format!(
+                "{}: {}",
+                usize::from(request.address) + idx * per_line,
+                values.join(", ")
+            )
+        })
+        .collect()
+}
+fn render_write(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
+    let lang = app.language;
+    let w = |zh, en| wf(lang, zh, en);
+    let e = &app.protocol_panel.modbus;
+    let revision = e.revision;
+    let targets = app.service.modbus_targets();
+    let active = e
+        .target
+        .and_then(|chosen| targets.iter().find(|t| (t.key, t.mode) == chosen));
+    let target_choice = select(
+        "modbus-write-target",
+        w("设备", "Device"),
+        w("选择已打开设备", "Select an open device"),
+        active.map(|t| (t.key, t.mode)),
+        targets
+            .iter()
+            .map(|d| {
+                (
+                    (d.key, d.mode),
+                    format!(
+                        "{} · {}{}",
+                        d.label,
+                        mode_name(d.mode),
+                        if d.claimed {
+                            w(" · 已占用", " · Claimed")
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+            })
+            .collect(),
+        move |app, target, window, cx| choose_target(app, window, cx, revision, target),
+        cx,
+    );
+    let label = w("功能码", "Function");
+    let kind = select(
+        "modbus-write-function",
+        label,
+        label,
+        Some(e.write_kind),
+        [
+            WriteKind::Coil,
+            WriteKind::Register,
+            WriteKind::Coils,
+            WriteKind::Registers,
+        ]
+        .into_iter()
+        .map(|k| (k, k.label(lang).into()))
+        .collect(),
+        move |app, k, window, cx| {
+            if context_current(app, window, revision, true)
+                && app.protocol_panel.modbus.tool == ToolMode::Write
+                && app.protocol_panel.modbus.write_kind != k
+            {
+                cancel_preview(app);
+                let e = &mut app.protocol_panel.modbus;
+                e.write_kind = k;
+                e.invalidate();
+                cx.notify();
+            }
+        },
+        cx,
+    );
+    let unit = w("站号", "Unit ID");
+    let address = w("起始地址（从 0 开始）", "Start address (zero-based)");
+    let timeout = w("超时 (ms)", "Timeout (ms)");
+    let values = w("写入值", "Values to write");
+    let mut card=panel(t).gap(px(space::MD)).child(heading(w("Modbus 单次写入","Modbus single write"))).child(target_choice)
+        .child(row().flex_wrap().child(field(label,kind,t)).child(field(unit,regular_input(&e.unit).aria_label(unit),t)))
+        .child(row().flex_wrap().child(field(address,regular_input(&e.address).aria_label(address),t)).child(field(timeout,regular_input(&e.timeout).aria_label(timeout),t)))
+        .child(field(values,regular_input(&e.write_values).aria_label(values),t))
+        .child(hint(if e.write_kind.bit(){w("线圈用 0 或 1；多个值用逗号或空白分隔。","Coils: 0 or 1; separate multiple values by commas or whitespace.")}else{w("原始无符号 16 位值，可用十进制或 0xHEX；多个值用逗号或空白分隔。","Raw unsigned 16-bit values, decimal or 0xHEX; separate values by commas or whitespace.")},t))
+        .child(hint(w("先预览，再确认发送；不会自动重试。首次操作需要空闲的新连接。","Preview first, then confirm the send. No automatic retries. An idle, fresh connection is required for the first operation."),t));
+    if let Some(n) = e.notice {
+        card = card.child(plain(n.label(lang)).text_color(rgb(t.danger)));
+    }
+    let status = active.and_then(|t| app.service.modbus_status(t.key));
+    let mut actions = row().flex_wrap();
+    let pending = app
+        .service
+        .modbus_pending_write()
+        .filter(|p| e.pending_write == Some(p.id));
+    if let Some(d) = active {
+        let key = d.key;
+        let mode = d.mode;
+        if !d.raw {
+            actions = actions.child(
+                regular_button(Button::new("modbus-write-raw"))
+                    .outline()
+                    .label(w("切换原始数据", "Switch to Raw"))
+                    .disabled(d.claimed || blocked(status.as_ref()))
+                    .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                        switch_raw(app, window, cx, revision, key, mode)
+                    })),
+            );
+            card = card.child(hint(
+                w(
+                    "切换原始数据会解除当前解析绑定。",
+                    "Switching to Raw removes the current parser binding.",
+                ),
+                t,
+            ));
+        }
+        actions = actions.child(
+            regular_button(Button::new("modbus-write-prepare"))
+                .primary()
+                .label(w("预览写入", "Preview write"))
+                .disabled(!d.raw || blocked(status.as_ref()) || pending.is_some())
+                .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                    prepare_write(app, window, cx, revision, key, mode)
+                })),
+        );
+        if d.claimed {
+            actions = actions.child(
+                regular_button(Button::new("modbus-write-release"))
+                    .outline()
+                    .label(w("释放", "Release"))
+                    .disabled(blocked(status.as_ref()))
+                    .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                        release(app, window, cx, revision, key, mode)
+                    })),
+            );
+        }
+    } else {
+        actions = actions.child(
+            regular_button(Button::new("modbus-write-prepare"))
+                .primary()
+                .label(w("预览写入", "Preview write"))
+                .disabled(true),
+        );
+    }
+    if let Some(id) = e.pending_write {
+        actions = actions.child(
+            regular_button(Button::new("modbus-write-cancel"))
+                .outline()
+                .label(w("取消预览", "Cancel preview"))
+                .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                    if context_current(app, window, revision, true)
+                        && app.protocol_panel.modbus.pending_write == Some(id)
+                    {
+                        cancel_preview(app);
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    let mut root = stack()
+        .w_full()
+        .gap(px(space::MD))
+        .child(switcher(app, t, cx))
+        .child(tool_modes(app, cx))
+        .child(card.child(actions));
+    if let Some(preview) = pending {
+        let live = active.is_some_and(|d| d.key == preview.key && d.mode == preview.mode && d.raw)
+            && e.parse_write(preview.mode, cx)
+                .ok()
+                .is_some_and(|(req, timeout)| {
+                    preview_matches(
+                        &preview,
+                        preview.id,
+                        preview.key,
+                        preview.mode,
+                        &req,
+                        timeout,
+                        std::time::Instant::now(),
+                    )
+                })
+            && !blocked(status.as_ref());
+        let mut detail = panel(t)
+            .gap(px(space::SM))
+            .child(heading(w("确认写入内容", "Confirm exact write")))
+            .child(plain(format!(
+                "{} · {} · {} {} · FC{:02X} · {} {} · {} {} · {} ms",
+                mode_name(preview.mode),
+                preview.label,
+                w("站号", "Unit"),
+                preview.request.unit,
+                preview.request.function(),
+                w("地址", "Address"),
+                preview.request.address,
+                w("数量", "Quantity"),
+                preview.request.quantity(),
+                preview.timeout_ms
+            )))
+            .child(hint(
+                w(
+                    "以下为完整写入值，尚未发送。",
+                    "All values to be written; nothing has been sent.",
+                ),
+                t,
+            ));
+        if preview.mode == Mode::Rtu && matches!(preview.request.function(), 5 | 6) {
+            detail = detail.child(plain(rtu_echo_notice(lang)).text_color(rgb(t.warn)));
+        }
+        for values in write_value_lines(&preview.request) {
+            detail = detail.child(plain(values));
+        }
+        if !live {
+            detail =
+                detail.child(plain(Notice::StalePreview.label(lang)).text_color(rgb(t.danger)));
+        }
+        let id = preview.id;
+        let key = preview.key;
+        let mode = preview.mode;
+        detail = detail.child(
+            regular_button(Button::new("modbus-write-confirm"))
+                .primary()
+                .label(w("确认发送写请求", "Confirm and send write"))
+                .disabled(!live)
+                .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                    confirm_write(app, window, cx, revision, key, mode, id)
+                })),
+        );
+        root = root.child(detail);
+    } else if e.pending_write.is_some() {
+        root = root.child(plain(Notice::StalePreview.label(lang)).text_color(rgb(t.danger)));
+    }
+    if let (Some(target), Some(status)) = (active, status.as_ref()) {
+        root = root.child(result_panel(app, target, status, t, cx));
+    }
+    root
+}
+
 pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
+    match app.protocol_panel.modbus.tool {
+        ToolMode::Write => return render_write(app, t, cx),
+        ToolMode::Simulator => {
+            return stack()
+                .w_full()
+                .gap(px(space::MD))
+                .child(switcher(app, t, cx))
+                .child(tool_modes(app, cx))
+                .child(simulator::render(app, t, cx));
+        }
+        ToolMode::Read => {}
+    }
     let lang = app.language;
     let w = |zh, en| wf(lang, zh, en);
     let e = &app.protocol_panel.modbus;
@@ -646,6 +1377,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
         .w_full()
         .gap(px(space::MD))
         .child(switcher(app, t, cx))
+        .child(tool_modes(app, cx))
         .child(card);
     if let (Some(target), Some(status)) = (active, status.as_ref()) {
         root = root.child(result_panel(app, target, status, t, cx));
@@ -668,6 +1400,10 @@ fn reply_error_hint(message: &str, lang: Language) -> Option<&'static str> {
         "Unexpected Modbus response unit" => (
             "回复站号与请求不一致",
             "Response unit does not match request",
+        ),
+        "Unexpected Modbus write acknowledgement echo" => (
+            "写入确认回显与请求不一致",
+            "Write acknowledgement echo does not match the request",
         ),
         "Unexpected Modbus response function" => (
             "回复功能码与请求不一致",
@@ -718,6 +1454,48 @@ fn known_modbus_error_details_are_localized_without_raw_diagnostics() {
     );
 }
 
+fn uncertain_notice(write: bool, lang: Language) -> &'static str {
+    if write {
+        wf(
+            lang,
+            "写入结果未知，操作可能已生效。请重新连接并验证实际设备；不要自动重试。",
+            "Write outcome unknown; it may already have applied. Reconnect and verify the actual device; do not automatically retry.",
+        )
+    } else {
+        wf(
+            lang,
+            "连接状态不确定，请重新连接后再读取。",
+            "Connection state is uncertain; reconnect before another read.",
+        )
+    }
+}
+fn echo_only_notice(lang: Language) -> &'static str {
+    wf(
+        lang,
+        "协议回显匹配；并非读回验证，也不能证明实际物理状态。",
+        "Matched protocol echo; not read-back verification or proof of physical state.",
+    )
+}
+fn rtu_echo_notice(lang: Language) -> &'static str {
+    wf(
+        lang,
+        "RTU FC05/06 的请求与回复相同，必须使用无本地回显的适配器；无法区分本地回显与设备回复。",
+        "RTU FC05/06 requests equal their replies. Use an echo-free adapter; local echo cannot be distinguished from a device reply.",
+    )
+}
+#[test]
+fn uncertain_write_and_rtu_echo_notices_do_not_claim_physical_success() {
+    let en = Language::English;
+    assert!(uncertain_notice(true, en).contains("may already have applied"));
+    assert!(uncertain_notice(true, en).contains("do not automatically retry"));
+    assert!(echo_only_notice(en).contains("not read-back verification"));
+    assert!(rtu_echo_notice(en).contains("echo-free adapter"));
+    assert_eq!(
+        reply_error_hint("Unexpected Modbus write acknowledgement echo", en),
+        Some("Write acknowledgement echo does not match the request")
+    );
+}
+
 fn result_panel(
     app: &JanusApp,
     target: &Target,
@@ -734,22 +1512,30 @@ fn result_panel(
         Phase::Cancelled => t.ink_muted,
         _ => t.warn,
     };
-    let request = &status.request;
+    let operation = &status.request;
+    let quantity = match operation {
+        Operation::Read(r) => usize::from(r.quantity),
+        Operation::Write(r) => r.quantity(),
+    };
     let mut result = panel(t)
         .gap(px(space::SM))
-        .child(heading(w("读取结果", "Read result")))
+        .child(heading(if matches!(operation, Operation::Write(_)) {
+            w("写入结果", "Write result")
+        } else {
+            w("读取结果", "Read result")
+        }))
         .child(plain(phase_name(phase, lang)).text_color(rgb(color)))
         .child(hint(
             format!(
                 "{} · {} {} · FC{:02} · {} {} · {} {} · {} ms{}",
                 mode_name(status.mode),
                 w("站号", "Unit"),
-                request.unit,
-                request.function.code(),
+                operation.unit(),
+                operation.function(),
                 w("地址", "Address"),
-                request.address,
+                operation.address(),
                 w("数量", "Quantity"),
-                request.quantity,
+                quantity,
                 status.elapsed_ms,
                 status
                     .transaction_id
@@ -776,9 +1562,9 @@ fn result_panel(
     }
     if status.reconnect_required {
         result = result.child(
-            plain(w(
-                "连接状态不确定，请重新连接后再读取。",
-                "Connection state is uncertain; reconnect before another read.",
+            plain(uncertain_notice(
+                matches!(operation, Operation::Write(_)),
+                lang,
             ))
             .text_color(rgb(t.danger)),
         );
@@ -795,6 +1581,27 @@ fn result_panel(
     if phase != Phase::Matched {
         return result;
     }
+    if let Reply::WriteAck(ack) = reply {
+        let mut ack_panel = result
+            .child(plain(format!(
+                "{}: FC{:02X} · {} {} · {} {} (0x{:04X})",
+                w("写入确认", "Write acknowledgement"),
+                ack.function,
+                w("地址", "Address"),
+                ack.address,
+                w("回显", "Echo"),
+                ack.echo,
+                ack.echo
+            )))
+            .child(hint(echo_only_notice(lang), t));
+        if status.mode == Mode::Rtu && matches!(ack.function, 5 | 6) {
+            ack_panel = ack_panel.child(plain(rtu_echo_notice(lang)).text_color(rgb(t.warn)));
+        }
+        return ack_panel;
+    }
+    let Operation::Read(request) = operation else {
+        return result;
+    };
     let count = reply_len(reply);
     let (start, end) = page_bounds(count, app.protocol_panel.modbus.page);
     let registers = matches!(reply, Reply::Registers(_));
@@ -1043,7 +1850,7 @@ fn modbus_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
     let mut wire = [0; 12];
     peer_a.read_exact(&mut wire).unwrap();
     assert_eq!(wire, [0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1]);
-    let wait = |visual: &mut VisualTestContext, phase: Phase| {
+    let wait = |visual: &mut VisualTestContext, key: SessionKey, phase: Phase| {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let matched = visual.update(|_, cx| {
@@ -1062,17 +1869,24 @@ fn modbus_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
             std::thread::yield_now();
         }
     };
-    wait(visual, Phase::Transmitted);
+    wait(visual, key, Phase::Transmitted);
     peer_a
         .write_all(&[0, 1, 0, 0, 0, 5, 1, 3, 2, 0x80, 1])
         .unwrap();
-    wait(visual, Phase::Matched);
+    wait(visual, key, Phase::Matched);
     visual.update(|_, cx| {
         owner.update(cx, |app, _| {
             let status = app.service.modbus_status(key).unwrap();
             assert_eq!(status.reply, Some(Reply::Registers(vec![32769])));
             assert_eq!(
-                result_row(&status.request, status.reply.as_ref().unwrap(), 0),
+                result_row(
+                    match &status.request {
+                        Operation::Read(r) => r,
+                        _ => panic!("read fixture expected read operation"),
+                    },
+                    status.reply.as_ref().unwrap(),
+                    0
+                ),
                 Some((0, "32769".into(), "8001".into()))
             );
         })
@@ -1127,14 +1941,129 @@ fn modbus_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
             release(app, w, cx, revision, key, Mode::Tcp);
             assert!(!selected_target(app).unwrap().claimed);
             assert!(app.service.modbus_targets().iter().all(|t| !t.claimed));
+        })
+    });
+    let mut extra = [0u8; 1];
+    assert_eq!(
+        peer_b.read(&mut extra).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    // The previously unselected, unused TCP peer is now explicitly selected for write.
+    let (first, first_revision) = visual.update(|w, cx| {
+        owner.update(cx, |app, cx| {
+            let rev = app.protocol_panel.modbus.revision;
+            set_tool(app, w, cx, rev, ToolMode::Read, ToolMode::Write);
+            let rev = app.protocol_panel.modbus.revision;
+            choose_target(app, w, cx, rev, (other, Mode::Tcp));
+            if !selected_target(app).unwrap().raw {
+                let rev = app.protocol_panel.modbus.revision;
+                switch_raw(app, w, cx, rev, other, Mode::Tcp);
+            }
+            let values = app.protocol_panel.modbus.write_values.clone();
+            values.update(cx, |input, cx| input.set_value("0x8001".to_owned(), w, cx));
+            let rev = app.protocol_panel.modbus.revision;
+            prepare_write(app, w, cx, rev, other, Mode::Tcp);
+            let preview = app.service.modbus_pending_write().unwrap();
+            assert_eq!(preview.request.values, WriteValues::SingleRegister(32769));
+            assert_eq!(
+                write_value_lines(&preview.request),
+                vec!["0: 32769 (0x8001)"]
+            );
+            assert!(app.service.modbus_status(other).is_none());
+            assert!(!selected_target(app).unwrap().claimed);
+            (preview.id, app.protocol_panel.modbus.revision)
+        })
+    });
+    draw(visual); // Preview is rendered, not a write acknowledgement.
+    assert_eq!(
+        peer_b.read(&mut extra).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let second = visual.update(|w, cx| {
+        owner.update(cx, |app, cx| {
+            let values = app.protocol_panel.modbus.write_values.clone();
+            values.update(cx, |input, cx| input.set_value("0x8002".to_owned(), w, cx));
+            // Whether change subscription executes immediately or later, stale confirm must not send.
+            confirm_write(app, w, cx, first_revision, other, Mode::Tcp, first);
+            assert!(app.service.modbus_pending_write().is_none());
+            assert!(app.service.modbus_status(other).is_none());
+            let rev = app.protocol_panel.modbus.revision;
+            prepare_write(app, w, cx, rev, other, Mode::Tcp);
+            let preview = app.service.modbus_pending_write().unwrap();
+            assert_ne!(preview.id, first);
+            assert_eq!(preview.request.values, WriteValues::SingleRegister(32770));
+            preview.id
+        })
+    });
+    assert_eq!(
+        peer_b.read(&mut extra).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    visual.update(|w, cx| {
+        owner.update(cx, |app, cx| {
+            let rev = app.protocol_panel.modbus.revision;
+            confirm_write(app, w, cx, rev, key, Mode::Tcp, second); // wrong target; cancel, never send
+            assert!(app.service.modbus_status(other).is_none());
+            assert!(app.service.modbus_pending_write().is_none());
+            let rev = app.protocol_panel.modbus.revision;
+            prepare_write(app, w, cx, rev, other, Mode::Tcp);
+            let preview = app.service.modbus_pending_write().unwrap();
+            let rev = app.protocol_panel.modbus.revision;
+            confirm_write(app, w, cx, rev, other, Mode::Tcp, preview.id);
+            assert!(app.service.modbus_pending_write().is_none());
+            assert_eq!(
+                app.service.modbus_status(other).unwrap().phase,
+                Phase::Queued
+            );
+            confirm_write(app, w, cx, rev, other, Mode::Tcp, preview.id); // one-time consumed, no retry
+        })
+    });
+    peer_b.set_nonblocking(false).unwrap();
+    peer_b
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut write = [0u8; 12];
+    peer_b.read_exact(&mut write).unwrap();
+    assert_eq!(write, [0, 1, 0, 0, 0, 6, 1, 6, 0, 0, 0x80, 2]);
+    wait(visual, other, Phase::Transmitted);
+    peer_b.write_all(&write).unwrap();
+    wait(visual, other, Phase::Matched);
+    visual.update(|_,cx|owner.update(cx,|app,_|{
+        let status=app.service.modbus_status(other).unwrap();assert!(matches!(status.request,Operation::Write(_)));
+        assert!(matches!(status.reply,Some(Reply::WriteAck(ack)) if ack.function==6&&ack.address==0&&ack.echo==0x8002));
+    }));
+    draw(visual); // Paint the actual matched echo before releasing the claim.
+    peer_b.set_nonblocking(true).unwrap();
+    assert_eq!(
+        peer_b.read(&mut extra).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    visual.update(|w, cx| {
+        owner.update(cx, |app, cx| {
+            let rev = app.protocol_panel.modbus.revision;
+            release(app, w, cx, rev, other, Mode::Tcp);
+        })
+    });
+    visual.update(|w, cx| {
+        owner.update(cx, |app, cx| {
+            let rev = app.protocol_panel.modbus.revision;
+            set_tool(app, w, cx, rev, ToolMode::Write, ToolMode::Simulator);
+            let rev = app.protocol_panel.modbus.revision;
+            simulator::start(app, w, cx, rev);
+            let status = app.service.modbus_simulator_status().unwrap();
+            assert!(status.endpoint.ip().is_loopback());
+            assert_ne!(status.endpoint.port(), 0);
+            assert!(!status.config.allow_writes);
+        })
+    });
+    draw(visual);
+    visual.update(|w, cx| {
+        owner.update(cx, |app, cx| {
+            let rev = app.protocol_panel.modbus.revision;
+            simulator::stop(app, w, cx, rev);
+            assert!(app.service.modbus_simulator_status().is_none());
             app.service.request_disconnect(key).unwrap();
             app.service.request_disconnect(other).unwrap();
         })
     });
-    let mut extra = [0u8; 1];
-    match peer_b.read(&mut extra) {
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Ok(0) => {}
-        other => panic!("unselected peer received data {other:?}"),
-    }
 }
