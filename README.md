@@ -50,6 +50,8 @@ Windows Setup 和 MSI 首次安装时可以选择安装目录，后续同类型�
 
 RTT 支持本地 J-Link 桥接和 USB 探针直连，首次打开默认 USB 直连并自动枚举探针，不会自动连接目标；可自动定位控制块、选择芯片、调试速率及多个 Up 通道，底部区分启用与未启用通道。详见 [RTT 使用说明](docs/help/modules/rtt.md)。目前实际硬件验收为 Windows nRF54L15 DK / J-Link，其他平台及探针按各自驱动要求使用。
 
+本地应用诊断记录操作、原因与诊断编号，并对所选 Windows J-Link 接口提供只读驱动检查和配置指南。参见[设置和应用日志](docs/help/modules/settings.md)。
+
 MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start、会话过期和高级订阅选项。支持在同一进程内恢复会话，不支持应用重启后接续。
 
 串口另有 [VT100 屏幕](docs/screens/uart/README.md)：在按工作区大小调整行列的深色屏幕中直接收发；切回后仍可使用原收发记录和 HEX 模式。桌面界面使用 GPUI Kit 1.0，运行中的核心组件版本可在[关于页](docs/screens/settings/README.md)查看。

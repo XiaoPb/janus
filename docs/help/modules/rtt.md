@@ -21,6 +21,12 @@
 4. 点击 **连接 RTT** 开启独立会话。每个探针同时只由一个 Janus USB 会话使用，选择一条主 Up 和一条 Down，需要同时看其他输出时，在 **额外 Up 通道** 填入逗号分隔的编号，例如 `1,3`。各通道作为单独的 `Up N` 行显示；只将主通道送入 defmt、VT100、协议、旧版 DAT/LOG 录制和自动化。在录制面板选择 JCAP 可录制原始数据及其传输元数据，包括额外 Up 通道。参阅[记录与回放](tools.md#recording-and-replay)。更换通道时先断开，再从新建连接重新选择。通道列表不会读取 Up 缓冲区中的数据。已连接会话的状态栏使用实际启用的通道配置，而不是另一连接页的草稿；悬停可查看完整列表，断开后清除会话指示。
 5. Windows 的 J-Link USB 直连需要兼容的 WinUSB 接口；不想更换驱动时仍可用本机桥接。Linux 可能需要 udev 权限，macOS 按 probe-rs 的探针要求准备。[探针准备说明](https://probe.rs/docs/getting-started/probe-setup/)
 
+### USB 驱动故障排查（Windows）
+
+Janus 只读检查所选 J-Link USB 接口已有的驱动绑定，不修改系统。点击「读取通道」或「连接 RTT」失败时，可区别已确认缺驱动（PnP 问题码 28）、已启动但非 WinUSB、WinUSB 兼容、已确认本进程探针占用，以及接口未知/身份不唯一。驱动结果是观测，不等同于已确认 USB 打开失败的根因；WinUSB 兼容不保证可打开。SDK 未提供系统错误码时不伪造。其他平台不显示 Windows 驱动提示。
+
+`open failed: open probe: USB Communication Error` 发生在连接目标芯片和访问 RTT 控制块之前。修改控制块地址、Up/Down 或芯片型号无法修复这一阶段。根据界面诊断编号在[设置的应用日志](settings.md#diagnose-an-error)查找对应记录。如果 SEGGER 官方工具已经正常工作，建议保留现有驱动，用已启用 RTT 的官方调试会话及其本机端口（默认 19021）连接 **J-Link Bridge**；避免同通道同时有多个读取端。确实需要 probe-rs USB 直连时需要 WinUSB，请主动查阅[官方 probe-rs J-Link 准备指南](https://probe.rs/docs/getting-started/probe-setup/#segger-j-link)。更换驱动可能影响 SEGGER 工具。Janus 不自动下载、安装或切换驱动，也不自动切换桥接模式。
+
 ### defmt 日志
 
 在 USB 直连中选择与固件匹配的 ELF 和 Up 通道，连接前开启 **defmt**。收发页的 **defmt** 按钮可在解码日志与原始收发之间切换。支持 ELF 声明的 raw、rzCOBS 编码。原始字节仍用于录制和协议解析；raw 中途缺字节时需重新连接恢复，rzCOBS 会等待下一帧边界。

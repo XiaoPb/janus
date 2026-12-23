@@ -161,3 +161,7 @@ Use an isolated local TCP echo server or explicitly approved virtual serial pair
 | Unauthorized or stale device/profile | Confirm the calling client's grants; list the current handles again and specify the correct one. |
 | Request not found or empty receive data | Poll promptly with the same client and handle; verify the actual route and whether data arrived after the grant. |
 | Opening hangs or fails | Poll within 15 seconds; check endpoint availability, port ownership, network scope and the client's enabled capabilities. |
+
+### Failed-call diagnostics
+
+Failed tool results may include an additive `diagnostic_id`. Repeated failures of the same category in a short window reuse a receipt to prevent log flooding; existing failure messages and permissions are unchanged. Application logs exclude tokens, arguments, device addresses and payloads. See [application logs](settings.en.md#diagnose-an-error).

@@ -55,6 +55,14 @@ Janus uses a single writable storage root. Use each derived folder's **Open** ac
 
 Changing the root does not move existing files. Active recordings keep the path they started with. Apply the new setting, then start a new recording to use the new location. Application diagnostics are separate from raw device captures and don't record original traffic payloads. If needed, raise the level to reproduce a problem, retain the relevant excerpt, then restore your normal level. Review personal paths, device information, and credentials before sharing.
 
+## Diagnose an error
+
+1. Keep the application log level at **Info** (default), or choose **Warn** / **Error** if desired. Reproduce the failure once. Copy the visible diagnostic number (for example `J1234-5`) and note the local time.
+2. In **Settings → Storage → Application log folder**, click **Open**. New diagnostic files are stored under `log/app/diagnostics-v1/slot-NN/NN.log`; earlier log files in `log/app/` remain untouched. The log contains local timestamp, severity, operation, reason, and a diagnostic ID, plus an internal session/request number or OS error code when available. For the selected Windows J-Link interface, the typed driver classification and verified PnP status/problem may also appear.
+3. Find the corresponding number in the log and copy a short excerpt. Review the excerpt before sharing. Settings → Feedback can also include the recent successfully written event codes/IDs, never raw traffic.
+
+The application logger is local only: no serial numbers, physical addresses, access tokens, passwords, raw device traffic, private paths or arbitrary SDK error text. Diagnostic IDs identify a failure, not a guarantee that a disk write succeeded; Off disables logging, filesystem errors can delay/drop entries, and bounded queues report losses. WARN/ERROR have reserved queue capacity. New segments rotate within eight owned slots (four 1 MiB segments each); active or unrecognized slots are not reclaimed. If logging cannot write, use a valid writable local storage root. Old logs are not removed automatically.
+
 ## Local MCP
 
 In **Settings → MCP**, enable the listener, select an access level, and trust the client. For each trusted client, choose direct serial discovery and open, BLE scan and connect, TCP or MQTT connect, and the permitted data operations. See [Janus MCP tool reference](mcp-tools.en.md).

@@ -56,3 +56,7 @@ Lua uses the matching optional Worker. Preview offline first, then review device
 ## Things to know
 
 If nothing is sent, check whether the session is still connected, the route is correct, the preview validates, or a job is paused or already occupies that session. With TX but no response, check the line ending, checksum, actual RX, and response timeout. Test scripts and rules against an isolated peer before using a production device.
+
+### Automation diagnostics
+
+Automation and Lua worker failures are recorded at the actual terminal operation with a bounded category and local diagnostic ID. Normal stop/cancel is not a device failure. Lua script output stays in the original output view, not in application diagnostics. See [application logs](settings.en.md#diagnose-an-error).

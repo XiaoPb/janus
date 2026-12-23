@@ -36,3 +36,7 @@ An image is limited to 16 MiB. ZIP input and decompressed size are bounded and a
 ## Things to know
 
 Normal device mode writes firmware to the target. Mock-only rehearsal exercises the workflow without hardware; it does not verify a physical update, signature trust, or recovery. Use the manufacturer's supported package, power, and recovery procedure and never guess at flash addresses.
+
+### OTA diagnostics
+
+For package validation, start or terminal errors, use the diagnostic number in the [application logs](settings.en.md#diagnose-an-error). Firmware contents, local paths, device identity and script output are excluded; explicit cancellation is not a failure.

@@ -50,6 +50,8 @@ Windows Setup and MSI let you choose an installation folder on first install; up
 
 RTT supports a local J-Link bridge and direct USB probe access. The first opening defaults to USB Direct and enumerates probes without automatically attaching to the target. It supports automatic control-block location, chip/debug-speed selection, and multiple Up channels. The status bar distinguishes active from inactive channels. See the [RTT guide](../help/modules/rtt.en.md). Physical acceptance to date uses Windows and an nRF54L15 DK / J-Link; other platforms and probes require their applicable drivers.
 
+Local application diagnostics provide operation/category and diagnostic IDs, with a read-only Windows J-Link driver check and setup guidance. See [Settings and logs](../help/modules/settings.en.md#diagnose-an-error).
+
 MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start, session expiry, and advanced subscriptions. It can recover a session within the same process, but not across an app restart.
 
 UART also has a [VT100 screen](../screens/uart/README.md): a dark interactive view with a bounded grid sized to the workspace. Type directly into the screen to send; switch back to use the traffic log or HEX mode. The desktop uses GPUI Kit 1.0. See [About](../screens/settings/README.md) for the component versions in your build.

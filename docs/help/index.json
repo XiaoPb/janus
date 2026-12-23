@@ -1060,6 +1060,10 @@
               }
             },
             {
+              "id": "diagnose-an-error",
+              "headings": {"zh-CN": "定位故障并提供日志", "en": "Diagnose an error"}
+            },
+            {
               "id": "local-mcp",
               "headings": {
                 "zh-CN": "本机 MCP",
