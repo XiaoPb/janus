@@ -1,7 +1,7 @@
-//! Strict, bounded Modbus read-only request/reply codec (FC01–04).
+//! Strict, bounded Modbus request/reply codec (FC01–06, FC0F, FC10).
 //! Addresses are zero-based wire addresses; register values are raw u16.
 //! Each decoder belongs to exactly one request and transport epoch; discard it
-//! on timeout/disconnect. No scanning/resynchronization or write functions.
+//! on timeout/disconnect. No scanning/resynchronization or automatic retry.
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,9 +41,170 @@ pub struct ReadRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteRequest {
+    pub unit: u8,
+    pub address: u16,
+    pub values: WriteValues,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteValues {
+    SingleCoil(bool),
+    SingleRegister(u16),
+    MultipleCoils(Vec<bool>),
+    MultipleRegisters(Vec<u16>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Read(ReadRequest),
+    Write(WriteRequest),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteAck {
+    pub function: u8,
+    pub address: u16,
+    /// The exact value for FC05/06, or count for FC0F/10.
+    pub echo: u16,
+}
+
+impl WriteRequest {
+    pub fn function(&self) -> u8 {
+        match self.values {
+            WriteValues::SingleCoil(_) => 5,
+            WriteValues::SingleRegister(_) => 6,
+            WriteValues::MultipleCoils(_) => 15,
+            WriteValues::MultipleRegisters(_) => 16,
+        }
+    }
+
+    pub fn quantity(&self) -> usize {
+        match &self.values {
+            WriteValues::SingleCoil(_) | WriteValues::SingleRegister(_) => 1,
+            WriteValues::MultipleCoils(values) => values.len(),
+            WriteValues::MultipleRegisters(values) => values.len(),
+        }
+    }
+
+    pub fn validate(&self, mode: Mode) -> Result<(), ModbusError> {
+        if !valid_unit(mode, self.unit) {
+            return Err(ModbusError::InvalidUnit);
+        }
+        let max = match self.values {
+            WriteValues::SingleCoil(_) | WriteValues::SingleRegister(_) => 1,
+            WriteValues::MultipleCoils(_) => 1968,
+            WriteValues::MultipleRegisters(_) => 123,
+        };
+        let count = self.quantity();
+        if !(1..=max).contains(&count) {
+            return Err(ModbusError::InvalidQuantity);
+        }
+        if usize::from(self.address) + count > 65536 {
+            return Err(ModbusError::AddressOverflow);
+        }
+        Ok(())
+    }
+
+    fn expected_ack(&self) -> WriteAck {
+        let echo = match self.values {
+            WriteValues::SingleCoil(value) => {
+                if value {
+                    0xff00
+                } else {
+                    0
+                }
+            }
+            WriteValues::SingleRegister(value) => value,
+            _ => self.quantity() as u16,
+        };
+        WriteAck {
+            function: self.function(),
+            address: self.address,
+            echo,
+        }
+    }
+
+    pub fn encode(&self, mode: Mode, transaction_id: u16) -> Result<Vec<u8>, ModbusError> {
+        self.validate(mode)?;
+        let ack = self.expected_ack();
+        // Build a bounded PDU; multiple writes add an explicit byte count.
+        let mut pdu = Vec::with_capacity(253);
+        pdu.push(ack.function);
+        pdu.extend(ack.address.to_be_bytes());
+        pdu.extend(ack.echo.to_be_bytes());
+        match &self.values {
+            WriteValues::MultipleCoils(values) => {
+                let count = values.len().div_ceil(8);
+                pdu.push(count as u8);
+                for chunk in values.chunks(8) {
+                    let packed = chunk
+                        .iter()
+                        .enumerate()
+                        .fold(0u8, |b, (i, value)| b | (u8::from(*value) << i));
+                    pdu.push(packed);
+                }
+            }
+            WriteValues::MultipleRegisters(values) => {
+                pdu.push((values.len() * 2) as u8);
+                for v in values {
+                    pdu.extend(v.to_be_bytes());
+                }
+            }
+            _ => {}
+        }
+        let mut bytes = Vec::with_capacity(260);
+        if mode == Mode::Tcp {
+            bytes.extend(transaction_id.to_be_bytes());
+            bytes.extend([0, 0]);
+            bytes.extend(((pdu.len() + 1) as u16).to_be_bytes());
+        }
+        bytes.push(self.unit);
+        bytes.extend(pdu);
+        if mode == Mode::Rtu {
+            bytes.extend(crc16(&bytes).to_le_bytes());
+        }
+        Ok(bytes)
+    }
+}
+
+impl Operation {
+    pub fn validate(&self, mode: Mode) -> Result<(), ModbusError> {
+        match self {
+            Self::Read(request) => request.validate(mode),
+            Self::Write(request) => request.validate(mode),
+        }
+    }
+    pub fn encode(&self, mode: Mode, transaction_id: u16) -> Result<Vec<u8>, ModbusError> {
+        match self {
+            Self::Read(request) => request.encode(mode, transaction_id),
+            Self::Write(request) => request.encode(mode, transaction_id),
+        }
+    }
+    pub fn unit(&self) -> u8 {
+        match self {
+            Self::Read(r) => r.unit,
+            Self::Write(r) => r.unit,
+        }
+    }
+    pub fn address(&self) -> u16 {
+        match self {
+            Self::Read(r) => r.address,
+            Self::Write(r) => r.address,
+        }
+    }
+    pub fn function(&self) -> u8 {
+        match self {
+            Self::Read(r) => r.function.code(),
+            Self::Write(r) => r.function(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     Bits(Vec<bool>),
     Registers(Vec<u16>),
+    WriteAck(WriteAck),
     Exception(u8),
 }
 
@@ -57,6 +218,7 @@ pub enum ModbusError {
     UnexpectedTransaction,
     UnexpectedUnit,
     UnexpectedFunction,
+    UnexpectedEcho,
     InvalidPadding,
     InvalidCrc,
     ExtraData,
@@ -67,13 +229,14 @@ impl fmt::Display for ModbusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidUnit => "Invalid Modbus unit identifier",
-            Self::InvalidQuantity => "Invalid Modbus read quantity",
-            Self::AddressOverflow => "Modbus read address range exceeds 65535",
+            Self::InvalidQuantity => "Invalid Modbus quantity",
+            Self::AddressOverflow => "Modbus address range exceeds 65535",
             Self::InvalidHeader => "Invalid Modbus TCP header",
             Self::InvalidLength => "Invalid Modbus frame length or byte count",
             Self::UnexpectedTransaction => "Unexpected Modbus transaction identifier",
             Self::UnexpectedUnit => "Unexpected Modbus response unit",
             Self::UnexpectedFunction => "Unexpected Modbus response function",
+            Self::UnexpectedEcho => "Unexpected Modbus write acknowledgement echo",
             Self::InvalidPadding => "Nonzero Modbus bit-response padding",
             Self::InvalidCrc => "Invalid Modbus RTU CRC",
             Self::ExtraData => "Unexpected extra Modbus response data",
@@ -146,20 +309,27 @@ fn crc16(bytes: &[u8]) -> u16 {
 #[derive(Debug)]
 pub struct ReplyDecoder {
     mode: Mode,
-    request: ReadRequest,
+    operation: Operation,
     transaction_id: u16,
     frame: Vec<u8>,
     finished: bool,
 }
 impl ReplyDecoder {
     pub fn new(mode: Mode, request: ReadRequest, transaction_id: u16) -> Result<Self, ModbusError> {
-        request.validate(mode)?;
+        Self::new_operation(mode, Operation::Read(request), transaction_id)
+    }
+    pub fn new_operation(
+        mode: Mode,
+        operation: Operation,
+        transaction_id: u16,
+    ) -> Result<Self, ModbusError> {
+        operation.validate(mode)?;
         if mode == Mode::Tcp && transaction_id == 0 {
             return Err(ModbusError::UnexpectedTransaction);
         }
         Ok(Self {
             mode,
-            request,
+            operation,
             transaction_id,
             frame: Vec::with_capacity(260),
             finished: false,
@@ -228,21 +398,26 @@ impl ReplyDecoder {
         if !self.fill(&mut bytes, 2) {
             return Ok(None);
         }
-        if self.frame[0] != self.request.unit {
+        if self.frame[0] != self.operation.unit() {
             return Err(ModbusError::UnexpectedUnit);
         }
-        let fc = self.request.function.code();
+        let fc = self.operation.function();
         let total = if self.frame[1] == fc | 0x80 {
             5
         } else if self.frame[1] == fc {
-            if !self.fill(&mut bytes, 3) {
-                return Ok(None);
+            match self.operation {
+                Operation::Read(request) => {
+                    if !self.fill(&mut bytes, 3) {
+                        return Ok(None);
+                    }
+                    let count = request.response_bytes();
+                    if usize::from(self.frame[2]) != count {
+                        return Err(ModbusError::InvalidLength);
+                    }
+                    5 + count
+                }
+                Operation::Write(_) => 8,
             }
-            let count = self.request.response_bytes();
-            if usize::from(self.frame[2]) != count {
-                return Err(ModbusError::InvalidLength);
-            }
-            5 + count
         } else {
             return Err(ModbusError::UnexpectedFunction);
         };
@@ -259,10 +434,10 @@ impl ReplyDecoder {
     }
 
     fn parse(&self, unit: u8, pdu: &[u8]) -> Result<Reply, ModbusError> {
-        if unit != self.request.unit {
+        if unit != self.operation.unit() {
             return Err(ModbusError::UnexpectedUnit);
         }
-        let fc = self.request.function.code();
+        let fc = self.operation.function();
         let function = *pdu.first().ok_or(ModbusError::InvalidLength)?;
         if function == fc | 0x80 {
             return if pdu.len() == 2 {
@@ -274,13 +449,32 @@ impl ReplyDecoder {
         if function != fc {
             return Err(ModbusError::UnexpectedFunction);
         }
-        let count = self.request.response_bytes();
+        let request = match &self.operation {
+            Operation::Write(request) => {
+                if pdu.len() != 5 {
+                    return Err(ModbusError::InvalidLength);
+                }
+                let expected = request.expected_ack();
+                let actual = WriteAck {
+                    function,
+                    address: u16::from_be_bytes([pdu[1], pdu[2]]),
+                    echo: u16::from_be_bytes([pdu[3], pdu[4]]),
+                };
+                return if actual == expected {
+                    Ok(Reply::WriteAck(actual))
+                } else {
+                    Err(ModbusError::UnexpectedEcho)
+                };
+            }
+            Operation::Read(request) => *request,
+        };
+        let count = request.response_bytes();
         if pdu.len() != count + 2 || usize::from(pdu[1]) != count {
             return Err(ModbusError::InvalidLength);
         }
         let data = &pdu[2..];
-        if self.request.function.bits() {
-            let n = usize::from(self.request.quantity);
+        if request.function.bits() {
+            let n = usize::from(request.quantity);
             let rest = n % 8;
             if rest != 0 && data[count - 1] >> rest != 0 {
                 return Err(ModbusError::InvalidPadding);
@@ -298,19 +492,40 @@ impl ReplyDecoder {
     }
 }
 
-// A stale read reply cannot be checked against a previous request's quantity,
+// A stale reply cannot be checked against a previous request's exact echo or quantity,
 // but its unit, supported function, PDU layout and count still must be valid.
 fn validate_stale(unit: u8, pdu: &[u8]) -> Result<(), ModbusError> {
     if !valid_unit(Mode::Tcp, unit) {
         return Err(ModbusError::InvalidUnit);
     }
     let function = *pdu.first().ok_or(ModbusError::InvalidLength)?;
-    if (0x81..=0x84).contains(&function) {
+    if matches!(function, 0x81..=0x86 | 0x8f | 0x90) {
         return if pdu.len() == 2 {
             Ok(())
         } else {
             Err(ModbusError::InvalidLength)
         };
+    }
+    if matches!(function, 5 | 6 | 15 | 16) {
+        if pdu.len() != 5 {
+            return Err(ModbusError::InvalidLength);
+        }
+        let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+        let echo = u16::from_be_bytes([pdu[3], pdu[4]]);
+        match function {
+            5 if !matches!(echo, 0 | 0xff00) => return Err(ModbusError::UnexpectedEcho),
+            15 | 16 => {
+                let max = if function == 15 { 1968 } else { 123 };
+                if !(1..=max).contains(&echo) {
+                    return Err(ModbusError::InvalidQuantity);
+                }
+                if u32::from(address) + u32::from(echo) > 65536 {
+                    return Err(ModbusError::AddressOverflow);
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
     }
     if !(1..=4).contains(&function) {
         return Err(ModbusError::UnexpectedFunction);
