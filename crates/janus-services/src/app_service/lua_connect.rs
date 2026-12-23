@@ -1155,6 +1155,7 @@ mod tests {
         let binding = app.stream_binding(key.session_id).unwrap();
         assert_eq!(binding.protocol.id, "raw");
         assert!(app.bind_protocol(binding, "gh-rpc", 1, None).is_err());
+        assert!(app.cancel_typed(binding).is_err());
         assert!(app.modbus_status(key).is_none());
 
         assert!(app.modbus_read(key, req, 1000).is_err());

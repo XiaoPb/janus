@@ -893,6 +893,9 @@ impl AppService {
             .map(|(_, s)| s.clone())
     }
     pub fn cancel_typed(&mut self, binding: StreamBinding) -> Result<(), Error> {
+        if let Some(key) = self.session_key(binding.device_id) {
+            self.reject_lua_typed(key)?;
+        }
         self.checked_stream(binding)?.history.transactions.cancel();
         Ok(())
     }
