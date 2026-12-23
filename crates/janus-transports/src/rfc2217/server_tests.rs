@@ -304,6 +304,15 @@ with serial.Serial("COM10", 115200, timeout=1) as peer:
             while (peer.cts, peer.dsr, peer.cd) != (rts, dtr, dtr):
                 assert time.monotonic() < until, (rts, dtr, peer.cts, peer.dsr, peer.cd)
                 time.sleep(.01)
+        # Verify the other direction: real virtual-pair input levels read
+        # by Janus and forwarded as RFC modem notifications to pySerial.
+        for rts, dtr in [(False, False), (True, True), (False, False)]:
+            peer.rts = rts
+            peer.dtr = dtr
+            until = time.monotonic() + 2
+            while (remote.cts, remote.dsr, remote.cd) != (rts, dtr, dtr):
+                assert time.monotonic() < until, (rts, dtr, remote.cts, remote.dsr, remote.cd)
+                time.sleep(.01)
         remote.break_condition = True
         remote.break_condition = False
         # Some virtual UART drivers inject a BREAK placeholder into RX.
@@ -314,6 +323,14 @@ with serial.Serial("COM10", 115200, timeout=1) as peer:
         assert peer.read(len(tx)) == tx
         peer.write(rx)
         assert remote.read(len(rx)) == rx
+        # Leave BREAK asserted at disconnect. pySerial close does not clear it;
+        # the Janus server must release the old endpoint and clear safely.
+        remote.break_condition = True
+    peer.reset_input_buffer()
+    with serial.serial_for_url("rfc2217://" + sys.argv[1], baudrate=115200, timeout=2) as next_remote:
+        peer.reset_input_buffer()
+        next_remote.write(b"REOPEN\xff")
+        assert peer.read(7) == b"REOPEN\xff"
 "#;
     let output = std::process::Command::new("python")
         .args(["-B", "-c", script, &server.local_addr().to_string()])
@@ -329,4 +346,135 @@ with serial.Serial("COM10", 115200, timeout=1) as peer:
     for name in ["COM9", "COM10"] {
         serialport::new(name, 115_200).open().unwrap();
     }
+}
+
+#[test]
+fn modem_monitor_reports_initial_masked_edges_and_explicit_poll() {
+    use super::server::ModemMonitor;
+    let mut monitor = ModemMonitor::default();
+    assert_eq!(monitor.observe(Some(0)), Some(0));
+    assert_eq!(monitor.observe(Some(0x50)), Some(0x51)); // RI rising is not trailing edge
+    assert_eq!(monitor.observe(Some(0x10)), Some(0x14)); // RI falling
+    assert_eq!(monitor.observe(Some(0x10)), None);
+    assert_eq!(monitor.set_mask(0x10), 0x10);
+    assert_eq!(monitor.observe(Some(0)), Some(0)); // selected high-to-low
+    assert_eq!(monitor.set_mask(0), 0);
+    assert_eq!(monitor.observe(Some(0xf0)), None);
+    assert_eq!(monitor.observe(None), None); // unavailable is not zero
+    assert_eq!(monitor.set_mask(0xff), 0); // no currently observed capability
+    assert_eq!(monitor.observe(Some(0xf0)), None); // acknowledged mask remains zero
+    assert_eq!(monitor.set_mask(0xff), 0xff);
+    assert_eq!(monitor.observe(Some(0)), Some(0x0f)); // all changed, RI fell
+}
+
+struct ModemFixture {
+    input: Arc<Mutex<Option<u8>>>,
+    break_active: Arc<AtomicUsize>,
+    cleans: Arc<AtomicUsize>,
+}
+impl Read for ModemFixture {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+impl Write for ModemFixture {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl SerialEndpoint for ModemFixture {
+    fn command(&mut self, request: Command) -> io::Result<Option<Command>> {
+        match request {
+            Command::Control(5) => {
+                self.break_active.store(1, Ordering::SeqCst);
+                Ok(Some(Command::Control(5)))
+            }
+            _ => Ok(None),
+        }
+    }
+    fn modem_state(&mut self) -> io::Result<Option<u8>> {
+        Ok(*self.input.lock().unwrap())
+    }
+    fn cleanup(&mut self) -> io::Result<()> {
+        self.break_active.store(0, Ordering::SeqCst);
+        self.cleans.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn real_tcp_modem_initial_mask_poll_and_break_cleanup() {
+    let input = Arc::new(Mutex::new(Some(0)));
+    let active = Arc::new(AtomicUsize::new(0));
+    let cleans = Arc::new(AtomicUsize::new(0));
+    let (pins, brk, clean) = (input.clone(), active.clone(), cleans.clone());
+    let mut server = Rfc2217Server::start_with((Ipv4Addr::LOCALHOST, 0).into(), move || {
+        Ok(Box::new(ModemFixture {
+            input: pins.clone(),
+            break_active: brk.clone(),
+            cleans: clean.clone(),
+        }))
+    })
+    .unwrap();
+    let mut peer = bounded_socket(server.local_addr());
+    // Decode a byte at a time to preserve an initial MODEMSTATE that follows
+    // the final negotiation option in the same TCP segment.
+    let mut n = Negotiation::new(Role::Client);
+    let mut parser = Decoder::default();
+    peer.write_all(&n.start()).unwrap();
+    while !n.ready() {
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        parser.feed(&byte, |event| {
+            if let Event::Option { verb, option } = event {
+                peer.write_all(&n.receive(verb, option)).unwrap();
+            }
+        });
+    }
+    let next = |peer: &mut TcpStream, parser: &mut Decoder| {
+        loop {
+            let mut byte = [0];
+            let mut command = None;
+            peer.read_exact(&mut byte).unwrap();
+            parser.feed(&byte, |event| {
+                if let Event::Subnegotiation { data, .. } = event {
+                    command = Some(Command::decode(Role::Client, &data).unwrap());
+                }
+            });
+            if let Some(command) = command {
+                break command;
+            }
+        }
+    };
+    let send = |peer: &mut TcpStream, command: Command| {
+        // Deliberately fragment every RFC subnegotiation at byte boundaries.
+        for byte in command.encode(Role::Client).unwrap() {
+            peer.write_all(&[byte]).unwrap();
+        }
+    };
+    assert_eq!(next(&mut peer, &mut parser), Command::ModemState(0));
+    *input.lock().unwrap() = Some(0x10);
+    assert_eq!(next(&mut peer, &mut parser), Command::ModemState(0x11));
+    send(&mut peer, Command::ModemMask(0x10));
+    assert_eq!(next(&mut peer, &mut parser), Command::ModemMask(0x10));
+    *input.lock().unwrap() = Some(0);
+    assert_eq!(next(&mut peer, &mut parser), Command::ModemState(0));
+    send(&mut peer, Command::ModemMask(0));
+    assert_eq!(next(&mut peer, &mut parser), Command::ModemMask(0));
+    *input.lock().unwrap() = Some(0xf0);
+    send(&mut peer, Command::ModemState(0));
+    assert_eq!(next(&mut peer, &mut parser), Command::ModemState(0xf0));
+    send(&mut peer, Command::LineMask(0xff));
+    assert_eq!(next(&mut peer, &mut parser), Command::LineMask(0));
+    send(&mut peer, Command::Control(5));
+    assert_eq!(next(&mut peer, &mut parser), Command::Control(5));
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+    drop(peer);
+    wait_for_server_status(&server, ServerStatus::Listening);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert_eq!(cleans.load(Ordering::SeqCst), 1);
+    server.stop().unwrap();
 }

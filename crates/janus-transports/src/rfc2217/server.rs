@@ -20,7 +20,56 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Commands return the actual state, not an echo of unapplied settings.
 pub trait SerialEndpoint: Read + Write + Send {
     fn command(&mut self, request: Command) -> io::Result<Option<Command>>;
+    /// Current physical modem levels (upper nibble), not cached outputs.
+    fn modem_state(&mut self) -> io::Result<Option<u8>> {
+        Ok(None)
+    }
+    /// Release any asserted Break before closing the exclusive endpoint.
+    fn cleanup(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
+const MODEM_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub(super) struct ModemMonitor {
+    mask: u8,
+    last: Option<u8>,
+}
+impl Default for ModemMonitor {
+    fn default() -> Self {
+        Self {
+            mask: 0xff,
+            last: None,
+        }
+    }
+}
+impl ModemMonitor {
+    pub(super) fn set_mask(&mut self, requested: u8) -> u8 {
+        self.mask = if self.last.is_some() { requested } else { 0 };
+        self.mask
+    }
+    pub(super) fn observe(&mut self, state: Option<u8>) -> Option<u8> {
+        let previous = self.last;
+        self.last = state.map(|value| value & 0xf0);
+        let current = self.last?;
+        if self.mask == 0 {
+            return None;
+        }
+        let Some(previous) = previous else {
+            return Some(current & self.mask);
+        };
+        let changed = previous ^ current;
+        let delta = ((changed & 0xb0) >> 4) | ((previous & !current & 0x40) >> 4);
+        // Include a zero snapshot when a selected high level falls. The
+        // client must not retain a previously asserted level indefinitely.
+        if ((changed | delta) & self.mask) != 0 {
+            Some((current | delta) & self.mask)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServerStatus {
     Listening,
@@ -151,116 +200,151 @@ fn serve(
     let mut decoder = Decoder::default();
     let mut endpoint: Option<Box<dyn SerialEndpoint>> = None;
     let mut suspended = false;
+    let mut modem = ModemMonitor::default();
+    let mut next_modem_poll = Instant::now();
     let mut network = [0; 2048];
     let mut uart = [0; 2048];
     socket.write_all(&negotiation.start())?;
-    while !stop.load(Ordering::Acquire) {
-        // Drain only a bounded number per iteration, so other peers cannot
-        // starve reads or take the negotiated peer's serial lease.
-        for _ in 0..8 {
-            match listener.accept() {
-                Ok((other, _)) => {
-                    let _ = other.shutdown(std::net::Shutdown::Both);
-                }
-                Err(e) if pending(&e) => break,
-                Err(e) => return Err(e),
-            }
-        }
-        if endpoint.is_none() && Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "RFC 2217 negotiation timed out",
-            ));
-        }
-        match socket.read(&mut network) {
-            Ok(0) => {
-                return if decoder.finish() {
-                    Ok(())
-                } else {
-                    Err(wire_error())
-                };
-            }
-            Ok(count) => {
-                let mut events = Vec::with_capacity(count);
-                decoder.feed(&network[..count], |event| events.push(event));
-                let mut payload = Vec::with_capacity(count);
-                for event in events {
-                    if stop.load(Ordering::Acquire) {
-                        return Ok(());
+    let result = (|| {
+        while !stop.load(Ordering::Acquire) {
+            // Drain only a bounded number per iteration, so other peers cannot
+            // starve reads or take the negotiated peer's serial lease.
+            for _ in 0..8 {
+                match listener.accept() {
+                    Ok((other, _)) => {
+                        let _ = other.shutdown(std::net::Shutdown::Both);
                     }
-                    if let Event::Data(b) = event {
-                        if endpoint.is_none() {
-                            return Err(wire_error());
+                    Err(e) if pending(&e) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if endpoint.is_none() && Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "RFC 2217 negotiation timed out",
+                ));
+            }
+            match socket.read(&mut network) {
+                Ok(0) => {
+                    return if decoder.finish() {
+                        Ok(())
+                    } else {
+                        Err(wire_error())
+                    };
+                }
+                Ok(count) => {
+                    let mut events = Vec::with_capacity(count);
+                    decoder.feed(&network[..count], |event| events.push(event));
+                    let mut payload = Vec::with_capacity(count);
+                    for event in events {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
                         }
-                        payload.push(b);
-                        continue;
+                        if let Event::Data(b) = event {
+                            if endpoint.is_none() {
+                                return Err(wire_error());
+                            }
+                            payload.push(b);
+                            continue;
+                        }
+                        if !payload.is_empty() {
+                            endpoint
+                                .as_mut()
+                                .ok_or_else(wire_error)?
+                                .write_all(&payload)?;
+                            payload.clear();
+                        }
+                        match event {
+                            Event::Option { verb, option } => {
+                                socket.write_all(&negotiation.receive(verb, option))?;
+                                if negotiation.refused() {
+                                    return Err(wire_error());
+                                }
+                                if negotiation.ready() && endpoint.is_none() {
+                                    endpoint = Some(make()?);
+                                    if let Some(serial) = &mut endpoint {
+                                        if let Some(value) = modem.observe(serial.modem_state()?) {
+                                            send_reply(&mut socket, Command::ModemState(value))?;
+                                        }
+                                    }
+                                    next_modem_poll = Instant::now() + MODEM_POLL_INTERVAL;
+                                    state.lock().unwrap().0 = ServerStatus::Connected;
+                                }
+                            }
+                            Event::Subnegotiation {
+                                option: COM_PORT,
+                                data,
+                            } => {
+                                let serial = endpoint.as_mut().ok_or_else(wire_error)?;
+                                let command = Command::decode(Role::Server, &data)
+                                    .map_err(|_| wire_error())?;
+                                let reply = match command {
+                                    Command::Suspend => {
+                                        suspended = true;
+                                        None
+                                    }
+                                    Command::Resume => {
+                                        suspended = false;
+                                        None
+                                    }
+                                    Command::ModemMask(mask) => {
+                                        Some(Command::ModemMask(modem.set_mask(mask)))
+                                    }
+                                    Command::LineMask(_) => Some(Command::LineMask(0)),
+                                    Command::ModemState(_) => serial
+                                        .modem_state()?
+                                        .map(|value| Command::ModemState(value & 0xf0)),
+                                    _ => serial.command(command)?,
+                                };
+                                if let Some(reply) = reply {
+                                    send_reply(&mut socket, reply)?;
+                                }
+                            }
+                            Event::Malformed => return Err(wire_error()),
+                            Event::Subnegotiation { .. } => {}
+                            Event::Data(_) => unreachable!(),
+                        }
                     }
                     if !payload.is_empty() {
                         endpoint
                             .as_mut()
                             .ok_or_else(wire_error)?
                             .write_all(&payload)?;
-                        payload.clear();
-                    }
-                    match event {
-                        Event::Option { verb, option } => {
-                            socket.write_all(&negotiation.receive(verb, option))?;
-                            if negotiation.refused() {
-                                return Err(wire_error());
-                            }
-                            if negotiation.ready() && endpoint.is_none() {
-                                endpoint = Some(make()?);
-                                state.lock().unwrap().0 = ServerStatus::Connected;
-                            }
-                        }
-                        Event::Subnegotiation {
-                            option: COM_PORT,
-                            data,
-                        } => {
-                            let serial = endpoint.as_mut().ok_or_else(wire_error)?;
-                            let command =
-                                Command::decode(Role::Server, &data).map_err(|_| wire_error())?;
-                            let reply = match command {
-                                Command::Suspend => {
-                                    suspended = true;
-                                    None
-                                }
-                                Command::Resume => {
-                                    suspended = false;
-                                    None
-                                }
-                                _ => serial.command(command)?,
-                            };
-                            if let Some(reply) = reply {
-                                socket.write_all(
-                                    &reply.encode(Role::Server).map_err(|_| wire_error())?,
-                                )?;
-                            }
-                        }
-                        Event::Malformed => return Err(wire_error()),
-                        Event::Subnegotiation { .. } => {}
-                        Event::Data(_) => unreachable!(),
                     }
                 }
-                if !payload.is_empty() {
-                    endpoint
-                        .as_mut()
-                        .ok_or_else(wire_error)?
-                        .write_all(&payload)?;
-                }
-            }
-            Err(e) if pending(&e) => {}
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
-            Err(e) => return Err(e),
-        }
-        if !suspended && let Some(serial) = &mut endpoint {
-            match serial.read(&mut uart) {
-                Ok(0) => {}
-                Ok(count) => socket.write_all(&encode_data(&uart[..count]))?,
                 Err(e) if pending(&e) => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
                 Err(e) => return Err(e),
             }
+            if Instant::now() >= next_modem_poll
+                && let Some(serial) = &mut endpoint
+            {
+                next_modem_poll = Instant::now() + MODEM_POLL_INTERVAL;
+                if let Some(value) = modem.observe(serial.modem_state()?) {
+                    send_reply(&mut socket, Command::ModemState(value))?;
+                }
+            }
+            if !suspended && let Some(serial) = &mut endpoint {
+                match serial.read(&mut uart) {
+                    Ok(0) => {}
+                    Ok(count) => socket.write_all(&encode_data(&uart[..count]))?,
+                    Err(e) if pending(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
+        Ok(())
+    })();
+    let cleanup = endpoint.as_mut().map_or(Ok(()), |serial| serial.cleanup());
+    match (result, cleanup) {
+        (Err(primary), Err(cleanup)) => Err(io::Error::other(format!(
+            "{primary}; RFC 2217 endpoint cleanup: {cleanup}"
+        ))),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+fn send_reply(socket: &mut TcpStream, reply: Command) -> io::Result<()> {
+    socket.write_all(&reply.encode(Role::Server).map_err(|_| wire_error())?)
 }

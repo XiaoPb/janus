@@ -1,10 +1,11 @@
 //! RFC 2217 client. Never exposes a raw TCP session when negotiation fails.
 use super::{COM_PORT, Command, Decoder, Event, Negotiation, Role, encode_data};
 use crate::{
-    DataPacket, Subscribers, Transport, TransportError, TransportEvent, driver,
+    DataPacket, SerialLineControl, SerialLineStatus, Subscribers, Transport, TransportError,
+    TransportEvent, driver,
     session::{Boundary, Capabilities, Route, Session},
 };
-use janus_core::{ConnectParams, Direction, Parity};
+use janus_core::{ConnectParams, Direction, Parity, SerialFlowControl};
 use parking_lot::Mutex;
 use std::{
     io::{self, Read, Write},
@@ -18,14 +19,20 @@ const MAX_ADDRESSES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_WAKE: Duration = Duration::from_millis(100);
+const MODEM_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+const MODEM_STATUS_FRESHNESS: Duration = Duration::from_millis(500);
 const MAX_EARLY_BYTES: usize = 64 * 1024;
+const BREAK_CLEAR_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 
 type Result<T> = std::result::Result<T, TransportError>;
 
 #[derive(Default)]
 struct State {
     writer: Option<TcpStream>,
-    ack: Option<(std::mem::Discriminant<Command>, flume::Sender<Command>)>,
+    ack: Option<(Command, flume::Sender<Command>)>,
+    failure: Option<TransportError>,
+    modem_status: Option<(Instant, u8)>,
+    break_maybe_asserted: bool,
     notices: Option<flume::Sender<driver::Notice>>,
     packets: Subscribers<DataPacket>,
     events: Option<mpsc::Sender<TransportEvent>>,
@@ -79,10 +86,20 @@ impl State {
     }
 
     fn shutdown(&mut self) {
-        if let Some(socket) = self.writer.take() {
+        if let Some(mut socket) = self.writer.take() {
+            // A failed assertion ACK does not imply Break was never applied.
+            // Clear best effort, without waiting for a peer which may be gone.
+            if self.break_maybe_asserted {
+                let _ = socket.set_write_timeout(Some(BREAK_CLEAR_WRITE_TIMEOUT));
+                if let Ok(bytes) = Command::Control(6).encode(Role::Client) {
+                    let _ = socket.write_all(&bytes);
+                }
+            }
             let _ = socket.shutdown(Shutdown::Both);
         }
         self.ack.take();
+        self.modem_status = None;
+        self.break_maybe_asserted = false;
         self.active = false;
         self.early.clear();
     }
@@ -100,7 +117,7 @@ fn operation(error: io::Error) -> TransportError {
     TransportError::Operation(format!("RFC 2217: {error}"))
 }
 
-fn settings(p: &ConnectParams) -> Result<[Command; 4]> {
+fn settings(p: &ConnectParams) -> Result<[Command; 5]> {
     if p.baud_rate == 0 || !(5..=8).contains(&p.data_bits) || !(1..=2).contains(&p.stop_bits) {
         return Err(TransportError::InvalidConfiguration(
             "invalid RFC 2217 framing".into(),
@@ -116,6 +133,11 @@ fn settings(p: &ConnectParams) -> Result<[Command; 4]> {
         Command::DataSize(p.data_bits),
         Command::Parity(parity),
         Command::StopSize(p.stop_bits),
+        Command::Control(match p.flow_control {
+            SerialFlowControl::None => 1,
+            SerialFlowControl::XonXoff => 2,
+            SerialFlowControl::RtsCts => 3,
+        }),
     ])
 }
 
@@ -184,18 +206,58 @@ impl Rfc2217Client {
         Err(last)
     }
 
-    fn config(&mut self, commands: [Command; 4], deadline: Instant) -> Result<()> {
+    fn config(&mut self, commands: [Command; 5], deadline: Instant) -> Result<()> {
         for command in commands {
-            let (tx, rx) = flume::bounded(1);
-            {
-                let mut state = self.state.lock();
-                state.ack = Some((std::mem::discriminant(&command), tx));
-                state.write(&command.encode(Role::Client).map_err(wire)?)?;
-            }
-            let actual = wait(&rx, deadline)?;
-            command.check_config_reply(&actual).map_err(wire)?;
+            self.request(command, deadline)?;
         }
         Ok(())
+    }
+
+    /// RFC2217 has no request IDs: serialize requests and match command family
+    /// and exact value. A duplicate identical reply cannot be distinguished
+    /// from a new request's reply. The modem poll has the same format as
+    /// unsolicited notifications: return the first observed level in the
+    /// pending poll window, not a guaranteed causal response.
+    fn request(&mut self, command: Command, deadline: Instant) -> Result<Command> {
+        let (tx, rx) = flume::bounded(1);
+        {
+            let mut state = self.state.lock();
+            if state.writer.is_none() {
+                return Err(TransportError::NotOpen);
+            }
+            if command == Command::Control(5) {
+                state.break_maybe_asserted = true;
+            }
+            state.ack = Some((command.clone(), tx));
+            state.write(&command.encode(Role::Client).map_err(wire)?)?;
+        }
+        let actual = wait(&rx, deadline)?;
+        if !matches!(
+            (&command, &actual),
+            (Command::ModemState(_), Command::ModemState(_))
+        ) && command != actual
+        {
+            return Err(wire(super::WireError::Refused));
+        }
+        if command == Command::Control(6) {
+            self.state.lock().break_maybe_asserted = false;
+        }
+        Ok(actual)
+    }
+
+    fn fail_control<T>(&mut self, error: TransportError) -> Result<T> {
+        // Never retry on this socket. Late replies cannot be associated with
+        // the next request and partial settings may already have been applied.
+        let mut state = self.state.lock();
+        if state.active {
+            state.emit(TransportEvent::Error(error.clone()));
+            state.emit(TransportEvent::Disconnected {
+                reason: "RFC 2217 remote control unconfirmed".into(),
+            });
+        }
+        state.failure = Some(error.clone());
+        state.shutdown();
+        Err(error)
     }
 
     fn establish(&mut self) -> Result<()> {
@@ -214,6 +276,7 @@ impl Rfc2217Client {
         let proposal = negotiation.start();
         {
             let mut state = self.state.lock();
+            state.failure = None;
             state.writer = Some(socket);
             state.write(&proposal)?;
         }
@@ -252,8 +315,12 @@ fn reader_loop(
     mut negotiation: Negotiation,
     ready: flume::Sender<()>,
 ) {
-    let result = read(&mut socket, &shared, &mut negotiation, ready);
+    let mut result = read(&mut socket, &shared, &mut negotiation, ready);
     let mut state = shared.lock();
+    let failed_control = state.failure.is_some();
+    if let Some(error) = state.failure.take() {
+        result = Err(error);
+    }
     let locally_closed = state.writer.is_none();
     let active = state.active;
     state.shutdown();
@@ -267,7 +334,9 @@ fn reader_loop(
     }
     let tx = state.notices.clone();
     drop(state);
-    if !locally_closed && let Some(tx) = tx {
+    if (!locally_closed || failed_control)
+        && let Some(tx) = tx
+    {
         let _ = tx.send(driver::Notice::End(result));
     }
 }
@@ -286,7 +355,13 @@ fn read(
             return Ok(());
         }
         let n = match socket.read(&mut buf) {
-            Ok(0) => return Ok(()),
+            Ok(0) => {
+                return if decoder.finish() {
+                    Ok(())
+                } else {
+                    Err(wire(super::WireError::Malformed))
+                };
+            }
             Ok(n) => n,
             Err(e)
                 if matches!(
@@ -327,21 +402,21 @@ fn read(
                     option: COM_PORT,
                     data,
                 } => match Command::decode(Role::Client, &data) {
-                    Ok(
-                        reply @ (Command::Baud(_)
-                        | Command::DataSize(_)
-                        | Command::Parity(_)
-                        | Command::StopSize(_)),
-                    ) => {
-                        if state.ack.as_ref().is_some_and(|(expected, _)| {
-                            *expected == std::mem::discriminant(&reply)
-                        }) && let Some((_, tx)) = state.ack.take()
+                    Ok(reply) => {
+                        if let Command::ModemState(value) = &reply {
+                            state.modem_status = Some((Instant::now(), *value));
+                        }
+                        if state
+                            .ack
+                            .as_ref()
+                            .is_some_and(|(expected, _)| same_family(expected, &reply))
+                            && let Some((_, tx)) = state.ack.take()
                         {
                             ack = Some((tx, reply));
                         }
                         Ok(())
                     }
-                    Ok(_) | Err(super::WireError::Unsupported) => Ok(()),
+                    Err(super::WireError::Unsupported) => Ok(()),
                     Err(e) => Err(wire(e)),
                 },
                 Event::Malformed => Err(wire(super::WireError::Malformed)),
@@ -363,6 +438,24 @@ fn read(
     }
 }
 
+fn same_family(expected: &Command, actual: &Command) -> bool {
+    fn control_family(v: u8) -> Option<u8> {
+        match v {
+            0..=3 => Some(0),   // outbound flow configuration
+            4..=6 => Some(1),   // Break
+            7..=9 => Some(2),   // DTR
+            10..=12 => Some(3), // RTS
+            _ => None,
+        }
+    }
+    match (expected, actual) {
+        (Command::Control(a), Command::Control(b)) => {
+            control_family(*a).is_some() && control_family(*a) == control_family(*b)
+        }
+        _ => std::mem::discriminant(expected) == std::mem::discriminant(actual),
+    }
+}
+
 impl Transport for Rfc2217Client {
     fn open(&mut self) -> Result<()> {
         if self.state.lock().writer.is_some() {
@@ -379,20 +472,93 @@ impl Transport for Rfc2217Client {
     fn configure_serial(&mut self, params: ConnectParams) -> Result<()> {
         let commands = settings(&params)?;
         if let Err(error) = self.config(commands, Instant::now() + OPEN_TIMEOUT) {
-            // A prior setting may have succeeded; do not report an atomic success
-            // or keep exchanging bytes with an uncertain remote UART setup.
-            let mut state = self.state.lock();
-            if state.active {
-                state.emit(TransportEvent::Error(error.clone()));
-                state.emit(TransportEvent::Disconnected {
-                    reason: "RFC 2217 remote configuration unconfirmed".into(),
-                });
-            }
-            state.shutdown();
-            return Err(error);
+            return self.fail_control(error);
         }
         self.params = params;
         Ok(())
+    }
+
+    fn set_serial_line(&mut self, control: SerialLineControl) -> Result<()> {
+        if matches!(control, SerialLineControl::Rts(_))
+            && self.params.flow_control == SerialFlowControl::RtsCts
+        {
+            return Err(TransportError::InvalidConfiguration(
+                "RTS is owned by RTS/CTS flow control".into(),
+            ));
+        }
+        let value = match control {
+            SerialLineControl::Break(true) => 5,
+            SerialLineControl::Break(false) => 6,
+            SerialLineControl::Dtr(true) => 8,
+            SerialLineControl::Dtr(false) => 9,
+            SerialLineControl::Rts(true) => 11,
+            SerialLineControl::Rts(false) => 12,
+        };
+        match self.request(Command::Control(value), Instant::now() + OPEN_TIMEOUT) {
+            Ok(_) => Ok(()),
+            Err(error) => self.fail_control(error),
+        }
+    }
+
+    fn serial_line_status(&mut self) -> Result<SerialLineStatus> {
+        // Empty command 7 is an optional pySerial-compatible poll, not a
+        // required RFC2217 request. Some peers only send notifications.
+        // A lost read does not leave remote settings uncertain, unlike a
+        // lost mutation ACK, so expiration must not close the connection.
+        let (tx, rx) = flume::bounded(1);
+        let cached = {
+            let mut state = self.state.lock();
+            if !state.active {
+                return Err(TransportError::NotOpen);
+            }
+            let cached = state
+                .modem_status
+                .filter(|(seen, _)| seen.elapsed() <= MODEM_STATUS_FRESHNESS);
+            if cached.is_none() {
+                let command = Command::ModemState(0);
+                let bytes = command.encode(Role::Client).map_err(wire)?;
+                state.ack = Some((command, tx));
+                if let Err(error) = state.write(&bytes) {
+                    drop(state);
+                    return self.fail_control(error);
+                }
+            }
+            cached
+        };
+        let value = if let Some((_, value)) = cached {
+            value
+        } else {
+            match rx.recv_timeout(MODEM_POLL_TIMEOUT) {
+                Ok(Command::ModemState(value)) => value,
+                Ok(_) => unreachable!("family matched"),
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    let mut state = self.state.lock();
+                    if !state.active {
+                        return Err(TransportError::NotOpen);
+                    }
+                    // Only this serialized read owns the pending slot. Late
+                    // modem notifications update the cache and cannot satisfy
+                    // any later mutation's different-family handshake.
+                    state.ack.take();
+                    match state
+                        .modem_status
+                        .filter(|(seen, _)| seen.elapsed() <= MODEM_STATUS_FRESHNESS)
+                    {
+                        Some((_, value)) => value,
+                        None => return Err(TransportError::Unsupported),
+                    }
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    return Err(TransportError::NotOpen);
+                }
+            }
+        };
+        Ok(SerialLineStatus {
+            cts: value & 0x10 != 0,
+            dsr: value & 0x20 != 0,
+            ri: value & 0x40 != 0,
+            dcd: value & 0x80 != 0,
+        })
     }
 
     fn send(&mut self, data: &[u8]) -> Result<()> {
@@ -472,7 +638,8 @@ impl Rfc2217Client {
                 out.opened();
                 driver::run(&mut self, commands, notice_rx, out, Route::Default)
             },
-        );
+        )
+        .with_serial_lines();
         (session, peer)
     }
 }
