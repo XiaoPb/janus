@@ -1,6 +1,9 @@
 //! One local, typed Modbus conversation per actual byte-stream connection.
 //! No device ownership, transport calls, background retries or inferred TX.
 use crate::{Boundary, Direction, RequestId, Route, SessionKey, TransportEvent};
+use janus_core::diagnostic::{
+    self, DiagnosticId, Domain, Incident, Operation as DiagnosticOperation, Reason, Severity,
+};
 #[cfg(test)]
 use janus_protocols::modbus::ReadRequest;
 use janus_protocols::modbus::{Mode, Operation, Reply, ReplyDecoder};
@@ -32,6 +35,7 @@ pub struct ModbusStatus {
 }
 
 struct Pending {
+    diagnostic: Option<DiagnosticId>,
     started: Instant,
     deadline: Instant,
     gap: Duration,
@@ -56,6 +60,21 @@ impl Pending {
             .min(u64::MAX.into()) as u64
     }
 
+    fn report(&mut self, key: SessionKey, reason: Reason) {
+        if self.diagnostic.is_some() {
+            return;
+        }
+        let op = match self.status.request {
+            Operation::Read(_) => DiagnosticOperation::Read,
+            Operation::Write(_) => DiagnosticOperation::Write,
+        };
+        let mut incident =
+            Incident::new(Domain::Modbus, op, reason, Severity::Error).with_session(key);
+        if let Some(id) = self.status.request_id {
+            incident = incident.with_request(id);
+        }
+        self.diagnostic = Some(diagnostic::report(incident));
+    }
     fn finish(&mut self, phase: ModbusPhase, at: Instant, error: Option<String>) {
         self.status.phase = phase;
         self.status.elapsed_ms = self.elapsed(at);
@@ -196,6 +215,7 @@ impl ModbusRuntime {
         let fresh_claim = self.claim.is_none();
         self.claim = Some(mode);
         self.pending = Some(Pending {
+            diagnostic: None,
             started: now,
             deadline,
             gap,
@@ -243,6 +263,9 @@ impl ModbusRuntime {
             now,
             Some("Modbus send was not queued".into()),
         );
+        if let Some(key) = self.key {
+            p.report(key, Reason::Failed);
+        }
         if p.fresh_claim {
             self.claim = None;
         }
@@ -265,7 +288,13 @@ impl ModbusRuntime {
         Some(status)
     }
 
-    fn fail(&mut self, phase: ModbusPhase, now: Instant, error: impl Into<String>) {
+    fn fail(
+        &mut self,
+        phase: ModbusPhase,
+        now: Instant,
+        error: impl Into<String>,
+        reason: Option<Reason>,
+    ) {
         if self.claim.is_none() {
             return;
         }
@@ -274,6 +303,9 @@ impl ModbusRuntime {
             // Do not replace the timeout/failure receipt with unrelated tail RX.
             if p.live() || !p.status.reconnect_required {
                 p.finish(phase, now, Some(error.into()));
+                if let (Some(key), Some(reason)) = (self.key, reason) {
+                    p.report(key, reason);
+                }
                 p.status.reconnect_required = true;
             }
         }
@@ -284,7 +316,12 @@ impl ModbusRuntime {
         if let Some(p) = &self.pending {
             if p.live() && at >= p.deadline {
                 let deadline = p.deadline;
-                self.fail(ModbusPhase::TimedOut, deadline, "Modbus request timed out");
+                self.fail(
+                    ModbusPhase::TimedOut,
+                    deadline,
+                    "Modbus request timed out",
+                    Some(Reason::Timeout),
+                );
             }
         }
     }
@@ -324,6 +361,7 @@ impl ModbusRuntime {
                         ModbusPhase::ReconnectRequired,
                         at,
                         "Unexpected idle Modbus stream data",
+                        Some(Reason::Mismatch),
                     );
                     return;
                 };
@@ -337,6 +375,7 @@ impl ModbusRuntime {
                             ModbusPhase::Failed,
                             started,
                             "Modbus RTU frame interval was not idle",
+                            Some(Reason::Conflict),
                         );
                     }
                     return;
@@ -352,6 +391,7 @@ impl ModbusRuntime {
                                 ModbusPhase::Failed,
                                 at,
                                 "Unexpected Modbus transmit acknowledgement",
+                                Some(Reason::Mismatch),
                             );
                             return;
                         }
@@ -364,6 +404,7 @@ impl ModbusRuntime {
                                 ModbusPhase::Failed,
                                 at,
                                 "Modbus receive preceded its transmit acknowledgement",
+                                Some(Reason::Mismatch),
                             );
                             return;
                         }
@@ -377,9 +418,17 @@ impl ModbusRuntime {
                                 };
                                 p.status.reply = Some(reply);
                                 p.finish(phase, at, None);
+                                if phase == ModbusPhase::Exception {
+                                    p.report(key, Reason::ProtocolException);
+                                }
                             }
                             Err(error) => {
-                                self.fail(ModbusPhase::Failed, at, error.to_string());
+                                self.fail(
+                                    ModbusPhase::Failed,
+                                    at,
+                                    error.to_string(),
+                                    Some(Reason::InvalidResponse),
+                                );
                             }
                         }
                     }
@@ -393,7 +442,7 @@ impl ModbusRuntime {
             {
                 self.tick(now);
                 if !self.tainted {
-                    self.fail(ModbusPhase::Failed, now, error.to_string());
+                    self.fail(ModbusPhase::Failed, now, error.to_string(), None);
                 }
             }
             TransportEvent::Closing | TransportEvent::Closed { .. } | TransportEvent::Error(_) => {
@@ -401,7 +450,7 @@ impl ModbusRuntime {
                 self.begin_local_disconnect(now);
                 if self.pending.as_ref().is_some_and(Pending::live) {
                     let at = self.closing.unwrap_or(now);
-                    self.fail(ModbusPhase::Cancelled, at, "Modbus connection ended");
+                    self.fail(ModbusPhase::Cancelled, at, "Modbus connection ended", None);
                 }
             }
             _ => {}
@@ -678,6 +727,25 @@ mod tests {
             .prepare(KEY, Mode::Tcp, request(), TIMEOUT, GAP, now)
             .unwrap();
         assert_eq!(&next[..2], &[0, 2]);
+    }
+
+    #[test]
+    fn timeout_reports_once_from_runtime_tick_not_status_poll() {
+        let now = Instant::now();
+        let mut r = ModbusRuntime::default();
+        r.initialize(KEY, now);
+        r.prepare(KEY, Mode::Tcp, request(), TIMEOUT, GAP, now)
+            .unwrap();
+        r.accepted(7);
+        assert_eq!(
+            r.status(now + TIMEOUT).unwrap().phase,
+            ModbusPhase::TimedOut
+        );
+        assert!(r.pending.as_ref().unwrap().diagnostic.is_none());
+        r.tick(now + TIMEOUT);
+        let id = r.pending.as_ref().unwrap().diagnostic.unwrap();
+        r.tick(now + TIMEOUT + GAP);
+        assert_eq!(r.pending.as_ref().unwrap().diagnostic, Some(id));
     }
 
     #[test]

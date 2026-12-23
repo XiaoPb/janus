@@ -371,6 +371,8 @@ mod tests {
         let mut app = AppService::new();
         let mut grant = internal_grant(&mut app, now);
         let make = |id| Run {
+            key: grant.session,
+            diagnostic: None,
             snap: AutomationSnapshot {
                 id,
                 state: AutomationState::Running,

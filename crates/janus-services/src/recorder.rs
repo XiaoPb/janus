@@ -3,6 +3,7 @@ use crate::{
     Direction, SessionKey,
     recording::{RecordingSink, terminal_file},
 };
+use janus_core::diagnostic::{self, DiagnosticId, Domain, Incident, Operation, Reason, Severity};
 use janus_protocols::PlainTextProtocol;
 use janus_transports::DataPacket;
 use std::{
@@ -34,6 +35,8 @@ const MAX_PACKET: usize = 64 * 1024;
 
 #[derive(Default)]
 struct Progress {
+    key: Option<SessionKey>,
+    diagnostic: OnceLock<DiagnosticId>,
     mqtt_bytes: AtomicUsize,
     opened: AtomicBool,
     terminal_path: OnceLock<PathBuf>,
@@ -42,6 +45,65 @@ struct Progress {
     error: OnceLock<String>,
     #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     fixture_finished: AtomicBool,
+}
+
+impl Progress {
+    fn for_session(key: SessionKey) -> Self {
+        Self {
+            key: Some(key),
+            ..Default::default()
+        }
+    }
+    fn fail(
+        &self,
+        detail: impl Into<String>,
+        reason: Reason,
+        io: Option<(io::ErrorKind, Option<i32>)>,
+    ) {
+        self.error.get_or_init(|| {
+            let detail = detail.into();
+            if reason == Reason::Cancelled {
+                return detail;
+            }
+            let operation = if self.opened.load(Ordering::Acquire) {
+                Operation::CaptureWrite
+            } else {
+                Operation::CaptureStart
+            };
+            let mut incident = Incident::new(Domain::Capture, operation, reason, Severity::Error);
+            if let Some(key) = self.key {
+                incident = incident.with_session(key);
+            }
+            if let Some((kind, code)) = io {
+                incident = incident.with_io(kind, code);
+            }
+            let id = diagnostic::report(incident);
+            let _ = self.diagnostic.set(id);
+            format!("{detail} [{id}]")
+        });
+    }
+    fn fail_io(&self, detail: impl Into<String>, error: &io::Error) {
+        self.fail(
+            detail,
+            diagnostic::reason_from_io(error.kind()),
+            Some((error.kind(), error.raw_os_error())),
+        );
+    }
+}
+
+#[test]
+fn capture_error_first_winner_has_stable_visible_incident() {
+    let p = Progress::for_session(SessionKey {
+        session_id: 9,
+        epoch: 3,
+    });
+    p.fail("first failure", Reason::QueueFull, None);
+    let first = p.error.get().unwrap().clone();
+    let id = *p.diagnostic.get().unwrap();
+    p.fail("another failure", Reason::Io, None);
+    assert_eq!(p.error.get(), Some(&first));
+    assert_eq!(p.diagnostic.get(), Some(&id));
+    assert!(first.contains(&id.to_string()));
 }
 
 struct Reservation(Arc<Progress>, usize);
@@ -281,7 +343,7 @@ impl Recorder {
         }
         let path = path.to_owned();
         let started = Instant::now();
-        let mut recorder = Self::spawn(CAPACITY, move |rx, progress| {
+        let mut recorder = Self::spawn(CAPACITY, key, move |rx, progress| {
             let _parent_guard = if let Some(parent) = path.parent() {
                 if flat
                     || crate::SettingsStore::data_directory()
@@ -459,7 +521,7 @@ impl Recorder {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = shutdown.clone();
         let live = bound_generation.is_some();
-        let mut recorder = Self::spawn(CAPACITY, move |rx, progress| {
+        let mut recorder = Self::spawn(CAPACITY, key, move |rx, progress| {
             let expired = || {
                 !witness.load(Ordering::Acquire)
                     || bound_generation
@@ -564,7 +626,7 @@ impl Recorder {
         }
         self.fixture_sequence = sequence;
         if packet.payload.len() > MAX_PACKET {
-            self.interrupt("oversized capture packet".into());
+            self.interrupt_with_reason("oversized capture packet".into(), Reason::ResourceLimit);
             return;
         }
         self.enqueue(Capture {
@@ -586,10 +648,11 @@ impl Recorder {
 
     fn spawn(
         capacity: usize,
+        key: SessionKey,
         run: impl FnOnce(mpsc::Receiver<Capture>, &Progress) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let (queue, rx) = mpsc::sync_channel(capacity);
-        let progress = Arc::new(Progress::default());
+        let progress = Arc::new(Progress::for_session(key));
         let target = progress.clone();
         let worker = thread::Builder::new()
             .name("janus-record".into())
@@ -599,7 +662,7 @@ impl Recorder {
                 if let Err(e) =
                     result.unwrap_or_else(|_| Err(io::Error::other("recording worker panicked")))
                 {
-                    let _ = target.error.set(e.to_string());
+                    target.fail_io(e.to_string(), &e);
                 }
             })?;
         Ok(Self {
@@ -640,7 +703,7 @@ impl Recorder {
             .ok_or_else(|| io::Error::other("invalid capture start time"))?;
         let path = path.to_owned();
         let (queue, rx) = mpsc::sync_channel::<V2Capture>(CAPACITY);
-        let progress = Arc::new(Progress::default());
+        let progress = Arc::new(Progress::for_session(key));
         let target = progress.clone();
         let worker = thread::Builder::new()
             .name("janus-record-v2".into())
@@ -665,10 +728,13 @@ impl Recorder {
                         ready();
                         for item in rx {
                             if let Err(e) = writer.append(&item.record) {
-                                let _ = target.error.set(format!(
-                                    "{e}; first missing source sequence {}",
-                                    item.record.source_sequence
-                                ));
+                                target.fail_io(
+                                    format!(
+                                        "{e}; first missing source sequence {}",
+                                        item.record.source_sequence
+                                    ),
+                                    &e,
+                                );
                                 writer.abort(
                                     Some(item.record.source_sequence),
                                     crate::capture_v2::AbortReason::IoFailure,
@@ -687,7 +753,7 @@ impl Recorder {
                 if let Err(error) =
                     result.unwrap_or_else(|_| Err(io::Error::other("capture worker panicked")))
                 {
-                    let _ = target.error.set(error.to_string());
+                    target.fail_io(error.to_string(), &error);
                 }
             })?;
         Ok(Self {
@@ -819,7 +885,17 @@ impl Recorder {
             Some(seq) => format!("{detail}; first missing source sequence {seq}"),
             None => detail.to_owned(),
         };
-        let _ = self.progress.error.set(detail);
+        self.progress.fail(
+            detail,
+            match reason {
+                crate::capture_v2::AbortReason::QueueOverflow => Reason::QueueFull,
+                crate::capture_v2::AbortReason::SourceGap => Reason::Mismatch,
+                crate::capture_v2::AbortReason::IoFailure => Reason::Io,
+                crate::capture_v2::AbortReason::Limit => Reason::ResourceLimit,
+                crate::capture_v2::AbortReason::Cancelled => Reason::Cancelled,
+            },
+            None,
+        );
         self.stop();
     }
     pub fn terminal_path(&self) -> Option<&Path> {
@@ -880,6 +956,9 @@ impl Recorder {
         }
     }
     pub fn interrupt(&mut self, reason: String) {
+        self.interrupt_with_reason(reason, Reason::Mismatch);
+    }
+    fn interrupt_with_reason(&mut self, reason: String, diagnostic_reason: Reason) {
         if self.v2.is_some() {
             self.abort_v2(None, crate::capture_v2::AbortReason::SourceGap, &reason);
             return;
@@ -887,7 +966,7 @@ impl Recorder {
         if self.has_queue() {
             // Publish the failure before dropping the sender: the writer must
             // never observe EOF as a successful stop after an interruption.
-            let _ = self.progress.error.set(reason);
+            self.progress.fail(reason, diagnostic_reason, None);
             self.stop();
         }
     }
@@ -925,7 +1004,10 @@ impl Recorder {
                 .saturating_add(topic.len())
                 .saturating_add(2);
             if size > MQTT_LIMIT {
-                self.interrupt("recording exceeds MQTT message limit".into());
+                self.interrupt_with_reason(
+                    "recording exceeds MQTT message limit".into(),
+                    Reason::ResourceLimit,
+                );
                 return;
             }
             if self
@@ -936,7 +1018,10 @@ impl Recorder {
                 })
                 .is_err()
             {
-                self.interrupt("recording queue byte limit reached".into());
+                self.interrupt_with_reason(
+                    "recording queue byte limit reached".into(),
+                    Reason::QueueFull,
+                );
                 return;
             }
             Some(Reservation(self.progress.clone(), size))
@@ -964,12 +1049,18 @@ impl Recorder {
             return;
         }
         if capture.reservation.is_none() && capture.packet.payload.len() > MAX_PACKET {
-            self.interrupt("recording packet exceeds 64 KiB".into());
+            self.interrupt_with_reason(
+                "recording packet exceeds 64 KiB".into(),
+                Reason::ResourceLimit,
+            );
             return;
         }
         if let Err(e) = queue.try_send(capture) {
-            let reason = match e {
-                TrySendError::Full(_) => "recording queue full; capture interrupted",
+            let (reason, diagnostic_reason) = match e {
+                TrySendError::Full(_) => (
+                    "recording queue full; capture interrupted",
+                    Reason::QueueFull,
+                ),
                 TrySendError::Disconnected(_) => {
                     #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
                     if self.fixture.is_some() {
@@ -977,10 +1068,10 @@ impl Recorder {
                         // receiver immediately before publishing terminal state.
                         return;
                     }
-                    "recording worker disconnected"
+                    ("recording worker disconnected", Reason::Unavailable)
                 }
             };
-            self.interrupt(reason.into());
+            self.interrupt_with_reason(reason.into(), diagnostic_reason);
         }
     }
 }
@@ -1391,12 +1482,19 @@ mod tests {
     #[test]
     fn flat_mqtt_accepts_transport_limit_and_bounds_queued_bytes() {
         let (release, gate) = mpsc::channel();
-        let mut recorder = Recorder::spawn(CAPACITY, move |rx, _| {
-            gate.recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            assert_eq!(rx.into_iter().count(), MQTT_BUDGET / MQTT_LIMIT);
-            Ok(())
-        })
+        let mut recorder = Recorder::spawn(
+            CAPACITY,
+            SessionKey {
+                session_id: 1,
+                epoch: 1,
+            },
+            move |rx, _| {
+                gate.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                assert_eq!(rx.into_iter().count(), MQTT_BUDGET / MQTT_LIMIT);
+                Ok(())
+            },
+        )
         .unwrap();
         recorder.since = Some(Instant::now());
         let msg = crate::Packet {
@@ -1480,14 +1578,21 @@ mod tests {
     fn saturating_the_queue_closes_only_the_producer_and_drains_accepted_packets() {
         let (release, gate) = mpsc::channel();
         let (report, accepted) = mpsc::channel();
-        let mut recorder = Recorder::spawn(1, move |rx, _| {
-            gate.recv_timeout(std::time::Duration::from_secs(3))
-                .unwrap();
-            report
-                .send(rx.into_iter().map(|p| p.packet.payload).collect::<Vec<_>>())
-                .unwrap();
-            Ok(())
-        })
+        let mut recorder = Recorder::spawn(
+            1,
+            SessionKey {
+                session_id: 1,
+                epoch: 1,
+            },
+            move |rx, _| {
+                gate.recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+                report
+                    .send(rx.into_iter().map(|p| p.packet.payload).collect::<Vec<_>>())
+                    .unwrap();
+                Ok(())
+            },
+        )
         .unwrap();
         for n in 1..=3 {
             recorder.offer(&DataPacket {

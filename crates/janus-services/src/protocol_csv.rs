@@ -5,6 +5,10 @@ pub use recovery::recover_complete_rows;
 #[cfg(test)]
 mod tests;
 use crate::{MAX_PLOT_CELLS, MAX_PLOT_COLUMNS, MAX_PLOT_CSV_BYTES, MAX_PLOT_ROWS, StreamBinding};
+use janus_core::{
+    SessionKey,
+    diagnostic::{self, Domain, Incident, Operation, Reason, Severity},
+};
 use janus_protocols::{profile::Profile, session::StructuredEvent};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,6 +64,39 @@ pub struct ProtocolCsvStatus {
     pub active_files: BTreeMap<u8, PathBuf>,
     pub files: Vec<PathBuf>,
     pub by_function: BTreeMap<u8, u64>,
+}
+fn record_failure(
+    status: &mut ProtocolCsvStatus,
+    key: Option<SessionKey>,
+    failure: CaptureFailure,
+    detail: String,
+    os_code: Option<i32>,
+) {
+    if status.error.is_some() {
+        return;
+    }
+    let reason = match failure {
+        CaptureFailure::Io(kind) => diagnostic::reason_from_io(kind),
+        CaptureFailure::Projection => Reason::Invalid,
+        CaptureFailure::SegmentBudget => Reason::ResourceLimit,
+        CaptureFailure::Backlog => Reason::QueueFull,
+        CaptureFailure::Transport => Reason::Mismatch,
+    };
+    let mut incident = Incident::new(
+        Domain::Capture,
+        Operation::CaptureWrite,
+        reason,
+        Severity::Error,
+    );
+    if let Some(key) = key {
+        incident = incident.with_session(key);
+    }
+    if let CaptureFailure::Io(kind) = failure {
+        incident = incident.with_io(kind, os_code);
+    }
+    let id = diagnostic::report(incident);
+    status.failure = Some(failure);
+    status.error = Some(format!("{detail} [{id}]"));
 }
 type Shared = Arc<Mutex<ProtocolCsvStatus>>;
 pub(crate) struct Monitor {
@@ -134,6 +171,7 @@ impl Drop for Row {
     }
 }
 pub(crate) struct Sink {
+    key: Option<SessionKey>,
     tx: Option<flume::Sender<Row>>,
     state: Shared,
     profile: Option<Arc<Profile>>,
@@ -142,9 +180,20 @@ pub(crate) struct Sink {
     pub since: Instant,
 }
 impl Sink {
+    #[cfg(test)]
     pub fn start(
         root: &Path,
         binding: StreamBinding,
+        profile: Arc<Profile>,
+        selected: &[u8],
+        display_name: &str,
+    ) -> io::Result<(Self, Monitor)> {
+        Self::start_with_session(root, binding, None, profile, selected, display_name)
+    }
+    pub fn start_with_session(
+        root: &Path,
+        binding: StreamBinding,
+        key: Option<SessionKey>,
         profile: Arc<Profile>,
         selected: &[u8],
         display_name: &str,
@@ -174,6 +223,7 @@ impl Sink {
         Self::start_worker(
             root,
             binding,
+            key,
             Some(profile),
             selected,
             display_name,
@@ -185,6 +235,7 @@ impl Sink {
     pub fn start_simple(
         root: &Path,
         binding: StreamBinding,
+        key: Option<SessionKey>,
         display_name: &str,
         partial: bool,
     ) -> io::Result<(Self, Monitor)> {
@@ -200,12 +251,22 @@ impl Sink {
                 4,
             ),
         )]);
-        Self::start_worker(root, binding, None, &[], display_name, headers, partial)
+        Self::start_worker(
+            root,
+            binding,
+            key,
+            None,
+            &[],
+            display_name,
+            headers,
+            partial,
+        )
     }
 
     fn start_worker(
         root: &Path,
         binding: StreamBinding,
+        key: Option<SessionKey>,
         profile: Option<Arc<Profile>>,
         selected: &[u8],
         display_name: &str,
@@ -224,6 +285,7 @@ impl Sink {
         };
         let (tx, rx) = flume::bounded(MAX_ROWS);
         let worker = Worker {
+            key,
             device: naming::device_key(display_name, binding.device_id),
             root: root.into(),
             headers,
@@ -238,6 +300,7 @@ impl Sink {
             .spawn(move || worker.run(rx))?;
         Ok((
             Self {
+                key,
                 tx: Some(tx),
                 state,
                 profile,
@@ -256,18 +319,21 @@ impl Sink {
         s.active = false;
         s.active_files.clear();
         if let Some((failure, reason)) = reason {
-            s.failure.get_or_insert(failure);
             let gap = s.queued + 1;
             s.first_gap.get_or_insert(gap);
-            s.error.get_or_insert_with(|| reason.into());
+            record_failure(&mut s, self.key, failure, reason.into(), None);
         }
     }
     pub fn transport_gap(&mut self) {
         self.stop(None);
         let mut s = self.state.lock().unwrap();
-        s.failure.get_or_insert(CaptureFailure::Transport);
-        s.error
-            .get_or_insert_with(|| "Transport gap; loss unknown".into());
+        record_failure(
+            &mut s,
+            self.key,
+            CaptureFailure::Transport,
+            "Transport gap; loss unknown".into(),
+            None,
+        );
     }
     pub fn simple_excluded_prefix(&mut self, bytes: &[u8], at: Instant) -> usize {
         if self.profile.is_some() {
@@ -487,6 +553,7 @@ impl Segment {
     }
 }
 struct Worker {
+    key: Option<SessionKey>,
     device: naming::DeviceKey,
     root: PathBuf,
     headers: BTreeMap<u8, (String, String, usize)>,
@@ -642,11 +709,21 @@ impl Worker {
                 "I/O"
             };
             if e.kind() == io::ErrorKind::InvalidData && e.to_string() == SEGMENT_BUDGET_ERROR {
-                s.failure = Some(CaptureFailure::SegmentBudget);
-                s.error = Some(SEGMENT_BUDGET_ERROR.into());
+                record_failure(
+                    &mut s,
+                    self.key,
+                    CaptureFailure::SegmentBudget,
+                    SEGMENT_BUDGET_ERROR.into(),
+                    None,
+                );
             } else {
-                s.failure = Some(CaptureFailure::Io(e.kind()));
-                s.error = Some(format!("CSV {stage}: {:?}", e.kind()));
+                record_failure(
+                    &mut s,
+                    self.key,
+                    CaptureFailure::Io(e.kind()),
+                    format!("CSV {stage}: {:?}", e.kind()),
+                    e.raw_os_error(),
+                );
             }
             s.first_gap = self
                 .open

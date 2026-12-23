@@ -103,6 +103,7 @@ fn saturated_channel_closes_at_first_gap_and_never_blocks() {
         ..Default::default()
     }));
     let mut sink = Sink {
+        key: None,
         tx: Some(tx),
         state: state.clone(),
         profile: Some(profile()),
@@ -251,6 +252,7 @@ fn writer_rotates_before_plot_cell_budget_and_keeps_order() {
         + "\r\n";
     let state = Arc::new(Mutex::new(ProtocolCsvStatus::default()));
     let mut worker = Worker {
+        key: None,
         device: naming::device_key("fixture", 1),
         root: dir.clone(),
         headers: BTreeMap::from([(1, ("Data".into(), header.clone(), width))]),
@@ -299,6 +301,7 @@ fn oversized_record_reports_first_gap_and_publishes_previous_row() {
         ..Default::default()
     }));
     let worker = Worker {
+        key: None,
         device: naming::device_key("fixture", 1),
         root: dir.clone(),
         headers: BTreeMap::from([(0, ("Data".into(), "TimeMs,Field,Value,Text\r\n".into(), 4))]),
@@ -335,4 +338,27 @@ fn oversized_record_reports_first_gap_and_publishes_previous_row() {
     fs::remove_file(&status.files[0]).unwrap();
     fs::remove_dir(data_dir).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn csv_incident_first_failure_is_stable() {
+    let mut status = ProtocolCsvStatus::default();
+    record_failure(
+        &mut status,
+        None,
+        CaptureFailure::Backlog,
+        "first".into(),
+        None,
+    );
+    let first = status.error.clone().unwrap();
+    assert!(first.starts_with("first [J"));
+    record_failure(
+        &mut status,
+        None,
+        CaptureFailure::Transport,
+        "second".into(),
+        None,
+    );
+    assert_eq!(status.failure, Some(CaptureFailure::Backlog));
+    assert_eq!(status.error.as_deref(), Some(first.as_str()));
 }

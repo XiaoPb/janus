@@ -76,8 +76,15 @@ impl AppService {
         {
             return Err(Error::Disconnected(binding.device_id));
         }
-        let (sink, monitor) = Sink::start(root, binding, profile, functions, display_name)
-            .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
+        let (sink, monitor) = Sink::start_with_session(
+            root,
+            binding,
+            self.session_key(binding.device_id),
+            profile,
+            functions,
+            display_name,
+        )
+        .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
         self.checked_stream(binding)?.history.csv = Some(sink);
         self.csv_monitors
             .retain(|_, m| !m.finished() || self.connections.contains_key(&m.binding.device_id));
@@ -109,8 +116,14 @@ impl AppService {
             },
             _ => stream.partial && !stream.skip_tail,
         };
-        let (sink, monitor) = Sink::start_simple(root, binding, display_name, partial)
-            .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
+        let (sink, monitor) = Sink::start_simple(
+            root,
+            binding,
+            self.session_key(binding.device_id),
+            display_name,
+            partial,
+        )
+        .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
         self.checked_stream(binding)?.history.csv = Some(sink);
         self.csv_monitors
             .retain(|_, m| !m.finished() || self.connections.contains_key(&m.binding.device_id));

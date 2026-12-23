@@ -2,6 +2,7 @@
 use crate::{
     AppService, Boundary, Direction, Packet, Route, SendRequest, SessionKey, TransportEvent,
 };
+use janus_core::diagnostic::{self, DiagnosticId, Domain, Incident, Operation, Reason, Severity};
 pub use janus_tools::automation::{Matcher, ReplyRule, Step, compile_bytes};
 use janus_tools::automation::{compile_sequence, first_match};
 use std::{
@@ -88,7 +89,22 @@ enum Op {
     Wait(Duration),
     Expect(Matcher, Duration),
 }
+#[derive(Debug)]
+struct RunFault {
+    message: String,
+    reason: Reason,
+}
+impl RunFault {
+    fn new(message: impl Into<String>, reason: Reason) -> Self {
+        Self {
+            message: message.into(),
+            reason,
+        }
+    }
+}
 struct Run {
+    key: SessionKey,
+    diagnostic: Option<DiagnosticId>,
     snap: AutomationSnapshot,
     request: SendRequest,
     rx: Option<Route>,
@@ -199,7 +215,7 @@ impl Manager {
                 .replace(seq)
                 .is_some_and(|last| last.wrapping_add(1) != seq)
             {
-                r.fail_after_write("lost event");
+                r.fail_after_write("lost event", Some(Reason::Mismatch));
                 if !r.snap.active() {
                     return;
                 }
@@ -212,7 +228,7 @@ impl Manager {
                         r.snap.pending.filter(|(id, _)| Some(*id) == *request_id)
                     {
                         if packet.timestamp >= deadline {
-                            r.fail("write timeout");
+                            r.fail("write timeout", Some(Reason::Timeout));
                             return;
                         }
                         r.snap.pending = None;
@@ -253,7 +269,7 @@ impl Manager {
                             || matches!(&r.plan, Plan::External(b) if b.accepts_retained_packets())) =>
                 {
                     if let Err(e) = r.receive(key, packet) {
-                        r.fail_after_write(&e)
+                        r.fail_after_write(&e.message, Some(e.reason))
                     }
                 }
                 TransportEvent::MqttSubscriptionGranted { request_id, qos } => {
@@ -275,11 +291,11 @@ impl Manager {
                 TransportEvent::SendFailed { request_id, .. }
                     if r.snap.pending.is_some_and(|(id, _)| id == *request_id) =>
                 {
-                    r.fail("write failed")
+                    r.fail("write failed", None)
                 }
                 TransportEvent::Error(_)
                 | TransportEvent::Closing
-                | TransportEvent::Closed { .. } => r.fail("connection ended"),
+                | TransportEvent::Closed { .. } => r.fail("connection ended", None),
                 _ => {}
             }
         }
@@ -320,28 +336,55 @@ impl Run {
         self.binding = None;
         self.owner = None;
     }
-    fn fail(&mut self, e: &str) {
-        self.snap.error = Some(e.to_string());
+    fn failure_text(&mut self, e: &str, reason: Option<Reason>) {
+        if self.diagnostic.is_none()
+            && let Some(reason) = reason
+        {
+            let operation = match self.plan {
+                Plan::Timer { .. } | Plan::Once => Some(Operation::Send),
+                Plan::Sequence(_) => Some(Operation::Command),
+                Plan::Reply(_) => Some(Operation::Receive),
+                _ => None,
+            };
+            if let Some(operation) = operation {
+                let mut incident =
+                    Incident::new(Domain::Automation, operation, reason, Severity::Error)
+                        .with_session(self.key);
+                if let Some((id, _)) = self.snap.pending {
+                    incident = incident.with_request(id);
+                }
+                self.diagnostic = Some(diagnostic::report(incident));
+            }
+        }
+        self.snap.error = Some(match self.diagnostic {
+            Some(id) => format!("{e} [{id}]"),
+            None => e.to_owned(),
+        });
+    }
+    fn fail(&mut self, e: &str, reason: Option<Reason>) {
+        self.failure_text(e, reason);
         self.finish(Failed)
     }
-    fn fail_after_write(&mut self, e: &str) {
+    fn fail_after_write(&mut self, e: &str, reason: Option<Reason>) {
         if self.snap.pending.is_none() {
-            self.fail(e);
+            self.fail(e, reason);
         } else {
-            self.snap.error = Some(e.into());
+            self.failure_text(e, reason);
             self.snap.state = Stopping;
             if let Plan::External(b) = &self.plan {
                 b.cancel.store(true, Ordering::Release);
             }
         }
     }
-    fn receive(&mut self, key: SessionKey, p: &Packet) -> Result<(), String> {
+    fn receive(&mut self, key: SessionKey, p: &Packet) -> Result<(), RunFault> {
         if self.snap.state != Running {
             return Ok(());
         }
         match &mut self.plan {
             Plan::Once | Plan::Timer { .. } | Plan::Finished => {}
-            Plan::External(b) => b.receive(key, p)?,
+            Plan::External(b) => b
+                .receive(key, p)
+                .map_err(|e| RunFault::new(e, Reason::Failed))?,
             Plan::Reply(r) => self.snap.matched += r.receive(p)?,
             Plan::Sequence(_) => {
                 if self.expect_until.is_some_and(|until| p.timestamp >= until) {
@@ -350,7 +393,7 @@ impl Run {
                 if self.inbox.len() >= 256
                     || self.inbox.iter().map(Vec::len).sum::<usize>() + p.payload.len() > WINDOW
                 {
-                    return Err("RX overflow".into());
+                    return Err(RunFault::new("RX overflow", Reason::ResourceLimit));
                 }
                 if p.boundary == Boundary::Stream
                     && let Some(last) = self.inbox.back_mut()
@@ -363,7 +406,7 @@ impl Run {
         }
         Ok(())
     }
-    fn poll(&mut self, now: Instant) -> Result<bool, String> {
+    fn poll(&mut self, now: Instant) -> Result<bool, RunFault> {
         if self.owner_gone()
             || self
                 .resident_deadline
@@ -373,7 +416,7 @@ impl Run {
         }
         if let Some((_, deadline)) = self.snap.pending {
             if now >= deadline {
-                return Err("write timeout".into());
+                return Err(RunFault::new("write timeout", Reason::Timeout));
             }
             return Ok(false);
         }
@@ -407,7 +450,7 @@ impl Run {
             Plan::Finished => Ok(false),
             Plan::Once => Ok(true),
             Plan::Timer { .. } => unreachable!("timer handled above"),
-            Plan::External(b) => match b.poll()? {
+            Plan::External(b) => match b.poll().map_err(|e| RunFault::new(e, Reason::Failed))? {
                 external::Next::Done => {
                     self.finish(Completed);
                     Ok(false)
@@ -445,7 +488,10 @@ impl Run {
                             loop {
                                 let Some(front) = self.inbox.front_mut() else {
                                     if now >= deadline {
-                                        return Err("reply timeout".into());
+                                        return Err(RunFault::new(
+                                            "reply timeout",
+                                            Reason::Timeout,
+                                        ));
                                     }
                                     return Ok(false);
                                 };
@@ -461,7 +507,10 @@ impl Run {
                                 }
                                 if self.rx == Some(Route::Default) && self.inbox.len() == 1 {
                                     if now >= deadline {
-                                        return Err("reply timeout".into());
+                                        return Err(RunFault::new(
+                                            "reply timeout",
+                                            Reason::Timeout,
+                                        ));
                                     }
                                     return Ok(false);
                                 }
@@ -515,6 +564,8 @@ impl AppService {
         self.automation.runs.insert(
             key,
             Run {
+                key,
+                diagnostic: None,
                 snap: AutomationSnapshot {
                     id,
                     state: Running,
@@ -931,7 +982,7 @@ impl AppService {
                 .live_session(*key)
                 .is_some_and(|s| s.state == crate::TransportState::Open)
             {
-                r.fail("session changed");
+                r.fail("session changed", None);
             } else {
                 if r.snap.state != Stopping {
                     // Only an invocation from this exact session, route and request may
@@ -943,7 +994,7 @@ impl AppService {
                     if (!self.automation_ready(*key) && !owns_protocol)
                         || r.binding != self.stream_binding(key.session_id).ok()
                     {
-                        r.fail_after_write("session changed");
+                        r.fail_after_write("session changed", Some(Reason::Mismatch));
                     } else {
                         let rx = if matches!(&r.plan, Plan::External(b)
                             if b.keeps_unsubscribed_mqtt_route(r.rx.as_ref()))
@@ -954,7 +1005,7 @@ impl AppService {
                             r.rx.as_ref()
                         };
                         if let Err(e) = self.automation_check_routes(*key, &r.request.route, rx) {
-                            r.fail_after_write(&e);
+                            r.fail_after_write(&e, Some(Reason::Invalid));
                         }
                     }
                 }
@@ -968,7 +1019,7 @@ impl AppService {
                     #[cfg(all(windows, feature = "ble-native"))]
                     let progress = progress.and_then(|()| b.poll_ble_read(self, *key));
                     if let Err(e) = progress {
-                        r.fail(&e);
+                        r.fail(&e, None);
                     }
                 }
                 match r.poll(now) {
@@ -1008,11 +1059,11 @@ impl AppService {
                                 r.last_sent = Some(now);
                                 r.snap.submitted += 1
                             }
-                            Err(e) => r.fail(&e),
+                            Err(e) => r.fail(&e, None),
                         }
                     }
                     Ok(false) => {}
-                    Err(e) => r.fail(&e),
+                    Err(e) => r.fail(&e.message, Some(e.reason)),
                 }
             }
             changed |= before.is_some_and(|before| before != r.snap);
@@ -1061,12 +1112,12 @@ impl Responder {
             last: None,
         })
     }
-    fn receive(&mut self, p: &Packet) -> Result<u64, String> {
+    fn receive(&mut self, p: &Packet) -> Result<u64, RunFault> {
         if p.boundary != Boundary::Stream {
             self.buf.clear()
         }
         if self.buf.len() + p.payload.len() > WINDOW {
-            return Err("RX overflow".into());
+            return Err(RunFault::new("RX overflow", Reason::ResourceLimit));
         }
         self.buf.extend_from_slice(&p.payload);
         let mut hits = 0;
@@ -1083,7 +1134,7 @@ impl Responder {
                 || self.queue.iter().map(|(_, v)| v.len()).sum::<usize>() + r.reply.len()
                     > 256 * 1024
             {
-                return Err("reply backlog".into());
+                return Err(RunFault::new("reply backlog", Reason::QueueFull));
             }
             if let Some((sent, last, count)) = self.last.as_mut() {
                 if p.timestamp.saturating_duration_since(*sent) <= Duration::from_secs(1)
@@ -1092,7 +1143,7 @@ impl Responder {
                 {
                     *count += 1;
                     if *count >= 3 {
-                        return Err("reply loop".into());
+                        return Err(RunFault::new("reply loop", Reason::Conflict));
                     }
                 } else {
                     *count = 0
@@ -1134,6 +1185,11 @@ mod periodic_tests {
     fn run(start: Instant, ms: u64) -> Run {
         let every = Duration::from_millis(ms);
         Run {
+            key: SessionKey {
+                session_id: 1,
+                epoch: 1,
+            },
+            diagnostic: None,
             snap: AutomationSnapshot {
                 id: 1,
                 state: Running,
@@ -1176,6 +1232,25 @@ mod periodic_tests {
             },
             request_id: Some(id),
         }
+    }
+
+    #[test]
+    fn terminal_automation_incident_is_once_and_keeps_visible_id() {
+        let now = Instant::now();
+        let mut run = run(now, 100);
+        run.snap.pending = Some((77, now));
+        run.fail_after_write("lost event", Some(Reason::Mismatch));
+        let id = run.diagnostic.expect("incident");
+        assert!(run.snap.error.as_ref().unwrap().contains(&id.to_string()));
+        run.fail("write timeout", Some(Reason::Timeout));
+        assert_eq!(run.diagnostic, Some(id));
+        assert!(run.snap.error.as_ref().unwrap().contains(&id.to_string()));
+        let mut normal = run_fixture_for_cancel(now);
+        normal.finish(Stopped);
+        assert!(normal.diagnostic.is_none());
+    }
+    fn run_fixture_for_cancel(now: Instant) -> Run {
+        run(now, 100)
     }
 
     #[test]

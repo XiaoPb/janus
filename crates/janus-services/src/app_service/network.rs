@@ -87,6 +87,7 @@ pub struct PreparedNetwork {
     identity: Option<crate::automation_plans::DeviceIdentity>,
     mqtt_ready: Option<MqttReady>,
     mqtt_version: MqttVersion,
+    diagnostic_domain: janus_core::diagnostic::Domain,
 }
 
 impl NetworkTarget {
@@ -109,6 +110,25 @@ impl NetworkTarget {
 
     /// Blocking handshake, for use on a background executor.
     pub fn open(self) -> io::Result<PreparedNetwork> {
+        use janus_core::diagnostic::Domain;
+        let domain = match &self {
+            Self::RttBridge(_) => Domain::RttBridge,
+            Self::RttUsb(_) => Domain::Rtt,
+            Self::Rfc2217 { .. } => Domain::Rfc2217,
+            Self::Udp(_) => Domain::Udp,
+            Self::Tcp(_) | Self::TcpScoped { .. } | Self::TcpHost { .. } | Self::LocalEcho => {
+                Domain::Tcp
+            }
+            _ => Domain::Mqtt,
+        };
+        self.open_inner(domain)
+            .map_err(|e| crate::device_manager::report_transport_io(domain, e))
+    }
+
+    fn open_inner(
+        self,
+        diagnostic_domain: janus_core::diagnostic::Domain,
+    ) -> io::Result<PreparedNetwork> {
         let started = Instant::now();
         use crate::automation_plans::DeviceIdentity;
         let mqtt_version = match &self {
@@ -314,15 +334,16 @@ impl NetworkTarget {
             }
             Self::Udp(config) => {
                 udp_peer = config.peer;
-                let socket =
-                    janus_transports::UdpTransport::bind(config).map_err(io::Error::other)?;
+                let socket = janus_transports::UdpTransport::bind(config)
+                    .map_err(crate::device_manager::transport_io)?;
                 let endpoint = socket.local_addr().to_string();
                 (socket.into_session(), TransportType::Udp, endpoint)
             }
             Self::Rfc2217 { host, port, serial } => {
                 use std::net::ToSocketAddrs;
                 // Same syntax checks as raw clients, without opening a raw session.
-                let probe = TcpTransport::with_host(&host, port).map_err(io::Error::other)?;
+                let probe = TcpTransport::with_host(&host, port)
+                    .map_err(crate::device_manager::transport_io)?;
                 let literal = host
                     .strip_prefix('[')
                     .and_then(|s| s.strip_suffix(']'))
@@ -331,7 +352,7 @@ impl NetworkTarget {
                     (literal, port).to_socket_addrs()?,
                     serial,
                 )
-                .map_err(io::Error::other)?;
+                .map_err(crate::device_manager::transport_io)?;
                 let (session, connected_peer) = client.into_session_with_peer();
                 rfc_probe = Some(connected_peer);
                 (session, TransportType::Tcp, probe.endpoint())
@@ -364,7 +385,7 @@ impl NetworkTarget {
                     }
                     _ => unreachable!(),
                 }
-                .map_err(io::Error::other)?;
+                .map_err(crate::device_manager::transport_io)?;
                 let endpoint = tcp.endpoint();
                 let (session, probe) = tcp.into_session_with_peer();
                 peer_probe = Some(probe);
@@ -415,6 +436,7 @@ impl NetworkTarget {
             identity,
             mqtt_ready,
             mqtt_version,
+            diagnostic_domain,
         })
     }
 }
@@ -437,6 +459,7 @@ impl AppService {
         };
         self.devices.register_opened(key, ready.handle);
         let mut stream = PlainStream::new(stream_kind, ready.started);
+        stream.diagnostic_domain = ready.diagnostic_domain;
         if ready.kind == TransportType::Udp {
             stream.udp_multi_source = self
                 .devices
@@ -534,6 +557,7 @@ impl LuaAcceptedSocket {
                 identity: None,
                 mqtt_ready: None,
                 mqtt_version: MqttVersion::V311,
+                diagnostic_domain: janus_core::diagnostic::Domain::Tcp,
             },
         })
     }
@@ -761,6 +785,7 @@ impl AppService {
                 identity: None,
                 mqtt_ready: None,
                 mqtt_version: MqttVersion::V311,
+                diagnostic_domain: janus_core::diagnostic::Domain::Tcp,
             })?;
             let peer = TcpAcceptedPeer { session, endpoint };
             listener.status.peers.push(peer);

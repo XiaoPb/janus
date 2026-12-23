@@ -1,10 +1,12 @@
 //! Explicit typed commands. A transport write is never a matched device reply.
 use super::*;
 use crate::{RequestId, SessionKey, TransportEvent, TransportState};
+use janus_core::diagnostic::{self, DiagnosticId, Domain, Incident, Operation, Reason, Severity};
 use janus_protocols::{
     capabilities::{self, Gh3220Command, GhRpcCommand, TypedRequest},
     session::{BinaryMessage, StructuredEvent},
 };
+use std::sync::OnceLock;
 
 #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 const MCP_GH_RPC_QUERY_DECISION: Duration = Duration::from_secs(10);
@@ -120,6 +122,8 @@ impl TypedPreview {
     }
 }
 struct Pending {
+    observed: OnceLock<DiagnosticId>,
+    diagnostic: OnceLock<DiagnosticId>,
     session: SessionKey,
     route: String,
     started: Instant,
@@ -161,7 +165,43 @@ impl Pending {
     fn finish(&mut self, phase: TypedPhase) {
         self.finish_at(phase, self.local_disconnect.unwrap_or_else(Instant::now));
     }
+    fn incident(&self, operation: Operation, reason: Reason, severity: Severity) -> Incident {
+        let mut incident =
+            Incident::new(Domain::Protocol, operation, reason, severity).with_session(self.session);
+        if self.status.request_id != 0 {
+            incident = incident.with_request(self.status.request_id);
+        }
+        incident
+    }
+    fn report_observation(&self, phase: &TypedPhase) {
+        // A projected timeout can still match an earlier queued reply after a
+        // local close. Only log that a caller observed an outstanding request.
+        if self.live() && *phase == TypedPhase::TimedOut {
+            self.observed.get_or_init(|| {
+                diagnostic::report(self.incident(
+                    Operation::Poll,
+                    Reason::AwaitingReply,
+                    Severity::Warn,
+                ))
+            });
+        }
+    }
+    fn report_phase(&self, phase: &TypedPhase) {
+        let reason = match phase {
+            TypedPhase::TimedOut => Reason::Timeout,
+            TypedPhase::Rejected => Reason::ProtocolException,
+            _ => return,
+        };
+        self.diagnostic.get_or_init(|| {
+            let mut incident = self.incident(Operation::Command, reason, Severity::Error);
+            if let Some(id) = self.observed.get() {
+                incident.id = *id;
+            }
+            diagnostic::report(incident)
+        });
+    }
     fn finish_at(&mut self, phase: TypedPhase, at: Instant) {
+        self.report_phase(&phase);
         self.status.elapsed_ms = self.elapsed_at(at);
         self.status.phase = phase;
     }
@@ -677,6 +717,8 @@ impl AppService {
         // Register before enqueue. Transport notifications cannot be pumped until
         // this exclusive borrow returns, including a reply racing TX completion.
         tx.pending = Some(Pending {
+            observed: OnceLock::new(),
+            diagnostic: OnceLock::new(),
             session: ticket.session,
             route: ticket.route,
             started,
@@ -834,7 +876,13 @@ impl AppService {
 
     pub fn typed_status(&self, binding: StreamBinding) -> Option<TypedStatus> {
         if let Ok(history) = self.protocol_history(binding) {
-            return history.transactions.pending.as_ref().map(Pending::status);
+            return history.transactions.pending.as_ref().map(|pending| {
+                let status = pending.status();
+                // This is an observed status, not a protocol-state transition.
+                // A timely queued reply may still complete during local close.
+                pending.report_observation(&status.phase);
+                status
+            });
         }
         self.retired_queries
             .iter()
@@ -1232,6 +1280,49 @@ mod protocol_transaction {
         assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
     }
     #[test]
+    fn typed_timeout_observation_reports_once_without_mutating_phase() {
+        let (mut app, b, _peer) = connect("gh-uprotocol");
+        let p = version(&mut app, b);
+        app.submit_typed(p).unwrap();
+        app.checked_stream(b)
+            .unwrap()
+            .history
+            .transactions
+            .pending
+            .as_mut()
+            .unwrap()
+            .started -= Duration::from_secs(3);
+        assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
+        let pending = app
+            .checked_stream(b)
+            .unwrap()
+            .history
+            .transactions
+            .pending
+            .as_ref()
+            .unwrap();
+        assert_eq!(pending.status.phase, TypedPhase::Queued);
+        let first = *pending
+            .observed
+            .get()
+            .expect("observed awaiting-reply incident");
+        assert!(pending.diagnostic.get().is_none());
+        assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
+        app.cancel_typed(b).unwrap();
+        let pending = app
+            .checked_stream(b)
+            .unwrap()
+            .history
+            .transactions
+            .pending
+            .as_ref()
+            .unwrap();
+        assert_eq!(pending.status.phase, TypedPhase::TimedOut);
+        assert_eq!(pending.observed.get(), Some(&first));
+        assert_eq!(pending.diagnostic.get(), Some(&first));
+    }
+
+    #[test]
     fn function_selection_uses_the_current_protocol_and_never_writes() {
         let (mut app, b, _peer) = connect("gh-uprotocol");
         assert_eq!(app.protocol_function_mask(b, &[1, 6]).unwrap(), 0x42);
@@ -1297,6 +1388,42 @@ mod protocol_transaction {
         let cancelled = app.typed_status(binding).unwrap();
         assert_eq!(cancelled.phase, TypedPhase::Cancelled);
         assert_eq!(cancelled.elapsed_ms, 500);
+        // The earlier user observation was provisional; cancellation at the
+        // actual close cutoff is not a definitive timeout.
+    }
+
+    #[test]
+    fn observed_timeout_can_match_a_queued_reply_during_close() {
+        let (mut app, b, _peer) = connect("gh-uprotocol");
+        let request = version(&mut app, b);
+        app.submit_typed(request).unwrap();
+        app.checked_stream(b)
+            .unwrap()
+            .history
+            .transactions
+            .pending
+            .as_mut()
+            .unwrap()
+            .started -= Duration::from_secs(3);
+        assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
+        let tx = &mut app.checked_stream(b).unwrap().history.transactions;
+        let pending = tx.pending.as_ref().unwrap();
+        let observed = *pending.observed.get().unwrap();
+        let started = pending.started;
+        tx.begin_local_disconnect(started + Duration::from_millis(2200));
+        tx.reply(
+            "tcp/rx",
+            started + Duration::from_millis(1900),
+            &BinaryMessage::UProtocol {
+                cmd: 0x19,
+                payload: vec![1, 1, 42],
+            },
+        );
+        let pending = tx.pending.as_ref().unwrap();
+        assert_eq!(pending.status.phase, TypedPhase::Matched);
+        assert_eq!(pending.observed.get(), Some(&observed));
+        assert!(pending.diagnostic.get().is_none());
+        assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::Matched);
     }
 
     #[test]
@@ -1337,6 +1464,12 @@ mod protocol_transaction {
             );
             // A final late notification cannot change the terminal state.
             tx.reply("tcp/rx", started + Duration::from_millis(stop + 1), &ack);
+            let pending = tx.pending.as_ref().unwrap();
+            assert_eq!(
+                pending.diagnostic.get().is_some(),
+                wanted == TypedPhase::TimedOut,
+                "only an observed timeout before disconnect or a definitive transition may report"
+            );
             let status = app.typed_status(binding).unwrap();
             assert_eq!(status.phase, wanted, "request={stop}, reply={reply:?}");
             if wanted == TypedPhase::Matched {

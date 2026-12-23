@@ -133,6 +133,9 @@ struct PlainStream {
     #[cfg(feature = "ble-native")]
     ble_lines: Box<BleLineState>,
     source: &'static str,
+    diagnostic_domain: janus_core::diagnostic::Domain,
+    diagnostic_receipts: std::collections::VecDeque<janus_core::diagnostic::Incident>,
+    terminal_diagnostic: Option<janus_core::diagnostic::DiagnosticId>,
     udp_multi_source: bool,
     // Derived from the confirmed serial configuration at attach. Online
     // framing changes invalidate it until an explicit new connection.
@@ -157,6 +160,17 @@ impl PlainStream {
             #[cfg(feature = "ble-native")]
             ble_lines: Default::default(),
             source,
+            diagnostic_domain: match source {
+                "serial" => janus_core::diagnostic::Domain::Uart,
+                "tcp" => janus_core::diagnostic::Domain::Tcp,
+                "udp" => janus_core::diagnostic::Domain::Udp,
+                "ble" => janus_core::diagnostic::Domain::Ble,
+                "mqtt" => janus_core::diagnostic::Domain::Mqtt,
+                "rtt" => janus_core::diagnostic::Domain::Rtt,
+                _ => janus_core::diagnostic::Domain::Other,
+            },
+            diagnostic_receipts: std::collections::VecDeque::new(),
+            terminal_diagnostic: None,
             udp_multi_source: false,
             modbus_serial_gap: None,
             started,
@@ -170,6 +184,57 @@ impl PlainStream {
             last_ts: 0.0,
             history: Box::default(),
         }
+    }
+
+    /// Report only at the ordered service boundary, before handing the
+    /// classified event to the desktop. A causal fatal error reuses its ID.
+    fn diagnose_event(&mut self, session: crate::SessionKey, event: &mut crate::TransportEvent) {
+        use janus_core::diagnostic::{self as d, Operation};
+        let is_terminal = matches!(event, crate::TransportEvent::Error(_));
+        let (error, operation, request) = match event {
+            crate::TransportEvent::Error(error) => (error, Operation::Unknown, None),
+            crate::TransportEvent::SendFailed { request_id, error } => {
+                (error, Operation::Send, Some(*request_id))
+            }
+            crate::TransportEvent::CommandCompleted {
+                request_id,
+                result: Err(error),
+            } => (error, Operation::Command, Some(*request_id)),
+            _ => return,
+        };
+        let mut incident = error
+            .diagnostic(self.diagnostic_domain, operation)
+            .with_session(session);
+        if incident.reason == d::Reason::Cancelled {
+            return;
+        }
+        if let Some(request) = request {
+            incident = incident.with_request(request);
+        }
+        if let Some(previous) = self
+            .diagnostic_receipts
+            .iter()
+            .find(|previous| previous.id == incident.id)
+        {
+            // Retain original operation/request across terminal Error.
+            incident = *previous;
+        } else {
+            d::report(incident);
+            // More than L0's 32 pending requests: closing may resolve those
+            // between the causal failed completion and final Error event.
+            const RECEIPTS: usize = 64;
+            if self.diagnostic_receipts.len() >= RECEIPTS {
+                self.diagnostic_receipts.pop_front();
+            }
+            self.diagnostic_receipts.push_back(incident);
+        }
+        if is_terminal {
+            self.terminal_diagnostic = Some(incident.id);
+        }
+        *error = janus_transports::TransportError::Diagnosed {
+            incident,
+            message: error.to_string(),
+        };
     }
 
     fn raw_channel(&self, direction: Direction) -> String {
@@ -554,7 +619,18 @@ impl AppService {
     pub fn scan_serial_checked(&self) -> Result<Vec<SerialPortInfo>, Error> {
         match self.mode {
             ServiceMode::Mock => Ok(self.scan_serial()),
-            ServiceMode::Hardware => self.devices.scan_serial(),
+            ServiceMode::Hardware => self.devices.scan_serial().map_err(|error| {
+                use janus_core::diagnostic::{
+                    self as d, Domain, Incident, Operation, Reason, Severity,
+                };
+                let id = d::report(Incident::new(
+                    Domain::Uart,
+                    Operation::Scan,
+                    Reason::Failed,
+                    Severity::Error,
+                ));
+                Error::Operation(format!("{error} [{id}]"))
+            }),
         }
     }
 
@@ -1180,7 +1256,7 @@ impl AppService {
             return;
         };
         match event {
-            DeviceEvent::Transport(session, sequence, event) => {
+            DeviceEvent::Transport(session, sequence, mut event) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
                     match &event {
                         crate::TransportEvent::Data { packet, .. } => {
@@ -1201,6 +1277,7 @@ impl AppService {
                     .modbus
                     .initialize(session, stream.started);
                 stream.history.transactions.transport(session, &event);
+                stream.diagnose_event(session, &mut event);
                 if stream.source == "mqtt" {
                     self.mqtt_views.observe(session, sequence, &event);
                     self.handle_mqtt_event(session, &event);
@@ -1351,6 +1428,14 @@ impl AppService {
                 stream.history.transactions.cancel();
                 stream.history.gap();
                 stream.history.error();
+                let error = if let Some(id) = stream.terminal_diagnostic.take() {
+                    match error {
+                        Error::Operation(message) => Error::Operation(format!("{message} [{id}]")),
+                        other => other,
+                    }
+                } else {
+                    error
+                };
                 self.event_bus.publish(AppEvent::Error { device_id, error });
             }
         }
@@ -1620,6 +1705,52 @@ mod tests {
 
     use super::*;
     use crate::AppEventKind;
+
+    #[test]
+    fn diagnostic_receipt_tracks_cause_across_close_and_not_identical_unrelated_failures() {
+        use janus_core::diagnostic::{Domain, Operation, Reason};
+        use janus_transports::TransportError;
+        let key = crate::SessionKey {
+            session_id: 7,
+            epoch: 9,
+        };
+        let mut stream = PlainStream::new("tcp", Instant::now());
+        stream.diagnostic_domain = Domain::Rfc2217;
+        let cause = TransportError::Operation("private endpoint and credential".into());
+        let mut first = crate::TransportEvent::SendFailed {
+            request_id: 17,
+            error: cause.clone(),
+        };
+        stream.diagnose_event(key, &mut first);
+        let crate::TransportEvent::SendFailed { error: typed, .. } = first else {
+            panic!()
+        };
+        let incident = typed.diagnostic(Domain::Other, Operation::Unknown);
+        assert_eq!(incident.domain, Domain::Rfc2217);
+        assert_eq!(incident.session, Some(key));
+        assert_eq!(incident.request, Some(17));
+        assert!(!incident.to_string().contains("credential"));
+        stream.diagnose_event(key, &mut crate::TransportEvent::Closing);
+        let mut other = crate::TransportEvent::SendFailed {
+            request_id: 18,
+            error: cause,
+        };
+        stream.diagnose_event(key, &mut other);
+        let mut terminal = crate::TransportEvent::Error(typed);
+        stream.diagnose_event(key, &mut terminal);
+        let crate::TransportEvent::Error(error) = terminal else {
+            panic!()
+        };
+        assert_eq!(error.diagnostic(Domain::Tcp, Operation::Unknown), incident);
+        assert_eq!(stream.diagnostic_receipts.len(), 2);
+        assert_eq!(stream.terminal_diagnostic, Some(incident.id));
+        assert_eq!(incident.reason, Reason::Failed);
+        assert!(
+            error
+                .display_with_diagnostic()
+                .contains(&incident.id.to_string())
+        );
+    }
 
     #[test]
     fn mock_scan_returns_virtual_serial_ports() {

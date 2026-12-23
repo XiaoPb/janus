@@ -124,7 +124,11 @@ impl SessionManager {
             stop_bits: params.stop_bits,
             flow_control: params.flow_control,
         });
-        DeviceHandle::open(Session::from(transport)).map_err(|e| Error::Operation(e.to_string()))
+        DeviceHandle::open(Session::from(transport)).map_err(|e| {
+            Error::Operation(
+                report_transport_io(janus_core::diagnostic::Domain::Uart, e).to_string(),
+            )
+        })
     }
 
     pub fn connect_tcp(
@@ -138,7 +142,12 @@ impl SessionManager {
         };
         let transport =
             TcpTransport::new(addr).map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
-        self.connect_session(key, Session::from(transport))
+        self.connect_session_io(key, Session::from(transport))
+            .map_err(|e| {
+                Error::Operation(
+                    report_transport_io(janus_core::diagnostic::Domain::Tcp, e).to_string(),
+                )
+            })
     }
 
     pub fn connect_session(&mut self, key: SessionKey, session: Session) -> Result<(), Error> {
@@ -466,14 +475,43 @@ impl SessionManager {
     }
 }
 
-fn transport_io(error: janus_transports::TransportError) -> io::Error {
-    match error {
-        janus_transports::TransportError::Io(kind, message) => io::Error::new(kind, message),
-        janus_transports::TransportError::InvalidConfiguration(message) => {
-            io::Error::new(io::ErrorKind::InvalidInput, message)
-        }
-        other => io::Error::other(other.to_string()),
+pub(crate) fn transport_io(error: janus_transports::TransportError) -> io::Error {
+    use janus_transports::TransportError as T;
+    let kind = match &error {
+        T::Io(kind, _) => *kind,
+        T::InvalidConfiguration(_) => io::ErrorKind::InvalidInput,
+        T::Diagnosed { incident, .. } => incident.io_kind.unwrap_or(io::ErrorKind::Other),
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
+}
+
+/// Reports one failed pre-open handshake, retaining the typed transport
+/// source and original kind. Already reported errors are forwarded intact.
+pub(crate) fn report_transport_io(
+    domain: janus_core::diagnostic::Domain,
+    error: io::Error,
+) -> io::Error {
+    use janus_core::diagnostic::{self as d, Incident, Operation, Severity, reason_from_io};
+    if d::incident_from_io(&error).is_some() {
+        return error;
     }
+    let incident = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<janus_transports::TransportError>())
+        .map(|e| e.diagnostic(domain, Operation::Open))
+        .unwrap_or_else(|| {
+            let reason = reason_from_io(error.kind());
+            let severity = match reason {
+                d::Reason::Invalid | d::Reason::PermissionDenied | d::Reason::Conflict => {
+                    Severity::Warn
+                }
+                _ => Severity::Error,
+            };
+            Incident::new(domain, Operation::Open, reason, severity)
+                .with_io(error.kind(), error.raw_os_error())
+        });
+    d::reported_io(incident, error)
 }
 
 impl DeviceHandle {
@@ -583,7 +621,11 @@ mod ble {
             } else {
                 transport
             }))
-            .map_err(|e| Error::Operation(e.to_string()))?;
+            .map_err(|e| {
+                Error::Operation(
+                    report_transport_io(janus_core::diagnostic::Domain::Ble, e).to_string(),
+                )
+            })?;
             Ok(Self {
                 handle,
                 paths,
@@ -626,6 +668,24 @@ mod tests {
     use super::*;
     use janus_transports::session::{Boundary, Packet, Route};
     use std::time::Instant;
+
+    #[test]
+    fn preopen_report_preserves_typed_kind_id_and_exact_domain() {
+        use janus_core::diagnostic::{self as d, Domain, Reason};
+        let source = transport_io(janus_transports::TransportError::Io(
+            io::ErrorKind::PermissionDenied,
+            "private endpoint".into(),
+        ));
+        let first = report_transport_io(Domain::RttBridge, source);
+        let incident = d::incident_from_io(&first).unwrap();
+        assert_eq!(first.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(incident.domain, Domain::RttBridge);
+        assert_eq!(incident.reason, Reason::PermissionDenied);
+        assert!(!incident.to_string().contains("private"));
+        let again = report_transport_io(Domain::Tcp, first);
+        assert_eq!(d::incident_from_io(&again), Some(incident));
+        assert!(again.to_string().contains(&incident.id.to_string()));
+    }
 
     #[test]
     fn data_events_keep_the_transport_sequence_and_legacy_decode() {

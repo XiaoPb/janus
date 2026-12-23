@@ -41,6 +41,17 @@ pub(super) struct Actor {
 fn io_error(error: &TransportError) -> io::Error {
     match error {
         TransportError::Io(kind, msg) => io::Error::new(*kind, msg.clone()),
+        TransportError::Diagnosed { incident, .. } => {
+            // The ordered service event already owns this incident; preserve
+            // the legacy kind and human error without reporting it again.
+            let kind = incident.io_kind.unwrap_or(match incident.reason {
+                janus_core::diagnostic::Reason::NotOpen => ErrorKind::NotConnected,
+                janus_core::diagnostic::Reason::QueueFull => ErrorKind::WouldBlock,
+                janus_core::diagnostic::Reason::Invalid => ErrorKind::InvalidInput,
+                _ => ErrorKind::Other,
+            });
+            io::Error::new(kind, error.display_with_diagnostic())
+        }
         TransportError::InvalidConfiguration(_) => {
             io::Error::new(ErrorKind::InvalidInput, error.to_string())
         }
@@ -102,7 +113,14 @@ impl AppService {
     ) -> io::Result<()> {
         let driver = janus_transports::mqtt::session(endpoint, client_id, timeout);
         let stream = PlainStream::new("mqtt", Instant::now());
-        self.devices.connect_session_io(key, driver)?;
+        self.devices
+            .connect_session_io(key, driver)
+            .map_err(|error| {
+                crate::device_manager::report_transport_io(
+                    janus_core::diagnostic::Domain::Mqtt,
+                    error,
+                )
+            })?;
         self.connections.insert(
             key.session_id,
             Connection::Hardware {

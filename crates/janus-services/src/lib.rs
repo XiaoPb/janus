@@ -123,3 +123,15 @@ pub use protocol_csv::ProtocolCsvStatus;
 pub use app_service::ota_target::{OtaEvent, OtaJob};
 
 pub use janus_transports::{DialScope, MAX_UDP_PAYLOAD, UdpConfig, rtt};
+
+/// Create a local non-reparse diagnostic directory with the same boundary as recording.
+pub fn guard_diagnostic_directory(path: &std::path::Path) -> std::io::Result<Vec<std::fs::File>> {
+    protocol_csv::naming::create_recording_directory(path)
+}
+
+/// Hold a previously validated local diagnostic directory without creating it.
+pub fn guard_existing_diagnostic_directory(
+    path: &std::path::Path,
+) -> std::io::Result<Vec<std::fs::File>> {
+    protocol_csv::naming::checked_directory(path)
+}
