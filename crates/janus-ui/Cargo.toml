@@ -17,6 +17,7 @@ frame-timing = ["gpui-kit/profiler"]
 [dependencies]
 defmt-decoder = "=1.2.0"
 regex = "1"
+flume.workspace = true
 janus-automation-lua = { path = "../janus-automation-lua" }
 janus-core.workspace = true
 janus-tools = { path = "../janus-tools" }

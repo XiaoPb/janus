@@ -2750,6 +2750,9 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     root
 }
 
+#[cfg(all(test, feature = "fixture-driver"))]
+mod fifo_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;

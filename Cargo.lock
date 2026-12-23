@@ -4570,6 +4570,7 @@ dependencies = [
  "defmt-decoder",
  "embed-resource",
  "encoding_rs",
+ "flume 0.12.0",
  "futures-channel",
  "gpui-kit",
  "http-body-util",

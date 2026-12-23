@@ -75,8 +75,11 @@ pub struct DeviceView {
     pub y_range: YRange,
 }
 
+mod event_budget;
 mod help;
 mod session_windows;
+#[cfg(all(test, feature = "fixture-driver"))]
+mod throughput_fixture;
 
 fn unchanged_frozen_windows<T: Ord + Copy, S: PartialEq>(
     before: &std::collections::BTreeMap<T, S>,
@@ -146,6 +149,14 @@ pub struct JanusApp {
     service: AppService,
 
     events: mpsc::Receiver<AppEvent>,
+    /// FIFO work may outlive a single L0 wake. This one-slot wake carries no
+    /// event data; the reliable EventBus remains the sole source of events.
+    event_continue: flume::Sender<()>,
+    event_drain_pending: bool,
+    event_dispatch_deferred: bool,
+    event_fairness: event_budget::DeferredFairness,
+    event_fair_cursor: Option<janus_services::SessionKey>,
+    event_refresh: event_budget::RefreshGate,
     runtime_log_failed: bool,
     session_log: runtime_log::SessionEvents,
     devices: Vec<DeviceTab>,
@@ -327,29 +338,69 @@ impl JanusApp {
         })
         .detach();
         let events = service.subscribe(EventFilter::all());
-        // The receiver coalesces bursts. Only the active service consumer
-        // drains L0, while UI-only timers can keep their independent cadence.
-        if !offline {
-            let ready = service.wakeups();
-            cx.spawn(async move |this, cx| {
-                while ready.recv_async().await.is_ok() {
-                    if this
-                        .update(cx, |view, cx| {
-                            view.service.dispatch_ready();
-                            view.drain_events().publish(cx);
-                        })
-                        .is_err()
-                    {
-                        break;
+        // L0 readiness and UI FIFO continuation are independent. A bounded
+        // wake can be coalesced, but the reliable events themselves are never
+        // discarded. Mock also has a consumer for an existing GUI backlog.
+        let ready = service.wakeups();
+        let (event_continue, continuation) = flume::bounded::<()>(1);
+        cx.spawn(async move |this, cx| {
+            use std::{
+                future::{Future, poll_fn},
+                pin::pin,
+                task::Poll,
+            };
+            let mut refresh_deadline: Option<Instant> = None;
+            loop {
+                // A sample can be the last event in the queue. Present it at
+                // its fixed deadline even if no further L0 wake arrives.
+                let clock = cx.background_executor();
+                let mut sample_timer = refresh_deadline.map(|deadline| {
+                    Box::pin(clock.timer(deadline.saturating_duration_since(clock.now())))
+                });
+                let mut l0 = pin!(ready.recv_async());
+                let mut ui = pin!(continuation.recv_async());
+                let (signal, l0_ready) = poll_fn(|cx| {
+                    // ACK readiness can be latency-sensitive even when UI
+                    // continuation is already signalled. Every wake still
+                    // drains one GUI FIFO slice, so UI cannot be starved.
+                    if !offline && let Poll::Ready(signal) = l0.as_mut().poll(cx) {
+                        return Poll::Ready((signal.is_ok(), true));
                     }
-                    // Yield between bounded batches even under continuous input.
-                    cx.background_executor()
-                        .timer(Duration::from_millis(1))
-                        .await;
+                    if let Poll::Ready(signal) = ui.as_mut().poll(cx) {
+                        return Poll::Ready((signal.is_ok(), false));
+                    }
+                    if let Some(timer) = &mut sample_timer
+                        && timer.as_mut().poll(cx).is_ready()
+                    {
+                        return Poll::Ready((true, false));
+                    }
+                    Poll::Pending
+                })
+                .await;
+                if !signal {
+                    break;
                 }
-            })
-            .detach();
-        }
+                let Ok(deadline) = this.update(cx, |view, cx| {
+                    let started = Instant::now();
+                    if l0_ready {
+                        view.dispatch_ui_timer_ready();
+                    } else {
+                        view.dispatch_ui_ready();
+                    }
+                    view.drain_event_slice(started, cx.background_executor().now())
+                        .publish(cx);
+                    view.event_refresh.next_deadline()
+                }) else {
+                    break;
+                };
+                refresh_deadline = deadline;
+                // Yield to GPUI input/render and timer tasks between slices.
+                cx.background_executor()
+                    .timer(Duration::from_millis(1))
+                    .await;
+            }
+        })
+        .detach();
         if !offline && let Some(timer_wake) = service.take_automation_timer_wake() {
             cx.spawn(async move |this, cx| {
                 use std::{
@@ -359,10 +410,17 @@ impl JanusApp {
                 };
                 loop {
                     let Ok(next) = this.update(cx, |view, cx| {
-                        view.service.dispatch_ready();
-                        let events = view.drain_events();
-                        let changed = view.validate_live_repeats(cx);
+                        let started = Instant::now();
+                        view.dispatch_ui_timer_ready();
+                        // Reliable ACK handling is upstream in AppService.
+                        // Keep trust expiry and local draft/route authorization
+                        // ahead of every tick, but do not wait for rendering.
+                        view.preferences.mcp_resident.expire_pending_connections();
+                        let changed_before = view.validate_live_repeats(cx);
                         let timer_changed = view.service.automation_tick_timers(Instant::now());
+                        let events =
+                            view.drain_event_slice(started, cx.background_executor().now());
+                        let changed = view.validate_live_repeats(cx) | changed_before;
                         if changed || timer_changed {
                             cx.notify();
                         } else {
@@ -416,7 +474,8 @@ impl JanusApp {
                     }
                     view.status_second = second;
                     view.poll_uart_modem_indicators(Instant::now());
-                    let events = view.drain_events();
+                    let events =
+                        view.drain_event_slice(Instant::now(), cx.background_executor().now());
                     if (!view.is_mock()
                         && (view.validate_live_repeats(cx)
                             | view.service.automation_tick_non_timers(Instant::now())))
@@ -469,6 +528,12 @@ impl JanusApp {
             service,
 
             events,
+            event_continue,
+            event_drain_pending: false,
+            event_dispatch_deferred: false,
+            event_fairness: event_budget::DeferredFairness::default(),
+            event_fair_cursor: None,
+            event_refresh: event_budget::RefreshGate::default(),
             runtime_log_failed: runtime_log::failed(),
             session_log: runtime_log::SessionEvents::default(),
             devices: vec![DeviceTab {
@@ -998,7 +1063,53 @@ impl JanusApp {
         cx.notify();
     }
 
-    fn drain_events(&mut self) -> EventRefresh {
+    /// All dispatch entrances respect a pending GUI FIFO slice. If an L0
+    /// wake was consumed while deferring dispatch, explicitly re-arm once
+    /// this backlog is exhausted; the existing per-device ordering is kept.
+    fn dispatch_ui_ready(&mut self) {
+        if self.is_mock() {
+            return;
+        }
+        if self.event_drain_pending {
+            self.defer_ui_dispatch();
+        } else {
+            self.event_dispatch_deferred = false;
+            self.service.dispatch_ready();
+        }
+    }
+
+    fn defer_ui_dispatch(&mut self) {
+        self.event_dispatch_deferred = true;
+        // One ordinary raw event after each eight busy GUI slices, selecting
+        // the next ready exact session. This remains a small allowance even
+        // if a busy pending timer route keeps the GUI FIFO nonempty.
+        if self.event_fairness.take_turn()
+            && let Some(key) = self
+                .service
+                .dispatch_deferred_ui_one(self.event_fair_cursor)
+        {
+            self.event_fair_cursor = Some(key);
+        }
+    }
+
+    fn dispatch_ui_timer_ready(&mut self) {
+        if !self.is_mock() && self.event_drain_pending {
+            // Only pending timer sessions may bypass *deferral*, not their
+            // own ordered L0 queue. Never do this for pure UI continuations.
+            self.service.dispatch_pending_timer_ready();
+            self.defer_ui_dispatch();
+        } else {
+            self.dispatch_ui_ready();
+        }
+    }
+
+    #[cfg(all(test, feature = "fixture-driver"))]
+    fn drain_events(&mut self, refresh_now: Instant) -> EventRefresh {
+        self.drain_event_slice(Instant::now(), refresh_now)
+    }
+
+    fn drain_event_slice(&mut self, started: Instant, refresh_now: Instant) -> EventRefresh {
+        let mut budget = event_budget::DrainBudget::new(started);
         let hardware = !self.is_mock();
         let mut samples = false;
         self.preferences.mcp_resident.expire_pending_connections();
@@ -1009,7 +1120,11 @@ impl JanusApp {
             self.runtime_log_failed = log_failed;
             changed |= self.route == Route::Settings;
         }
-        while let Ok(event) = self.events.try_recv() {
+        while budget.can_take(Instant::now()) {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
+            budget.record();
             self.preferences.mcp_resident.observe(&event);
             if let Some(event) = self.session_log.event(&event) {
                 runtime_log::emit(event);
@@ -1145,9 +1260,25 @@ impl JanusApp {
                 AppEvent::Status { .. } => {}
             }
         }
-        let frozen_before =
-            (hardware && samples && !changed).then(|| self.plot_workspace.frozen_device_windows());
-        if (changed || samples) && hardware {
+        self.event_drain_pending = budget.needs_continuation(Instant::now());
+        self.event_fairness
+            .observe_slice(self.event_drain_pending, budget.processed());
+        if self.event_drain_pending || self.event_dispatch_deferred {
+            let _ = self.event_continue.try_send(());
+        }
+        if samples {
+            let was_clean = self.event_refresh.next_deadline().is_none();
+            self.event_refresh.mark_samples(refresh_now);
+            if was_clean {
+                // Timer/ticker callers may create a deadline while the wake
+                // task is waiting. One coalesced signal re-arms its timer.
+                let _ = self.event_continue.try_send(());
+            }
+        }
+        let samples_due = self.event_refresh.take_due(refresh_now);
+        let frozen_before = (hardware && samples_due && !changed)
+            .then(|| self.plot_workspace.frozen_device_windows());
+        if (changed || samples_due) && hardware {
             self.sync_uart_plot();
         }
         #[cfg(all(windows, feature = "mcp-local-dev"))]
@@ -1155,9 +1286,14 @@ impl JanusApp {
             changed |= self.poll_local_mcp();
         }
         if changed {
+            // Control/lifecycle transitions remain immediate after their
+            // preceding FIFO data; do not reset a pending sample deadline.
+            self.event_refresh.mark_control();
+        }
+        if self.event_refresh.take_control() {
             return EventRefresh::General;
         }
-        if !samples {
+        if !samples_due {
             return EventRefresh::None;
         }
         if let Some(before) = frozen_before.filter(|before| !before.is_empty()) {
