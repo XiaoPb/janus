@@ -3,7 +3,8 @@
 //! Each entry: kind(1), body length(4), body, CRC32(4) over kind/length/body.
 //! Data body: ordinal, source sequence, elapsed us (u64 each), direction,
 //! boundary, retain, QoS, route tag, route data, then raw payload.
-//! Route data: none, Up u8, two u128 GATT UUIDs, or u16 length + UTF-8 topic.
+//! Route data: none, Up u8, two u128 GATT UUIDs, u16 length + UTF-8 topic,
+//! or UDP peer: family byte (4/6), IP octets, u16 port; v6 adds u32 flowinfo and scope ID.
 //! Footer: count(u64), status(u8), first missing flag(u8), sequence(u64),
 //! SHA256(32) of the header and all complete framed data entries.
 //! A valid footer is a completion claim only at the final .jcap path.
@@ -13,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -89,6 +91,7 @@ fn transport_code(t: TransportType) -> io::Result<u8> {
         TransportType::Tcp => 4,
         TransportType::Rtt => 5,
         TransportType::Mqtt => 6,
+        TransportType::Udp => 7,
         TransportType::CsvReplay => {
             return Err(invalid("offline replay is not a transport capture"));
         }
@@ -116,6 +119,7 @@ fn decode_header(b: &[u8; HEADER_LEN as usize]) -> io::Result<Header> {
         4 => TransportType::Tcp,
         5 => TransportType::Rtt,
         6 => TransportType::Mqtt,
+        7 => TransportType::Udp,
         _ => return Err(invalid("unknown capture transport")),
     };
     Ok(Header {
@@ -127,7 +131,31 @@ fn decode_header(b: &[u8; HEADER_LEN as usize]) -> io::Result<Header> {
         started_unix_ms: u64at(b, 25),
     })
 }
+fn validate_udp_metadata(
+    boundary: Boundary,
+    route: &Route,
+    retain: bool,
+    qos: Option<MqttQos>,
+) -> io::Result<()> {
+    let datagram = boundary == Boundary::Datagram;
+    let peer = matches!(route, Route::UdpPeer(_));
+    if datagram != peer || (datagram && (retain || qos.is_some())) {
+        return Err(invalid("invalid UDP capture metadata"));
+    }
+    Ok(())
+}
+
+fn validate_transport(t: TransportType, r: &Record) -> io::Result<()> {
+    // Preserve historical v2 flexibility for all old transport/route
+    // combinations. The new UDP tags, however, always belong together.
+    if (t == TransportType::Udp) != (r.boundary == Boundary::Datagram) {
+        return Err(invalid("UDP capture transport/record mismatch"));
+    }
+    Ok(())
+}
+
 fn encode_record(r: &Record) -> io::Result<Vec<u8>> {
+    validate_udp_metadata(r.boundary, &r.route, r.retain, r.mqtt_qos)?;
     if r.bytes.len() > MAX_PAYLOAD {
         return Err(invalid("capture payload exceeds 1 MiB"));
     }
@@ -143,6 +171,7 @@ fn encode_record(r: &Record) -> io::Result<Vec<u8>> {
         Boundary::Stream => 0,
         Boundary::Notification => 1,
         Boundary::Message => 2,
+        Boundary::Datagram => 3,
     });
     b.push(u8::from(r.retain));
     b.push(match r.mqtt_qos {
@@ -170,6 +199,23 @@ fn encode_record(r: &Record) -> io::Result<Vec<u8>> {
             b.extend((topic.len() as u16).to_le_bytes());
             b.extend(topic.as_bytes());
         }
+        Route::UdpPeer(peer) => {
+            b.push(4);
+            match peer {
+                SocketAddr::V4(addr) => {
+                    b.push(4);
+                    b.extend(addr.ip().octets());
+                    b.extend(addr.port().to_le_bytes());
+                }
+                SocketAddr::V6(addr) => {
+                    b.push(6);
+                    b.extend(addr.ip().octets());
+                    b.extend(addr.port().to_le_bytes());
+                    b.extend(addr.flowinfo().to_le_bytes());
+                    b.extend(addr.scope_id().to_le_bytes());
+                }
+            }
+        }
     }
     b.extend(r.bytes.as_ref());
     Ok(b)
@@ -187,6 +233,7 @@ fn decode_record(b: &[u8]) -> io::Result<Record> {
         0 => Boundary::Stream,
         1 => Boundary::Notification,
         2 => Boundary::Message,
+        3 => Boundary::Datagram,
         _ => return Err(invalid("invalid boundary")),
     };
     let retain = match b[26] {
@@ -221,8 +268,27 @@ fn decode_record(b: &[u8]) -> io::Result<Record> {
             }
             (Route::Topic(text.to_owned()), 31 + n)
         }
+        4 => match b.get(29) {
+            Some(4) if b.len() >= 36 => {
+                let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&b[30..34]).unwrap());
+                let port = u16::from_le_bytes(b[34..36].try_into().unwrap());
+                (Route::UdpPeer(SocketAddrV4::new(ip, port).into()), 36)
+            }
+            Some(6) if b.len() >= 56 => {
+                let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&b[30..46]).unwrap());
+                let port = u16::from_le_bytes(b[46..48].try_into().unwrap());
+                let flowinfo = u32::from_le_bytes(b[48..52].try_into().unwrap());
+                let scope_id = u32::from_le_bytes(b[52..56].try_into().unwrap());
+                (
+                    Route::UdpPeer(SocketAddrV6::new(ip, port, flowinfo, scope_id).into()),
+                    56,
+                )
+            }
+            _ => return Err(invalid("invalid UDP peer address family/length")),
+        },
         _ => return Err(invalid("invalid route")),
     };
+    validate_udp_metadata(boundary, &route, retain, mqtt_qos)?;
     if b.len() - at > MAX_PAYLOAD {
         return Err(invalid("capture payload exceeds 1 MiB"));
     }
@@ -374,6 +440,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     true
 }
 pub struct Writer {
+    transport: TransportType,
     out: BufWriter<File>,
     final_path: PathBuf,
     partial_path: PathBuf,
@@ -416,6 +483,7 @@ impl Writer {
         let mut hash = Sha256::new();
         hash.update(bytes);
         Ok(Self {
+            transport: header.transport,
             out,
             final_path: final_path.to_owned(),
             partial_path,
@@ -440,6 +508,7 @@ impl Writer {
             {
                 return Err(invalid("nonmonotonic capture record"));
             }
+            validate_transport(self.transport, r)?;
             let b = frame(DATA, &encode_record(r)?);
             if self.size + b.len() as u64 + FOOTER_LEN as u64 + 9 > MAX_FILE_BYTES {
                 return Err(invalid("capture file limit"));
@@ -643,7 +712,8 @@ impl Reader {
                 Ok(r)
                     if r.ordinal == count
                         && r.elapsed_us >= duration
-                        && seq.is_none_or(|x| r.source_sequence > x) =>
+                        && seq.is_none_or(|x| r.source_sequence > x)
+                        && validate_transport(header.transport, &r).is_ok() =>
                 {
                     r
                 }
@@ -759,6 +829,7 @@ impl Reader {
             return Err(invalid("capture source changed"));
         }
         let r = decode_record(body(&b))?;
+        validate_transport(self.header.transport, &r)?;
         if r.ordinal != self.position {
             return Err(invalid("capture source changed"));
         }
@@ -910,6 +981,187 @@ mod tests {
             bytes: Arc::from([0, 0xff]),
         }
     }
+    fn udp_record(n: u64, peer: std::net::SocketAddr, bytes: &[u8]) -> Record {
+        Record {
+            ordinal: n,
+            source_sequence: 10 + n,
+            elapsed_us: n * 100,
+            direction: if n == 0 { Direction::Rx } else { Direction::Tx },
+            boundary: Boundary::Datagram,
+            route: Route::UdpPeer(peer),
+            retain: false,
+            mqtt_qos: None,
+            bytes: Arc::from(bytes),
+        }
+    }
+
+    #[test]
+    fn udp_wire_tags_roundtrip_ipv4_ipv6_scope_and_empty_datagram() {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        let d = dir();
+        let path = d.join("udp.jcap");
+        let mut h = header();
+        h.transport = TransportType::Udp;
+        let v4 = udp_record(0, "127.0.0.1:24680".parse().unwrap(), &[0, 255]);
+        let v6 = udp_record(
+            1,
+            SocketAddrV6::new(
+                "fe80::1234".parse::<Ipv6Addr>().unwrap(),
+                24681,
+                0x12345,
+                17,
+            )
+            .into(),
+            &[],
+        );
+        assert_eq!(header_bytes(&h).unwrap()[8], 7);
+        let a = encode_record(&v4).unwrap();
+        assert_eq!(&a[24..], &[0, 3, 0, 0, 4, 4, 127, 0, 0, 1, 104, 96, 0, 255]);
+        let b = encode_record(&v6).unwrap();
+        assert_eq!(&b[24..30], &[1, 3, 0, 0, 4, 6]);
+        assert_eq!(
+            &b[30..46],
+            &"fe80::1234".parse::<Ipv6Addr>().unwrap().octets()
+        );
+        assert_eq!(&b[46..48], &24681u16.to_le_bytes());
+        assert_eq!(&b[48..52], &0x12345u32.to_le_bytes());
+        assert_eq!(&b[52..56], &17u32.to_le_bytes());
+        assert_eq!(b.len(), 56);
+        assert_eq!(decode_record(&a).unwrap(), v4);
+        assert_eq!(decode_record(&b).unwrap(), v6);
+
+        let mut w = Writer::create(&path, h.clone()).unwrap();
+        w.append(&v4).unwrap();
+        w.append(&v6).unwrap();
+        w.finish().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut r = Reader::open(&path, &cancel).unwrap();
+        assert_eq!(r.header(), &h);
+        assert_eq!(r.status(), Status::Complete);
+        assert_eq!(r.next_record().unwrap(), Some(v4));
+        assert_eq!(r.next_record().unwrap(), Some(v6));
+        assert_eq!(r.next_record().unwrap(), None);
+        drop(r);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(d).unwrap();
+    }
+
+    #[test]
+    fn udp_rejects_unknown_and_truncated_peer_or_fabricated_metadata() {
+        let r = udp_record(0, "[::1]:12345".parse().unwrap(), &[]);
+        let bytes = encode_record(&r).unwrap();
+        for len in 29..bytes.len() {
+            assert!(
+                decode_record(&bytes[..len]).is_err(),
+                "short UDP route: {len}"
+            );
+        }
+        for (offset, value) in [(25, 255), (28, 255), (29, 5), (25, 0), (26, 1), (27, 1)] {
+            let mut bad = bytes.clone();
+            bad[offset] = value;
+            assert!(decode_record(&bad).is_err(), "bad field {offset}");
+        }
+        let mut invalid = r.clone();
+        invalid.retain = true;
+        assert!(encode_record(&invalid).is_err());
+        invalid = r.clone();
+        invalid.boundary = Boundary::Stream;
+        assert!(encode_record(&invalid).is_err());
+        invalid = r.clone();
+        invalid.mqtt_qos = Some(MqttQos::AtMostOnce);
+        assert!(encode_record(&invalid).is_err());
+        invalid = r;
+        invalid.route = Route::Default;
+        assert!(encode_record(&invalid).is_err());
+    }
+
+    #[test]
+    fn udp_unknown_family_with_valid_crc_is_corrupt_and_header_mismatch_fails() {
+        let d = dir();
+        let p = d.join("corrupt.jcap");
+        let cancel = AtomicBool::new(false);
+        let mut h = header();
+        h.transport = TransportType::Udp;
+        let one = udp_record(0, "127.0.0.1:12345".parse().unwrap(), &[0, 255]);
+        let two = udp_record(1, "[::1]:12345".parse().unwrap(), &[]);
+        let mut bytes = header_bytes(&h).unwrap();
+        bytes.extend(frame(DATA, &encode_record(&one).unwrap()));
+        let mut malformed = encode_record(&two).unwrap();
+        malformed[29] = 99;
+        bytes.extend(frame(DATA, &malformed));
+        fs::write(&p, &bytes).unwrap();
+        let mut reader = Reader::open(&p, &cancel).unwrap();
+        assert_eq!(
+            reader.status(),
+            Status::RecoveredPrefix(RecoveryReason::Corrupt)
+        );
+        assert_eq!(reader.count(), 1);
+        assert_eq!(reader.next_record().unwrap(), Some(one.clone()));
+        drop(reader);
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+        fs::remove_file(&p).unwrap();
+
+        let mut bytes = header_bytes(&header()).unwrap();
+        bytes.extend(frame(DATA, &encode_record(&one).unwrap()));
+        fs::write(&p, bytes).unwrap();
+        let reader = Reader::open(&p, &cancel).unwrap();
+        assert_eq!(
+            reader.status(),
+            Status::RecoveredPrefix(RecoveryReason::Corrupt)
+        );
+        assert_eq!(reader.count(), 0);
+        drop(reader);
+        fs::remove_file(&p).unwrap();
+
+        let mut bytes = header_bytes(&h).unwrap();
+        bytes[8] = 255;
+        fs::write(&p, bytes).unwrap();
+        assert!(Reader::open(&p, &cancel).is_err());
+        fs::remove_file(&p).unwrap();
+        let mut w = Writer::create(&p, h).unwrap();
+        assert!(w.append(&record(0)).is_err());
+        drop(w);
+        fs::remove_file(d.join("corrupt.jcap.partial")).unwrap();
+        fs::remove_dir(d).unwrap();
+    }
+
+    #[test]
+    fn old_capture_tags_do_not_change_with_udp_extension() {
+        for (transport, tag) in [
+            (TransportType::Serial, 1),
+            (TransportType::BleNative, 2),
+            (TransportType::BleAt, 3),
+            (TransportType::Tcp, 4),
+            (TransportType::Rtt, 5),
+            (TransportType::Mqtt, 6),
+        ] {
+            let mut h = header();
+            h.transport = transport;
+            let bytes = header_bytes(&h).unwrap();
+            assert_eq!(bytes[8], tag);
+            assert_eq!(decode_header(&bytes.try_into().unwrap()).unwrap(), h);
+        }
+        let mut r = record(0);
+        r.boundary = Boundary::Message;
+        r.route = Route::Topic("x".into());
+        let bytes = encode_record(&r).unwrap();
+        assert_eq!(&bytes[24..], &[0, 2, 1, 3, 3, 1, 0, b'x', 0, 255]);
+        r.route = Route::Default;
+        r.boundary = Boundary::Stream;
+        assert_eq!(&encode_record(&r).unwrap()[24..], &[0, 0, 1, 3, 0, 0, 255]);
+        r.route = Route::RttUp(5);
+        assert_eq!(&encode_record(&r).unwrap()[28..], &[1, 5, 0, 255]);
+        r.boundary = Boundary::Notification;
+        r.route = Route::Gatt {
+            service: 1,
+            characteristic: 2,
+        };
+        let b = encode_record(&r).unwrap();
+        assert_eq!(&b[25..29], &[1, 1, 3, 2]);
+        assert_eq!(&b[29..45], &1u128.to_le_bytes());
+        assert_eq!(&b[45..61], &2u128.to_le_bytes());
+    }
+
     #[test]
     fn complete_round_trip_and_extra_tail_are_distinct() {
         let d = dir();

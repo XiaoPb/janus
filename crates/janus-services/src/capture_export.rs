@@ -74,6 +74,18 @@ fn route(route: &Route) -> (&'static str, Value) {
             json!({"service":format!("{service:032x}"),"characteristic":format!("{characteristic:032x}")}),
         ),
         Route::Topic(topic) => ("topic", json!({"topic":topic})),
+        Route::UdpPeer(peer) => (
+            "udp_peer",
+            match peer {
+                std::net::SocketAddr::V4(addr) => {
+                    json!({"ip":addr.ip().to_string(),"port":addr.port()})
+                }
+                std::net::SocketAddr::V6(addr) => {
+                    json!({"ip":addr.ip().to_string(),"port":addr.port(),
+                    "flowinfo":addr.flowinfo(),"scope_id":addr.scope_id()})
+                }
+            },
+        ),
     }
 }
 
@@ -466,6 +478,7 @@ pub fn export_v2(
                 Boundary::Stream => "stream",
                 Boundary::Notification => "notification",
                 Boundary::Message => "message",
+                Boundary::Datagram => "datagram",
             };
             let qos = record.mqtt_qos.map(|q| match q {
                 MqttQos::AtMostOnce => 0,
@@ -618,6 +631,89 @@ mod tests {
         } else {
             writer.abort(Some(12), AbortReason::QueueOverflow).unwrap()
         }
+    }
+
+    #[test]
+    fn udp_export_retains_numeric_peer_scope_and_empty_datagram() {
+        let dir = directory();
+        let source = dir.join("udp.jcap");
+        let j = dir.join("udp.jsonl");
+        let c = dir.join("udp.csv");
+        let mut w = Writer::create(
+            &source,
+            Header {
+                transport: TransportType::Udp,
+                session: SessionKey {
+                    session_id: 3,
+                    epoch: 4,
+                },
+                started_unix_ms: 123,
+            },
+        )
+        .unwrap();
+        let peers = [
+            "127.0.0.1:6543".parse().unwrap(),
+            std::net::SocketAddrV6::new("fe80::abcd".parse().unwrap(), 4567, 42, 19).into(),
+        ];
+        for (n, peer) in peers.into_iter().enumerate() {
+            w.append(&Record {
+                ordinal: n as u64,
+                source_sequence: 10 + n as u64,
+                elapsed_us: n as u64,
+                direction: Direction::Rx,
+                boundary: Boundary::Datagram,
+                route: Route::UdpPeer(peer),
+                retain: false,
+                mqtt_qos: None,
+                bytes: if n == 0 {
+                    Arc::from([0, 255])
+                } else {
+                    Arc::from([])
+                },
+            })
+            .unwrap();
+        }
+        w.finish().unwrap();
+        let before = fs::read(&source).unwrap();
+        let stop = AtomicBool::new(false);
+        for (dest, fmt) in [(&j, ExportFormat::JsonLines), (&c, ExportFormat::Csv)] {
+            assert_eq!(
+                export_capture(&source, dest, fmt, false, &stop)
+                    .unwrap()
+                    .frames,
+                2
+            );
+        }
+        let output = fs::read_to_string(&j).unwrap();
+        let rows: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["transport"], "Udp");
+        assert_eq!(rows[1]["boundary"], "datagram");
+        assert_eq!(rows[1]["route_kind"], "udp_peer");
+        assert_eq!(rows[1]["route_json"], json!({"ip":"127.0.0.1","port":6543}));
+        assert_eq!(rows[1]["payload_hex"], "00FF");
+        assert_eq!(
+            rows[2]["route_json"],
+            json!({"ip":"fe80::abcd","port":4567,"flowinfo":42,"scope_id":19})
+        );
+        assert_eq!(rows[2]["payload_hex"], "");
+        assert!(rows[2]["qos"].is_null());
+        assert_eq!(rows[2]["retain"], false);
+        let csv = fs::read_to_string(&c).unwrap();
+        assert_eq!(csv.lines().count(), 4);
+        assert!(csv.contains("datagram"));
+        assert!(csv.contains("udp_peer"));
+        assert!(csv.contains("fe80::abcd"));
+        assert!(csv.contains("scope_id"));
+        assert!(csv.contains("00FF"));
+        assert!(csv.lines().last().unwrap().ends_with(','));
+        assert_eq!(fs::read(&source).unwrap(), before);
+        for p in [&source, &j, &c] {
+            fs::remove_file(p).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

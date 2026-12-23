@@ -86,6 +86,7 @@ fn route_text(route: &PacketRoute) -> String {
             characteristic,
         } => format!("{service:032x}/{characteristic:032x}"),
         PacketRoute::Topic(topic) => topic.clone(),
+        PacketRoute::UdpPeer(peer) => peer.to_string(),
     }
 }
 enum Source {
@@ -1033,6 +1034,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                         Some(Boundary::Stream) => w("字节流", "Stream"),
                         Some(Boundary::Notification) => w("通知", "Notification"),
                         Some(Boundary::Message) => w("消息", "Message"),
+                        Some(Boundary::Datagram) => w("数据报", "Datagram"),
                         _ => "—",
                     };
                     let mqtt = row
