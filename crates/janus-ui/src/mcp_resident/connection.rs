@@ -11,6 +11,9 @@ pub(super) const MAX_OPEN: usize = 8;
 #[derive(Clone)]
 pub(super) enum Target {
     Uart(ConnectParams),
+    Udp(janus_services::UdpConfig, janus_services::DialScope),
+    ModbusUart(ConnectParams),
+    ModbusTcp(String, u16, janus_services::DialScope),
     #[cfg(test)]
     Tcp(String, u16),
     DirectTcp(String, u16, janus_services::DialScope),
@@ -27,7 +30,11 @@ pub(super) enum Target {
 impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Uart(a), Self::Uart(b)) => a == b,
+            (Self::Uart(a), Self::Uart(b)) | (Self::ModbusUart(a), Self::ModbusUart(b)) => a == b,
+            (Self::Udp(a, sa), Self::Udp(b, sb)) => a == b && sa == sb,
+            (Self::ModbusTcp(ah, ap, ascope), Self::ModbusTcp(bh, bp, bscope)) => {
+                ah == bh && ap == bp && ascope == bscope
+            }
             #[cfg(test)]
             (Self::Tcp(ah, ap), Self::Tcp(bh, bp)) => ah == bh && ap == bp,
             (Self::Rfc2217(ah, ap, aser), Self::Rfc2217(bh, bp, bser)) => {
@@ -59,6 +66,16 @@ impl Eq for Target {}
 impl Target {
     pub(super) fn label(&self) -> String {
         match self {
+            Self::Udp(config, _) => format!(
+                "UDP {} / {}",
+                config.bind,
+                config
+                    .peer
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "receive only".into())
+            ),
+            Self::ModbusUart(p) => format!("Modbus RTU {} / {} bps", p.port_name, p.baud_rate),
+            Self::ModbusTcp(host, port, _) => format!("Modbus TCP {host}:{port}"),
             Self::Uart(p) => format!(
                 "{} · {} bps / {}{:?}{} / {}",
                 p.port_name,
@@ -98,6 +115,15 @@ impl Target {
     fn profile(&self) -> Result<LuaProfile, &'static str> {
         match self {
             Self::Uart(p) => LuaProfile::serial(p.clone()),
+            Self::Udp(config, scope) => LuaProfile::udp(config.clone(), *scope),
+            Self::ModbusUart(p) => LuaProfile::modbus_serial(p.clone()),
+            Self::ModbusTcp(host, port, scope) => {
+                LuaProfile::modbus_tcp(NetworkTarget::TcpScoped {
+                    host: host.clone(),
+                    port: *port,
+                    scope: *scope,
+                })
+            }
             #[cfg(test)]
             Self::Tcp(host, port) => LuaProfile::network(NetworkTarget::TcpHost {
                 host: host.clone(),
@@ -130,6 +156,8 @@ impl Target {
     pub(super) fn domain(&self) -> &'static str {
         match self {
             Self::Uart(_) => "uart",
+            Self::Udp(..) => "udp",
+            Self::ModbusUart(_) | Self::ModbusTcp(..) => "modbus",
             Self::DirectTcp(..) | Self::Rfc2217(..) => "tcp",
             #[cfg(test)]
             Self::Tcp(..) => "tcp",
@@ -175,6 +203,8 @@ impl Target {
         matches!(
             self,
             Self::DirectTcp(_, _, janus_services::DialScope::Public)
+                | Self::ModbusTcp(_, _, janus_services::DialScope::Public)
+                | Self::Udp(_, janus_services::DialScope::Public)
                 | Self::Mqtt(_, _, _, janus_services::DialScope::Public, _)
         )
     }
@@ -315,6 +345,16 @@ impl Job {
     ) -> Result<Scope, &'static str> {
         match target {
             Target::Uart(_) => Ok(Scope::Uart),
+            Target::Udp(config, _) => Ok(Scope::Udp {
+                local: self.runner.udp_local(app, ALIAS)?,
+                peer: config.peer,
+            }),
+            Target::ModbusUart(_) => Ok(Scope::Modbus {
+                mode: janus_services::ModbusMode::Rtu,
+            }),
+            Target::ModbusTcp(..) => Ok(Scope::Modbus {
+                mode: janus_services::ModbusMode::Tcp,
+            }),
             Target::DirectTcp(..) | Target::Rfc2217(..) => Ok(Scope::Tcp),
             #[cfg(test)]
             Target::Tcp(..) => Ok(Scope::Tcp),
@@ -329,6 +369,43 @@ impl Job {
                 ble_scope(&app.ble_channels(key), rx, tx)
             }
         }
+    }
+
+    pub(super) fn udp_local(&self, app: &AppService) -> Result<std::net::SocketAddr, &'static str> {
+        self.runner.udp_local(app, ALIAS)
+    }
+
+    pub(super) fn connected_output(&self, app: &AppService, id: u32) -> Value {
+        if let Ok(local) = self.udp_local(app) {
+            output(json!({"status":"connected","device":id,"local":local.to_string()}))
+        } else {
+            output(json!({"status":"connected","device":id}))
+        }
+    }
+
+    pub(super) fn udp_send(
+        &self,
+        app: &mut AppService,
+        bytes: Vec<u8>,
+        active: impl Fn() -> bool,
+    ) -> Result<janus_services::RequestId, &'static str> {
+        self.runner.udp_send_guarded(app, ALIAS, bytes, active)
+    }
+    pub(super) fn modbus_read(
+        &self,
+        app: &mut AppService,
+        request: janus_services::ModbusReadRequest,
+        timeout_ms: u64,
+        active: impl Fn() -> bool,
+    ) -> Result<janus_services::RequestId, &'static str> {
+        self.runner
+            .modbus_read_guarded(app, ALIAS, request, timeout_ms, active)
+    }
+    pub(super) fn modbus_status(
+        &self,
+        app: &mut AppService,
+    ) -> Result<Option<janus_services::ModbusStatus>, &'static str> {
+        self.runner.modbus_status(app, ALIAS)
     }
 
     pub(super) fn expired(&self) -> bool {

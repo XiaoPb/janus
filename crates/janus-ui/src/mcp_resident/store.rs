@@ -12,11 +12,14 @@ use std::{
 
 const FILE: &str = "mcp-resident-v1.json";
 const LIMIT: u64 = 32 * 1024;
+pub(super) const SCHEMA_VERSION: u8 = 1;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Snapshot {
+    #[serde(default)]
+    pub schema_version: u8,
     pub enabled: bool,
     pub permissions: Permissions,
     pub clients: Vec<Client>,
@@ -29,12 +32,26 @@ pub(super) struct Client {
     pub direct: u16,
 }
 
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            enabled: false,
+            permissions: Permissions::default(),
+            clients: Vec::new(),
+        }
+    }
+}
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
 impl Snapshot {
     pub fn auth(&self) -> io::Result<LocalAuth> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(invalid());
+        }
         let allowed = Direct::ALL
             .iter()
             .fold(0, |mask, direct| mask | direct.bit());
@@ -62,7 +79,15 @@ impl Snapshot {
         if bytes.len() as u64 > LIMIT {
             return Err(invalid());
         }
-        let result: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let mut result: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if result.schema_version == 0 {
+            result.schema_version = SCHEMA_VERSION;
+            result.permissions.udp = false;
+            result.permissions.modbus_read = false;
+            for client in &mut result.clients {
+                client.direct &= 0x3fff;
+            }
+        }
         result.auth()?;
         Ok(result)
     }
@@ -180,6 +205,30 @@ mod tests {
             auth.authorize(&fixtures[1].1, now),
             Decision::Trusted(fixtures[1].0)
         );
+    }
+
+    #[test]
+    fn legacy_all_bits_cannot_enable_new_transport_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut auth = LocalAuth::default();
+        let (id, token) = auth.issue(now).unwrap();
+        assert_eq!(
+            auth.authorize(&format!("Bearer {}", token.expose()), now),
+            Decision::FirstUse(id)
+        );
+        assert!(auth.approve(id, now));
+        let record = auth.records().next().unwrap();
+        let old = serde_json::json!({
+            "enabled":true,
+            "permissions":{"receive":true,"send":true,"serial_lines":true,"connections":true},
+            "clients":[{"record":record,"direct":65535}]
+        });
+        fs::write(root.path().join(FILE), serde_json::to_vec(&old).unwrap()).unwrap();
+        let migrated = Snapshot::read(root.path()).unwrap();
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+        assert_eq!(migrated.clients[0].direct, 0x3fff);
+        assert!(!migrated.permissions.udp && !migrated.permissions.modbus_read);
     }
 
     #[test]

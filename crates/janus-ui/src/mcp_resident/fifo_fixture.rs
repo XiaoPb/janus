@@ -112,6 +112,7 @@ fn mcp_fifo_drain_preserves_scoped_rx_ack_and_other_owner_on_close(cx: &mut Test
                     until: Instant::now() + Duration::from_secs(30),
                     state: "pending",
                     lines: None,
+                    udp_payload: None,
                 });
             }
             app.events = rx;

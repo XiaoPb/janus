@@ -247,7 +247,7 @@ fn routes_match(service: &AppService, state: &RouteState, binding: StreamBinding
             binding.transport == janus_services::TransportType::BleNative
                 && service.protocol_ble_paths(binding) == Some([*rx, *tx])
         }
-        Scope::Mqtt { .. } => false,
+        Scope::Mqtt { .. } | Scope::Udp { .. } | Scope::Modbus { .. } => false,
     }
 }
 

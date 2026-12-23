@@ -32,6 +32,9 @@ mod connection;
 mod mqtt;
 mod protocol;
 mod store;
+mod typed;
+#[cfg(test)]
+mod typed_fixture;
 
 const PORT: u16 = 37387;
 const MAX_BYTES: usize = 2048;
@@ -56,6 +59,7 @@ struct Pending {
     until: Instant,
     state: &'static str,
     lines: Option<janus_services::SerialLineStatus>,
+    udp_payload: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,6 +67,13 @@ enum Scope {
     #[default]
     Uart,
     Tcp,
+    Udp {
+        local: std::net::SocketAddr,
+        peer: Option<std::net::SocketAddr>,
+    },
+    Modbus {
+        mode: janus_services::ModbusMode,
+    },
     Rtt {
         writable: bool,
     },
@@ -81,6 +92,8 @@ impl Scope {
         match self {
             Self::Uart => "uart",
             Self::Tcp => "tcp",
+            Self::Udp { .. } => "udp",
+            Self::Modbus { .. } => "modbus",
             Self::Rtt { .. } => "rtt",
             Self::Ble { .. } => "ble",
             Self::Mqtt { .. } => "mqtt",
@@ -92,15 +105,27 @@ impl Scope {
     fn accepts_boundary(&self, boundary: janus_services::Boundary) -> bool {
         use janus_services::Boundary;
         match self {
-            Self::Uart | Self::Tcp | Self::Rtt { .. } => boundary == Boundary::Stream,
+            Self::Uart | Self::Tcp | Self::Rtt { .. } | Self::Modbus { .. } => {
+                boundary == Boundary::Stream
+            }
+            Self::Udp { .. } => boundary == Boundary::Datagram,
             Self::Ble { .. } => boundary == Boundary::Notification,
             Self::Mqtt { .. } => boundary == Boundary::Message,
         }
     }
 
+    fn special(&self) -> bool {
+        matches!(self, Self::Udp { .. } | Self::Modbus { .. })
+    }
+
     fn receive(&self, packet: &janus_services::Packet) -> bool {
         use janus_services::{Boundary, Route};
         match self {
+            Self::Modbus { .. } => false,
+            Self::Udp { peer, .. } => {
+                packet.boundary == Boundary::Datagram
+                    && matches!(packet.route, Route::UdpPeer(source) if peer.map_or(source.ip().is_loopback(), |expected| expected == source))
+            }
             Self::Uart | Self::Tcp | Self::Rtt { .. } => {
                 packet.route == Route::Default && packet.boundary == Boundary::Stream
             }
@@ -121,6 +146,8 @@ enum Capability {
     Send,
     SerialLines,
     Connections,
+    Udp,
+    ModbusRead,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +156,10 @@ struct Permissions {
     send: bool,
     serial_lines: bool,
     connections: bool,
+    #[serde(default)]
+    udp: bool,
+    #[serde(default)]
+    modbus_read: bool,
 }
 impl Permissions {
     fn allows(self, tool: &str) -> bool {
@@ -143,6 +174,11 @@ impl Permissions {
             | "mqtt_poll" | "rtt_send" | "rtt_poll" => self.send,
             "uart_get_lines" | "uart_set_line" => self.serial_lines,
             "uart_poll" => self.send || self.serial_lines,
+            "udp_status" | "udp_read" => self.connections && self.udp && self.receive,
+            "udp_send" | "udp_poll" => self.connections && self.udp && self.send,
+            "modbus_read" | "modbus_status" => {
+                self.connections && self.modbus_read && self.receive && self.send
+            }
             _ => false,
         }
     }
@@ -152,6 +188,8 @@ impl Permissions {
             Capability::Send => self.send,
             Capability::SerialLines => self.serial_lines,
             Capability::Connections => self.connections,
+            Capability::Udp => self.udp,
+            Capability::ModbusRead => self.modbus_read,
         }
     }
     fn set(&mut self, capability: Capability, enabled: bool) {
@@ -160,6 +198,8 @@ impl Permissions {
             Capability::Send => self.send = enabled,
             Capability::SerialLines => self.serial_lines = enabled,
             Capability::Connections => self.connections = enabled,
+            Capability::Udp => self.udp = enabled,
+            Capability::ModbusRead => self.modbus_read = enabled,
         }
     }
 }
@@ -185,6 +225,8 @@ impl Level {
             send: matches!(self, Self::Debugging | Self::Advanced),
             connections: matches!(self, Self::Debugging | Self::Advanced),
             serial_lines: self == Self::Advanced,
+            udp: false,
+            modbus_read: false,
         }
     }
 
@@ -210,6 +252,7 @@ struct RouteState {
     bound_at: Option<Instant>,
     owned: bool,
     recent: VecDeque<u8>,
+    udp: typed::Datagrams,
     protocol: Option<protocol::Access>,
     mqtt_protocol: Option<protocol::MqttDecoder>,
     mqtt_generation: u64,
@@ -241,10 +284,12 @@ enum Direct {
     ProtocolQuery,
     Automation,
     Rtt,
+    Udp,
+    ModbusRead,
 }
 
 impl Direct {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::SerialDiscovery,
         Self::Uart,
         Self::BleDiscovery,
@@ -259,6 +304,8 @@ impl Direct {
         Self::ProtocolQuery,
         Self::Automation,
         Self::Rtt,
+        Self::Udp,
+        Self::ModbusRead,
     ];
 
     const fn bit(self) -> u16 {
@@ -295,6 +342,10 @@ impl Direct {
             (Self::Automation, true) => "Run device automation",
             (Self::Rtt, false) => "访问已连接的 RTT",
             (Self::Rtt, true) => "Access connected RTT sessions",
+            (Self::Udp, false) => "UDP 数据报",
+            (Self::Udp, true) => "UDP datagrams",
+            (Self::ModbusRead, false) => "Modbus 只读查询",
+            (Self::ModbusRead, true) => "Modbus read-only requests",
         }
     }
 
@@ -302,6 +353,8 @@ impl Direct {
         global.receive &= mask & Self::Receive.bit() != 0;
         global.send &= mask & Self::Send.bit() != 0;
         global.serial_lines &= mask & Self::Lines.bit() != 0;
+        global.udp &= mask & Self::Udp.bit() != 0;
+        global.modbus_read &= mask & Self::ModbusRead.bit() != 0;
         global
     }
 
@@ -314,6 +367,8 @@ impl Direct {
             "tcp_open" | "rfc2217_open" => Self::Tcp,
             "mqtt_open" => Self::Mqtt,
             "rtt_discover" | "rtt_attach" => Self::Rtt,
+            "udp_open" => Self::Udp,
+            "modbus_rtu_open" | "modbus_tcp_open" => Self::ModbusRead,
             _ => return None,
         })
     }
@@ -368,6 +423,29 @@ impl TrustedClient {
         self.profiles.retain(|p| {
             let stop = p.direct == Some(Direct::Mqtt) && p.target.has_mqtt_subscription();
             if stop && let Some((id, _)) = p.job.as_ref().and_then(|j| j.handle) {
+                retired.push(id);
+            }
+            !stop
+        });
+        self.devices.retain(|d| !retired.contains(&d.id));
+    }
+
+    fn retire_special_on_permission_loss(&mut self, before: Permissions, after: Permissions) {
+        let mut retired = Vec::new();
+        self.profiles.retain(|profile| {
+            let stop = match &profile.target {
+                connection::Target::Udp(config, _) => {
+                    !after.connections
+                        || !after.udp
+                        || (before.receive && !after.receive)
+                        || (config.peer.is_some() && before.send && !after.send)
+                }
+                connection::Target::ModbusUart(_) | connection::Target::ModbusTcp(..) => {
+                    !after.connections || !after.modbus_read || !after.receive || !after.send
+                }
+                _ => false,
+            };
+            if stop && let Some((id, _)) = profile.job.as_ref().and_then(|j| j.handle) {
                 retired.push(id);
             }
             !stop
@@ -443,6 +521,7 @@ impl Resident {
 
     fn snapshot(&self, auth: &LocalAuth) -> store::Snapshot {
         store::Snapshot {
+            schema_version: store::SCHEMA_VERSION,
             enabled: true,
             permissions: self.permissions,
             clients: auth
@@ -505,7 +584,14 @@ impl Resident {
         let drop_owned = self.permissions.connections && !permissions.connections;
         let drop_subscriptions = self.permissions.receive && !permissions.receive;
         let drop_query = self.permissions.send && !permissions.send;
+        let previous = self.permissions;
         self.permissions = permissions;
+        for client in &mut self.clients {
+            client.retire_special_on_permission_loss(
+                Direct::route_permissions(client.direct, previous),
+                Direct::route_permissions(client.direct, permissions),
+            );
+        }
         if drop_owned {
             for client in &mut self.clients {
                 client.profiles.clear();
@@ -555,7 +641,12 @@ impl Resident {
         };
         let bit = direct.bit();
         let was_on = client.direct & bit != 0;
+        let previous = Direct::route_permissions(client.direct, self.permissions);
         client.direct ^= bit;
+        client.retire_special_on_permission_loss(
+            previous,
+            Direct::route_permissions(client.direct, self.permissions),
+        );
         if was_on {
             if matches!(direct, Direct::BleDiscovery | Direct::Ble) {
                 // The scan sender is bounded. A cancelled result cannot be reused.
@@ -789,6 +880,7 @@ impl RouteState {
         self.run = None;
         self.permissions = permissions;
         self.recent.clear();
+        self.udp = typed::Datagrams::default();
         self.requests.clear();
         self.bound_at = self.binding.map(|_| Instant::now());
     }
@@ -814,6 +906,10 @@ impl RouteState {
                         && self.mqtt_rx_active()
                         && self.bound_at.is_some_and(|at| packet.timestamp >= at) =>
                 {
+                    if matches!(self.scope, Scope::Udp { .. }) {
+                        self.udp.push(packet);
+                        return;
+                    }
                     if let Some(decoder) = &mut self.mqtt_protocol {
                         decoder.observe(packet);
                     }
@@ -837,6 +933,7 @@ impl RouteState {
                     self.mqtt_receive = None;
                     self.run = None;
                     self.recent.clear();
+                    self.udp = typed::Datagrams::default();
                     self.requests.clear();
                 }
                 TransportEvent::Data {
@@ -844,12 +941,23 @@ impl RouteState {
                     request_id: Some(id),
                 } if packet.direction == janus_core::Direction::Tx => {
                     if let Some(p) = self.requests.iter_mut().find(|p| p.id == *id) {
+                        if let Scope::Udp { peer, .. } = self.scope {
+                            if p.state != "pending"
+                                || packet.boundary != janus_services::Boundary::Datagram
+                                || !matches!((peer, &packet.route), (Some(expected), janus_services::Route::UdpPeer(actual)) if expected == *actual)
+                                || p.udp_payload.as_deref() != Some(packet.payload.as_ref())
+                            {
+                                return;
+                            }
+                        }
                         p.state = "completed";
                     }
                 }
                 TransportEvent::SendFailed { request_id, .. } => {
                     if let Some(p) = self.requests.iter_mut().find(|p| p.id == *request_id) {
-                        p.state = "failed";
+                        if !matches!(self.scope, Scope::Udp { .. }) || p.state == "pending" {
+                            p.state = "failed";
+                        }
                     }
                 }
                 TransportEvent::SerialLinesRead { request_id, status } => {
@@ -857,7 +965,9 @@ impl RouteState {
                         p.lines = Some(*status);
                     }
                 }
-                TransportEvent::CommandCompleted { request_id, result } => {
+                TransportEvent::CommandCompleted { request_id, result }
+                    if !matches!(self.scope, Scope::Udp { .. }) =>
+                {
                     if let Some(p) = self.requests.iter_mut().find(|p| p.id == *request_id) {
                         p.state = if result.is_ok() {
                             "completed"
@@ -954,6 +1064,7 @@ fn tools_for(permissions: Permissions, direct: u16) -> Value {
         definitions.extend(protocol::tools(permissions, direct));
         definitions.extend(automation::tools(permissions, direct));
         definitions.extend(mqtt::tools(permissions, direct));
+        definitions.extend(typed::tools(permissions, direct));
     }
     Value::Array(definitions)
 }
@@ -1102,6 +1213,30 @@ fn execute_direct(
     let optional = |key, max| direct_string(args, key, Some(""), max);
     let allow_public = owner.direct & Direct::Public.bit() != 0;
     let target = match method {
+        "udp_open" | "modbus_rtu_open" | "modbus_tcp_open" => {
+            if !typed::allowed(resident.permissions, owner.direct, method) {
+                return failure("Typed connection capability disabled");
+            }
+            let target = match typed::target(method, args, allow_public) {
+                Ok(target) => target,
+                Err(error) => return failure(error),
+            };
+            if matches!(&target,connection::Target::Udp(config,_) if config.peer.is_none())
+                && !Direct::route_permissions(owner.direct, resident.permissions).receive
+            {
+                return failure("UDP receive capability disabled");
+            }
+            if let connection::Target::ModbusUart(params) = &target {
+                if !app
+                    .service
+                    .scan_serial_checked()
+                    .is_ok_and(|ports| ports.iter().any(|p| p.port_name == params.port_name))
+                {
+                    return failure("Serial port not present in the local inventory");
+                }
+            }
+            target
+        }
         "rtt_discover" if args.is_empty() => {
             return output(
                 json!({"sessions": app.devices_ui.mcp_rtt_sessions(&app.service).into_iter().map(|(key, name, writable)| {
@@ -1520,9 +1655,25 @@ fn execute_direct(
         }
         _ => return failure("Invalid direct connection arguments"),
     };
+    register_direct(resident, &app.service, client, group, target, |target| {
+        target.reserve_direct(&mut app.devices_ui)
+    })
+}
+
+fn register_direct(
+    resident: &mut Resident,
+    service: &janus_services::AppService,
+    client: ClientId,
+    group: Direct,
+    target: connection::Target,
+    reserve: impl FnOnce(&connection::Target) -> Result<Option<Arc<()>>, &'static str>,
+) -> Value {
     if !target.valid() {
         return failure("Invalid connection settings");
     }
+    let Some(owner) = resident.clients.iter().find(|c| c.id == client) else {
+        return failure("Client has no local grants");
+    };
     if let Some(existing) = owner
         .profiles
         .iter()
@@ -1550,10 +1701,10 @@ fn execute_direct(
     let Some(id) = resident.next_profile.checked_add(1) else {
         return failure("Connection ID exhausted");
     };
-    let Ok(guard) = target.reserve_direct(&mut app.devices_ui) else {
+    let Ok(guard) = reserve(&target) else {
         return failure("Device unavailable or busy");
     };
-    let Ok(job) = connection::Job::start_guarded(&app.service, &target, guard) else {
+    let Ok(job) = connection::Job::start_guarded(service, &target, guard) else {
         return failure("Unable to open connection");
     };
     resident.next_profile = id;
@@ -1677,6 +1828,7 @@ fn track(
                 until: now + Duration::from_secs(30),
                 state: "pending",
                 lines: None,
+                udp_payload: None,
             });
             output(json!({"queued":id}))
         }
@@ -1703,10 +1855,22 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     {
         return failure("RTT capability disabled");
     }
+    let is_typed = typed::handles(method);
     let is_protocol = protocol::handles(method);
     let is_automation = automation::handles(method);
     let is_mqtt_subscription = mqtt::handles(method);
-    if is_protocol {
+    if is_typed {
+        let direct = resident
+            .clients
+            .iter()
+            .find(|entry| entry.id == client)
+            .map_or(0, |entry| entry.direct);
+        if !typed::allowed(resident.permissions, direct, method) || args.get("device").is_none() {
+            return failure(
+                "Typed capability not enabled for this client or explicit device not supplied",
+            );
+        }
+    } else if is_protocol {
         let direct = resident
             .clients
             .iter()
@@ -1760,6 +1924,15 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
             |target| target.reserve(&mut app.devices_ui),
         );
     }
+    let grants = resident.grants.clone();
+    let cycle = resident.binding_cycle.clone();
+    let expected_cycle = cycle.load(Ordering::Acquire);
+    let active = || {
+        cycle.load(Ordering::Acquire) == expected_cycle
+            && grants
+                .as_ref()
+                .is_some_and(|g| g.lock().is_ok_and(|auth| auth.is_trusted(client)))
+    };
     let Some(client_state) = resident.clients.iter_mut().find(|c| c.id == client) else {
         return failure("Client has no local grants");
     };
@@ -1774,7 +1947,22 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         }) {
             return false;
         }
+        if app.service.is_typed_lua_session(key) != state.scope.special() {
+            return false;
+        }
         if state.owned {
+            if state.scope.special() {
+                let p = Direct::route_permissions(client_state.direct, resident.permissions);
+                if !p.connections
+                    || match state.scope {
+                        Scope::Udp { .. } => !p.udp || !(p.receive || p.send),
+                        Scope::Modbus { .. } => !p.modbus_read || !p.receive || !p.send,
+                        _ => false,
+                    }
+                {
+                    return false;
+                }
+            }
             if !resident_lease_is_live(&client_state.profiles, key) {
                 return false;
             }
@@ -1795,6 +1983,7 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
             return true;
         }
         match &state.scope {
+            Scope::Udp { .. } | Scope::Modbus { .. } => false,
             Scope::Uart => app.live_configs.contains_key(&key.session_id),
             Scope::Rtt { writable } => {
                 rtt_grants_enabled
@@ -1852,6 +2041,21 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     if !usable(state) {
         return failure("Select a live session in Janus");
     }
+    if is_typed {
+        return typed_for_device(
+            &client_state.profiles,
+            device.id,
+            state,
+            &mut app.service,
+            client,
+            method,
+            args_object,
+            active,
+        );
+    }
+    if state.scope.special() {
+        return failure("Not authorized for the selected typed device");
+    }
     if is_mqtt_subscription {
         return mqtt::change_subscription(state, &mut app.service, method, args_object);
     }
@@ -1866,6 +2070,25 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
     }
     execute_bound(state, &mut app.service, client, method, args)
 }
+fn typed_for_device(
+    profiles: &[connection::Profile],
+    device_id: u32,
+    state: &mut RouteState,
+    service: &mut janus_services::AppService,
+    client: ClientId,
+    method: &str,
+    args: &serde_json::Map<String, Value>,
+    active: impl Fn() -> bool,
+) -> Value {
+    let Some(job) = profiles.iter().filter_map(|p| p.job.as_ref()).find(|job| {
+        job.handle
+            .is_some_and(|(id, key)| id == device_id && Some(key) == state.binding)
+    }) else {
+        return failure("Typed connection lease unavailable");
+    };
+    typed::execute(state, job, service, client, method, args, active)
+}
+
 fn resident_lease_is_live(profiles: &[connection::Profile], key: SessionKey) -> bool {
     profiles.iter().any(|profile| {
         profile
@@ -1924,7 +2147,7 @@ fn connection_call(
         "connection_open" => {
             if let Some(job) = &p.job {
                 return match job.handle {
-                    Some((id, _)) => output(json!({"status":"connected","device":id})),
+                    Some((id, _)) => job.connected_output(service, id),
                     None => output(json!({"status":"connecting"})),
                 };
             }
@@ -1952,7 +2175,7 @@ fn connection_call(
             match job.poll(service) {
                 Ok(Some(key)) => {
                     if let Some((id, _)) = job.handle {
-                        return output(json!({"status":"connected","device":id}));
+                        return job.connected_output(service, id);
                     }
                     let Some(id) = resident
                         .next_device
@@ -1975,14 +2198,16 @@ fn connection_call(
                     let mut route = RouteState::new(key, scope, effective);
                     route.owned = true;
                     route.mqtt_receive = job.mqtt_receive(service, key);
-                    route.protocol_seed = service.stream_binding(key.session_id).ok();
+                    if !route.scope.special() {
+                        route.protocol_seed = service.stream_binding(key.session_id).ok();
+                    }
                     owner.devices.push(DeviceGrant {
                         id,
                         label: p.target.label(),
                         route,
                     });
                     job.handle = Some((id, key));
-                    output(json!({"status":"connected","device":id}))
+                    job.connected_output(service, id)
                 }
                 Ok(None) => output(json!({"status":"connecting"})),
                 Err(_) => {
@@ -2020,7 +2245,7 @@ fn execute_bound(
     method: &str,
     args: Value,
 ) -> Value {
-    if !state.permissions.allows(method) {
+    if state.scope.special() || !state.permissions.allows(method) {
         return failure("Tool not enabled in Janus");
     }
     let Some(args) = args.as_object() else {
@@ -2038,7 +2263,9 @@ fn execute_bound(
     else {
         return failure("Device session closed");
     };
-    if !state.scope.accepts_boundary(view.capabilities.boundary) {
+    if service.is_typed_lua_session(key)
+        || !state.scope.accepts_boundary(view.capabilities.boundary)
+    {
         return failure("Device transport is not authorized by this grant");
     }
     let domain = state.scope.domain();
@@ -2105,6 +2332,9 @@ fn execute_bound(
                     service.send_request(key, SendRequest::bytes(bytes))
                 }
                 Scope::Rtt { writable: false } => return failure("No RTT Down channel is enabled"),
+                Scope::Udp { .. } | Scope::Modbus { .. } => {
+                    return failure("Not authorized for the selected typed device");
+                }
                 Scope::Ble { tx, mode, .. } => service.execute_manual(
                     key,
                     Control::GattWrite(
@@ -2705,6 +2935,12 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             Capability::SerialLines,
             w("串口线路控制", "Serial line control"),
         ),
+        (4, Capability::Udp, w("UDP 数据报", "UDP datagrams")),
+        (
+            5,
+            Capability::ModbusRead,
+            w("Modbus 只读查询", "Modbus read-only requests"),
+        ),
     ] {
         capabilities = capabilities.child(
             permission_row(label).child(
@@ -3098,9 +3334,68 @@ mod tests {
     }
 
     #[test]
+    fn new_protocol_tools_require_independent_global_and_owner_opt_ins() {
+        let has = |p, mask, name| {
+            tools_for(p, mask)
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name)
+        };
+        assert_eq!(Direct::Udp.bit(), 1 << 14);
+        assert_eq!(Direct::ModbusRead.bit(), 1 << 15);
+        let all = Level::Advanced.permissions();
+        for name in [
+            "udp_open",
+            "udp_read",
+            "udp_send",
+            "modbus_rtu_open",
+            "modbus_tcp_open",
+            "modbus_read",
+            "modbus_status",
+        ] {
+            assert!(!has(all, u16::MAX, name));
+        }
+        let custom = Permissions {
+            udp: true,
+            modbus_read: true,
+            ..all
+        };
+        assert!(!has(custom, 0x3fff, "modbus_read"));
+        assert!(!has(custom, 0x3fff, "udp_open"));
+        assert!(has(
+            custom,
+            Direct::Udp.bit() | Direct::Receive.bit(),
+            "udp_read"
+        ));
+        assert!(!has(
+            custom,
+            Direct::Udp.bit() | Direct::Receive.bit(),
+            "udp_send"
+        ));
+        assert!(has(
+            custom,
+            Direct::ModbusRead.bit() | Direct::Receive.bit() | Direct::Send.bit(),
+            "modbus_read"
+        ));
+        assert!(!has(
+            custom,
+            Direct::ModbusRead.bit() | Direct::Receive.bit(),
+            "modbus_read"
+        ));
+    }
+
+    #[test]
     fn bilingual_help_catalog_matches_every_shipped_resident_tool() {
         use std::collections::{BTreeMap, BTreeSet};
-        let catalog = tools_for(Level::Advanced.permissions(), u16::MAX);
+        let catalog = tools_for(
+            Permissions {
+                udp: true,
+                modbus_read: true,
+                ..Level::Advanced.permissions()
+            },
+            u16::MAX,
+        );
         let expected: BTreeMap<_, _> = catalog
             .as_array()
             .unwrap()
