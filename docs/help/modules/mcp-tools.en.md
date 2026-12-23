@@ -137,6 +137,8 @@ Enable global **Manage connections** and **Send data**, and the client's **Send 
 
 ## Route and connection limits
 
+UDP shares the local network page with TCP, but does not inherit TCP agent permissions. UDP bind and data exchange are local UI only in this release; existing TCP scopes, protocol and automation tools cannot discover, borrow, or operate UDP datagram sessions. No UDP MCP tool is exposed without future independent authorization.
+
 - **UART:** use `uart_discover` and `uart_open` to establish a client-owned stream. Changing DTR or RTS can affect hardware; only enable Advanced when necessary.
 - **TCP:** use `tcp_open` or `rfc2217_open` to establish a client-owned connection, then `tcp_*` for data only. Remote serial line control and listener/server administration are not exposed. Existing GUI-opened TCP sessions and accepted peers cannot be attached through the current MCP settings.
 - **BLE (native scan; inspection and direct connection currently Windows only):** with **Scan BLE** and **Connect BLE** enabled for the client, call `ble_scan`, poll `ble_scan_results`, optionally inspect GATT with `ble_inspect` / `ble_inspect_result`, then `ble_open` using that client's scan/peer IDs. Supply exact UUIDs, or leave one blank only when its same-service counterpart can be resolved uniquely. Omitting both requires the resolver's unambiguous default pair. Janus resolves the full service/characteristic paths and prefers write with response when supported, otherwise write without response. The receive tool returns only the latest complete packet on the selected RX path. Direct scanning does not require a prior scan in Janus's UI.

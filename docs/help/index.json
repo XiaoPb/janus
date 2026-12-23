@@ -188,8 +188,8 @@
         {
           "id": "tcp.guide",
           "titles": {
-            "zh-CN": "TCP 客户端与服务端",
-            "en": "TCP client and server"
+            "zh-CN": "TCP / UDP 网络连接",
+            "en": "TCP / UDP network connections"
           },
           "zh-CN": "help/modules/tcp.md",
           "en": "help/modules/tcp.en.md",
@@ -206,6 +206,13 @@
               "headings": {
                 "zh-CN": "本机练习与字节边界",
                 "en": "Loopback exercise and byte boundaries"
+              }
+            },
+            {
+              "id": "udp-datagrams",
+              "headings": {
+                "zh-CN": "UDP 数据报",
+                "en": "UDP datagrams"
               }
             },
             {

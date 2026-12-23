@@ -45,6 +45,8 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 
 ## Serial, BLE, TCP, and MQTT
 
+UDP initially remains local UI only. It is not a TCP Lua device and cannot be opened, borrowed, read, written or automated through the current Lua APIs. Existing UART/BLE/TCP/MQTT scripts and permission scopes are unchanged.
+
 | API | Contract |
 |---|---|
 | `janus.serial.list()`, `janus.serial.open(alias[, opts])` | List authorized UART sessions or open a granted alias using the saved serial configuration. |

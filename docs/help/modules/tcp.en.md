@@ -1,4 +1,4 @@
-# TCP client and server
+# TCP / UDP network connections
 
 ## Open and use
 
@@ -26,9 +26,23 @@ Successful endpoints can be reused. The list distinguishes the transport and act
 
 *TCP local loopback session: the server returns PONG, echoed text, and periodic messages; check the endpoint and counters below.*
 
+
+## UDP datagrams
+
+Choose **UDP** in the existing **TCP / UDP → New connection** page. There is no separate device manager. A successful bind means that the local socket is open, not that a peer is online or has acknowledged any data.
+
+1. Enter a numeric IP and port for the local bind, such as `127.0.0.1:0`. Port zero asks the OS to allocate an address; the device tab shows the actual endpoint. For IPv6 use brackets, for example `[::1]:0`. The default is loopback. Bind a LAN or wildcard address only when needed; consider the resulting network exposure and firewall. An IPv6 wildcard can receive IPv4-mapped sources depending on OS dual-stack behavior; use a concrete address to restrict the bind.
+2. **Fixed peer** requires an explicit numeric unicast endpoint in the same address family and accepts only its datagrams. **Multi-source listener** accepts datagrams to this local port from multiple sources. Its send target can be blank (receive-only) or one explicit fixed unicast peer. A newly observed sender never changes the configured transmit destination.
+3. Bind to open a device tab in the existing network module. The traffic log shows the actual source/destination, and counters distinguish packets and bytes in each direction. Ordinary text/HEX sending adds no terminator by default; an explicitly selected terminator is included. Use **Send empty datagram** for a genuine zero-length packet; normal blank input does not send one.
+4. Each UDP message keeps its own datagram boundary. UDP does not guarantee delivery, ordering, or uniqueness. A successful send means local socket acceptance, not peer acknowledgment. The conservative send cap is 65,507 bytes after encoding and an optional terminator; this is not the path MTU. Prefer smaller datagrams to avoid fragmentation. Counters describe application-observed data, not unknown network/kernel losses.
+5. Record to JCAP to retain peer address, datagram boundary, and zero-length payloads; legacy DAT/LOG stream recording is not offered for UDP. Offline replay and CSV/JSON exports never transmit to devices.
+6. UDP initially supports local interaction and passive text, JSON, delimiter, regex, Wave Text/Regex, JustFloat and Wave Binary parsing. A parser completes each datagram independently; listener fields are qualified by source to keep peer curves separate. Broadcast, multicast, DNS destinations, repeat/auto-reply/command sequences, Lua/MCP access, and GH/RPC request transactions are not available for UDP yet. Existing TCP/RFC, MQTT and agent permissions are unchanged.
+
+Successful UDP bind drafts are stored separately from TCP/MQTT history. Choosing a history entry fills a draft, not an automatic reconnection; an originally requested port zero remains zero. If the legacy connection history is damaged, the app preserves the original file and suspends history saves without preventing new connections. The earlier illustrations show the existing TCP workflows.
+
 ## Things to know
 
 - **Connection refused:** Verify the server host, actual port, and listener state. A listener on `127.0.0.1` is not accessible to another host.
-- **Cannot listen:** Use an explicit unicast local address, not a wildcard, multicast, or broadcast address. Check status and notification for failures such as address or port conflicts. Test loopback with port zero to isolate conflicts.
+- **Cannot listen (TCP):** Use an explicit unicast local address, not a wildcard, multicast, or broadcast address. Check status and notification for failures such as address or port conflicts. Test loopback with port zero to isolate conflicts.
 - **Connection but no data, or a partial message:** Verify direction, transmit activity, framing, and encoding. A new connection starts a new stream; do not rely on any partial frame from the old connection.
 - Raw TCP terminal traffic is not itself TLS-protected. Use an appropriate local or controlled test network.

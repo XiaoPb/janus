@@ -11,6 +11,8 @@ Available device protocol commands appear before live plots, functions, and CSV 
 
 ## Choose a parser
 
+UDP tabs use passive message parsing: text can treat the datagram end as its final line boundary; binary parsers never receive an added byte. Incomplete frames finish within that datagram and cannot join a later datagram or a different sender. Multi-source listener fields include the actual peer, so live plots and field CSV keep senders distinct. JCAP records empty raw datagrams without inventing parsed samples. UDP does not support GH/RPC request transactions or MCP/Lua access yet.
+
 | Incoming data | Select | Decoded output |
 | --- | --- | --- |
 | Human-readable logs or a single `key=number` per line | Plain text | Log text or one numeric channel per key/value line |
