@@ -11,7 +11,9 @@ pub mod session;
 pub use session::Transport as SessionTransport;
 mod serial;
 mod tcp;
+mod udp;
 pub use tcp::TcpTransport;
+pub use udp::{MAX_UDP_PAYLOAD, UdpConfig, UdpTransport};
 
 #[cfg(all(windows, feature = "mcp-serial-unconfigured-open"))]
 pub use serial::WindowsUnconfiguredSerial;

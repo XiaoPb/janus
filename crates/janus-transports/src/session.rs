@@ -24,6 +24,8 @@ pub enum Route {
         characteristic: u128,
     },
     Topic(String),
+    /// Exact source or explicitly configured UDP destination (including IPv6 scope).
+    UdpPeer(std::net::SocketAddr),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub enum Boundary {
     Stream,
     Notification,
     Message,
+    /// A complete UDP datagram, including a valid zero-length payload.
+    Datagram,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -636,7 +640,25 @@ impl Transport for Session {
 
     fn send(&self, mut request: SendRequest) -> Result<RequestId> {
         let caps = &self.capabilities;
-        if caps.topics {
+        if caps.boundary == Boundary::Datagram {
+            // Default is only an alias for the immutable configured peer.
+            // A listener without a TX peer cannot send; a received source
+            // never authorizes a destination.
+            let Route::UdpPeer(peer) = &caps.tx else {
+                return Err(TransportError::Unsupported);
+            };
+            if request.route == Route::Default {
+                request.route = Route::UdpPeer(*peer);
+            }
+            if request.route != Route::UdpPeer(*peer) || request.retain {
+                return Err(TransportError::Unsupported);
+            }
+            if request.payload.len() > crate::udp::MAX_UDP_PAYLOAD {
+                return Err(TransportError::InvalidConfiguration(
+                    "UDP payload exceeds 65507 bytes".into(),
+                ));
+            }
+        } else if caps.topics {
             if !matches!(&request.route, Route::Topic(t) if crate::mqtt::valid_topic(t) && request.payload.len() <= crate::mqtt::LIMIT - 2 - t.len())
             {
                 return Err(TransportError::InvalidConfiguration(

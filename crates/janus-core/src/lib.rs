@@ -24,6 +24,7 @@ pub enum TransportType {
     Rtt,
     Mqtt,
     CsvReplay,
+    Udp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
