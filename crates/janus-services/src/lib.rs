@@ -63,6 +63,8 @@ pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};
 
 mod csv_preview;
 pub mod csv_replay;
+pub mod indexed_csv;
+pub mod indexed_csv_export;
 mod wave_table;
 pub use csv_preview::{
     CsvSegment, CsvSegments, MAX_CSV_PREVIEW_BYTES, MAX_PLOT_CELLS, MAX_PLOT_COLUMNS,

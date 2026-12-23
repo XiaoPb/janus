@@ -200,7 +200,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     }
 }
 
-fn destination(path: &Path, format: ExportFormat) -> io::Result<PathBuf> {
+pub(crate) fn destination(path: &Path, format: ExportFormat) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|v| v.to_str())
@@ -237,14 +237,20 @@ fn destination(path: &Path, format: ExportFormat) -> io::Result<PathBuf> {
 /// Hard cap includes the expanded hex payload, all headers and metadata.
 pub const MAX_EXPORT_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 
-struct Limited<'a, W> {
+pub(crate) struct Limited<'a, W> {
     out: &'a mut W,
     remaining: u64,
+    overflow_message: &'static str,
+}
+impl<W> Limited<'_, W> {
+    pub(crate) fn remaining(&self) -> u64 {
+        self.remaining
+    }
 }
 impl<W: Write> Write for Limited<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
-            return Err(invalid("capture export exceeds 40 GiB output limit"));
+            return Err(invalid(self.overflow_message));
         }
         let count = self.out.write(bytes)?;
         self.remaining -= count as u64;
@@ -261,6 +267,30 @@ fn publish(
     cancel: &AtomicBool,
     write: impl FnOnce(&mut Limited<'_, BufWriter<File>>) -> io::Result<ExportSummary>,
 ) -> io::Result<ExportSummary> {
+    publish_limited(
+        path,
+        parent,
+        cancel,
+        MAX_EXPORT_BYTES,
+        "capture export exceeds 40 GiB output limit",
+        write,
+        || Ok(()),
+    )
+}
+
+/// Shared bounded sibling-temporary publisher. The validator checks a retained
+/// source after writing and syncing, immediately before no-replace publication.
+/// Directory guards, temporary ownership checks and cleanup are identical to
+/// capture exports; callers cannot weaken them.
+pub(crate) fn publish_limited<T>(
+    path: &Path,
+    parent: &Path,
+    cancel: &AtomicBool,
+    max_bytes: u64,
+    overflow_message: &'static str,
+    write: impl FnOnce(&mut Limited<'_, BufWriter<File>>) -> io::Result<T>,
+    validate: impl FnOnce() -> io::Result<()>,
+) -> io::Result<T> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let _guard = crate::protocol_csv::naming::checked_directory(parent)?;
     let (tmp, file) = (0..64)
@@ -280,7 +310,8 @@ fn publish(
     let mut output = BufWriter::new(file);
     let written = write(&mut Limited {
         out: &mut output,
-        remaining: MAX_EXPORT_BYTES,
+        remaining: max_bytes,
+        overflow_message,
     })
     .and_then(|summary| {
         output.flush()?;
@@ -303,7 +334,29 @@ fn publish(
         check_cancel(cancel)?;
         let _guard = crate::protocol_csv::naming::checked_directory(parent)?;
         check_cancel(cancel)?;
+        validate()?;
+        check_cancel(cancel)?;
+        // Validation may wait for a source lock. Recheck the reserved name
+        // after that wait, not only before it. A substituted name must never
+        // be published or cleaned up as though it were our own output.
+        let meta = identity
+            .as_ref()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if !fs::symlink_metadata(&tmp).is_ok_and(|current| same_file(meta, &current)) {
+            return Err(io::Error::other(
+                "export temporary changed; not publishing or removing it",
+            ));
+        }
+        // Path-based hard linking cannot completely eliminate the narrow
+        // same-user filesystem race between the identity check and the link.
+        // Detect a different linked identity before claiming success and do
+        // not remove a final name that may now belong to another process.
         fs::hard_link(&tmp, path)?;
+        if !fs::symlink_metadata(path).is_ok_and(|current| same_file(meta, &current)) {
+            return Err(io::Error::other(
+                "export destination identity changed; not removing it",
+            ));
+        }
         Ok(summary)
     });
     // Recheck ownership before cleanup too; another process must not be
@@ -767,6 +820,7 @@ mod tests {
             let mut limited = Limited {
                 out: &mut bytes,
                 remaining: 4,
+                overflow_message: "capture export exceeds 40 GiB output limit",
             };
             limited.write_all(b"abc").unwrap();
             assert!(limited.write_all(b"de").is_err());
@@ -774,6 +828,48 @@ mod tests {
             assert!(limited.write_all(b"e").is_err());
         }
         assert_eq!(bytes, b"abcd");
+    }
+
+    #[test]
+    fn replacement_during_source_validation_is_never_published_or_removed() {
+        let dir = directory();
+        let path = dir.join("out.csv");
+        let moved = dir.join("original.tmp");
+        let stop = AtomicBool::new(false);
+        let result = publish_limited(
+            &path,
+            &dir,
+            &stop,
+            1024,
+            "test limit",
+            |out| out.write_all(b"original"),
+            || {
+                // Deterministically substitute the temp after its first
+                // ownership check, while source validation is in progress.
+                // Keep the original alive so inode reuse cannot mask the race.
+                let tmp = fs::read_dir(&dir)?.next().unwrap()?.path();
+                assert_eq!(tmp.extension().unwrap(), "partial");
+                fs::rename(&tmp, &moved)?;
+                fs::write(&tmp, b"replacement of different length")?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"original");
+        let replacement = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|p| p.extension().is_some_and(|x| x == "partial"))
+            .unwrap();
+        assert_eq!(
+            fs::read(&replacement).unwrap(),
+            b"replacement of different length"
+        );
+        fs::remove_file(replacement).unwrap();
+        fs::remove_file(moved).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
