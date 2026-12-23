@@ -48,6 +48,7 @@
 - MCP 静默客户端的信任有效期必须在后台调度及每次自动化提交前复验，不依赖下一次 RPC 或绘制；到期与撤销统一释放本客户端的 route/run lease，其他客户端和手动会话保持，已入队写入与新提交分开验证。
 
 - 大 CSV 使用独立只读索引和后台代际查询，不为其生成全量 Dataset，也不在 GPUI 渲染/鼠标回调中扫描源文件。重复 X 按原行序，逆序拒绝；精确 hover/统计/导出不能复用包络采样值。导出发布前源文件校验、临时文件身份复核（包含校验回调后）和无覆盖提交必须一致。Windows 共享冲突测试对应 ERROR_SHARING_VIOLATION(32)，不要放宽生产文件共享。
+- 跨平台 GPUI 真实文件 fixture 的依赖也必须跨平台声明；Windows 更新器使用的 sha2 只在 cfg(windows) 正式依赖中，非 Windows 测试应独立声明同版本 dev-dependency，并检查 Linux/macOS 的 cargo metadata，避免本机绿而 CI E0432。
 
 ## UI 与通讯边界
 
