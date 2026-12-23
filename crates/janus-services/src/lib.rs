@@ -26,7 +26,7 @@ pub use app_service::{
     ProtocolConfig, ProtocolRecord, ProtocolSnapshot, ProtocolSummary, Rfc2217ServerState,
     Rfc2217ServerStatus, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL,
     TcpAcceptedPeer, TcpListenerStatus, TypedPhase, TypedPreview, TypedStatus, gh_field_label,
-    parse_key_value, preview_json_lines, preview_protocol, validate_params,
+    parse_key_value, preview_json_lines, preview_protocol, preview_udp_protocol, validate_params,
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use app_service::{McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant};
@@ -111,4 +111,4 @@ pub use protocol_csv::ProtocolCsvStatus;
 #[cfg(feature = "ble-native")]
 pub use app_service::ota_target::{OtaEvent, OtaJob};
 
-pub use janus_transports::{DialScope, rtt};
+pub use janus_transports::{DialScope, MAX_UDP_PAYLOAD, UdpConfig, rtt};

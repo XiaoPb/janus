@@ -15,6 +15,7 @@ use std::{
 
 pub enum NetworkTarget {
     Tcp(SocketAddr),
+    Udp(janus_transports::UdpConfig),
     /// Raw channel 0 of an already running, local J-Link RTT bridge.
     RttBridge(SocketAddr),
     RttUsb(janus_transports::rtt::Config),
@@ -178,6 +179,7 @@ impl NetworkTarget {
         let mut mqtt_ready = None;
         let mut rfc_probe = None;
         let mut peer_probe = None;
+        let mut udp_peer = None;
         let rfc = matches!(&self, Self::Rfc2217 { .. });
         let mut rtt_catalog = None;
         let (session, kind, endpoint) = match self {
@@ -310,6 +312,13 @@ impl NetworkTarget {
                 mqtt_ready = Some(ready);
                 (session, TransportType::Mqtt, endpoint)
             }
+            Self::Udp(config) => {
+                udp_peer = config.peer;
+                let socket =
+                    janus_transports::UdpTransport::bind(config).map_err(io::Error::other)?;
+                let endpoint = socket.local_addr().to_string();
+                (socket.into_session(), TransportType::Udp, endpoint)
+            }
             Self::Rfc2217 { host, port, serial } => {
                 use std::net::ToSocketAddrs;
                 // Same syntax checks as raw clients, without opening a raw session.
@@ -365,16 +374,20 @@ impl NetworkTarget {
         let handle = DeviceHandle::open(session)?;
         let peer_endpoint = rfc_probe
             .and_then(|probe| probe.get().copied())
-            .or_else(|| peer_probe.and_then(|probe| probe.get().copied()));
-        let identity = if echo.is_some() || rfc || kind == TransportType::Rtt {
-            None
-        } else {
-            mqtt.or_else(|| {
-                Some(DeviceIdentity::Tcp {
-                    endpoint: endpoint.clone(),
+            .or_else(|| peer_probe.and_then(|probe| probe.get().copied()))
+            .or(udp_peer);
+        // Never turn a UDP bind or its optional peer into a legacy TCP agent
+        // identity. UDP agent/automation provisioning requires its own scope.
+        let identity =
+            if echo.is_some() || rfc || matches!(kind, TransportType::Rtt | TransportType::Udp) {
+                None
+            } else {
+                mqtt.or_else(|| {
+                    Some(DeviceIdentity::Tcp {
+                        endpoint: endpoint.clone(),
+                    })
                 })
-            })
-        };
+            };
         if let Some(listener) = echo {
             listener.set_nonblocking(true)?;
             let (mut stream, _) = listener.accept()?;
@@ -419,14 +432,22 @@ impl AppService {
         let stream_kind = match ready.kind {
             TransportType::Mqtt => "mqtt",
             TransportType::Rtt => "rtt",
+            TransportType::Udp => "udp",
             _ => "tcp",
         };
         self.devices.register_opened(key, ready.handle);
+        let mut stream = PlainStream::new(stream_kind, ready.started);
+        if ready.kind == TransportType::Udp {
+            stream.udp_multi_source = self
+                .devices
+                .capabilities(key.session_id)
+                .is_some_and(|c| c.rx == crate::Route::Default);
+        }
         self.connections.insert(
             key.session_id,
             Connection::Hardware {
                 generation: Arc::new(AtomicU64::new(0)),
-                stream: PlainStream::new(stream_kind, ready.started),
+                stream,
             },
         );
         if let Some(identity) = ready.identity {

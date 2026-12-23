@@ -69,17 +69,28 @@ impl MessageProtocol {
     pub fn receive(
         &mut self,
         bytes: &[u8],
+        row: impl FnMut(Vec<(String, f64)>, Vec<(String, String)>),
+    ) -> (u64, u64) {
+        Self::receive_codec(&mut self.codec, self.id, bytes, row)
+    }
+
+    /// The same passive decoder is used for UDP datagrams and MQTT messages.
+    /// Finish resets partial bytes after every packet, never stitching peers.
+    pub(super) fn receive_codec(
+        codec: &mut Session,
+        id: &str,
+        bytes: &[u8],
         mut row: impl FnMut(Vec<(String, f64)>, Vec<(String, String)>),
     ) -> (u64, u64) {
         use janus_protocols::DecodeEvent;
-        // MQTT supplies the final text boundary itself. Binary decoders keep
+        // A datagram/message supplies the final text boundary. Binary decoders keep
         // their own framing; never add a byte to a binary message.
         let add_lf = !bytes.is_empty()
             && !bytes.ends_with(b"\n")
-            && !matches!(self.id, "justfloat" | "wave-binary");
+            && !matches!(id, "justfloat" | "wave-binary");
         let mut errors = 0;
         let mut unmatched = 0;
-        match &mut self.codec {
+        match codec {
             Session::Structured(codec) => {
                 let mut event = |event| match event {
                     StructuredEvent::Line { fields, text } => row(fields, text),
@@ -320,6 +331,10 @@ impl History {
     pub(super) fn error(&mut self) {
         self.stats.errors += 1;
     }
+    pub(super) fn message_diagnostics(&mut self, errors: u64, unmatched: u64) {
+        self.stats.errors = self.stats.errors.saturating_add(errors);
+        self.stats.unmatched = self.stats.unmatched.saturating_add(unmatched);
+    }
     pub(super) fn rpc(&mut self, ok: bool) {
         if ok {
             self.stats.replies += 1;
@@ -496,6 +511,36 @@ impl AppService {
 pub fn preview_protocol(config: ProtocolConfig, bytes: &[u8]) -> Result<ProtocolSnapshot, Error> {
     let (codec, protocol) = config.open()?;
     preview_with_codec(codec, protocol, bytes)
+}
+
+/// Preview one UDP payload using exactly the datagram parser, not a stream
+/// parser that requires another read or a user-supplied newline.
+pub fn preview_udp_protocol(
+    config: ProtocolConfig,
+    bytes: &[u8],
+) -> Result<ProtocolSnapshot, Error> {
+    if bytes.len() > 65_535 || !MessageProtocol::supports(&config.id) {
+        return Err(Error::InvalidConfiguration(
+            "invalid UDP protocol preview".into(),
+        ));
+    }
+    let (mut codec, protocol) = config.open()?;
+    let mut history = History::default();
+    let (errors, unmatched) =
+        MessageProtocol::receive_codec(&mut codec, protocol.id, bytes, |fields, text| {
+            history.record("udp/preview/rx", 0, fields, text);
+        });
+    history.message_diagnostics(errors, unmatched);
+    history.snapshot(
+        StreamBinding {
+            device_id: 0,
+            generation: 0,
+            transport: TransportType::Udp,
+            protocol: *protocol,
+        },
+        0,
+        codec.numeric_source_order(),
+    )
 }
 
 pub fn preview_json_lines(

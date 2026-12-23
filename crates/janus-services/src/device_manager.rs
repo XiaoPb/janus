@@ -343,6 +343,7 @@ impl SessionManager {
         let topics = handle.session.capabilities().topics;
         if let Event::Data { packet, .. } = &event
             && !topics
+            && packet.boundary != crate::Boundary::Datagram
             && !matches!(packet.route, crate::Route::RttUp(_))
         {
             let legacy = DataPacket {

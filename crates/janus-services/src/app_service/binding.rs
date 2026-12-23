@@ -51,6 +51,7 @@ impl AppService {
         let transport = match stream.source {
             "serial" => TransportType::Serial,
             "tcp" => TransportType::Tcp,
+            "udp" => TransportType::Udp,
             "rtt" => TransportType::Rtt,
             "ble" => TransportType::BleNative,
             _ => return Err(Error::InvalidConfiguration("unsupported stream".into())),
@@ -106,6 +107,14 @@ impl AppService {
     ) -> Result<StreamBinding, Error> {
         self.require_idle_csv(expected.device_id)?;
         self.checked_stream(expected)?;
+        if expected.transport == TransportType::Udp
+            && *protocol != RAW
+            && !MessageProtocol::supports(protocol.id)
+        {
+            return Err(Error::InvalidConfiguration(
+                "UDP requires a passive datagram protocol".into(),
+            ));
+        }
         self.require_idle_protocol_operation(expected.device_id)?;
         self.retire_query(expected.device_id);
         let stream = self.checked_stream(expected)?;

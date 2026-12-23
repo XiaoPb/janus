@@ -60,7 +60,7 @@ mod protocol;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, MessageProtocol, ProtocolConfig,
     ProtocolRecord, ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus,
-    gh_field_label, preview_json_lines, preview_protocol,
+    gh_field_label, preview_json_lines, preview_protocol, preview_udp_protocol,
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use protocol::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
@@ -128,6 +128,7 @@ struct PlainStream {
     #[cfg(feature = "ble-native")]
     ble_lines: Box<BleLineState>,
     source: &'static str,
+    udp_multi_source: bool,
     started: Instant,
     boundary: Instant,
     codec: Session,
@@ -148,6 +149,7 @@ impl PlainStream {
             #[cfg(feature = "ble-native")]
             ble_lines: Default::default(),
             source,
+            udp_multi_source: false,
             started,
             boundary: started,
             codec: Session::Lines(Box::<TextCodec>::default()),
@@ -274,6 +276,59 @@ impl PlainStream {
         if excluded < bytes.len() {
             self.decode_received(&bytes[excluded..], packet, source, bus, pipeline, true);
         }
+    }
+
+    /// Receive one exact UDP data packet, not a stream chunk. A listener can
+    /// observe multiple sources; qualify decoded field identities by the
+    /// actual peer so charts/CSV never combine unrelated sources into a line.
+    fn receive_datagram(&mut self, packet: &crate::Packet) {
+        let crate::Route::UdpPeer(peer) = packet.route else {
+            return;
+        };
+        if packet.boundary != crate::Boundary::Datagram
+            || packet.direction != Direction::Rx
+            || packet.timestamp < self.boundary
+        {
+            return;
+        }
+        let time_ms = packet
+            .timestamp
+            .saturating_duration_since(self.started)
+            .as_millis() as u64;
+        self.history.observed(time_ms);
+        if packet.payload.is_empty() || *self.protocol == binding::RAW {
+            return;
+        }
+        let route = format!("udp/{peer}/rx");
+        let multi = self.udp_multi_source;
+        let history = &mut self.history;
+        let (errors, unmatched) = MessageProtocol::receive_codec(
+            &mut self.codec,
+            self.protocol.id,
+            &packet.payload,
+            |mut fields, mut text| {
+                if multi {
+                    for (name, _) in &mut fields {
+                        *name = format!("{peer}/{name}");
+                    }
+                    for (name, _) in &mut text {
+                        *name = format!("{peer}/{name}");
+                    }
+                }
+                if let Some(sink) = &mut history.csv
+                    && packet.timestamp >= sink.since
+                {
+                    for (name, value) in &fields {
+                        sink.offer_numbers(time_ms, name, *value);
+                    }
+                    for (name, value) in &text {
+                        sink.offer_text(time_ms, name, value);
+                    }
+                }
+                history.record(&route, time_ms, fields, text);
+            },
+        );
+        history.message_diagnostics(errors, unmatched);
     }
 
     fn decode_received(
@@ -1082,6 +1137,10 @@ impl AppService {
                 if stream.source == "mqtt" {
                     self.mqtt_views.observe(session, sequence, &event);
                     self.handle_mqtt_event(session, &event);
+                } else if stream.source == "udp" {
+                    if let crate::TransportEvent::Data { packet, .. } = &event {
+                        stream.receive_datagram(packet);
+                    }
                 }
                 self.event_bus.publish(AppEvent::Transport {
                     session,
@@ -1286,6 +1345,7 @@ impl AppService {
             "serial" => TransportType::Serial,
             "ble" => TransportType::BleNative,
             "tcp" => TransportType::Tcp,
+            "udp" => TransportType::Udp,
             "rtt" => TransportType::Rtt,
             "mqtt" => TransportType::Mqtt,
             _ => {
@@ -1336,10 +1396,16 @@ impl AppService {
         text: bool,
         flat: bool,
     ) -> std::io::Result<()> {
-        if !matches!(self.connections.get(&id), Some(Connection::Hardware { .. })) {
+        let Some(Connection::Hardware { stream, .. }) = self.connections.get(&id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "no hardware connection",
+            ));
+        };
+        if stream.source == "udp" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UDP datagrams require JCAP capture",
             ));
         }
         if self.recordings.get(&id).is_some_and(|r| !r.done()) {

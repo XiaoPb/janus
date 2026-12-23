@@ -250,7 +250,8 @@ fn validate(data: &Profiles) -> Result<(), Error> {
             .map_or((draft.route.as_str(), None), |(k, a)| (k, Some(a)));
         if !label(&draft.name)
             || !names.insert(&draft.name)
-            || !matches!(kind, "uart" | "serial" | "ble" | "tcp")
+            || !matches!(kind, "uart" | "serial" | "ble" | "tcp" | "udp")
+            || (kind == "udp" && !crate::MessageProtocol::supports(&draft.id))
             || alias.is_some_and(|v| !label(v))
         {
             return Err(invalid());
