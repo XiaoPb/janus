@@ -14,7 +14,11 @@ Every chart, including GH live presets, displays at most four traces. HRV uses a
 
 ## Things to know
 
-A local file must be UTF-8 (BOM allowed). Each loaded segment is bounded to 8 MiB, up to 100,000 data records, 512 columns, and 2,000,000 cells (whichever limit applies first; the header also counts toward cells). Older recordings up to 64 MiB are indexed without altering the original file; when a plot budget is exceeded, select a segment by number or use Previous/Next. Only that complete range is loaded, with its original header and metadata. The segment selector is also available in the chart toolbar. Changing header/skip settings rebuilds the index; a changed source requires the explicit Reindex source action (or reopening the file after closing its tab). Error row numbers inside a selected segment refer to its preview. Cancel leaves an existing plot unchanged. An index or sample-rate X axis is relative to the loaded segment; an explicitly selected time or numeric column keeps the original data. If a single record cannot fit, import reports an error rather than truncating data. Data columns accept finite numbers. Blank cells are gaps; enable the missing-value option to also treat the literal N/A as missing. Text, NaN, and Infinity are not plot values. Import, playback, preview, and export never send bytes to the device.
+A local file must be UTF-8 (BOM allowed); quoted fields, doubled quotes, and embedded newlines are supported. Small files retain the 8 MiB, 100,000 data-record, 512-column, and 2,000,000-cell import budget. Larger files use a background read-only index by default, with zoom across the complete row domain, without copying or rewriting the original. Boundaries are 1 GiB, 10 million logical data records, 512 columns, 100 million cells, 8 MiB per record, 32 MiB index and 16 MiB raw-block cache per source. The first limit exceeded produces a clear error. Initial preview is limited to five physical lines and 256 KiB. Indexing allows progress and cancellation; failure or cancellation leaves an existing plot unchanged. Reopening the same path focuses the existing tab; explicitly change import settings or close and reopen to rebuild.
+
+Explicit time/numeric X must be nondecreasing. Equal X values keep original row order: exact hover selects the first equal row, a nearest tie selects the predecessor. A decrease reports the original row, never silently sorts. Export retains the original X field spelling. Data must be finite; empty cells are gaps, N/A is missing only when enabled, and zero remains a real value. An idle chart shows its last accepted snapshot; subsequent queries/exports check source identity and changes require reindexing. Windows excludes concurrent writes/deletion while the file is open. Offline import, replay, preview and export never send device data.
+
+Choose **Use legacy segmented mode** for older recordings up to 64 MiB: select complete segments by number or Previous/Next, preserving headers and raw explicit X. You can switch back to the full indexed mode. Index/sample-rate X and preview error row numbers are relative to the selected legacy segment.
 
 ## Configure CSV and the X axis
 
@@ -57,6 +61,8 @@ In Analysis, choose CSV preview from a trace menu to review one trace, or whole-
 - **No lines:** Select valid channels, check that data is in the viewport, and that live plotting is not paused. Try Full range. If the live parser has no samples, check Device Protocols before adjusting zoom.
 - **Time looks wrong:** Check the X mode, column, and units. Convert milliseconds to decimal seconds for a time X, or use numeric X to keep the original unit. Use the actual time column for irregular samples instead of estimating with a fixed rate.
 - **Gaps:** Check empty values, optional N/A values, or a gap in live history. Janus does not connect across missing data or replace it with zero.
+
+For indexed CSV, preview displays at most 1,000 data records and 2 MiB; Save streams the entire frozen selection, not a truncated preview, up to 4 GiB. Existing files are not overwritten. Hover and statistics query original rows, while the displayed curves use a bounded envelope; exact statistics do not derive from displayed samples.
 
 ![Chart CSV preview](../images/plot-csv-preview.jpg)
 
