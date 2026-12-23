@@ -64,6 +64,15 @@
 | `ble_characteristics` | 连接 BLE | `{device}` | 当前自建 BLE 连接的特征。 |
 | `tcp_open` | 连接 TCP | `{host, port}` | 连接中的配置句柄。 |
 | `rfc2217_open` | 连接 TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | 连接中的 RFC 2217 客户端配置（用 tcp_* 收发）。 |
+| `udp_open` | UDP 独立授权 + 管理连接 | `{mode, bind, peer?}` | 返回待连接 `profile`；固定目标模式需指定 peer。 |
+| `udp_status` | UDP 独立授权 + 读取 | `{device}` | 当前实际本地绑定和会话状态。 |
+| `udp_read` | UDP 独立授权 + 读取 | `{device}` | 一条完整数据报、来源、时间、长度及显式溢出信息；无包为 null。 |
+| `udp_send` | UDP 独立授权 + 发送 | `{device, hex}` | 向冻结 peer 发送一条（含零字节）数据报；返回待确认请求 ID。 |
+| `udp_poll` | UDP 独立授权 + 发送 | `{device, id}` | 查询该写入的本机传输结果，不代表远端已接收。 |
+| `modbus_rtu_open` | Modbus 只读独立授权 + 管理连接 | `{port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | 新建专用 RTU 会话配置。 |
+| `modbus_tcp_open` | Modbus 只读独立授权 + 管理连接 | `{host, port}` | 新建专用 TCP 会话配置。 |
+| `modbus_read` | Modbus 只读独立授权 + 读取及发送 | `{device, unit, function, address, quantity, timeout_ms?}` | 提交单次 FC01–04 查询，返回待确认请求 ID。 |
+| `modbus_status` | Modbus 只读独立授权 + 读取及发送 | `{device, request_id}` | 同一请求的终态/匹配布尔值、无符号寄存器或异常码。 |
 | `mqtt_subscribe`、`mqtt_unsubscribe` | 连接 MQTT + 读取主动连接 | `{device}` | 开关 `mqtt_open` 声明的精确 RX 订阅；需要与代理交互时返回 `queued` 编号。 |
 | `mqtt_subscription_status` | 连接 MQTT + 读取主动连接 | `{device, id?}` | 本地 `active`、代理最近确认的 `broker_subscribed` 及 `granted_qos`；按编号查询 `pending`、`completed` 或 `failed`。 |
 | `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
@@ -137,9 +146,23 @@ JSON Lines 的规则填写 pointer（JSON Pointer）和 channel。分割符或�
 
 ## 路由与连接边界
 
-UDP 与 TCP 共用本地网络页面，但不是 TCP 代理权限的扩展。当前 UDP 仅在本地 UI 中绑定和收发；已授权的 TCP scopes、通用协议与自动化接口不能发现、借用或操作 UDP 数据报会话。后续独立授权前不新增 UDP MCP 工具。
+### UDP 专用连接与报文
 
-当前未增加 Modbus 专用 MCP 接口。现有设备权限不授予 Modbus 会话的操作权；本地 UI 已占用的 Modbus 会话拒绝其他原始发送、控制和自动化，其他会话权限不变。 Modbus 写主站只允许本机界面逐笔预览确认，模拟从站管理也不开放专用接口。既有非占用会话的原始字节权限不变，不可将其视为新增 Modbus 专用写权限。
+UDP 不继承 TCP 权限。仅在全局自定义能力与当前可信客户端分别启用 UDP 独立能力后，配合已有管理连接、对应收发权限才能使用。旧版本授权及任意访问等级预设不会自动开启 UDP 或 Modbus。`udp_open` 选择 `mode:"fixed_peer"`（冻结数值地址 `peer`，仅收该精确来源）或 `mode:"loopback_receive"`（无 peer，仅本机回环监听与回环来源）。`bind` 和 `peer` 使用带端口的数字地址，IPv6 用 `[::1]:0`；端口 0 仅用于分配本地端口。绑定需指定回环或允许的私有/ULA 地址，不允许通配监听、组播、广播、链路本地、映射地址；固定目标公网地址仍受独立公网授权。打开后按原 `profile` 调用 `connection_poll`，以返回 device 调用 `udp_status/read/send/poll`，关闭按原 `profile`。
+
+`udp_read` 区分无报文与实际空数据报（长度 0、空 HEX）。包含来源与长度，不用最近来源替换固定目的。MCP 单报文发送上限 2048 字节、HEX 可为空；超过接收上限的报文以省略标记及实际长度/来源报告，不截成可误用的半包，积压溢出有显式计数。需要较大完整报文可使用本地 UI 或获准的 Lua。UDP 本机发送成功不代表对端收到、排序或去重；本机计数不是网络丢包率。
+
+### Modbus 专用只读主站
+
+全局自定义能力和当前可信客户端都需明确启用 Modbus 只读，以及原管理连接、读取和发送权限。独立 `modbus_rtu_open` / `modbus_tcp_open` 建立新会话，不能借用普通串口/TCP、现有 UI Modbus、其他客户端或历史连接。RTU 使用 8 位且无 XON/XOFF 的实际串口；TCP 使用原地址范围约束。按 `profile` 等待 `connection_poll`，用新 device 提交 `modbus_read`（FC01–04；unit 1–247、TCP 另可 255；零基地址；位 1–2000、寄存器 1–125；地址+数量不超 65536；timeout_ms 1–60000、默认1000）。用同一 `request_id` 查询 `modbus_status`，不要把 queued 当成功。匹配结果返回 bool、原始 u16 或标准异常码，不自动解释符号或端序。超时或不确定帧需关闭重连，无自动重试。
+
+专用会话从打开即独占，通用原始发送、协议绑定和自动化不能操作它；旧 TCP/UART 权限也不授予新接口。切换能力、撤销或到期会结束相关客户端自建连接，其他客户端及手动连接不受影响，已提交字节不撤回。写主站仍仅本机 UI 逐笔确认，模拟从站管理也不开放给 MCP。
+
+**软件回环示例**：先在本机 Modbus 模拟从站手动启动并配置已知寄存器，检查实际端口；`modbus_tcp_open({"host":"127.0.0.1","port":实际端口})` 后轮询 `connection_poll({"profile":返回编号})`。读取 `modbus_read({"device":返回设备编号,"unit":1,"function":3,"address":0,"quantity":1})` 返回 `{"queued":...}`。使用 `modbus_status({"device":同一编号,"request_id":queued编号})`；匹配回应的 `phase` 为 `matched`，`reply` 如 `{"registers":[4660]}`；布尔结果为 `{"bits":[true]}`，异常是 `{"exception":异常码}`。状态还包括 `transaction_id`、`elapsed_ms`、`reconnect_required`。最后按原 profile 关闭。示例端口和句柄是占位，必须使用实际返回值，不扫描其他设备。
+
+UDP 同样只在隔离回环验证：`udp_open({"mode":"loopback_receive","bind":"127.0.0.1:0"})` 后取得实际 `local`，由受控软件对端发送空包或已知二进制；`udp_read` 返回 `packet`、累计 `overflow`、`oversized`。实际包字段是 `source`、`timestamp_unix_ms`、`length`、`omitted` 以及未省略时的 `hex`；零长度包的 hex 是空字符串，无包则 packet 为 null。固定对端模式的 `udp_send` 返回 `queued`，以 `udp_poll({"device":同一编号,"id":queued编号})` 查 `pending/completed/failed`。收到超时/撤权错误后不能保证旧已提交包未发送，避免自动重试。
+
+### 其他连接与统一限制
 
 - **串口**：通过 `uart_discover` 和 `uart_open` 建立客户端自建数据流。DTR/RTS 可能影响硬件，只在需要时开启高级权限。
 - **TCP**：用 `tcp_open` 或 `rfc2217_open` 主动连接，再用 `tcp_*` 收发；不开放远端串口线路控制和监听器管理。当前 MCP 设置不支持附加界面已开启的 TCP 会话或服务端对端。

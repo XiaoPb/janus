@@ -64,6 +64,15 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `ble_characteristics` | Connect BLE | `{device}` | Characteristics of an owned live BLE connection. |
 | `tcp_open` | Connect TCP | `{host, port}` | Pending profile. |
 | `rfc2217_open` | Connect TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | Pending RFC 2217 client profile (data tools use tcp_*). |
+| `udp_open` | Independent UDP grant + manage connections | `{mode, bind, peer?}` | Pending profile; fixed-peer mode requires peer. |
+| `udp_status` | Independent UDP grant + receive | `{device}` | Actual local endpoint and session status. |
+| `udp_read` | Independent UDP grant + receive | `{device}` | One whole datagram with source, time and length, explicit overflow; null when empty. |
+| `udp_send` | Independent UDP grant + send | `{device, hex}` | Send one datagram, including zero bytes, to the frozen peer; queued request ID. |
+| `udp_poll` | Independent UDP grant + send | `{device, id}` | Local transmission outcome for that request, not peer delivery. |
+| `modbus_rtu_open` | Independent Modbus read grant + manage connections | `{port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | Pending dedicated RTU profile. |
+| `modbus_tcp_open` | Independent Modbus read grant + manage connections | `{host, port}` | Pending dedicated TCP profile. |
+| `modbus_read` | Independent Modbus read grant + receive and send | `{device, unit, function, address, quantity, timeout_ms?}` | Queue one FC01–04 query; request ID. |
+| `modbus_status` | Independent Modbus read grant + receive and send | `{device, request_id}` | Exact request status and matched booleans, unsigned registers or exception code. |
 | `mqtt_subscribe`, `mqtt_unsubscribe` | Connect MQTT + read direct connections | `{device}` | Enable or disable the exact RX subscription declared in `mqtt_open`; returns a `queued` request when a broker round trip is needed. |
 | `mqtt_subscription_status` | Connect MQTT + read direct connections | `{device, id?}` | Local `active`, last confirmed `broker_subscribed` and `granted_qos`; the queued ID reports `pending`, `completed` or `failed`. |
 | `mqtt_open` | Connect MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | Pending profile; specify a host and port or saved profile, not both. |
@@ -137,9 +146,23 @@ Enable global **Manage connections** and **Send data**, and the client's **Send 
 
 ## Route and connection limits
 
-UDP shares the local network page with TCP, but does not inherit TCP agent permissions. UDP bind and data exchange are local UI only in this release; existing TCP scopes, protocol and automation tools cannot discover, borrow, or operate UDP datagram sessions. No UDP MCP tool is exposed without future independent authorization.
+### Dedicated UDP connections and datagrams
 
-There is no dedicated Modbus MCP interface in this release. Existing grants do not authorize the claimed UI Modbus session: raw sends, controls and automation are blocked on that exact session; grants for other sessions are unchanged. Typed Modbus writes require a one-time local UI preview and confirmation; simulator management is not exposed. Existing raw-byte grants outside a claimed session are unchanged and are not a new typed write grant.
+UDP does not inherit TCP access. Enable both the independent global custom capability and the selected trusted client's UDP grant, plus Manage connections and the corresponding receive/send grants. Old permission snapshots and every level preset leave UDP and Modbus off. Choose `mode:"fixed_peer"` (immutable numeric `peer`; receive only from that exact source) or `mode:"loopback_receive"` (no peer; loopback-only bind and sources). `bind` and `peer` are numeric socket addresses; bracket IPv6, e.g. `[::1]:0`. Port zero assigns a local port only. Bind a specified loopback or permitted private/ULA address, not a wildcard, multicast, broadcast, link-local or mapped address. An external fixed peer still requires the independent public-network grant. Poll `connection_poll` using the original profile, use its device with `udp_status/read/send/poll`, and close using the profile.
+
+`udp_read` distinguishes no packet from a real empty datagram (length zero and empty hex). It retains source and length; the latest sender cannot change the destination. MCP sends up to 2048 bytes per datagram, including empty hex. Oversized received datagrams give an omission indicator with source and actual length, never a truncated data packet; queue overflow is counted explicitly. Use the local UI or granted Lua for larger complete datagrams. Successful local UDP send is not proof of receipt, order or deduplication; local counters do not measure network loss.
+
+### Dedicated read-only Modbus master
+
+Explicitly enable Modbus read access at both the global custom level and the selected client, in addition to existing Manage connections, Receive and Send grants. `modbus_rtu_open` / `modbus_tcp_open` create a fresh dedicated session; they cannot borrow ordinary UART/TCP, a UI Modbus session, another client, or history. RTU requires actual 8-bit framing without XON/XOFF; TCP uses the existing address-scope policy. Poll `connection_poll` by profile, then call `modbus_read` on the new device (FC01–04; unit 1–247 or TCP 255; zero-based address; 1–2000 bits or 1–125 registers; address + quantity ≤65536; timeout_ms 1–60000, default 1000). Poll `modbus_status` with the same request_id, not a queued status as proof of response. A matched response returns booleans, raw u16 registers or the standard exception code, not inferred sign or byte order. Close and reconnect after timeout or uncertain framing; no automatic retry.
+
+A dedicated session is exclusive from opening. Generic raw send, protocol binding and automation cannot operate it; old UART/TCP permissions do not grant this new interface. Removing a capability, revoking or expiring trust retires relevant owned sessions, not other clients or manual connections. Already admitted bytes cannot be recalled. Modbus writes remain local UI only with one-time confirmation; simulator management is not exposed through MCP.
+
+**Software loopback example:** Start the local Modbus simulator manually with a known register value and check its actual port. Call `modbus_tcp_open({"host":"127.0.0.1","port":PORT})` and poll `connection_poll({"profile":PROFILE})`. Call `modbus_read({"device":DEVICE,"unit":1,"function":3,"address":0,"quantity":1})` to obtain `{"queued":...}`. Poll `modbus_status({"device":DEVICE,"request_id":QUEUED_ID})`; a matched response has phase `matched` and reply like `{"registers":[4660]}`. Boolean replies use `{"bits":[true]}`; an exception uses `{"exception":CODE}`. Status also includes `transaction_id`, `elapsed_ms`, `reconnect_required`. Close the original profile. PORT/PROFILE/DEVICE/QUEUED_ID are placeholders for actual values, not a reason to scan other equipment.
+
+Test UDP only against a controlled loopback peer: `udp_open({"mode":"loopback_receive","bind":"127.0.0.1:0"})` then inspect the actual `local` endpoint and send an empty or known binary packet from your test peer. `udp_read` returns `packet`, cumulative `overflow` and `oversized`. Actual packet fields are `source`, `timestamp_unix_ms`, `length`, `omitted`, plus `hex` when not omitted. A zero-byte packet has empty hex; no packet is null. Fixed-peer `udp_send` returns `queued`; `udp_poll({"device":DEVICE,"id":QUEUED_ID})` returns `pending/completed/failed`. A timeout or revocation does not prove an already-admitted datagram was not sent; do not automatically retry.
+
+### Other connections and common limits
 
 - **UART:** use `uart_discover` and `uart_open` to establish a client-owned stream. Changing DTR or RTS can affect hardware; only enable Advanced when necessary.
 - **TCP:** use `tcp_open` or `rfc2217_open` to establish a client-owned connection, then `tcp_*` for data only. Remote serial line control and listener/server administration are not exposed. Existing GUI-opened TCP sessions and accepted peers cannot be attached through the current MCP settings.

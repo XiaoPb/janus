@@ -45,7 +45,7 @@ Windows Setup and MSI let you choose an installation folder on first install; up
 | Protocols and waveforms | Bind a decoder to a device, perform local Modbus RTU / TCP reads and confirmed writes, or use the TCP simulator, plot parsed data live, and record CSV files. Import local UTF-8 files containing CSV data for comparison. |
 | Automation | Save commands and send sequences, schedule sends, set up automatic replies, or use the optional Lua script runner. |
 | Appearance and workspace | Choose full-window artwork and material, and adjust component opacity independently. Supports detached windows and light/dark appearance; hover over a collapsed sidebar icon to see its function name. |
-| Local AI access | Connect local MCP clients with explicit permission levels and capabilities. |
+| Local AI access | Connect local MCP clients with explicit permission levels; UDP datagrams and read-only Modbus use independent, default-off grants for new connections. |
 | Device tools | Prepare updates and check the result in the SMP / MCUmgr or Goodix OTA workspace. Verify firmware and device compatibility before upgrading. |
 
 RTT supports a local J-Link bridge and direct USB probe access. The first opening defaults to USB Direct and enumerates probes without automatically attaching to the target. It supports automatic control-block location, chip/debug-speed selection, and multiple Up channels. The status bar distinguishes active from inactive channels. See the [RTT guide](../help/modules/rtt.en.md). Physical acceptance to date uses Windows and an nRF54L15 DK / J-Link; other platforms and probes require their applicable drivers.

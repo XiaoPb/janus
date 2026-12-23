@@ -11,7 +11,7 @@ Available device protocol commands appear before live plots, functions, and CSV 
 
 ## Choose a parser
 
-UDP tabs use passive message parsing: text can treat the datagram end as its final line boundary; binary parsers never receive an added byte. Incomplete frames finish within that datagram and cannot join a later datagram or a different sender. Multi-source listener fields include the actual peer, so live plots and field CSV keep senders distinct. JCAP records empty raw datagrams without inventing parsed samples. UDP does not support GH/RPC request transactions or MCP/Lua access yet.
+UDP tabs use passive message parsing: text can treat the datagram end as its final line boundary; binary parsers never receive an added byte. Incomplete frames finish within that datagram and cannot join a later datagram or a different sender. Multi-source listener fields include the actual peer, so live plots and field CSV keep senders distinct. JCAP records empty raw datagrams without inventing parsed samples. UDP still does not support GH/RPC request transactions. Independently authorized MCP/Lua can open dedicated datagram sessions without borrowing this local tab or its generic protocol binding. See [MCP tools](mcp-tools.en.md) and [Lua APIs](../../guides/lua/en/api.md).
 
 | Incoming data | Select | Decoded output |
 | --- | --- | --- |
@@ -96,6 +96,8 @@ In the existing Protocols page, select **Modbus RTU / TCP** beside Protocol bind
 | 04 | Input registers | 1–125 words | `04 00 00 00 02` | `04 04 80 00 FF FF` |
 
 RTU adds unit address and CRC16 (low byte first); TCP adds the MBAP transaction identifier, protocol ID zero, length and unit. These examples are only PDUs; the tool constructs the complete wire request. Tested against independent TCP loopback, a software RTU fixture and the Windows virtual COM9/COM10 pair with a synthetic read reply, not a physical RS485 device.
+
+Independently granted MCP/Lua read-only masters use fresh dedicated sessions; they cannot borrow manual connections from this page, write registers, or manage the simulator. See [MCP tools](mcp-tools.en.md) and [Lua APIs](../../guides/lua/en/api.md).
 
 ## Modbus RTU / TCP confirmed writes
 

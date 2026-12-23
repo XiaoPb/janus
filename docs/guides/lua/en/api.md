@@ -45,10 +45,6 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 
 ## Serial, BLE, TCP, and MQTT
 
-UDP initially remains local UI only. It is not a TCP Lua device and cannot be opened, borrowed, read, written or automated through the current Lua APIs. Existing UART/BLE/TCP/MQTT scripts and permission scopes are unchanged.
-
-There is no dedicated Modbus Lua API yet. A Modbus session claimed by the local UI rejects competing script sends, controls and automation; other sessions and existing grants are unchanged. Typed Modbus writes require a one-time local UI preview and confirmation; simulator management is not exposed. Existing raw-byte grants outside a claimed session are unchanged and are not a new typed write grant.
-
 | API | Contract |
 |---|---|
 | `janus.serial.list()`, `janus.serial.open(alias[, opts])` | List authorized UART sessions or open a granted alias using the saved serial configuration. |
@@ -63,6 +59,20 @@ There is no dedicated Modbus Lua API yet. A Modbus session claimed by the local 
 | `dev:next_message([opts])` | Read a complete authorized MQTT message. Returns bytes (possibly empty), topic, QoS, retain flag and receive time. `opts.timeout_ms` is optional. |
 | `dev:publish(topic, bytes[, opts])`, `dev:publish_text(topic, text[, opts])` | Publish to the exact granted TX topic. Default `qos=0`, `retain=false`. Text can override `encoding`. QoS 1/2 broker completion is not a device-level ACK. |
 | `dev:subscribe(topic[, opts])`, `dev:unsubscribe(topic[, opts])` | Only an owned nonpersistent MQTT connection with read permission can change its exact granted RX topic; no wildcard, shared-subscription, or borrowed-session changes. Subscribe (`opts.qos=0\|1\|2`, default 0) returns the QoS granted by SUBACK; unsubscribe returns true on successful UNSUBACK and clears unread script RX/frames and partial parsing state. Both default to 1000 ms, capped at 5000 ms and the remaining run budget. An ambiguous outcome closes the owned connection. |
+
+### API 1.2: dedicated UDP and read-only Modbus
+
+Select the existing starting device in the Lua page, then explicitly configure and check a dedicated UDP or Modbus read target under the active-connect grants. Both are off by default. The displayed alias freezes its exact configuration; neither a script nor the last RX source can alter it. Dedicated handles cannot use generic send/read, protocol binding, command library or device control. Closing or ending the run retires only owned sessions, never the user's manual connections. Older UART/BLE/TCP/MQTT scripts remain compatible; the host and Worker must both support API 1.2.
+
+| API | Contract |
+|---|---|
+| `janus.udp.open(alias[, opts])` | Open the explicitly granted frozen UDP alias. A fixed peer is the only receive source and send destination; no peer means loopback receive-only. Default open wait 5000ms. |
+| `dev:udp_send(bytes[, format])` | One fixed-peer datagram, `raw` (default) or `hex`, 0–65507 bytes subject to the actual OS limit. Return locally acknowledged byte count (zero valid), not proof of network delivery. |
+| `dev:udp_read([timeout_ms])` | One whole datagram (default1000ms); return `{source, bytes}`. An empty datagram has bytes=""; no packet gives nil/timeout. Overflow or oversize fails explicitly, never a partial packet. |
+| `janus.modbus.connect(alias[, opts])` | Open the expressly granted `modbus_tcp:` or `modbus_rtu:` alias as a fresh dedicated session; default open wait 5000ms. |
+| `dev:modbus_read(unit, fn, address, quantity[, timeout_ms])` | Single FC01–04 read. Matched terminal result: `{kind="bits",values={...}}`, `{kind="registers",values={...}}` or `{kind="exception",code=...}`. Default1000ms; read only, no automatic retry. |
+
+RTU uses actual 8-bit binary-transparent framing without software flow control. Frozen TCP and UDP targets are loopback/private/ULA only; Lua gains no public-network permission in this release. Modbus unit 1–247 or TCP 255; zero-based address within 0–65535 including quantity, FC1/2 quantity 1–2000 and FC3/4 quantity 1–125; timeout 1–60000ms limited by remaining run time. Registers are raw u16, not inferred signed or floating-point values. An exception is not read data. Stop and authorize a new connection after timeout or uncertain framing; there is no automatic retry or rebind. Modbus writes and simulator management stay in the local UI. UDP has no broadcast, multicast or automatic reply.
 
 ## Protocols
 
