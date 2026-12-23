@@ -172,6 +172,12 @@ impl SessionManager {
         self.devices.get(&id).map(|h| h.session.capabilities())
     }
 
+    pub(crate) fn protocol_admission_idle(&self, key: SessionKey, pristine: bool) -> bool {
+        self.devices
+            .get(&key.session_id)
+            .is_some_and(|h| h.key == key && h.session.protocol_admission_idle(pristine))
+    }
+
     pub fn send_request(
         &mut self,
         key: SessionKey,

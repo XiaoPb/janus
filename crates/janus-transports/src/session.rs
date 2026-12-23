@@ -181,6 +181,9 @@ struct Progress {
     mqtt_recovering: bool,
     next: RequestId,
     pending: BTreeMap<RequestId, Operation>,
+    // A failed write might have transmitted a partial request. Track actual
+    // write admission, not only successful byte totals, per open cycle.
+    write_admitted: bool,
     rx: u64,
     tx: u64,
 }
@@ -441,6 +444,17 @@ pub enum IdleCloseOutcome {
 }
 
 impl Session {
+    /// A protocol owner may inspect the exact open session before claiming it.
+    /// This is not a reservation or send authorization. AppService serializes
+    /// admission; a pristine claim rejects even earlier failed writes.
+    pub fn protocol_admission_idle(&self, pristine: bool) -> bool {
+        let p = self.output.progress.lock();
+        p.state == State::Open
+            && !p.mqtt_recovering
+            && p.pending.is_empty()
+            && (!pristine || !p.write_admitted)
+    }
+
     /// Capture the exact open cycle for an operator's later idle-close action.
     /// Does not reserve the transport or change what the ordinary UI can do.
     pub fn idle_close_witness(&self) -> Option<IdleCloseWitness> {
@@ -560,6 +574,9 @@ impl Session {
                 }
             })?;
         p.pending.insert(id, op);
+        if matches!(op, Operation::Write) {
+            p.write_admitted = true;
+        }
         Ok(id)
     }
 }
@@ -634,6 +651,7 @@ impl Transport for Session {
         p.open_cycle = p.open_cycle.saturating_add(1);
         p.rx = 0;
         p.tx = 0;
+        p.write_admitted = false;
         self.commands = Some(tx);
         Ok(())
     }
@@ -783,6 +801,56 @@ mod tests {
             tx: Route::Default,
             topics: false,
         }
+    }
+
+    #[test]
+    fn protocol_pristine_requires_no_write_admission_even_after_failure() {
+        let (hold, release) = flume::bounded::<()>(1);
+        let mut session = Session::new(stream_caps(), move |commands, out| {
+            out.opened();
+            loop {
+                match commands.recv_timeout(WAIT).unwrap() {
+                    Command::Send(id, request) => {
+                        release.recv_timeout(WAIT).unwrap();
+                        out.sent(
+                            id,
+                            request,
+                            Err(TransportError::Operation("partial write uncertain".into())),
+                        );
+                    }
+                    Command::Close => return Ok(()),
+                    _ => panic!("unexpected command"),
+                }
+            }
+        });
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+        assert!(session.protocol_admission_idle(true));
+        let id = session.send(SendRequest::bytes([1, 2])).unwrap();
+        assert!(!session.protocol_admission_idle(true));
+        assert!(!session.protocol_admission_idle(false));
+        hold.send(()).unwrap();
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(),Event::SendFailed{request_id,..} if request_id==id)
+        );
+        assert_eq!(session.stats(), (0, 0));
+        assert!(session.protocol_admission_idle(false));
+        assert!(
+            !session.protocol_admission_idle(true),
+            "failed writes are not pristine"
+        );
+        session.close().unwrap();
+        while !matches!(events.recv_timeout(WAIT).unwrap(), Event::Closed { .. }) {}
+        session.open().unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+        assert!(
+            session.protocol_admission_idle(true),
+            "fresh cycle resets write-admission evidence"
+        );
+        session.close().unwrap();
     }
 
     #[test]

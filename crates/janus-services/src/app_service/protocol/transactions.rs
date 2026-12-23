@@ -168,6 +168,7 @@ impl Pending {
 }
 #[derive(Default)]
 pub(in crate::app_service) struct Transactions {
+    pub(in crate::app_service) modbus: super::modbus::ModbusRuntime,
     serial: u64,
     invoke: u8,
     pending: Option<Pending>,
@@ -200,6 +201,7 @@ impl Transactions {
         self.rpc_config_uncertain |= self.rpc_config_count.take().is_some();
     }
     pub(in crate::app_service) fn begin_local_disconnect(&mut self, requested_at: Instant) {
+        self.modbus.begin_local_disconnect(requested_at);
         if let Some(p) = &mut self.pending
             && p.live()
         {
@@ -227,7 +229,8 @@ impl Transactions {
         Ok(())
     }
     pub(in crate::app_service) fn check_external(&self) -> Result<(), Error> {
-        if self.factory_active
+        if self.modbus.blocks_external()
+            || self.factory_active
             || self.blocked
                 && self
                     .pending
@@ -247,12 +250,14 @@ impl Transactions {
         Ok(())
     }
     pub(in crate::app_service) fn busy(&self) -> bool {
-        self.blocked
+        self.modbus.blocks_external()
+            || self.blocked
             || self.rpc_config_uncertain
             || self.pending.as_ref().is_some_and(Pending::live)
     }
     pub(in crate::app_service) fn blocks_reset(&self) -> bool {
-        self.rpc_config_uncertain
+        self.modbus.blocks_external()
+            || self.rpc_config_uncertain
             || self.rpc_config_count.is_some()
             || self.factory_active
             || self.gh3220_running.is_some()
@@ -264,6 +269,7 @@ impl Transactions {
             })
     }
     pub(in crate::app_service) fn transport(&mut self, key: SessionKey, event: &TransportEvent) {
+        self.modbus.observe(key, event, Instant::now());
         let Some(p) = &mut self.pending else { return };
         if p.session != key || !p.live() {
             return;

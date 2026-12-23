@@ -22,11 +22,12 @@ mod settings;
 
 pub use app_service::{
     AppService, CommandPreview, GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup,
-    ListenerStartReason, MessageProtocol, NetworkTarget, PreparedNetwork, ProtocolCommand,
-    ProtocolConfig, ProtocolRecord, ProtocolSnapshot, ProtocolSummary, Rfc2217ServerState,
-    Rfc2217ServerStatus, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL,
-    TcpAcceptedPeer, TcpListenerStatus, TypedPhase, TypedPreview, TypedStatus, gh_field_label,
-    parse_key_value, preview_json_lines, preview_protocol, preview_udp_protocol, validate_params,
+    ListenerStartReason, MessageProtocol, ModbusPhase, ModbusStatus, ModbusTarget, NetworkTarget,
+    PreparedNetwork, ProtocolCommand, ProtocolConfig, ProtocolRecord, ProtocolSnapshot,
+    ProtocolSummary, Rfc2217ServerState, Rfc2217ServerStatus, RpcBatch, STUB_CHANNEL, ServiceMode,
+    StreamBinding, TEXT_CHANNEL, TcpAcceptedPeer, TcpListenerStatus, TypedPhase, TypedPreview,
+    TypedStatus, gh_field_label, parse_key_value, preview_json_lines, preview_protocol,
+    preview_udp_protocol, validate_params,
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use app_service::{McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant};
@@ -50,6 +51,10 @@ pub use janus_core::{
 };
 pub use janus_protocols::capabilities::{Gh3220Command, GhRpcCommand};
 pub use janus_protocols::line_rules;
+pub use janus_protocols::modbus::{
+    Mode as ModbusMode, ReadFunction as ModbusReadFunction, ReadRequest as ModbusReadRequest,
+    Reply as ModbusReply,
+};
 pub use janus_protocols::session::NumericMapping;
 pub use janus_protocols::{CodecError, DecodeEvent, ProtocolDescriptor};
 pub use janus_tools::ota;

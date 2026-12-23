@@ -56,7 +56,9 @@ pub use mcp_recording::{
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
+mod modbus_read;
 mod protocol;
+pub use modbus_read::ModbusTarget;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, MessageProtocol, ProtocolConfig,
     ProtocolRecord, ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus,
@@ -64,6 +66,7 @@ pub use protocol::{
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use protocol::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
+pub use protocol::{ModbusPhase, ModbusStatus};
 fn is_line(id: &str) -> bool {
     matches!(
         id,
@@ -129,6 +132,9 @@ struct PlainStream {
     ble_lines: Box<BleLineState>,
     source: &'static str,
     udp_multi_source: bool,
+    // Derived from the confirmed serial configuration at attach. Online
+    // framing changes invalidate it until an explicit new connection.
+    modbus_serial_gap: Option<Duration>,
     started: Instant,
     boundary: Instant,
     codec: Session,
@@ -150,6 +156,7 @@ impl PlainStream {
             ble_lines: Default::default(),
             source,
             udp_multi_source: false,
+            modbus_serial_gap: None,
             started,
             boundary: started,
             codec: Session::Lines(Box::<TextCodec>::default()),
@@ -610,11 +617,13 @@ impl AppService {
         };
         self.devices.register_opened(key, ready);
         self.next_device_id = next;
+        let mut stream = PlainStream::new("serial", started);
+        stream.modbus_serial_gap = modbus_read::serial_gap(params);
         self.connections.insert(
             id,
             Connection::Hardware {
                 generation: Arc::new(AtomicU64::new(0)),
-                stream: PlainStream::new("serial", started),
+                stream,
             },
         );
         self.automation_devices
@@ -957,6 +966,11 @@ impl AppService {
         key: crate::SessionKey,
         control: crate::Control,
     ) -> Result<crate::RequestId, Error> {
+        // Native UI, Lua, MCP and automatic modem polls also use this direct
+        // control entry. Do not let any one of them bypass a Modbus owner.
+        if self.modbus_claimed(key) {
+            return Err(Error::Operation("Modbus session is exclusive".into()));
+        }
         if matches!(&control, crate::Control::Mqtt5Subscribe(..))
             && self.mqtt_version(key) != Some(crate::mqtt::MqttVersion::V5)
         {
@@ -984,7 +998,21 @@ impl AppService {
                 self.mqtt_views.pending_remove(key, id, filter);
                 Ok(id)
             }
-            _ => self.devices.execute(key, control),
+            _ => {
+                let framing = matches!(
+                    &control,
+                    crate::Control::ConfigureSerial(_) | crate::Control::ConfigureSerialFraming(_)
+                );
+                let result = self.devices.execute(key, control);
+                if result.is_ok()
+                    && framing
+                    && let Some(Connection::Hardware { stream, .. }) =
+                        self.connections.get_mut(&key.session_id)
+                {
+                    stream.modbus_serial_gap = None;
+                }
+                result
+            }
         }
     }
 
@@ -1133,6 +1161,11 @@ impl AppService {
                     }
                 }
                 self.automation.observe(session, sequence, &event);
+                stream
+                    .history
+                    .transactions
+                    .modbus
+                    .initialize(session, stream.started);
                 stream.history.transactions.transport(session, &event);
                 if stream.source == "mqtt" {
                     self.mqtt_views.observe(session, sequence, &event);

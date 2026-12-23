@@ -194,6 +194,14 @@ impl Lease {
 }
 
 impl AppService {
+    /// True for a currently owned or retiring exact Worker/agent session.
+    pub(super) fn lua_owns_session(&self, key: SessionKey) -> bool {
+        // Retired leases may still own the exact transport until their close
+        // tail is drained; never adopt one as a local Modbus session.
+        self.lua_leases.owned.contains_key(&key)
+            || self.lua_leases.closing_guards.contains_key(&key)
+    }
+
     /// Prove this exact session is script-owned and has no persistent broker state.
     pub(crate) fn lua_mqtt_control_owned(&self, key: SessionKey) -> bool {
         self.lua_leases

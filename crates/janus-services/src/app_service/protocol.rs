@@ -1,6 +1,8 @@
 use super::*;
 mod capture;
+pub(super) mod modbus;
 mod transactions;
+pub use modbus::{ModbusPhase, ModbusStatus};
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use transactions::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
 pub use transactions::{TypedPhase, TypedPreview, TypedStatus};

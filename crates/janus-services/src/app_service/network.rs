@@ -464,6 +464,14 @@ impl AppService {
         if self.devices.key(key.session_id) != Some(key) {
             return Err(Error::Disconnected(key.session_id));
         }
+        if let Some(Connection::Hardware { stream, .. }) = self.connections.get_mut(&key.session_id)
+        {
+            stream
+                .history
+                .transactions
+                .modbus
+                .begin_local_disconnect(Instant::now());
+        }
         self.devices.disconnect(key.session_id)
     }
 }
