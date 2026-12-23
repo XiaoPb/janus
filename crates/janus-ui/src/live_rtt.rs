@@ -28,6 +28,7 @@ pub(crate) struct Draft {
     core: Entity<InputState>,
     speed: Entity<InputState>,
     location: Entity<InputState>,
+    elf: ElfSelection,
     up: Entity<InputState>,
     extra_up: Entity<InputState>,
     down: Entity<InputState>,
@@ -35,6 +36,64 @@ pub(crate) struct Draft {
     extra_open: bool,
 }
 
+#[derive(Default)]
+enum ElfSelection {
+    #[default]
+    None,
+    Pending,
+    Resolved {
+        path: std::path::PathBuf,
+        address: u64,
+    },
+    Cancelled,
+    Failed,
+}
+
+impl ElfSelection {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    fn source(&self, value: &str) -> Option<&std::path::Path> {
+        match self {
+            Self::Resolved { path, address }
+                if parse_location(value.trim()) == Some(Location::Address(*address)) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    fn changed(&mut self, value: &str) {
+        if !self.pending()
+            && self.source(value).is_none()
+            && (matches!(self, Self::Resolved { .. }) || value.trim() != "0x")
+        {
+            *self = Self::None;
+        }
+    }
+}
+
+fn address_text(address: u64) -> String {
+    format!("0x{address:08X}")
+}
+
+fn firmware_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("elf") || ext.eq_ignore_ascii_case("axf"))
+}
+
+fn resolve_firmware(path: std::path::PathBuf) -> ElfSelection {
+    if firmware_file(&path)
+        && path.is_file()
+        && let Ok(address) = janus_services::rtt::resolve_elf_address(&path)
+    {
+        return ElfSelection::Resolved { path, address };
+    }
+    ElfSelection::Failed
+}
 impl Draft {
     pub fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
         let mut input = |value: String| cx.new(|cx| InputState::new(w, cx).default_value(value));
@@ -49,7 +108,7 @@ impl Draft {
         let up = input("0".into());
         let extra_up = input("".into());
         let down = input("".into());
-        let _target_inputs = [&chip, &core, &speed, &location]
+        let mut _target_inputs = [&chip, &core, &speed]
             .into_iter()
             .map(|field| {
                 cx.subscribe(field, |_, _, event: &InputEvent, cx| {
@@ -58,7 +117,24 @@ impl Draft {
                     }
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        _target_inputs.push(
+            cx.subscribe(&location, |app, source, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = source.read(cx).value();
+                    if let Some(draft) = app
+                        .devices_ui
+                        .network
+                        .as_mut()
+                        .and_then(|net| net.rtt_usb.as_mut())
+                        && draft.location == source
+                    {
+                        draft.elf.changed(&value);
+                    }
+                    cx.notify();
+                }
+            }),
+        );
         Self {
             mode_usb: true,
             defmt: false,
@@ -73,6 +149,7 @@ impl Draft {
             core,
             speed,
             location,
+            elf: ElfSelection::None,
             up,
             extra_up,
             down,
@@ -97,7 +174,14 @@ impl Draft {
         std::mem::take(&mut self.initial_scan_queued) && self.needs_initial_scan()
     }
 
+    pub(super) fn resolved_elf(&self, cx: &App) -> Option<&std::path::Path> {
+        self.elf.source(&self.location.read(cx).value())
+    }
+
     fn target(&self, cx: &App) -> Option<Config> {
+        if self.elf.pending() {
+            return None;
+        }
         let chip = self.chip.read(cx).value().trim().to_owned();
         if chip.is_empty() {
             return None;
@@ -111,6 +195,7 @@ impl Draft {
             up: None,
             additional_up: Vec::new(),
             down: None,
+            allow_vendor_fallback: true,
         })
     }
 
@@ -175,6 +260,7 @@ impl Draft {
                     || app.devices_ui.active_tab("rtt").is_some()
                     || !draft.mode_usb
                     || draft.reading_channels
+                    || draft.elf.pending()
                     || net.busy.contains(&Route::Rtt)
                     || !draft.channel_catalog(cx).is_some_and(|catalog| {
                         channel.is_none_or(|n| {
@@ -201,8 +287,9 @@ impl Draft {
 
     pub fn page(&self, busy: bool, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
         let w = move |zh, english| if en { english } else { zh };
-        let busy = busy || self.reading_channels;
+        let busy = busy || self.reading_channels || self.elf.pending();
         let invalid_speed = parse_speed(self.speed.read(cx).value().trim()).is_none();
+        let invalid_location = parse_location(self.location.read(cx).value().trim()).is_none();
         let field = |label: &'static str, value: &Entity<InputState>| {
             col()
                 .flex_1()
@@ -273,6 +360,7 @@ impl Draft {
         let location_input = self.location.clone();
         let location_label = w("控制块地址", "Control block address");
         let open_file = cx.entity().downgrade();
+        let elf_selected = self.resolved_elf(cx).is_some();
         let location_menu = completion_trigger("rtt-location-presets", location_label, busy)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
                 let current = parse_location(location_input.read(cx).value().trim());
@@ -297,13 +385,15 @@ impl Draft {
                 );
                 menu = menu.item(
                     PopupMenuItem::new(w("手动输入 (0x…)", "Enter hex address (0x…)"))
-                        .checked(matches!(current, Some(Location::Address(_))))
+                        .checked(!elf_selected && matches!(current, Some(Location::Address(_))))
                         .on_click(move |_, window, cx| {
                             manual.update(cx, |input, cx| {
-                                if !matches!(
-                                    parse_location(input.value().trim()),
-                                    Some(Location::Address(_))
-                                ) {
+                                if elf_selected
+                                    || !matches!(
+                                        parse_location(input.value().trim()),
+                                        Some(Location::Address(_))
+                                    )
+                                {
                                     input.set_value("0x", window, cx);
                                 }
                                 input.focus(window, cx);
@@ -312,7 +402,7 @@ impl Draft {
                 );
                 menu.item(
                     PopupMenuItem::new(w("选择 ELF/AXF", "Choose ELF/AXF"))
-                        .checked(matches!(current, Some(Location::Elf(_))))
+                        .checked(elf_selected)
                         .on_click(move |_, window, cx| {
                             let _ = file.update(cx, |app, cx| app.pick_rtt_elf(window, cx));
                         }),
@@ -324,6 +414,23 @@ impl Draft {
                 .disabled(busy)
                 .suffix(location_menu),
         );
+        let location = location.children(match &self.elf {
+            ElfSelection::Pending => Some(text(
+                w("正在读取 ELF/AXF…", "Reading ELF/AXF…"),
+                t.ink_muted,
+            )),
+            ElfSelection::Cancelled => {
+                Some(text(w("已取消选择", "Selection cancelled"), t.ink_muted))
+            }
+            ElfSelection::Failed => Some(text(
+                w(
+                    "未找到有效的 RTT 控制块地址",
+                    "No valid RTT control block address found",
+                ),
+                t.danger,
+            )),
+            _ => None,
+        });
         let extra_label = w("额外 Up 通道", "Additional Up channels");
         let primary = optional_channel(self.up.read(cx).value().trim()).flatten();
         let selected = parse_extra_up(self.extra_up.read(cx).value().trim());
@@ -376,6 +483,7 @@ impl Draft {
                             if app.route != Route::Rtt
                                 || !draft.mode_usb
                                 || draft.reading_channels
+                                || draft.elf.pending()
                                 || net.busy.contains(&Route::Rtt)
                                 || draft.channel_catalog(cx).is_none()
                             {
@@ -481,7 +589,9 @@ impl Draft {
                 }));
         let inspect = crate::ui::regular_button(Button::new("rtt-read-channels"))
             .label(w("读取通道", "Read channels"))
-            .disabled(busy || self.scanning || self.probe.is_none() || invalid_speed)
+            .disabled(
+                busy || self.scanning || self.probe.is_none() || invalid_speed || invalid_location,
+            )
             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                 app.inspect_rtt_channels(cx)
             }));
@@ -541,7 +651,10 @@ impl Draft {
                             .primary()
                             .label(w("连接 RTT", "Connect RTT"))
                             .disabled(
-                                busy || self.scanning || self.probe.is_none() || invalid_speed,
+                                busy || self.scanning
+                                    || self.probe.is_none()
+                                    || invalid_speed
+                                    || invalid_location,
                             )
                             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                                 app.connect_network(Route::Rtt, false, cx)
@@ -836,8 +949,7 @@ fn parse_location(value: &str) -> Option<Location> {
     {
         u64::from_str_radix(hex, 16).ok().map(Location::Address)
     } else {
-        let path = std::path::PathBuf::from(value);
-        path.is_absolute().then_some(Location::Elf(path))
+        None
     }
 }
 
@@ -920,7 +1032,10 @@ impl JanusApp {
             return None;
         }
         let catalog = draft.channel_catalog(cx)?;
-        let location = parse_location(draft.location.read(cx).value().trim())?;
+        let location = match draft.resolved_elf(cx) {
+            Some(path) => Location::Elf(path.to_owned()),
+            None => parse_location(draft.location.read(cx).value().trim())?,
+        };
         let selection = ChannelSelection::new(
             optional_channel(draft.up.read(cx).value().trim())?,
             parse_extra_up(draft.extra_up.read(cx).value().trim())?,
@@ -950,7 +1065,7 @@ impl JanusApp {
         let Some(draft) = net.rtt_usb.as_mut() else {
             return;
         };
-        if draft.mode_usb == usb || draft.reading_channels {
+        if draft.mode_usb == usb || draft.reading_channels || draft.elf.pending() {
             return;
         }
         draft.mode_usb = usb;
@@ -962,20 +1077,47 @@ impl JanusApp {
     }
 
     fn pick_rtt_elf(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        let Some(net) = self.devices_ui.network.as_ref() else {
-            return;
-        };
-        let Some(draft) = net.rtt_usb.as_ref().filter(|d| d.mode_usb) else {
-            return;
-        };
-        if self.route != Route::Rtt
-            || self.devices_ui.active_tab("rtt").is_some()
-            || net.busy.contains(&Route::Rtt)
-        {
+        if self.route != Route::Rtt || self.devices_ui.active_tab("rtt").is_some() {
             return;
         }
+        let Some(net) = self.devices_ui.network.as_mut() else {
+            return;
+        };
+        if net.busy.contains(&Route::Rtt) {
+            return;
+        }
+        let Some(draft) = net
+            .rtt_usb
+            .as_mut()
+            .filter(|d| d.mode_usb && !d.elf.pending() && !d.reading_channels)
+        else {
+            return;
+        };
         let field = draft.location.clone();
-        let original = field.read(cx).value();
+        draft.elf = ElfSelection::Pending;
+        draft.catalog = None;
+        net.errors.remove(&Route::Rtt);
+        // The old address is invalid as soon as the new selection starts.
+        field.update(cx, |input, cx| input.set_value("0x", window, cx));
+        cx.notify();
+        #[cfg(windows)]
+        let picker =
+            crate::pages::file_picker::pick(window, crate::pages::file_picker::Filter::Elf);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let picker = async {
+            let path = rfd::AsyncFileDialog::new()
+                .add_filter(
+                    "ELF/AXF",
+                    &[
+                        "elf", "elF", "eLf", "eLF", "Elf", "ElF", "ELf", "ELF", "axf", "axF",
+                        "aXf", "aXF", "Axf", "AxF", "AXf", "AXF",
+                    ],
+                )
+                .pick_file()
+                .await;
+            Ok::<_, ()>(Ok::<_, ()>(path.map(|x| vec![x.path().to_path_buf()])))
+        };
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
             directories: false,
@@ -983,27 +1125,45 @@ impl JanusApp {
             prompt: None,
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(mut files))) = picker.await
-                && let Some(path) = files.pop()
-            {
-                let _ = this.update_in(cx, |app, window, cx| {
-                    if app.route == Route::Rtt
-                        && app.devices_ui.active_tab("rtt").is_none()
-                        && app.devices_ui.network.as_ref().is_some_and(|net| {
-                            !net.busy.contains(&Route::Rtt)
-                                && net
-                                    .rtt_usb
-                                    .as_ref()
-                                    .is_some_and(|d| d.mode_usb && d.location == field)
-                        })
-                        && field.read(cx).value() == original
-                    {
-                        field.update(cx, |input, cx| {
-                            input.set_value(path.to_string_lossy().into_owned(), window, cx)
-                        });
+            let result = match picker.await {
+                Ok(Ok(Some(files))) => {
+                    let mut files = files.into_iter();
+                    match files.next().filter(|_| files.next().is_none()) {
+                        Some(path) => {
+                            cx.background_executor()
+                                .spawn(async move { resolve_firmware(path) })
+                                .await
+                        }
+                        None => ElfSelection::Failed,
                     }
-                });
-            }
+                }
+                Ok(Ok(None)) => ElfSelection::Cancelled,
+                _ => ElfSelection::Failed,
+            };
+            let _ = this.update_in(cx, |app, window, cx| {
+                let active = app.route == Route::Rtt && app.devices_ui.active_tab("rtt").is_none();
+                let Some(net) = app.devices_ui.network.as_mut() else {
+                    return;
+                };
+                let busy = net.busy.contains(&Route::Rtt);
+                let Some(draft) = net
+                    .rtt_usb
+                    .as_mut()
+                    .filter(|d| d.location == field && d.elf.pending())
+                else {
+                    return;
+                };
+                if !active || busy || !draft.mode_usb || field.read(cx).value().trim() != "0x" {
+                    draft.elf = ElfSelection::Cancelled;
+                } else if let ElfSelection::Resolved { address, .. } = &result {
+                    let value = address_text(*address);
+                    draft.elf = result;
+                    field.update(cx, |input, cx| input.set_value(value, window, cx));
+                } else {
+                    draft.elf = result;
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1021,6 +1181,7 @@ impl JanusApp {
         if !draft.mode_usb
             || draft.scanning
             || draft.reading_channels
+            || draft.elf.pending()
             || net.busy.contains(&Route::Rtt)
         {
             return;
@@ -1088,6 +1249,7 @@ impl JanusApp {
         if !draft.mode_usb
             || draft.scanning
             || draft.reading_channels
+            || draft.elf.pending()
             || net.busy.contains(&Route::Rtt)
         {
             return;
@@ -1414,6 +1576,100 @@ mod tests {
         assert_eq!(parse_speed("1000"), Some(1000));
         assert_eq!(parse_speed("0"), None);
         assert_eq!(DEFAULT_SPEED_KHZ, 0);
+    }
+
+    // Minimal, valid little-endian ARM ELF32 with .bss, symbol/string and
+    // section-name tables. No hardware/toolchain dependency in the fixture.
+    fn firmware_fixture(symbol: &str) -> Vec<u8> {
+        fn u16_at(data: &mut [u8], offset: usize, value: u16) {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn u32_at(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut data = vec![0u8; 0x100 + 5 * 40];
+        data[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        u16_at(&mut data, 16, 2); // executable
+        u16_at(&mut data, 18, 40); // ARM
+        u32_at(&mut data, 20, 1);
+        u32_at(&mut data, 32, 0x100);
+        u16_at(&mut data, 40, 52);
+        u16_at(&mut data, 46, 40);
+        u16_at(&mut data, 48, 5);
+        u16_at(&mut data, 50, 4);
+        let strings = format!("\0{symbol}\0");
+        data[0x60..0x60 + strings.len()].copy_from_slice(strings.as_bytes());
+        let names = b"\0.bss\0.symtab\0.strtab\0.shstrtab\0";
+        data[0x80..0x80 + names.len()].copy_from_slice(names);
+        u32_at(&mut data, 0x50, 1); // second symbol's name
+        u32_at(&mut data, 0x54, 0x2000_1100);
+        u32_at(&mut data, 0x58, 24);
+        data[0x5c] = 0x11; // global object
+        u16_at(&mut data, 0x5e, 1); // .bss
+        let mut section = |n: usize, fields: [u32; 10]| {
+            for (i, field) in fields.into_iter().enumerate() {
+                u32_at(&mut data, 0x100 + n * 40 + i * 4, field);
+            }
+        };
+        section(1, [1, 8, 3, 0x2000_1100, 0, 24, 0, 0, 4, 0]);
+        section(2, [6, 2, 0, 0, 0x40, 32, 3, 1, 4, 16]);
+        section(3, [14, 3, 0, 0, 0x60, strings.len() as u32, 0, 0, 1, 0]);
+        section(4, [22, 3, 0, 0, 0x80, names.len() as u32, 0, 0, 1, 0]);
+        data
+    }
+
+    #[test]
+    fn selected_elf_axf_resolves_address_without_exposing_path_and_clears_stale_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let long = temp.path().join("firmware".repeat(10));
+        std::fs::create_dir(&long).unwrap();
+        for name in ["test.ElF", "test.AXF"] {
+            let path = long.join(name);
+            std::fs::write(&path, firmware_fixture("_SEGGER_RTT")).unwrap();
+            let mut selection = resolve_firmware(path.clone());
+            let shown = address_text(0x2000_1100);
+            assert_eq!(shown, "0x20001100");
+            assert_eq!(selection.source(&shown), Some(path.as_path()));
+            assert_eq!(parse_location(&shown), Some(Location::Address(0x2000_1100)));
+            assert!(parse_location(&path.to_string_lossy()).is_none());
+            // Editing even to a partial address clears the previous source.
+            selection.changed("0x");
+            assert!(selection.source(&shown).is_none());
+            selection = ElfSelection::Pending;
+            assert!(selection.pending() && selection.source(&shown).is_none());
+            selection = ElfSelection::Cancelled;
+            assert!(selection.source(&shown).is_none());
+        }
+        let missing = long.join("missing.elf");
+        std::fs::write(&missing, firmware_fixture("different_symbol")).unwrap();
+        assert!(matches!(resolve_firmware(missing), ElfSelection::Failed));
+        let invalid = long.join("invalid.axf");
+        std::fs::write(&invalid, b"invalid").unwrap();
+        assert!(matches!(resolve_firmware(invalid), ElfSelection::Failed));
+        let wrong = long.join("wrong.txt");
+        std::fs::write(&wrong, firmware_fixture("_SEGGER_RTT")).unwrap();
+        assert!(matches!(resolve_firmware(wrong), ElfSelection::Failed));
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected local firmware image and expected MAP address"]
+    fn actual_firmware_elf_axf_matches_expected_address() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("JANUS_RTT_TEST_ELF").expect("set JANUS_RTT_TEST_ELF"),
+        );
+        let expected = std::env::var("JANUS_RTT_TEST_ADDRESS").expect("set JANUS_RTT_TEST_ADDRESS");
+        let Some(Location::Address(expected)) = parse_location(&expected) else {
+            panic!("expected a hex control block address");
+        };
+        let resolved = resolve_firmware(path.clone());
+        let ElfSelection::Resolved { address, .. } = &resolved else {
+            panic!("selected local firmware did not resolve");
+        };
+        assert_eq!(*address, expected, "resolved address differs from MAP");
+        let display = address_text(*address);
+        assert_eq!(resolved.source(&display), Some(path.as_path()));
+        assert_eq!(parse_location(&display), Some(Location::Address(expected)));
+        println!("Resolved RTT control block address: {display}");
     }
 
     #[test]

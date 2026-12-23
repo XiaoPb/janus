@@ -2,12 +2,13 @@
 #[path = "../src/rtt_vendor_contract.rs"]
 mod contract;
 use contract::{
-    Catalog, Channel, Config, Error, Evidence, Frame, MAX_FRAME, MAX_IO, Opcode, Sequence, Stage,
-    Vendor, open,
+    Catalog, Channel, Config, Error, Evidence, Frame, MAX_FRAME, MAX_IO, Opcode, OpenRequest,
+    Sequence, Stage, Vendor, open,
 };
 struct Mock {
     calls: Vec<Stage>,
     fail: Vec<Stage>,
+    fail_at: Option<usize>,
     catalog: Result<Catalog, i32>,
     rx: i32,
     tx: i32,
@@ -18,6 +19,7 @@ impl Default for Mock {
         Self {
             calls: vec![],
             fail: vec![],
+            fail_at: None,
             catalog: Ok(Catalog {
                 up: vec![Channel {
                     number: 0,
@@ -39,7 +41,7 @@ impl Default for Mock {
 impl Vendor for Mock {
     fn action(&mut self, stage: Stage, _: &Config) -> Result<(), ()> {
         self.calls.push(stage);
-        if self.fail.contains(&stage) {
+        if self.fail.contains(&stage) || self.fail_at == Some(self.calls.len() - 1) {
             Err(())
         } else {
             Ok(())
@@ -64,10 +66,12 @@ impl Vendor for Mock {
 fn config() -> Config {
     Config {
         serial: 123456789,
-        device: "GR5525".into(),
+        device: "TEST_M4".into(),
         speed_khz: 1000,
-        address: 0x20013b70,
-        up: 0,
+        address: 0x20000100,
+        up: Some(0),
+        additional_up: vec![],
+        inspect_only: false,
         down: None,
     }
 }
@@ -80,15 +84,21 @@ fn evidence() -> Evidence {
         close_preserves_state: true,
     }
 }
-const ORDER: [Stage; 13] = [
+const ORDER: [Stage; 19] = [
     Stage::Resolve,
     Stage::DisableFirmwareUpgrade,
-    Stage::SelectProbe,
-    Stage::OpenProbe,
     Stage::ForceAttach,
     Stage::InhibitRetries,
     Stage::DisableStopMode,
     Stage::PreserveRunState,
+    Stage::SelectProbe,
+    Stage::OpenProbe,
+    Stage::DisableFirmwareUpgrade,
+    Stage::ForceAttach,
+    Stage::InhibitRetries,
+    Stage::DisableStopMode,
+    Stage::PreserveRunState,
+    Stage::VerifyFirmware,
     Stage::InterfaceAndRate,
     Stage::SelectDevice,
     Stage::Connect,
@@ -146,7 +156,7 @@ fn verified_mock_orders_safety_before_open_and_device_selection() {
 fn each_failed_stage_aborts_without_further_attach_and_releases_partial_state() {
     for (index, failure) in ORDER.into_iter().enumerate() {
         let mut m = Mock {
-            fail: vec![failure],
+            fail_at: Some(index),
             ..Default::default()
         };
         assert_eq!(
@@ -157,7 +167,7 @@ fn each_failed_stage_aborts_without_further_attach_and_releases_partial_state() 
         if failure == Stage::StartRtt {
             calls.push(Stage::StopRtt);
         }
-        if index >= 3 {
+        if index >= 7 {
             calls.push(Stage::CloseProbe);
         }
         assert_eq!(m.calls, calls, "{failure:?}");
@@ -218,7 +228,7 @@ fn invalid_input_rejected_prior_to_symbol_or_probe_access() {
             ..base.clone()
         },
         Config {
-            up: 16,
+            up: Some(16),
             ..base.clone()
         },
         Config {
@@ -309,7 +319,7 @@ fn pipe_binary_roundtrip_and_rejections_before_unbounded_allocation() {
     let mut bytes = vec![];
     frame.put(&mut bytes).unwrap();
     assert_eq!(Frame::get(bytes.as_slice()).unwrap(), frame);
-    for (at, val) in [(0, 0), (4, 2), (5, 2), (6, 99), (7, 1), (8, 0)] {
+    for (at, val) in [(0, 0), (4, 1), (5, 2), (6, 99), (7, 1), (8, 0)] {
         let mut invalid = bytes.clone();
         invalid[at] = val;
         assert!(Frame::get(invalid.as_slice()).is_err());
@@ -323,7 +333,7 @@ fn pipe_binary_roundtrip_and_rejections_before_unbounded_allocation() {
         seq: 1,
         reply: false,
         opcode: Opcode::Read,
-        payload: 0u32.to_le_bytes().to_vec(),
+        payload: vec![0, 0, 0, 0, 0],
     };
     assert!(invalid.put(Vec::new()).is_err());
     assert!(
@@ -407,9 +417,7 @@ fn wire_catalog_shape_and_read_response_are_exact() {
     valid.put(&mut bytes).unwrap();
     assert_eq!(Frame::get(bytes.as_slice()).unwrap(), valid);
     seq.reply(&valid).unwrap();
-    let req = seq
-        .request(Opcode::Read, 2u32.to_le_bytes().to_vec())
-        .unwrap();
+    let req = seq.request(Opcode::Read, vec![0, 2, 0, 0, 0]).unwrap();
     let oversized = Frame {
         seq: req.seq,
         reply: true,
@@ -461,10 +469,63 @@ fn close_retires_the_pipe_even_when_the_worker_reports_failure() {
             payload,
         })
         .unwrap();
-        assert!(
-            seq.request(Opcode::Read, 1u32.to_le_bytes().to_vec())
-                .is_err()
-        );
+        assert!(seq.request(Opcode::Read, vec![0, 1, 0, 0, 0]).is_err());
         assert!(seq.request(Opcode::Close, vec![]).is_err());
     }
+}
+
+#[test]
+fn open_wire_is_bounded_and_no_raw_command_or_path_is_accepted() {
+    let request = OpenRequest {
+        profile_id: 1,
+        expected_digest: [7; 32],
+        vendor: 0x1366,
+        product: 1,
+        interface: Some(2),
+        usb_serial: "123456789".into(),
+        config: config(),
+    };
+    let payload = request.encode().unwrap();
+    assert_eq!(OpenRequest::decode(&payload).unwrap(), request);
+    let mut wrong = payload.clone();
+    wrong[0] = 0;
+    assert!(OpenRequest::decode(&wrong).is_err());
+    for n in 0..payload.len() {
+        assert!(OpenRequest::decode(&payload[..n]).is_err());
+    }
+    let mut extra = payload.clone();
+    extra.push(0);
+    assert!(OpenRequest::decode(&extra).is_err());
+    let mut bad = request.clone();
+    bad.config.device = "Device=bad/path".into();
+    assert!(bad.encode().is_err());
+    let mut bad = request.clone();
+    bad.config.additional_up = vec![0];
+    assert!(bad.encode().is_err());
+    let frame = Frame {
+        seq: 1,
+        reply: false,
+        opcode: Opcode::Open,
+        payload,
+    };
+    let mut wire = vec![];
+    frame.put(&mut wire).unwrap();
+    assert_eq!(Frame::get(wire.as_slice()).unwrap(), frame);
+}
+
+#[test]
+fn inspection_and_unselected_read_channel_are_not_data_authorization() {
+    let mut m = Mock::default();
+    let mut cfg = config();
+    cfg.inspect_only = true;
+    cfg.up = None;
+    let mut s = open(&mut m, &cfg, evidence()).unwrap();
+    s.catalog().unwrap();
+    assert_eq!(s.read_channel(0, &mut [0; 3]), Err(Error::InvalidConfig));
+    assert_eq!(s.write(&[1]), Err(Error::DownDisabled));
+    s.close().unwrap();
+    drop(s);
+    let mut s = open(&mut m, &config(), evidence()).unwrap();
+    s.catalog().unwrap();
+    assert_eq!(s.read_channel(1, &mut [0; 3]), Err(Error::InvalidConfig));
 }

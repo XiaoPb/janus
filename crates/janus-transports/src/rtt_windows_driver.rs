@@ -9,6 +9,7 @@ struct Node {
     parent: Option<u32>,
     instance: String,
     service: Option<String>,
+    manufacturer: Option<String>,
     status: Option<u32>,
     problem: Option<u32>,
     debug_interface: bool,
@@ -53,16 +54,15 @@ fn usb_identity(instance: &str) -> Option<(u16, u16, Option<u8>, &str)> {
     Some((vendor, product, interface, serial))
 }
 
-fn status_for_nodes(
-    nodes: &[Node],
+fn selected_node<'a>(
+    nodes: &'a [Node],
     vendor: u16,
     product: u16,
     serial: Option<&str>,
     intf: Option<u8>,
-) -> DriverDiagnostic {
-    let unknown = DriverDiagnostic::new(DriverStatus::Unknown);
+) -> Option<&'a Node> {
     let Some(serial) = serial.filter(|s| !s.is_empty()) else {
-        return unknown;
+        return None;
     };
     let mut roots = nodes.iter().filter(|n| {
         usb_identity(&n.instance).is_some_and(|(v, p, mi, s)| {
@@ -70,10 +70,10 @@ fn status_for_nodes(
         })
     });
     let Some(root) = roots.next() else {
-        return unknown;
+        return None;
     };
     if roots.next().is_some() {
-        return unknown;
+        return None;
     }
     let children: Vec<_> = nodes
         .iter()
@@ -91,23 +91,26 @@ fn status_for_nodes(
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("usbccgp"))
         || !children.is_empty();
-    let chosen = if composite {
+    if composite {
         let mut candidates = children
             .iter()
             .filter(|(n, mi)| n.debug_interface && intf.is_none_or(|i| i == *mi));
         let Some((n, _)) = candidates.next() else {
-            return unknown;
+            return None;
         };
         if candidates.next().is_some() {
-            return unknown;
+            return None;
         }
-        *n
+        Some(*n)
     } else {
         if intf.is_some() {
-            return unknown;
+            return None;
         }
-        root
-    };
+        Some(root)
+    }
+}
+
+fn node_status(chosen: &Node) -> DriverDiagnostic {
     let status = match (chosen.status, chosen.problem, chosen.service.as_deref()) {
         (Some(status), Some(MISSING_DRIVER_CODE), _) if status & DN_HAS_PROBLEM_MASK != 0 => {
             DriverStatus::Missing
@@ -130,6 +133,77 @@ fn status_for_nodes(
         problem: chosen.problem,
         node_status: chosen.status,
     }
+}
+
+fn status_for_nodes(
+    nodes: &[Node],
+    vendor: u16,
+    product: u16,
+    serial: Option<&str>,
+    intf: Option<u8>,
+) -> DriverDiagnostic {
+    selected_node(nodes, vendor, product, serial, intf)
+        .map_or_else(|| DriverDiagnostic::new(DriverStatus::Unknown), node_status)
+}
+
+// SPDRP_MFG and SPDRP_SERVICE must both identify the exact installed SEGGER
+// binding. The official V7.94i and V9.80 INF use Segger / jlink. No other
+// incompatible third-party driver is eligible; never infer from VID alone.
+fn vendor_binding_for_nodes(
+    nodes: &[Node],
+    vendor: u16,
+    product: u16,
+    serial: Option<&str>,
+    intf: Option<u8>,
+) -> Option<DriverDiagnostic> {
+    if vendor != 0x1366 {
+        return None;
+    }
+    let chosen = selected_node(nodes, vendor, product, serial, intf)?;
+    // Reject duplicate records for the same devinst or the same composite
+    // interface even if one record lacks a debug-compatible ID.
+    let (_, _, selected_interface, _) = usb_identity(&chosen.instance)?;
+    let matches = nodes
+        .iter()
+        .filter(|n| {
+            n.devinst == chosen.devinst
+                || (selected_interface.is_some()
+                    && n.parent == chosen.parent
+                    && usb_identity(&n.instance).is_some_and(|(v, p, iface, _)| {
+                        v == vendor && p == product && iface == selected_interface
+                    }))
+        })
+        .count();
+    if matches != 1
+        || !chosen
+            .service
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("jlink"))
+        || !chosen
+            .manufacturer
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Segger"))
+    {
+        return None;
+    }
+    let status = node_status(chosen);
+    (status.status == DriverStatus::Incompatible).then_some(status)
+}
+
+/// Fresh selected-node PnP observation, no probe opening or driver changes.
+/// A positive result is evidence of the known service/manufacturer binding,
+/// not SDK permission, actual USB access, firmware safety or a probe claim.
+#[cfg(windows)]
+pub(super) fn query_vendor_binding(
+    vendor: u16,
+    product: u16,
+    serial: Option<&str>,
+    interface: Option<u8>,
+) -> Option<DriverDiagnostic> {
+    if serial.is_none_or(str::is_empty) || vendor != 0x1366 {
+        return None;
+    }
+    vendor_binding_for_nodes(&windows_nodes()?, vendor, product, serial, interface)
 }
 
 #[cfg(windows)]
@@ -244,6 +318,8 @@ fn windows_nodes() -> Option<Vec<Node>> {
             == CR_SUCCESS;
         let service =
             property(set.0, &device, SPDRP_SERVICE, REG_SZ.0).and_then(|v| v.into_iter().next());
+        let manufacturer = property(set.0, &device, SPDRP_MFG, REG_SZ.0)
+            .and_then(|mut v| (v.len() == 1).then(|| v.remove(0)));
         let debug_interface = property(set.0, &device, SPDRP_COMPATIBLEIDS, REG_MULTI_SZ.0)
             .is_some_and(|v| {
                 v.iter()
@@ -254,6 +330,7 @@ fn windows_nodes() -> Option<Vec<Node>> {
             parent,
             instance,
             service,
+            manufacturer,
             status: known.then_some(status.0),
             problem: known.then_some(problem.0),
             debug_interface,
@@ -279,6 +356,7 @@ mod tests {
             parent,
             instance: instance.into(),
             service: service.map(str::to_owned),
+            manufacturer: None,
             status: problem.map(|p| {
                 (if started { DN_STARTED_MASK } else { 0 })
                     | (if p != 0 { DN_HAS_PROBLEM_MASK } else { 0 })
@@ -430,5 +508,135 @@ mod tests {
             selected(&[root, debug, second], Some("12345"), None),
             DriverStatus::Unknown
         );
+    }
+    fn segger(mut n: Node) -> Node {
+        n.manufacturer = Some("sEgGeR".into());
+        n
+    }
+    fn binding(nodes: &[Node], serial: Option<&str>, intf: Option<u8>) -> Option<DriverDiagnostic> {
+        vendor_binding_for_nodes(nodes, 0x1366, 0x0101, serial, intf)
+    }
+    #[test]
+    fn vendor_binding_requires_exact_healthy_service_and_manufacturer() {
+        let good = segger(parent(Some("JLiNk"), true, Some(0)));
+        let observed = binding(&[good.clone()], Some("12345"), None).unwrap();
+        assert_eq!(observed.status, DriverStatus::Incompatible);
+        assert_eq!(observed.problem, Some(0));
+        for wrong in [
+            parent(Some("jlink"), true, Some(0)),
+            Node {
+                manufacturer: Some("Other".into()),
+                ..good.clone()
+            },
+            Node {
+                service: Some("OtherDriver".into()),
+                ..good.clone()
+            },
+            Node {
+                service: Some("WinUSB".into()),
+                ..good.clone()
+            },
+            Node {
+                service: Some("jlink-other".into()),
+                ..good.clone()
+            },
+            segger(parent(Some("jlink"), false, Some(0))),
+            segger(parent(Some("jlink"), true, Some(10))),
+            segger(parent(Some("jlink"), false, None)),
+        ] {
+            assert!(binding(&[wrong], Some("12345"), None).is_none());
+        }
+        assert!(binding(&[good.clone()], Some("1234"), None).is_none());
+        assert!(binding(&[good.clone()], None, None).is_none());
+        assert!(binding(&[good.clone()], Some("12345"), Some(0)).is_none());
+        assert!(binding(&[good.clone(), good], Some("12345"), None).is_none());
+    }
+    #[test]
+    fn vendor_binding_uses_selected_debug_child_and_rejects_ambiguous_nodes() {
+        let root = parent(Some("usbccgp"), true, Some(0));
+        let debug = segger(node(
+            2,
+            Some(1),
+            "USB\\VID_1366&PID_0101&MI_02\\x",
+            Some("jlink"),
+            true,
+            Some(0),
+            true,
+        ));
+        let serial = node(
+            3,
+            Some(1),
+            "USB\\VID_1366&PID_0101&MI_01\\x",
+            Some("usbser"),
+            true,
+            Some(0),
+            false,
+        );
+        assert!(
+            binding(
+                &[root.clone(), debug.clone(), serial.clone()],
+                Some("12345"),
+                Some(2)
+            )
+            .is_some()
+        );
+        assert!(
+            binding(
+                &[root.clone(), debug.clone(), serial.clone()],
+                Some("12345"),
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            binding(
+                &[root.clone(), debug.clone(), serial],
+                Some("12345"),
+                Some(1)
+            )
+            .is_none()
+        );
+        let duplicate = Node {
+            devinst: 4,
+            debug_interface: false,
+            ..debug.clone()
+        };
+        assert!(
+            binding(
+                &[root.clone(), debug.clone(), duplicate],
+                Some("12345"),
+                Some(2)
+            )
+            .is_none()
+        );
+        let second = segger(node(
+            4,
+            Some(1),
+            "USB\\VID_1366&PID_0101&MI_03\\x",
+            Some("jlink"),
+            true,
+            Some(0),
+            true,
+        ));
+        assert!(binding(&[root.clone(), debug.clone(), second], Some("12345"), None).is_none());
+        assert!(
+            binding(
+                &[
+                    root.clone(),
+                    Node {
+                        parent: Some(99),
+                        ..debug.clone()
+                    }
+                ],
+                Some("12345"),
+                Some(2)
+            )
+            .is_none()
+        );
+        let unknown = Node {
+            manufacturer: None,
+            ..debug
+        };
+        assert!(binding(&[root, unknown], Some("12345"), Some(2)).is_none());
     }
 }

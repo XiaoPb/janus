@@ -6,8 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+rtt-vendor-native = ["janus-services/rtt-vendor-native"]
 # Windows selects Mica Alt with an opaque fallback; other platforms remain Solid.
-default = ["windows-mica-alt"]
+default = ["windows-mica-alt", "rtt-vendor-native"]
 windows-mica-alt = []
 mcp-local-dev = ["janus-services/mcp-local-dev"]
 

@@ -1688,6 +1688,7 @@ fn start_frame_timing() {
 }
 
 pub fn run() {
+    janus_services::rtt::set_vendor_reporter(runtime_log::rtt_vendor);
     #[cfg(windows)]
     if update_install::entry() {
         return;

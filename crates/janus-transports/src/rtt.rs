@@ -1,5 +1,29 @@
 //! Native RTT owns a single probe and never exposes general memory operations.
 
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_contract.rs"]
+mod rtt_vendor_contract;
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_discovery.rs"]
+mod rtt_vendor_discovery;
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_host.rs"]
+mod rtt_vendor_host;
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_native.rs"]
+mod rtt_vendor_native;
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_parent.rs"]
+mod rtt_vendor_parent;
+#[cfg(any(test, all(windows, feature = "rtt-vendor-native")))]
+#[path = "rtt_vendor_policy.rs"]
+mod rtt_vendor_policy;
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_process.rs"]
+mod rtt_vendor_process;
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_worker.rs"]
+mod rtt_vendor_worker;
 #[cfg(any(windows, test))]
 #[path = "rtt_windows_driver.rs"]
 mod windows_driver;
@@ -56,6 +80,116 @@ impl From<&DebugProbeInfo> for ProbeId {
 use janus_core::diagnostic::{Domain, Incident, Operation, ProbeKind, Reason, Severity};
 pub use janus_core::diagnostic::{DriverDiagnostic, DriverStatus};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VendorStage {
+    Fallback,
+    Discover,
+    Launch,
+    Open,
+    Catalog,
+    Read,
+    Write,
+    Close,
+    Phase(u8),
+    Address,
+    Channels,
+}
+impl VendorStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fallback => "fallback",
+            Self::Discover => "discover",
+            Self::Launch => "launch",
+            Self::Open => "open",
+            Self::Catalog => "catalog",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Close => "close",
+            Self::Phase(n) => match n {
+                0 => "resolve",
+                1 => "disable_fw_update",
+                2 => "select_probe",
+                3 => "open_probe",
+                4 => "force_attach",
+                5 => "inhibit_retries",
+                6 => "disable_stop_mode",
+                7 => "preserve_run_state",
+                8 => "verify_firmware",
+                9 => "interface_rate",
+                10 => "select_device",
+                11 => "connect",
+                12 => "set_address",
+                13 => "start_rtt",
+                14 => "catalog",
+                15 => "stop_rtt",
+                16 => "close_probe",
+                _ => "unknown_phase",
+            },
+            Self::Address => "address",
+            Self::Channels => "channels",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct VendorReport {
+    pub id: janus_core::diagnostic::DiagnosticId,
+    pub stage: VendorStage,
+    pub success: bool,
+    pub elapsed_ms: u32,
+    pub version: u32,
+    pub detail: u32,
+    pub source: Option<Incident>,
+}
+impl std::fmt::Display for VendorReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "id={} backend=segger_dll stage={} result={} elapsed_ms={} dll_version={}",
+            self.id,
+            self.stage.label(),
+            if self.success { "ok" } else { "failed" },
+            self.elapsed_ms,
+            self.version
+        )?;
+        match self.stage {
+            VendorStage::Address => write!(f, " rtt_address=0x{:08X}", self.detail)?,
+            VendorStage::Channels => write!(
+                f,
+                " up_count={} down_count={}",
+                self.detail >> 16,
+                self.detail & 65535
+            )?,
+            _ if self.detail != 0 => write!(f, " code={}", self.detail as i32)?,
+            _ => {}
+        }
+        if let Some(source) = self.source {
+            write!(f, " original_probe_open={{ {source} }}")?;
+        }
+        Ok(())
+    }
+}
+static VENDOR_REPORTER: OnceLock<fn(VendorReport)> = OnceLock::new();
+pub fn set_vendor_reporter(reporter: fn(VendorReport)) {
+    let _ = VENDOR_REPORTER.set(reporter);
+}
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+fn vendor_report(report: VendorReport) {
+    if let Some(sink) = VENDOR_REPORTER.get() {
+        sink(report);
+    }
+}
+/// Worker entry is checked before normal UI startup. Never run a worker on a
+/// target without its independently validated installed profile and IPC config.
+#[cfg(all(windows, feature = "rtt-vendor-native"))]
+pub fn vendor_worker_entry() -> std::io::Result<()> {
+    rtt_vendor_parent::verify()?;
+    rtt_vendor_worker::serve(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        rtt_vendor_native::NativeVendor::verified,
+    )
+}
+
 fn probe_kind(id: &ProbeId) -> ProbeKind {
     match id.kind.as_str() {
         "J-Link" => ProbeKind::JLink,
@@ -89,11 +223,28 @@ pub fn probe_driver_status(id: &ProbeId) -> DriverDiagnostic {
     observe_driver(id)
 }
 
+// probe-rs 0.32 JLinkFactory::open_error erases nusb 0.2.9's typed source
+// into io::Error::other. Qualify only its exact claim-interface incompatibility
+// message and known help suffix; generic Other, permission or busy errors must
+// never select a different backend. This text is not retained or logged.
+fn jlink_binding_rejected(source: &std::io::Error) -> bool {
+    if source.kind() != std::io::ErrorKind::Other || source.raw_os_error().is_some() {
+        return false;
+    }
+    let text = source.to_string();
+    let prefix =
+        "error while taking control over USB device: incompatible driver is installed for this ";
+    let suffix = "(this error may be caused by not having the WinUSB driver installed; use Zadig (https://zadig.akeo.ie/) to install it for the J-Link device; this will replace the SEGGER J-Link driver)";
+    text.strip_prefix(prefix)
+        .and_then(|v| v.strip_suffix(suffix))
+        .is_some_and(|v| matches!(v, "device" | "interface"))
+}
 fn probe_incident(operation: Operation, error: &(dyn std::error::Error + 'static)) -> Incident {
     // Read the typed source chain before any Display/Debug conversion.
     // Only a bounded kind and the real numeric OS error are retained.
     let mut reason = Reason::Failed;
     let mut usb = false;
+    let mut exact_incompatible = false;
     let mut io = None;
     let mut current = Some(error);
     for _ in 0..16 {
@@ -102,6 +253,8 @@ fn probe_incident(operation: Operation, error: &(dyn std::error::Error + 'static
             match probe {
                 DebugProbeError::Usb(source) => {
                     usb = true;
+                    exact_incompatible =
+                        operation == Operation::ProbeOpen && jlink_binding_rejected(source);
                     io = Some((source.kind(), source.raw_os_error()));
                 }
                 DebugProbeError::Timeout => reason = Reason::Timeout,
@@ -140,7 +293,11 @@ fn probe_incident(operation: Operation, error: &(dyn std::error::Error + 'static
         current = error.source();
     }
     if usb {
-        reason = Reason::UsbCommunication;
+        reason = if exact_incompatible {
+            Reason::DriverIncompatible
+        } else {
+            Reason::UsbCommunication
+        };
     }
     let incident = Incident::new(Domain::Rtt, operation, reason, Severity::Error);
     match io {
@@ -236,6 +393,8 @@ pub struct Config {
     pub up: Option<u8>,
     pub additional_up: Vec<u8>,
     pub down: Option<u8>,
+    /// Only an explicitly local UI connection permits installed vendor fallback.
+    pub allow_vendor_fallback: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -266,21 +425,31 @@ pub struct Catalog {
 
 static OPEN: LazyLock<parking_lot::Mutex<HashSet<ProbeId>>> = LazyLock::new(Default::default);
 
-struct Claim(ProbeId);
+struct Claim(ProbeId, bool);
 impl Claim {
     fn take(id: &ProbeId) -> Result<Self> {
         if !OPEN.lock().insert(id.clone()) {
             return Err(TransportError::AlreadyOpen);
         }
-        Ok(Self(id.clone()))
+        Ok(Self(id.clone(), true))
+    }
+    #[cfg(all(windows, feature = "rtt-vendor-native"))]
+    fn quarantine(mut self) {
+        self.1 = false;
     }
 }
 impl Drop for Claim {
     fn drop(&mut self) {
-        OPEN.lock().remove(&self.0);
+        if self.1 {
+            OPEN.lock().remove(&self.0);
+        }
     }
 }
 
+/// Resolve an actual ELF/AXF RTT symbol without opening any hardware.
+pub fn resolve_elf_address(path: &std::path::Path) -> Result<u64> {
+    address(&Location::Elf(path.to_owned()))
+}
 fn address(location: &Location) -> Result<u64> {
     let addr = match location {
         Location::Auto | Location::Quick => {
@@ -448,7 +617,9 @@ fn run(
     if config.up.is_none() && config.additional_up.is_empty() && config.down.is_none() {
         return Err(invalid("at least one RTT channel is required"));
     }
-    with_rtt(config, |core, rtt, catalog| {
+    let mut transfer = Some((commands, out));
+    let result = with_rtt(config, |core, rtt, catalog| {
+        let (commands, out) = transfer.take().expect("single RTT connection");
         let up = selected_ups(&catalog.up, config.up, &config.additional_up)?;
         let down = channel_index(&catalog.down, config.down)?;
         let _ = cache.set(catalog);
@@ -464,11 +635,21 @@ fn run(
             commands,
             out,
         )
-    })
+    });
+    #[cfg(all(windows, feature = "rtt-vendor-native"))]
+    if let (Err(error), Some((commands, out))) = (&result, transfer) {
+        if out.is_closing() {
+            return Ok(());
+        }
+        return rtt_vendor_host::run(config, error, cache, commands, out);
+    }
+    result
 }
 
 /// Enumerates channel metadata without consuming Up bytes or writing Down data.
 pub fn inspect(config: &Config) -> Result<Catalog> {
+    // Vendor START may internally consume Up data. Do not auto-fallback
+    // from this metadata-only operation; the user may explicitly connect instead.
     with_rtt(config, |_, _, catalog| Ok(catalog))
 }
 
@@ -1453,6 +1634,38 @@ mod tests {
     use janus_core::Direction;
 
     #[test]
+    fn only_pinned_nusb_claim_incompatibility_is_classified_for_fallback() {
+        let suffix = "(this error may be caused by not having the WinUSB driver installed; use Zadig (https://zadig.akeo.ie/) to install it for the J-Link device; this will replace the SEGGER J-Link driver)";
+        for detail in [
+            "incompatible driver is installed for this device",
+            "incompatible driver is installed for this interface",
+        ] {
+            let e = DebugProbeError::Usb(std::io::Error::other(format!(
+                "error while taking control over USB device: {detail}{suffix}"
+            )));
+            assert_eq!(
+                probe_incident(Operation::ProbeOpen, &e).reason,
+                Reason::DriverIncompatible
+            );
+            assert_eq!(
+                probe_incident(Operation::Attach, &e).reason,
+                Reason::UsbCommunication
+            );
+        }
+        for text in [
+            "access denied",
+            "error while taking control over USB device: access denied",
+            "incompatible driver is installed for this device",
+            "error while taking control over USB device: incompatible driver is installed for this device but busy",
+        ] {
+            let e = DebugProbeError::Usb(std::io::Error::other(format!("{text}{suffix}")));
+            assert_eq!(
+                probe_incident(Operation::ProbeOpen, &e).reason,
+                Reason::UsbCommunication
+            );
+        }
+    }
+    #[test]
     fn probe_error_metadata_uses_typed_usb_source_and_redacts_display() {
         let error = probe_rs::Error::Probe(DebugProbeError::Usb(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -2378,6 +2591,7 @@ bad"
             up: Some(0),
             additional_up: vec![1, 2],
             down: Some(0),
+            allow_vendor_fallback: false,
         };
         let total_start = Instant::now();
         if config.location == Location::Auto {

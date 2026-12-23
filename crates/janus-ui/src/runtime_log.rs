@@ -165,6 +165,7 @@ struct Config {
 }
 
 enum Detail {
+    RttVendor(janus_services::rtt::VendorReport),
     Diagnostic(janus_core::diagnostic::Incident),
     Static(&'static str),
     Folder {
@@ -180,6 +181,7 @@ impl std::fmt::Display for Detail {
         match self {
             Self::Static(value) => f.write_str(value),
             Self::Diagnostic(incident) => write!(f, "{incident}"),
+            Self::RttVendor(report) => write!(f, "{report}"),
             Self::Folder {
                 stage,
                 platform,
@@ -402,6 +404,17 @@ pub(crate) fn failed() -> bool {
     UNAVAILABLE.load(Relaxed) || LOGGER.get().is_some_and(|log| log.failed.load(Relaxed))
 }
 
+pub(crate) fn rtt_vendor(report: janus_services::rtt::VendorReport) {
+    emit_fields(
+        if report.success {
+            Level::Info
+        } else {
+            Level::Warn
+        },
+        "rtt_vendor",
+        Detail::RttVendor(report),
+    );
+}
 pub(crate) fn diagnostic(event: janus_core::diagnostic::Incident) {
     use janus_core::diagnostic::Severity;
     emit_fields(
@@ -1388,6 +1401,73 @@ mod tests {
         runtime.wake.notify_all();
         worker.join().unwrap();
         assert!(!runtime.failed.load(Relaxed));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rtt_vendor_trace_is_persisted_with_correlated_safe_fields() {
+        use janus_core::diagnostic::{
+            Domain, DriverDiagnostic, DriverStatus, Incident, Operation, ProbeKind, Reason,
+            Severity,
+        };
+        use janus_services::rtt::{VendorReport, VendorStage};
+        let root = test_temp().join(format!(
+            "janus-log-rtt-vendor-{}-{}",
+            std::process::id(),
+            janus_core::time::wall_now().as_nanosecond()
+        ));
+        let runtime = Arc::new(Runtime::new());
+        set_config(&runtime, Some(root.clone()), Level::Info);
+        let bg = Arc::clone(&runtime);
+        let handle = std::thread::spawn(move || worker(&bg));
+        let incident = Incident::new(
+            Domain::Rtt,
+            Operation::ProbeOpen,
+            Reason::DriverIncompatible,
+            Severity::Error,
+        )
+        .with_probe(ProbeKind::JLink)
+        .with_driver(DriverDiagnostic {
+            status: DriverStatus::Incompatible,
+            problem: Some(0),
+            node_status: Some(8),
+        });
+        for (stage, success, detail, source) in [
+            (VendorStage::Fallback, true, 0, Some(incident)),
+            (VendorStage::Phase(8), true, 0, None),
+            (VendorStage::Address, true, 0x20000100, None),
+            (VendorStage::Channels, true, (3 << 16) | 2, None),
+            (VendorStage::Close, false, 0, None),
+        ] {
+            let report = VendorReport {
+                id: incident.id,
+                stage,
+                success,
+                elapsed_ms: 17,
+                version: 98000,
+                detail,
+                source,
+            };
+            enqueue(
+                &runtime,
+                if success { Level::Info } else { Level::Warn },
+                "rtt_vendor",
+                Detail::RttVendor(report),
+            );
+        }
+        runtime.closing.store(true, Relaxed);
+        runtime.wake.notify_all();
+        handle.join().unwrap();
+        let text = log_text(&root);
+        assert!(text.contains(&format!(
+            "id={} backend=segger_dll stage=fallback",
+            incident.id
+        )));
+        assert!(text.contains("reason=driver_incompatible"));
+        assert!(text.contains("stage=verify_firmware result=ok"));
+        assert!(text.contains("rtt_address=0x20000100"));
+        assert!(text.contains("up_count=3 down_count=2"));
+        assert!(text.contains("stage=close result=failed"));
         fs::remove_dir_all(root).unwrap();
     }
 

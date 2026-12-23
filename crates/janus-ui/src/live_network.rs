@@ -123,8 +123,8 @@ fn rtt_driver_hint(status: janus_core::diagnostic::DriverStatus, en: bool) -> Op
             "No driver is installed for the selected J-Link USB interface. Follow the guide to configure WinUSB for USB Direct, or use the official SEGGER driver with J-Link Bridge.",
         ),
         Incompatible => (
-            "所选 J-Link USB 接口不是 WinUSB。切换驱动可能影响 SEGGER 官方工具，请优先使用 J-Link Bridge。",
-            "The selected J-Link USB interface is not using WinUSB. Changing the driver may affect SEGGER tools; prefer J-Link Bridge.",
+            "所选 J-Link USB 接口不是 WinUSB。连接可尝试兼容的本机 SEGGER 软件；更换驱动可能影响官方工具，不会自动更换驱动。读取通道请直接连接或用 J-Link Bridge。",
+            "The selected J-Link USB interface is not using WinUSB. Connect may use compatible installed SEGGER software. Changing drivers may affect SEGGER tools; Janus does not change drivers. Connect or use J-Link Bridge to read channels.",
         ),
         Compatible => (
             "已识别 WinUSB 驱动，但 USB 打开失败。请检查其他调试工具占用、连接或权限。",
@@ -2056,10 +2056,12 @@ impl JanusApp {
         let rtt_defmt = if let Some(config) = &rtt_usb
             && net.rtt_usb.as_ref().is_some_and(|draft| draft.defmt)
         {
-            match &config.location {
-                janus_services::rtt::Location::Elf(path) if config.up.is_some() => {
-                    Some(path.clone())
-                }
+            match net
+                .rtt_usb
+                .as_ref()
+                .and_then(|draft| draft.resolved_elf(cx))
+            {
+                Some(path) if config.up.is_some() => Some(path.to_path_buf()),
                 _ => {
                     net.errors.insert(route, UiNotice::RttDefmtElf);
                     cx.notify();
@@ -3790,6 +3792,16 @@ mod driver_diagnostic_ui_tests {
             rtt_driver_hint(Incompatible, true)
                 .unwrap()
                 .contains("may affect SEGGER tools")
+        );
+        assert!(
+            rtt_driver_hint(Incompatible, true)
+                .unwrap()
+                .contains("compatible installed SEGGER software")
+        );
+        assert!(
+            rtt_driver_hint(Incompatible, true)
+                .unwrap()
+                .contains("does not change drivers")
         );
         assert!(
             rtt_driver_hint(Unknown, true)

@@ -25,6 +25,7 @@ pub(crate) enum Filter {
     Goodix,
     Json,
     Lua,
+    Elf,
 }
 impl Filter {
     fn types(self) -> (Vec<COMDLG_FILTERSPEC>, Option<windows::core::PCWSTR>) {
@@ -35,6 +36,12 @@ impl Filter {
         let (name, pattern, extension) = match self {
             Filter::Json => (w!("JSON (*.json)"), w!("*.json"), w!("json")),
             Filter::Lua => (w!("Lua (*.lua)"), w!("*.lua"), w!("lua")),
+            Filter::Elf => {
+                return (
+                    vec![spec(w!("ELF/AXF (*.elf;*.axf)"), w!("*.elf;*.axf"))],
+                    None,
+                );
+            }
             Filter::Csv { en } => {
                 let all = if en {
                     w!("All files (*.*)")
@@ -130,6 +137,17 @@ fn show(owner: isize, filter: Filter) -> Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtt_picker_only_offers_elf_and_axf() {
+        let (types, extension) = Filter::Elf.types();
+        assert_eq!(types.len(), 1);
+        assert!(extension.is_none());
+        // SAFETY: The glob pointer is a static NUL-terminated w! string.
+        unsafe {
+            assert_eq!(types[0].pszSpec.to_string().unwrap(), "*.elf;*.axf");
+        }
+    }
 
     #[test]
     fn automation_filters_match_only_the_intended_suffix() {

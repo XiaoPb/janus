@@ -1,13 +1,14 @@
-//! Development contract only; not linked into a Janus application.
+//! Bounded private protocol and lifecycle contract for the installed vendor worker.
 //! A synthetic implementation is not proof of vendor ABI, licence or safe USB attach.
 use std::io;
 
 pub const MAX_IO: usize = 16 * 1024;
 pub const MAX_CHANNELS: usize = 16;
 pub const MAX_FRAME: usize = MAX_IO + 8;
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Stage {
     Resolve,
     DisableFirmwareUpgrade,
@@ -17,6 +18,7 @@ pub enum Stage {
     InhibitRetries,
     DisableStopMode,
     PreserveRunState,
+    VerifyFirmware,
     InterfaceAndRate,
     SelectDevice,
     Connect,
@@ -26,15 +28,21 @@ pub enum Stage {
     StopRtt,
     CloseProbe,
 }
-const OPEN_ORDER: [Stage; 13] = [
+pub const OPEN_ORDER: [Stage; 19] = [
     Stage::Resolve,
     Stage::DisableFirmwareUpgrade,
-    Stage::SelectProbe,
-    Stage::OpenProbe,
     Stage::ForceAttach,
     Stage::InhibitRetries,
     Stage::DisableStopMode,
     Stage::PreserveRunState,
+    Stage::SelectProbe,
+    Stage::OpenProbe,
+    Stage::DisableFirmwareUpgrade,
+    Stage::ForceAttach,
+    Stage::InhibitRetries,
+    Stage::DisableStopMode,
+    Stage::PreserveRunState,
+    Stage::VerifyFirmware,
     Stage::InterfaceAndRate,
     Stage::SelectDevice,
     Stage::Connect,
@@ -73,17 +81,32 @@ impl Evidence {
             && self.close_preserves_state
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub serial: u32,
     pub device: String,
     pub speed_khz: u32,
     pub address: u32,
-    pub up: u8,
+    pub up: Option<u8>,
+    pub additional_up: Vec<u8>,
+    pub inspect_only: bool,
     pub down: Option<u8>,
 }
 impl Config {
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
+        let mut channels = self
+            .up
+            .into_iter()
+            .chain(self.additional_up.iter().copied());
+        let mut seen = [false; MAX_CHANNELS];
+        let valid_up = channels.all(|channel| {
+            let Some(slot) = seen.get_mut(usize::from(channel)) else {
+                return false;
+            };
+            let unique = !*slot;
+            *slot = true;
+            unique
+        });
         self.serial != 0
             && self.device.len() <= 128
             && !self.device.is_empty()
@@ -95,8 +118,13 @@ impl Config {
             && self.address != 0
             && self.address % 4 == 0
             && self.address.checked_add(24).is_some()
-            && usize::from(self.up) < MAX_CHANNELS
+            && valid_up
             && self.down.is_none_or(|n| usize::from(n) < MAX_CHANNELS)
+            && if self.inspect_only {
+                self.up.is_none() && self.additional_up.is_empty() && self.down.is_none()
+            } else {
+                self.up.is_some() || !self.additional_up.is_empty() || self.down.is_some()
+            }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +151,11 @@ impl Catalog {
         }
         valid(&self.up)
             && valid(&self.down)
-            && self.up.iter().any(|c| c.number == config.up)
+            && config
+                .up
+                .into_iter()
+                .chain(config.additional_up.iter().copied())
+                .all(|n| self.up.iter().any(|c| c.number == n))
             && config
                 .down
                 .is_none_or(|n| self.down.iter().any(|c| c.number == n))
@@ -144,6 +176,7 @@ pub struct Session<'a, V: Vendor> {
     close_result: Option<Result<(), Stage>>,
     fault: Option<Error>,
     ready: bool,
+    trace: Vec<(Stage, u32)>,
 }
 impl<V: Vendor> std::fmt::Debug for Session<'_, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -161,6 +194,12 @@ pub fn open<'a, V: Vendor>(
     if !evidence.confirmed() {
         return Err(Error::Unverified);
     }
+    open_admitted(vendor, config)
+}
+pub(super) fn open_admitted<'a, V: Vendor>(
+    vendor: &'a mut V,
+    config: &Config,
+) -> Result<Session<'a, V>, Error> {
     if !config.valid() {
         return Err(Error::InvalidConfig);
     }
@@ -173,6 +212,7 @@ pub fn open<'a, V: Vendor>(
         close_result: None,
         fault: None,
         ready: false,
+        trace: vec![],
     };
     for stage in OPEN_ORDER {
         // Even a failed foreign call may have partially acquired state.
@@ -182,7 +222,13 @@ pub fn open<'a, V: Vendor>(
         if stage == Stage::StartRtt {
             session.attempted_start = true;
         }
-        if session.vendor.action(stage, &session.config).is_err() {
+        let started = std::time::Instant::now();
+        let result = session.vendor.action(stage, &session.config);
+        session.trace.push((
+            stage,
+            started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+        ));
+        if result.is_err() {
             return Err(match session.close() {
                 Ok(()) => Error::StageFailed(stage),
                 Err(cleanup) => Error::CleanupFailed {
@@ -203,7 +249,13 @@ impl<V: Vendor> Session<'_, V> {
         if let Some(error) = self.fault {
             return Err(error);
         }
-        match self.vendor.catalog() {
+        let start = std::time::Instant::now();
+        let result = self.vendor.catalog();
+        self.trace.push((
+            Stage::Catalog,
+            start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+        ));
+        match result {
             Ok(catalog) if catalog.allows(&self.config) => {
                 self.ready = true;
                 Ok(catalog)
@@ -224,7 +276,19 @@ impl<V: Vendor> Session<'_, V> {
             }
         }
     }
+    pub fn stage_trace(&self) -> Vec<u8> {
+        let mut out = vec![0];
+        for (stage, ms) in &self.trace {
+            out.push(*stage as u8);
+            out.extend(ms.to_le_bytes())
+        }
+        out
+    }
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        let channel = self.config.up.ok_or(Error::InvalidConfig)?;
+        self.read_channel(channel, buf)
+    }
+    pub fn read_channel(&mut self, channel: u8, buf: &mut [u8]) -> Result<usize, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -237,7 +301,12 @@ impl<V: Vendor> Session<'_, V> {
         if buf.is_empty() || buf.len() > MAX_IO {
             return Err(Error::InvalidCount);
         }
-        let n = self.vendor.read(self.config.up, buf);
+        if self.config.inspect_only
+            || (self.config.up != Some(channel) && !self.config.additional_up.contains(&channel))
+        {
+            return Err(Error::InvalidConfig);
+        }
+        let n = self.vendor.read(channel, buf);
         self.count(n, buf.len())
     }
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
@@ -308,6 +377,96 @@ impl<V: Vendor> Drop for Session<'_, V> {
     }
 }
 
+/// The parent sends an exact selected device and profile ID only after hello. No
+/// path, command string, permissions or safety/evidence assertions cross the pipe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenRequest {
+    pub profile_id: u32,
+    pub expected_digest: [u8; 32],
+    pub vendor: u16,
+    pub product: u16,
+    pub interface: Option<u8>,
+    pub usb_serial: String,
+    pub config: Config,
+}
+impl OpenRequest {
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        if self.profile_id == 0
+            || self.expected_digest == [0; 32]
+            || self.vendor != 0x1366
+            || self.product == 0
+            || self.usb_serial.is_empty()
+            || self.usb_serial.len() > 16
+            || !self.usb_serial.bytes().all(|n| n.is_ascii_digit())
+            || self.usb_serial.parse::<u32>().ok() != Some(self.config.serial)
+            || !self.config.valid()
+        {
+            return Err(invalid());
+        }
+        let c = &self.config;
+        let mut out =
+            Vec::with_capacity(60 + c.additional_up.len() + c.device.len() + self.usb_serial.len());
+        out.extend(self.profile_id.to_le_bytes());
+        out.extend(self.vendor.to_le_bytes());
+        out.extend(self.product.to_le_bytes());
+        out.push(u8::from(self.interface.is_some()));
+        out.push(self.interface.unwrap_or(0));
+        out.extend(c.serial.to_le_bytes());
+        out.extend(c.address.to_le_bytes());
+        out.extend(c.speed_khz.to_le_bytes());
+        out.push(u8::from(c.inspect_only));
+        out.push(c.up.unwrap_or(255));
+        out.push(c.down.unwrap_or(255));
+        out.push(c.additional_up.len() as u8);
+        out.push(c.device.len() as u8);
+        out.push(self.usb_serial.len() as u8);
+        out.extend(self.expected_digest);
+        out.extend(&c.additional_up);
+        out.extend(c.device.as_bytes());
+        out.extend(self.usb_serial.as_bytes());
+        Ok(out)
+    }
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < 60 || bytes[8] > 1 || (bytes[8] == 0 && bytes[9] != 0) || bytes[22] > 1 {
+            return Err(invalid());
+        }
+        let more = usize::from(bytes[25]);
+        let name = usize::from(bytes[26]);
+        let id_len = usize::from(bytes[27]);
+        if more > MAX_CHANNELS
+            || name > 128
+            || id_len > 16
+            || bytes.len() != 60 + more + name + id_len
+        {
+            return Err(invalid());
+        }
+        let request = Self {
+            profile_id: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            expected_digest: bytes[28..60].try_into().unwrap(),
+            vendor: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            product: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+            interface: (bytes[8] == 1).then_some(bytes[9]),
+            usb_serial: std::str::from_utf8(&bytes[60 + more + name..])
+                .map_err(|_| invalid())?
+                .to_owned(),
+            config: Config {
+                serial: u32::from_le_bytes(bytes[10..14].try_into().unwrap()),
+                address: u32::from_le_bytes(bytes[14..18].try_into().unwrap()),
+                speed_khz: u32::from_le_bytes(bytes[18..22].try_into().unwrap()),
+                inspect_only: bytes[22] == 1,
+                up: (bytes[23] != 255).then_some(bytes[23]),
+                down: (bytes[24] != 255).then_some(bytes[24]),
+                additional_up: bytes[60..60 + more].to_vec(),
+                device: std::str::from_utf8(&bytes[60 + more..60 + more + name])
+                    .map_err(|_| invalid())?
+                    .to_owned(),
+            },
+        };
+        request.encode()?;
+        Ok(request)
+    }
+}
+
 /// A private pipe format sketch. Strict framing before allocation, no text commands,
 /// filenames, raw vendor API invocations, sockets or arbitrary device memory requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +476,7 @@ pub enum Opcode {
     Read = 2,
     Write = 3,
     Close = 4,
+    Open = 5,
 }
 impl TryFrom<u8> for Opcode {
     type Error = io::Error;
@@ -326,6 +486,7 @@ impl TryFrom<u8> for Opcode {
             2 => Ok(Self::Read),
             3 => Ok(Self::Write),
             4 => Ok(Self::Close),
+            5 => Ok(Self::Open),
             _ => Err(invalid()),
         }
     }
@@ -350,13 +511,13 @@ impl Frame {
         }
         match self.opcode {
             Opcode::Catalog | Opcode::Close => self.payload.is_empty(),
-            Opcode::Read => self
-                .payload
-                .as_slice()
-                .try_into()
-                .ok()
-                .map(u32::from_le_bytes)
-                .is_some_and(|n| n > 0 && n as usize <= MAX_IO),
+            Opcode::Open => OpenRequest::decode(&self.payload).is_ok(),
+            Opcode::Read => {
+                self.payload.len() == 5
+                    && usize::from(self.payload[0]) < MAX_CHANNELS
+                    && u32::from_le_bytes(self.payload[1..5].try_into().unwrap()) > 0
+                    && u32::from_le_bytes(self.payload[1..5].try_into().unwrap()) as usize <= MAX_IO
+            }
             Opcode::Write => !self.payload.is_empty() && self.payload.len() <= MAX_IO,
         }
     }
@@ -383,12 +544,13 @@ impl Frame {
                 .map(u32::from_le_bytes)
                 .is_some_and(|n| n as usize <= MAX_IO),
             Opcode::Close => body.is_empty(),
+            Opcode::Open => body.is_empty() || decode_stage_trace(body).is_some(),
         }
     }
     fn count(&self) -> Option<usize> {
         match (self.reply, self.opcode) {
             (false, Opcode::Read) => {
-                Some(u32::from_le_bytes(self.payload.as_slice().try_into().ok()?) as usize)
+                Some(u32::from_le_bytes(self.payload.get(1..5)?.try_into().ok()?) as usize)
             }
             (false, Opcode::Write) => Some(self.payload.len()),
             (true, Opcode::Read) if self.payload.first() == Some(&0) => {
@@ -439,6 +601,22 @@ impl Frame {
         }
         Ok(frame)
     }
+}
+/// Strict known ordered opening stages plus one successful catalog. No arbitrary
+/// strings or vendor payloads may enter the application diagnostic log.
+pub fn decode_stage_trace(body: &[u8]) -> Option<Vec<(u8, u32)>> {
+    let expected = OPEN_ORDER.into_iter().chain([Stage::Catalog]);
+    if body.len() != (OPEN_ORDER.len() + 1) * 5 {
+        return None;
+    }
+    let mut out = vec![];
+    for (chunk, stage) in body.chunks_exact(5).zip(expected) {
+        if chunk[0] != stage as u8 {
+            return None;
+        }
+        out.push((chunk[0], u32::from_le_bytes(chunk[1..].try_into().ok()?)))
+    }
+    Some(out)
 }
 // Wire catalog: count(up), count(down), then each number, little-endian
 // capacity, UTF8 byte length and name. No implicit or duplicate channel IDs.

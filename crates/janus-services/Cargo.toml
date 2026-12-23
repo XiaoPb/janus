@@ -18,6 +18,7 @@ janus-protocols.workspace = true
 janus-tools = { path = "../janus-tools" }
 
 [features]
+rtt-vendor-native = ["janus-transports/rtt-vendor-native"]
 # Read-only queue observation for explicitly enabled cross-crate test fixtures.
 test-fixtures = []
 mcp-local-dev = ["janus-transports/mcp-serial-configured-handoff"]

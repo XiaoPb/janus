@@ -26,10 +26,33 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
+libloading = { version = "=0.8.9", optional = true }
+sha2 = { version = "=0.10.9", optional = true }
 windows = { version = "=0.62.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_System_Registry", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Threading"] }
 
 [features]
+rtt-vendor-native = ["dep:libloading", "dep:sha2", "windows/Win32_Security_WinTrust", "windows/Win32_Security_Cryptography", "windows/Win32_Security_Cryptography_Catalog", "windows/Win32_Security_Cryptography_Sip", "windows/Win32_UI_Shell", "windows/Win32_System_Com", "windows/Win32_Security_Authorization", "windows/Win32_System_LibraryLoader", "windows/Win32_System_Pipes", "windows/Win32_System_Console"]
 ble-native = ["dep:bluest"]
 mcp-serial-identity = ["windows/Win32_Devices_Properties", "windows/Win32_Devices_SerialCommunication"]
 mcp-serial-unconfigured-open = ["mcp-serial-identity", "windows/Win32_Storage_FileSystem", "windows/Win32_Security", "windows/Win32_Devices_Communication"]
 mcp-serial-configured-handoff = ["mcp-serial-unconfigured-open"]
+
+# Development-only synthetic pipe peer. This test binary is never a Janus worker.
+[[test]]
+name = "rtt_vendor_process"
+path = "tests/rtt_vendor_process.rs"
+harness = false
+
+[dev-dependencies]
+# Synthetic ABI fixture loads only a mock library built by this test.
+libloading = "=0.8.9"
+sha2 = "=0.10.9"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_UI_Shell", "Win32_System_Com", "Win32_Security_Authorization"] }
+
+[[test]]
+name = "rtt_vendor_actual"
+path = "tests/rtt_vendor_actual.rs"
+harness = false
+required-features = ["rtt-vendor-native"]
