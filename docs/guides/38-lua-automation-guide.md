@@ -87,7 +87,7 @@ header:hex=00 FF
 
 ### 传输和协议
 
-- 串口：`dev:configure_serial({baud_rate=115200, data_bits=8, parity="none", stop_bits=1})` 仅适用于本轮主动建立并授予写权限的串口，参数以驱动读回确认才算成功。校验支持 `none`、`odd`、`even`，不可更换串口或改写用户配置。
+- 串口：`dev:configure_serial({baud_rate=115200, data_bits=8, parity="none", stop_bits=1})` 仅适用于本轮主动建立并授予写权限的串口，参数以驱动读回确认才算成功。校验支持 `none`、`odd`、`even`，不可更换串口或改写用户配置。 可选 `flow_control="none" | "xon_xoff" | "rts_cts"`；省略保持当前已应用流控（旧四字段调用与返回格式兼容），显式 `none` 才关闭流控。RTS/CTS 下不可手动 RTS。
 - BLE：`dev:services()` 返回当前会话已发现的服务、特征和通知/写入能力。发现列表不等同权限；`dev:write_char({service_uuid=...,characteristic_uuid=...}, bytes)` 只允许写入已授权 TX，默认使用会话已配置的响应模式，也可显式设 `opts.mode` 为 `with_response` 或 `without_response`。目标不支持指定模式时直接失败，不静默切换。`dev:next_notification({timeout_ms=...})` 读取授权 RX 的一条原始通知，返回 `bytes`、服务和特征 UUID、接收时间。
 - BLE 主动读取：Windows 上，本轮通过授权别名新建并授予读权限的 BLE 会话，可用 `dev:read_char({service_uuid=..., characteristic_uuid=...}[, opts])` 读取已冻结、可读的 RX 特征。两个 UUID 均需完整，可带连字符。对不具备条件的路径返回拒绝或不支持；不允许改读其他特征、借用 Janus 已连接的设备或仅凭写权限读取。成功返回原始字节串，允许为空；`opts.timeout_ms` 接受 1–600000 的整数，默认 1000 毫秒；单次实际等待取请求值、15 秒和本轮剩余时间中的最短值。若上一笔超时的系统读取仍在收尾，下一次读取可能暂不可用。读取结果只返回给调用者，不作为通知、普通 RX、日志、协议输入或收发计数。
 - TCP 服务端：`janus.tcp.listen_aliases()` 列出本轮获准的保存监听配置。用 `janus.tcp.listen(alias[, opts])` 打开实际监听，`listener:local_addr()` 返回绑定地址，`listener:accept({timeout_ms=...})` 返回一个独立的 TCP 对端句柄，可用常规收发接口。关闭监听只回收其对端；不会关闭操作员手动打开的服务。授权前核对监听 IP，能访问该地址的对端可能接入；它不是用户身份认证。
@@ -96,7 +96,7 @@ header:hex=00 FF
 - `janus.protocol.list([filter])`、`janus.protocol.current([dev])`、`janus.protocol.bind(dev, id[, opts])` 用于协议发现、查看当前绑定或创建本轮私有解析器。普通绑定不改设备 TAB 的协议配置。例外：本轮通过已授权的 `janus.ble.connect()` 新建、且拥有读权限的 BLE 会话，显式 `bind(dev, "gh-uprotocol")` 会将该会话从原始模式接入实际的 GH3220 命令和解析通道，只使用连接时选择的 RX/TX；不会改动手动连接，也不会重新订阅、发送命令、启动录制或写入配置。首次切换时丢弃 Lua 尚未读取的旧通知，不用它们拼接新协议帧。同协议重复绑定不会重置接收和命令状态；已有其他协议时不会覆盖。用 `proto:schema()`、`proto:commands([filter])` 查看参数与已可执行命令；`proto:configure(opts)` 只调整本轮私有解析器。
 - `proto:send(command_id[, args[, opts]])`、`proto:request(command_id[, args[, opts]])` 复用当前已绑定的 GH 命令执行器与实际收发路由。只允许 schema 和宿主实际支持的命令；需要回包的用 `request`，不能把异步写入当作应答。协议超时、拒绝和不支持应分别处理。
 - `proto:send_frame(frame[, opts])` 仅用于具备编码能力的协议；`proto:next_frame([opts])` 和 `dev:next_frame([opts])` 读取结构化上报、字段和存在时的 Frame ID；后者使用实际已绑定的解析器。用 `proto:close()` 释放 Lua 侧引用；自建 BLE 会话的实际绑定随 `dev:close()` 或运行结束一起释放。
-- Lua 不在本轮提供串口 DTR/RTS/流控、BLE 运行中切换通知等接口。使用设备页配置后可附加已支持的会话。协议命令与帧处理可能受传输、固件和实际协议限制。
+- 仅在已有授权范围使用串口线路和流控接口，不能通过脚本扩展设备权限或改变已保存配置。使用设备页配置后可附加已支持的会话。协议命令与帧处理可能受传输、固件和实际协议限制。
 
 代码内可调用 `janus.api_version()` 确认可用接口。1.1 应用与 1.1 Worker 必须成对更新；启动时先校验版本，再发送脚本与授权。旧的 Lua 源码仍可使用，旧 Worker 二进制不能与新宿主混装。独立帮助窗口的布局见[实施计划](../specs/42-lua-help-window.md)。
 

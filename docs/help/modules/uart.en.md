@@ -7,7 +7,9 @@
 3. Choose receive framing. **Lines · LF** waits for LF and buffers an unfinished line, with a 4096-byte line buffer limit. Changing framing clears unfinished data from that buffer. Choose **Raw blocks** for binary data without line breaks. These are read chunks, not protocol frames.
 4. Connect to open the port's own tab; verify the applied settings and activity in the status bar. A successful connection does not mean the device transmits on its own. If you adjust parameters via the session's parameter control, edited values are not applied until the change succeeds.
 
-The six UART indicators appear in Connection parameters when the device sidebar is open, or in the bottom status bar when it is closed. CTS, DSR, DCD and RI are read from the port. DTR and RTS show the last command acknowledged by the port for this connection; they are not pin measurements. Hover a light for its state. The indicators do not change the lines. With the device sidebar closed, use the Parameters gear in the terminal toolbar to access the same row of DTR, RTS, Break, and read-status controls.
+The six UART indicators appear in Connection parameters when the device sidebar is open, or in the bottom status bar when it is closed. CTS, DSR, DCD and RI are read from the port. DTR and RTS show the last command acknowledged by the port for this connection; they are not pin measurements. With RTS/CTS selected, RTS belongs to the driver: manual RTS is disabled and its indicator shows automatic/unknown, not the stale manual level. Hover a light for its state. The indicators do not change the lines. With the device sidebar closed, use the Parameters gear in the terminal toolbar to access the same row of DTR, RTS, Break, and read-status controls.
+
+Choose None, XON/XOFF or RTS/CTS for flow control. None is the default for older settings. Software flow may consume `0x11/0x13` as control characters rather than payload. Hardware flow requires a supporting driver and wiring; a successful driver readback is not an electrical handshake test. A failed configuration never appears as applied.
 
 ![Serial connection settings](../images/uart-connect.jpg)
 

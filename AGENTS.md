@@ -51,6 +51,8 @@
 - 跨平台 GPUI 真实文件 fixture 的依赖也必须跨平台声明；Windows 更新器使用的 sha2 只在 cfg(windows) 正式依赖中，非 Windows 测试应独立声明同版本 dev-dependency，并检查 Linux/macOS 的 cargo metadata，避免本机绿而 CI E0432。
 - GUI 收发队列必须保持所有可靠 FIFO 事件；2 ms/512 协作片结束时独立续跑，视觉样本固定 16 ms 合并。定时器已入有界 L0 的 ACK 只按 exact session/epoch 当前水位派发，不能跳过前序数据，普通会话在连续8个忙片后稀疏轮转1条原始L0，过期信任/编辑草稿/路由校验仍在提交前。吞吐/图形帧/显式历史截断分开统计，不将低重绘当作零数据丢失或硬内存上限。
 
+- 串口流控为 typed None/XON-XOFF/RTS-CTS；历史 UI 数字索引 0/1/2 分别是 None/RTS-CTS/XON-XOFF，不能用 enum ordinal。Windows serialport 4.10.1 Hardware builder 是 RTS_ENABLE 而非 RTS_HANDSHAKE，必须同已拥有句柄使用精确 DCB 读回；POSIX 用同 fd 的 termios 验证完整位，拒绝混合/部分模式。手动 RTS 与已确认硬件流控互斥、自动状态未知不能当低；旧 Lua 四字段是 framing-only，保留当前模式，显式 none 才关闭，不扩大已有授权。RFC 必须五项真实ACK，不降级；可选 modem poll 超时只标未知/退避，不断正常会话，mutation超时关闭不确定连接；mask0、RI falling、break cleanup、虚拟串口/独立 Python 实测不冒充电气硬件。新增帮助章节必须同步 index.json 双语 anchor。
+
 ## UI 与通讯边界
 
 - 正式界面不展示测试用例名、烟测步骤、开发说明或示例数据。诊断与测试内容放在文档、日志或显式 Mock 模式中，保留用户操作所需的状态和错误提示。

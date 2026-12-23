@@ -55,7 +55,7 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | Tool | Capability | Arguments | Result |
 | --- | --- | --- | --- |
 | `uart_discover` | Serial discovery | `{}` | Local port names, manufacturer and product. |
-| `uart_open` | Open serial | `{port, baud_rate?, data_bits?, parity?, stop_bits?}` | Pending profile. |
+| `uart_open` | Open serial | `{port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | Pending profile. |
 | `ble_scan` | Scan BLE | `{seconds?}` | Scan ID, range 1–20 seconds. |
 | `ble_scan_results` | Scan BLE | `{scan}` | Status or peer IDs, display names, MAC if available, RSSI. |
 | `ble_inspect` | Connect BLE | `{scan, peer}` | GATT inspection ID. |
@@ -63,7 +63,7 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `ble_open` | Connect BLE | `{scan, peer, rx_uuid?, tx_uuid?}` | Pending profile. |
 | `ble_characteristics` | Connect BLE | `{device}` | Characteristics of an owned live BLE connection. |
 | `tcp_open` | Connect TCP | `{host, port}` | Pending profile. |
-| `rfc2217_open` | Connect TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | Pending RFC 2217 client profile (data tools use tcp_*). |
+| `rfc2217_open` | Connect TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | Pending RFC 2217 client profile (data tools use tcp_*). |
 | `mqtt_subscribe`, `mqtt_unsubscribe` | Connect MQTT + read direct connections | `{device}` | Enable or disable the exact RX subscription declared in `mqtt_open`; returns a `queued` request when a broker round trip is needed. |
 | `mqtt_subscription_status` | Connect MQTT + read direct connections | `{device, id?}` | Local `active`, last confirmed `broker_subscribed` and `granted_qos`; the queued ID reports `pending`, `completed` or `failed`. |
 | `mqtt_open` | Connect MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | Pending profile; specify a host and port or saved profile, not both. |
@@ -95,6 +95,8 @@ Each argument list below describes a JSON object. No unknown fields are allowed.
 | `uart_poll` | Send data or Serial line control | `{id, device?}` | `status` is `pending`, `completed`, or `failed`; `lines` is null or an object with `cts`, `dsr`, `dcd`, `ri`. |
 | `mqtt_send` | Send data | `{hex, device?, qos?, retain?}` | Publishes to the configured exact TX topic. Explicit QoS or retain requires a client-owned connection. |
 | `tcp_poll`, `ble_poll`, `mqtt_poll` | Send data | `{id, device?}` | Same receipt format, with `lines: null`. |
+
+`flow_control` optionally accepts `none` (default), `xon_xoff`, or `rts_cts`. Opening and confirming a connection includes the mode; unknown values are rejected. This does not grant new capabilities: RFC 2217 remains under the existing TCP permission, and RTS/CTS manages RTS automatically.
 
 Tool success is wrapped in MCP `content`; the text item contains JSON. A tool failure sets `isError` and returns an explanatory text item. Poll with the original client, handle and nonnegative integer request ID; receipts expire after 30 seconds and are bounded to 32 per route. Completion confirms local operation, not a device-level response.
 

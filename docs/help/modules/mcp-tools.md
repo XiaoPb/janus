@@ -55,7 +55,7 @@
 | 工具 | 所需能力 | 参数 | 返回内容 |
 | --- | --- | --- | --- |
 | `uart_discover` | 串口发现 | `{}` | 本机端口名、厂商和产品。 |
-| `uart_open` | 打开串口 | `{port, baud_rate?, data_bits?, parity?, stop_bits?}` | 连接中的配置句柄。 |
+| `uart_open` | 打开串口 | `{port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | 连接中的配置句柄。 |
 | `ble_scan` | 扫描 BLE | `{seconds?}` | 扫描句柄，1–20 秒。 |
 | `ble_scan_results` | 扫描 BLE | `{scan}` | 状态或设备句柄、名称、可用的 MAC 和 RSSI。 |
 | `ble_inspect` | 连接 BLE | `{scan, peer}` | GATT 查询句柄。 |
@@ -63,7 +63,7 @@
 | `ble_open` | 连接 BLE | `{scan, peer, rx_uuid?, tx_uuid?}` | 连接中的配置句柄。 |
 | `ble_characteristics` | 连接 BLE | `{device}` | 当前自建 BLE 连接的特征。 |
 | `tcp_open` | 连接 TCP | `{host, port}` | 连接中的配置句柄。 |
-| `rfc2217_open` | 连接 TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?}` | 连接中的 RFC 2217 客户端配置（用 tcp_* 收发）。 |
+| `rfc2217_open` | 连接 TCP | `{host, port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | 连接中的 RFC 2217 客户端配置（用 tcp_* 收发）。 |
 | `mqtt_subscribe`、`mqtt_unsubscribe` | 连接 MQTT + 读取主动连接 | `{device}` | 开关 `mqtt_open` 声明的精确 RX 订阅；需要与代理交互时返回 `queued` 编号。 |
 | `mqtt_subscription_status` | 连接 MQTT + 读取主动连接 | `{device, id?}` | 本地 `active`、代理最近确认的 `broker_subscribed` 及 `granted_qos`；按编号查询 `pending`、`completed` 或 `failed`。 |
 | `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
@@ -95,6 +95,8 @@
 | `uart_poll` | 发送数据或串口线路控制 | `{id, device?}` | `status` 为 `pending`、`completed` 或 `failed`；`lines` 为 null 或含 `cts`、`dsr`、`dcd`、`ri` 的对象。 |
 | `mqtt_send` | 发送数据 | `{hex, device?, qos?, retain?}` | 发布到已配置的精确 TX 主题；显式高级参数仅用于客户端自己打开的连接。 |
 | `tcp_poll`、`ble_poll`、`mqtt_poll` | 发送数据 | `{id, device?}` | 同样的回执格式，`lines: null`。 |
+
+`flow_control` 可选 `none`（默认）、`xon_xoff`、`rts_cts`。新连接的确认参数包含流控，未知值拒绝；不改变客户端授权等级，RFC 2217 仍仅在已有 TCP 权限范围内。RTS/CTS 自动管理 RTS。
 
 成功结果的 JSON 位于 MCP 的 `content` 文本项内；失败返回 `isError` 与原因文本。用原客户端、原设备和非负整数请求编号轮询；回执 30 秒过期，每路最多保留 32 项。完成回执只说明本地操作完成，不代表对端设备已执行。
 

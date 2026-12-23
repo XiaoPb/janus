@@ -290,6 +290,13 @@
               }
             },
             {
+              "id": "compatibility-and-capability-boundaries",
+              "headings": {
+                "zh-CN": "兼容与能力边界",
+                "en": "Compatibility and capability boundaries"
+              }
+            },
+            {
               "id": "limits",
               "headings": {
                 "zh-CN": "注意事项",
