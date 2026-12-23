@@ -18,6 +18,8 @@
 
 Recently used device and CSV shortcuts are saved locally across restarts. A device shortcut focuses its open tab or takes you to the module if the connection has closed; it never reconnects. A CSV opens only when you select its shortcut. To free a port, stop a hardware action, or finish a recording, explicitly stop or disconnect it in the session instead of only changing pages.
 
+During high-rate traffic, the interface coalesces ordinary visual refreshes and processes queued events in slices; connection and closing transitions retain their event order. Display refresh rate is not receive rate or a data-integrity measurement. Session history still trims at its configured limit; enable recording for full history and check its recording status.
+
 ## Search, switch, and detach
 
 When the main rail is collapsed, hover over a navigation or Settings icon for its localized tooltip. Expanding the rail is not necessary.
