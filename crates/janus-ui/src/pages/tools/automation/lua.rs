@@ -43,9 +43,11 @@ struct ExtraGrant {
 }
 
 fn device_transport(service: &AppService, key: SessionKey) -> Option<&'static str> {
-    if service
-        .live_session(key)
-        .is_some_and(|live| live.state == janus_services::TransportState::Open)
+    let live = service.live_session(key)?;
+    if live.capabilities.boundary == janus_services::Boundary::Datagram {
+        return None;
+    }
+    if live.state == janus_services::TransportState::Open
         && service
             .stream_binding(key.session_id)
             .is_ok_and(|binding| binding.transport == janus_services::TransportType::Rtt)

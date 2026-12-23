@@ -240,8 +240,13 @@ fn fields(obj: &Args, captures: bool) -> Option<Vec<LineField>> {
 
 fn routes_match(service: &AppService, state: &RouteState, binding: StreamBinding) -> bool {
     match &state.scope {
-        Scope::Uart | Scope::Tcp | Scope::Rtt { .. } => true,
-        Scope::Ble { rx, tx, .. } => service.protocol_ble_paths(binding) == Some([*rx, *tx]),
+        Scope::Uart => binding.transport == janus_services::TransportType::Serial,
+        Scope::Tcp => binding.transport == janus_services::TransportType::Tcp,
+        Scope::Rtt { .. } => binding.transport == janus_services::TransportType::Rtt,
+        Scope::Ble { rx, tx, .. } => {
+            binding.transport == janus_services::TransportType::BleNative
+                && service.protocol_ble_paths(binding) == Some([*rx, *tx])
+        }
         Scope::Mqtt { .. } => false,
     }
 }
@@ -658,6 +663,24 @@ mod tests {
         io::{Read, Write},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn forged_legacy_scope_cannot_use_udp_protocol_binding() {
+        use janus_services::TransportType;
+        let (app, mut state, _peer) = tcp();
+        let binding = app
+            .stream_binding(state.binding.unwrap().session_id)
+            .unwrap();
+        assert!(routes_match(&app, &state, binding));
+        let udp = StreamBinding {
+            transport: TransportType::Udp,
+            ..binding
+        };
+        for scope in [Scope::Tcp, Scope::Uart, Scope::Rtt { writable: true }] {
+            state.scope = scope;
+            assert!(!routes_match(&app, &state, udp));
+        }
+    }
 
     fn tcp() -> (AppService, RouteState, TcpStream) {
         let fixture = TcpListener::bind("127.0.0.1:0").unwrap();

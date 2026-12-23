@@ -196,6 +196,12 @@ pub(super) fn execute(
     else {
         return failure("Automation requires a writable connection opened by this client");
     };
+    if service
+        .live_session(key)
+        .is_some_and(|view| !state.scope.accepts_boundary(view.capabilities.boundary))
+    {
+        return failure("Device transport is not authorized by this grant");
+    }
     let now = Instant::now();
     if matches!(name, "automation_status" | "automation_stop") {
         let Some(id) = state

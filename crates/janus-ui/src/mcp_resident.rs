@@ -87,6 +87,17 @@ impl Scope {
         }
     }
 
+    /// A local session/binding that happens to share a device ID is not an
+    /// authorization to a different transport family (especially UDP).
+    fn accepts_boundary(&self, boundary: janus_services::Boundary) -> bool {
+        use janus_services::Boundary;
+        match self {
+            Self::Uart | Self::Tcp | Self::Rtt { .. } => boundary == Boundary::Stream,
+            Self::Ble { .. } => boundary == Boundary::Notification,
+            Self::Mqtt { .. } => boundary == Boundary::Message,
+        }
+    }
+
     fn receive(&self, packet: &janus_services::Packet) -> bool {
         use janus_services::{Boundary, Route};
         match self {
@@ -1682,11 +1693,9 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
         let Some(key) = state.binding else {
             return false;
         };
-        if !app
-            .service
-            .live_session(key)
-            .is_some_and(|v| v.state == TransportState::Open)
-        {
+        if !app.service.live_session(key).is_some_and(|v| {
+            v.state == TransportState::Open && state.scope.accepts_boundary(v.capabilities.boundary)
+        }) {
             return false;
         }
         if state.owned {
@@ -1953,6 +1962,9 @@ fn execute_bound(
     else {
         return failure("Device session closed");
     };
+    if !state.scope.accepts_boundary(view.capabilities.boundary) {
+        return failure("Device transport is not authorized by this grant");
+    }
     let domain = state.scope.domain();
     let Some((prefix, method)) = method.split_once('_') else {
         return failure("Unknown tool");
@@ -2836,6 +2848,34 @@ mod tests {
         assert!(!scope.receive(&packet));
         packet.route = janus_services::Route::Default;
         assert!(scope.receive(&packet));
+    }
+
+    #[test]
+    fn legacy_mcp_scopes_reject_udp_datagram_boundary() {
+        use janus_services::{Boundary, Route};
+        let scopes = [
+            Scope::Uart,
+            Scope::Tcp,
+            Scope::Rtt { writable: true },
+            Scope::Mqtt {
+                rx: "fixture".to_owned(),
+                tx: "fixture".to_owned(),
+            },
+        ];
+        let packet = janus_services::Packet {
+            timestamp: Instant::now(),
+            direction: janus_core::Direction::Rx,
+            route: Route::UdpPeer("127.0.0.1:12345".parse().unwrap()),
+            boundary: Boundary::Datagram,
+            payload: Arc::from(&b"test"[..]),
+            retain: false,
+            mqtt_qos: None,
+        };
+        for scope in scopes {
+            assert!(!scope.accepts_boundary(packet.boundary));
+            assert!(!scope.receive(&packet));
+        }
+        assert!(Scope::Tcp.accepts_boundary(Boundary::Stream));
     }
 
     #[test]

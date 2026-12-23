@@ -17,6 +17,9 @@ fn route_id(route: &Route) -> Result<BindingRoute, String> {
         Route::RttUp(_) => {
             return Err("RTT monitor routes cannot be stored as automation bindings".into());
         }
+        Route::UdpPeer(_) => {
+            return Err("UDP datagram routes are not supported by automation".into());
+        }
         Route::Default => BindingRoute::Default,
         Route::Topic(name) => BindingRoute::Topic { name: name.clone() },
         Route::Gatt {
@@ -147,6 +150,12 @@ impl AppService {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn datagram_peer_cannot_be_persisted_as_legacy_automation_route() {
+        let peer = Route::UdpPeer("127.0.0.1:12345".parse().unwrap());
+        assert!(route_id(&peer).is_err());
+    }
 
     #[test]
     fn route_or_binding_failure_keeps_inflight_ownership_until_write_settles() {
