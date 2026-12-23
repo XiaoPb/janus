@@ -24,6 +24,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
+libloading = { version = "=0.8.9", optional = true }
+sha2 = { version = "=0.10.9", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 libloading = { version = "=0.8.9", optional = true }

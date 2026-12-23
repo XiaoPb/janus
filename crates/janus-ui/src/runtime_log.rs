@@ -1461,8 +1461,15 @@ mod tests {
         handle.join().unwrap();
         let text = log_text(&root);
         assert!(text.contains(&format!(
-            "id={} backend=segger_dll stage=fallback",
-            incident.id
+            "id={} backend={} stage=fallback",
+            incident.id,
+            if cfg!(target_os = "linux") {
+                "segger_so"
+            } else if cfg!(target_os = "macos") {
+                "segger_dylib"
+            } else {
+                "segger_dll"
+            }
         )));
         assert!(text.contains("reason=driver_incompatible"));
         assert!(text.contains("stage=verify_firmware result=ok"));

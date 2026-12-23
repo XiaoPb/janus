@@ -9,7 +9,7 @@ pub(super) mod mqtt;
 #[path = "live_rfc2217.rs"]
 mod rfc2217;
 #[path = "live_rtt.rs"]
-mod rtt;
+pub(super) mod rtt;
 #[path = "live_rtt_defmt.rs"]
 mod rtt_defmt;
 #[path = "live_tcp_server.rs"]
@@ -2040,7 +2040,7 @@ impl JanusApp {
             && !echo
             && !rtt_bridge
             && net.tcp_server.rfc_client_selected();
-        let rtt_usb = if rtt_bridge && net.rtt_usb.as_ref().is_some_and(|d| d.mode_usb) {
+        let rtt_usb = if rtt_bridge && net.rtt_usb.as_ref().is_some_and(|d| d.mode.is_usb()) {
             let Some(config) = net.rtt_usb.as_ref().and_then(|d| d.config(cx)) else {
                 net.errors.insert(route, UiNotice::RttUsbInvalid);
                 cx.notify();

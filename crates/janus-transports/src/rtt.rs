@@ -1,27 +1,60 @@
 //! Native RTT owns a single probe and never exposes general memory operations.
 
-#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
 #[path = "rtt_vendor_contract.rs"]
 mod rtt_vendor_contract;
 #[cfg(all(windows, feature = "rtt-vendor-native"))]
 #[path = "rtt_vendor_discovery.rs"]
 mod rtt_vendor_discovery;
-#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
 #[path = "rtt_vendor_host.rs"]
 mod rtt_vendor_host;
-#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[cfg(all(target_os = "linux", feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_linux.rs"]
+mod rtt_vendor_linux;
+#[cfg(all(target_os = "macos", feature = "rtt-vendor-native"))]
+#[path = "rtt_vendor_macos.rs"]
+mod rtt_vendor_macos;
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
 #[path = "rtt_vendor_native.rs"]
 mod rtt_vendor_native;
 #[cfg(all(windows, feature = "rtt-vendor-native"))]
 #[path = "rtt_vendor_parent.rs"]
 mod rtt_vendor_parent;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
+#[path = "rtt_vendor_parent_unix.rs"]
+mod rtt_vendor_parent;
 #[cfg(any(test, all(windows, feature = "rtt-vendor-native")))]
 #[path = "rtt_vendor_policy.rs"]
 mod rtt_vendor_policy;
-#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
 #[path = "rtt_vendor_process.rs"]
 mod rtt_vendor_process;
-#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
+#[path = "rtt_vendor_unix.rs"]
+mod rtt_vendor_unix;
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
 #[path = "rtt_vendor_worker.rs"]
 mod rtt_vendor_worker;
 #[cfg(any(windows, test))]
@@ -64,6 +97,21 @@ pub struct ProbeId {
     serial: Option<String>,
     interface: Option<u8>,
     kind: String,
+}
+impl ProbeId {
+    /// A native SEGGER selection needs one exact numeric J-Link USB identity.
+    /// Runtime enumeration/driver and Worker ownership still validate it.
+    pub fn supports_vendor_native(&self) -> bool {
+        self.vendor == 0x1366
+            && self.product != 0
+            && self.kind == "J-Link"
+            && self.serial.as_ref().is_some_and(|s| {
+                !s.is_empty()
+                    && s.len() <= 16
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && s.parse::<u32>().is_ok_and(|n| n != 0)
+            })
+    }
 }
 impl From<&DebugProbeInfo> for ProbeId {
     fn from(info: &DebugProbeInfo) -> Self {
@@ -144,8 +192,15 @@ impl std::fmt::Display for VendorReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "id={} backend=segger_dll stage={} result={} elapsed_ms={} dll_version={}",
+            "id={} backend={} stage={} result={} elapsed_ms={} dll_version={}",
             self.id,
+            if cfg!(target_os = "linux") {
+                "segger_so"
+            } else if cfg!(target_os = "macos") {
+                "segger_dylib"
+            } else {
+                "segger_dll"
+            },
             self.stage.label(),
             if self.success { "ok" } else { "failed" },
             self.elapsed_ms,
@@ -153,6 +208,17 @@ impl std::fmt::Display for VendorReport {
         )?;
         match self.stage {
             VendorStage::Address => write!(f, " rtt_address=0x{:08X}", self.detail)?,
+            VendorStage::Discover if !self.success => write!(
+                f,
+                " cause={}",
+                match self.detail {
+                    10 => "install_missing",
+                    11 => "install_rejected",
+                    12 => "verification_timeout",
+                    13 => "install_io",
+                    _ => "no_eligible_install",
+                }
+            )?,
             VendorStage::Discover => write!(
                 f,
                 " source={}",
@@ -161,6 +227,7 @@ impl std::fmt::Display for VendorReport {
                     2 => "registry_official",
                     3 => "registry_uninstall",
                     4 => "registry_user_hint",
+                    5 => "protected_install",
                     _ => "none",
                 }
             )?,
@@ -183,7 +250,10 @@ static VENDOR_REPORTER: OnceLock<fn(VendorReport)> = OnceLock::new();
 pub fn set_vendor_reporter(reporter: fn(VendorReport)) {
     let _ = VENDOR_REPORTER.set(reporter);
 }
-#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
 fn vendor_report(report: VendorReport) {
     if let Some(sink) = VENDOR_REPORTER.get() {
         sink(report);
@@ -191,7 +261,10 @@ fn vendor_report(report: VendorReport) {
 }
 /// Worker entry is checked before normal UI startup. Never run a worker on a
 /// target without its independently validated installed profile and IPC config.
-#[cfg(all(windows, feature = "rtt-vendor-native"))]
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
 pub fn vendor_worker_entry() -> std::io::Result<()> {
     rtt_vendor_parent::verify()?;
     rtt_vendor_worker::serve(
@@ -393,8 +466,39 @@ pub enum Location {
     Elf(PathBuf),
 }
 
+/// USB backend selection, independent of user/local admission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Backend {
+    #[default]
+    Auto,
+    ProbeRs,
+    SeggerNative,
+}
+impl Backend {
+    pub const fn auto_fallback(self, windows: bool, local: bool) -> bool {
+        matches!(self, Self::Auto) && windows && local
+    }
+    pub const fn explicit_native(self, local: bool) -> bool {
+        matches!(self, Self::SeggerNative) && local
+    }
+}
+/// The executable has an approved native platform/ABI profile. The installed
+/// library and exact selected probe are independently checked on connection.
+pub fn vendor_backend_available() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64", feature = "rtt-vendor-native"))]
+    return true;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rtt-vendor-native"
+    ))]
+    return !rtt_vendor_unix::profiles().is_empty();
+    #[allow(unreachable_code)]
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub backend: Backend,
     pub probe: ProbeId,
     pub chip: String,
     pub core: usize,
@@ -404,7 +508,7 @@ pub struct Config {
     pub up: Option<u8>,
     pub additional_up: Vec<u8>,
     pub down: Option<u8>,
-    /// Only an explicitly local UI connection permits installed vendor fallback.
+    /// Only an explicitly local UI connection permits installed vendor execution.
     pub allow_vendor_fallback: bool,
 }
 
@@ -444,7 +548,10 @@ impl Claim {
         }
         Ok(Self(id.clone(), true))
     }
-    #[cfg(all(windows, feature = "rtt-vendor-native"))]
+    #[cfg(all(
+        any(windows, target_os = "linux", target_os = "macos"),
+        feature = "rtt-vendor-native"
+    ))]
     fn quarantine(mut self) {
         self.1 = false;
     }
@@ -628,6 +735,20 @@ fn run(
     if config.up.is_none() && config.additional_up.is_empty() && config.down.is_none() {
         return Err(invalid("at least one RTT channel is required"));
     }
+    if config.backend == Backend::SeggerNative {
+        if !config.backend.explicit_native(config.allow_vendor_fallback)
+            || !vendor_backend_available()
+        {
+            return Err(TransportError::Unsupported);
+        }
+        #[cfg(all(
+            any(windows, target_os = "linux", target_os = "macos"),
+            feature = "rtt-vendor-native"
+        ))]
+        return rtt_vendor_host::run(config, None, cache, commands, out);
+        #[allow(unreachable_code)]
+        return Err(TransportError::Unsupported);
+    }
     let mut transfer = Some((commands, out));
     let result = with_rtt(config, |core, rtt, catalog| {
         let (commands, out) = transfer.take().expect("single RTT connection");
@@ -652,13 +773,21 @@ fn run(
         if out.is_closing() {
             return Ok(());
         }
-        return rtt_vendor_host::run(config, error, cache, commands, out);
+        if config
+            .backend
+            .auto_fallback(true, config.allow_vendor_fallback)
+        {
+            return rtt_vendor_host::run(config, Some(error), cache, commands, out);
+        }
     }
     result
 }
 
 /// Enumerates channel metadata without consuming Up bytes or writing Down data.
 pub fn inspect(config: &Config) -> Result<Catalog> {
+    if config.backend == Backend::SeggerNative {
+        return Err(TransportError::Unsupported);
+    }
     // Vendor START may internally consume Up data. Do not auto-fallback
     // from this metadata-only operation; the user may explicitly connect instead.
     with_rtt(config, |_, _, catalog| Ok(catalog))
@@ -1640,6 +1769,31 @@ fn pump_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backend_selection_never_broadens_automatic_driver_fallback() {
+        assert!(Backend::Auto.auto_fallback(true, true));
+        assert!(!Backend::Auto.auto_fallback(false, true));
+        assert!(!Backend::Auto.auto_fallback(true, false));
+        assert!(!Backend::ProbeRs.auto_fallback(true, true));
+        assert!(!Backend::SeggerNative.auto_fallback(true, true));
+        assert!(Backend::SeggerNative.explicit_native(true));
+        assert!(!Backend::SeggerNative.explicit_native(false));
+        assert!(!Backend::Auto.explicit_native(true));
+        assert!(!Backend::ProbeRs.explicit_native(true));
+        let mut p = ProbeId {
+            vendor: 0x1366,
+            product: 1,
+            serial: Some("000123".into()),
+            interface: None,
+            kind: "J-Link".into(),
+        };
+        assert!(p.supports_vendor_native());
+        p.serial = Some("abc".into());
+        assert!(!p.supports_vendor_native());
+        p.serial = Some("123".into());
+        p.vendor = 0x1234;
+        assert!(!p.supports_vendor_native());
+    }
     use super::*;
     use crate::session::{Event, SendRequest, Transport};
     use janus_core::Direction;
@@ -2587,6 +2741,7 @@ bad"
             .collect::<Vec<_>>();
         assert_eq!(matches.len(), 1, "exactly one matching probe required");
         let config = Config {
+            backend: Backend::ProbeRs,
             probe: matches[0].id.clone(),
             chip: std::env::var("JANUS_RTT_CHIP").expect("exact target chip"),
             core: 0,

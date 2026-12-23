@@ -1,12 +1,19 @@
 //! Owns one approved installed vendor Worker for an explicitly local RTT session.
 //! Probe-rs remains the first backend. No heuristic retry after attach or data I/O.
+#[cfg(unix)]
+use super::rtt_vendor_unix as unix;
 use super::*;
-use super::{
-    rtt_vendor_contract as wire, rtt_vendor_discovery::windows_observation as discovery,
-    rtt_vendor_policy as policy, rtt_vendor_process::WorkerProcess, rtt_vendor_worker,
-};
-use std::{io, os::windows::process::CommandExt, process::Command as ProcessCommand};
+use super::{rtt_vendor_contract as wire, rtt_vendor_process::WorkerProcess, rtt_vendor_worker};
+#[cfg(windows)]
+use super::{rtt_vendor_discovery::windows_observation as discovery, rtt_vendor_policy as policy};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::{io, process::Command as ProcessCommand};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+// macOS performs bounded OS signature checks before any vendor device call.
+// Keep the original 6s worker hello timeout and Windows/Linux Open timeout.
+const NATIVE_OPEN_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(target_os = "macos") { 30 } else { 6 });
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 fn digest(text: &str) -> Option<[u8; 32]> {
@@ -31,6 +38,15 @@ fn err(stage: VendorStage, reason: Reason) -> TransportError {
             .with_probe(ProbeKind::JLink),
         message: format!("SEGGER RTT: {} ({})", stage.label(), reason.label()),
     }
+}
+fn correlate(
+    mut error: TransportError,
+    id: janus_core::diagnostic::DiagnosticId,
+) -> TransportError {
+    if let TransportError::Diagnosed { incident, .. } = &mut error {
+        incident.id = id;
+    }
+    error
 }
 fn call_error(stage: VendorStage, error: io::Error) -> TransportError {
     err(
@@ -115,7 +131,10 @@ impl VendorIo {
             if let Some(claim) = self.claim.take() {
                 claim.quarantine();
             }
-            return Err(err(VendorStage::Close, Reason::RecoveryRequired));
+            return Err(correlate(
+                err(VendorStage::Close, Reason::RecoveryRequired),
+                self.id,
+            ));
         }
         self.claim.take();
         Ok(())
@@ -142,9 +161,9 @@ impl ChannelIo for VendorIo {
             let response = self
                 .process
                 .call(wire::Opcode::Read, req, IO_TIMEOUT)
-                .map_err(|e| call_error(VendorStage::Read, e))?;
+                .map_err(|e| correlate(call_error(VendorStage::Read, e), self.id))?;
             if response.payload.first() != Some(&0) {
-                return Err(err(VendorStage::Read, Reason::Failed));
+                return Err(correlate(err(VendorStage::Read, Reason::Failed), self.id));
             }
             let data = &response.payload[1..];
             buf[..data.len()].copy_from_slice(data);
@@ -162,9 +181,9 @@ impl ChannelIo for VendorIo {
         let r = self
             .process
             .call(wire::Opcode::Write, buf[..n].to_vec(), IO_TIMEOUT)
-            .map_err(|e| call_error(VendorStage::Write, e))?;
+            .map_err(|e| correlate(call_error(VendorStage::Write, e), self.id))?;
         if r.payload.first() != Some(&0) {
-            return Err(err(VendorStage::Write, Reason::Failed));
+            return Err(correlate(err(VendorStage::Write, Reason::Failed), self.id));
         }
         Ok(u32::from_le_bytes(r.payload[1..].try_into().unwrap()) as usize)
     }
@@ -173,260 +192,356 @@ impl ChannelIo for VendorIo {
 /// local installed runtime allow the compatibility backend.
 fn open(
     config: &Config,
-    original: &TransportError,
+    original: Option<&TransportError>,
     inspect_only: bool,
     cancelled: impl Fn() -> bool,
 ) -> Result<(VendorIo, Catalog)> {
     if cancelled() {
         return Err(err(VendorStage::Open, Reason::Cancelled));
     }
-    let TransportError::Diagnosed { incident, .. } = original else {
-        return Err(original.clone());
+    let explicit = original.is_none();
+    let rejected = || {
+        original
+            .cloned()
+            .unwrap_or_else(|| err(VendorStage::Open, Reason::Invalid))
     };
-    if !config.allow_vendor_fallback
+    if inspect_only
+        || !config.allow_vendor_fallback
         || config.core != 0
-        || config.probe.kind != "J-Link"
-        || config.probe.vendor != 0x1366
+        || !config.probe.supports_vendor_native()
+        || (explicit && !config.backend.explicit_native(config.allow_vendor_fallback))
+        || (!explicit
+            && !config
+                .backend
+                .auto_fallback(cfg!(windows), config.allow_vendor_fallback))
+        || !matches!(config.location, Location::Address(_) | Location::Elf(_))
     {
-        return Err(original.clone());
+        return Err(rejected());
     }
-    let serial = config
-        .probe
-        .serial
-        .clone()
-        .ok_or_else(|| original.clone())?;
-    let numeric = serial.parse::<u32>().map_err(|_| original.clone())?;
-    let addr = u32::try_from(super::address(&config.location).map_err(|_| original.clone())?)
-        .map_err(|_| original.clone())?;
-    let rate = if config.speed_khz == 0 {
-        1000
-    } else {
-        config.speed_khz
+    let incident = match original {
+        Some(TransportError::Diagnosed { incident, .. }) => *incident,
+        Some(_) => return Err(rejected()),
+        None => Incident::new(
+            Domain::Rtt,
+            Operation::ProbeOpen,
+            Reason::Failed,
+            Severity::Warn,
+        )
+        .with_probe(ProbeKind::JLink),
     };
-    let identity = policy::Identity {
-        vendor: config.probe.vendor,
-        product: config.probe.product,
-        serial: serial.clone(),
-        interface: config.probe.interface,
-        kind: ProbeKind::JLink,
-    };
-    let claim = Claim::take(&config.probe).map_err(|_| original.clone())?; // old Claim already released by with_rtt error; reacquire exact now.
-    let observed = windows_driver::query_vendor_binding(
-        identity.vendor,
-        identity.product,
-        Some(&identity.serial),
-        identity.interface,
-    )
-    .ok_or_else(|| original.clone())?;
-    if !policy::initial_failure_eligible(incident) {
-        return Err(original.clone());
+    #[cfg(windows)]
+    if !explicit && !policy::initial_failure_eligible(&incident) {
+        return Err(rejected());
     }
-    let start = Instant::now();
-    vendor_report(VendorReport {
-        id: incident.id,
-        stage: VendorStage::Fallback,
-        success: true,
-        elapsed_ms: 0,
-        version: 0,
-        detail: 0,
-        source: Some(*incident),
-    });
-    let mut candidate = None;
-    for profile in policy::profiles() {
-        if let Ok(guard) =
-            discovery::prepare_vendor_profile(profile.file_version(), &profile.certificate())
-        {
-            let Some(hash) = digest(guard.sha256()) else {
-                continue;
+    (|| {
+        let serial = config.probe.serial.clone().ok_or_else(rejected)?;
+        let numeric = serial.parse::<u32>().map_err(|_| rejected())?;
+        let addr = u32::try_from(super::address(&config.location).map_err(|_| rejected())?)
+            .map_err(|_| rejected())?;
+        let rate = if config.speed_khz == 0 {
+            1000
+        } else {
+            config.speed_khz
+        };
+        // Never try a different probe or cause a second initial attach on an
+        // explicit selection. Probe-rs claim was released only for strict fallback.
+        let claim = Claim::take(&config.probe)?;
+        let start = Instant::now();
+        #[cfg(windows)]
+        let (candidate, failure_detail, failure_reason) = {
+            let identity = policy::Identity {
+                vendor: config.probe.vendor,
+                product: config.probe.product,
+                serial: serial.clone(),
+                interface: config.probe.interface,
+                kind: ProbeKind::JLink,
             };
-            let installed = policy::LibraryIdentity {
-                sha256: hash,
-                ..profile.library()
-            };
-            if let Ok(admitted) = policy::evaluate(policy::Attempt {
-                original: &identity,
-                incident,
-                released: policy::ClaimRelease::Confirmed,
-                revalidated: policy::DriverObservation {
-                    identity: &identity,
-                    diagnostic: observed,
-                    service: "jlink",
-                    vendor: policy::VendorService::RecognizedSegger,
-                },
-                permission: policy::LocalPermission::ExplicitLocalSelection,
-                installed,
-            }) {
-                if candidate.is_some() {
-                    return Err(err(VendorStage::Discover, Reason::Conflict));
+            let observed = windows_driver::query_vendor_binding(
+                identity.vendor,
+                identity.product,
+                Some(&identity.serial),
+                identity.interface,
+            );
+            if explicit {
+                if observed.is_none()
+                    && windows_driver::query(
+                        identity.vendor,
+                        identity.product,
+                        Some(&identity.serial),
+                        identity.interface,
+                    )
+                    .status
+                        != DriverStatus::Compatible
+                {
+                    return Err(rejected());
                 }
-                candidate = Some((admitted.profile_id(), hash, guard));
+            } else {
+                if observed.is_none() {
+                    return Err(rejected());
+                }
+                vendor_report(VendorReport {
+                    id: incident.id,
+                    stage: VendorStage::Fallback,
+                    success: true,
+                    elapsed_ms: 0,
+                    version: 0,
+                    detail: 0,
+                    source: Some(incident),
+                });
             }
-        }
-    }
-    let Some((profile_id, hash, guard)) = candidate else {
+            let mut candidate = None;
+            for profile in policy::profiles() {
+                if let Ok(guard) = discovery::prepare_vendor_profile(
+                    profile.file_version(),
+                    &profile.certificate(),
+                ) {
+                    let Some(hash) = digest(guard.sha256()) else {
+                        continue;
+                    };
+                    let admitted = if explicit {
+                        Some(profile.id())
+                    } else {
+                        policy::evaluate(policy::Attempt {
+                            original: &identity,
+                            incident: &incident,
+                            released: policy::ClaimRelease::Confirmed,
+                            revalidated: policy::DriverObservation {
+                                identity: &identity,
+                                diagnostic: observed.expect("validated driver"),
+                                service: "jlink",
+                                vendor: policy::VendorService::RecognizedSegger,
+                            },
+                            permission: policy::LocalPermission::ExplicitLocalSelection,
+                            installed: policy::LibraryIdentity {
+                                sha256: hash,
+                                ..profile.library()
+                            },
+                        })
+                        .ok()
+                        .map(|a| a.profile_id())
+                    };
+                    if let Some(id) = admitted {
+                        if candidate.is_some() {
+                            return Err(err(VendorStage::Discover, Reason::Conflict));
+                        }
+                        let source = match guard.source() {
+                            discovery::DiscoverySource::Standard => 1,
+                            discovery::DiscoverySource::RegistryOfficial => 2,
+                            discovery::DiscoverySource::RegistryUninstall => 3,
+                            discovery::DiscoverySource::RegistryUser => 4,
+                        };
+                        candidate = Some((id, hash, guard, source));
+                    }
+                }
+            }
+            (candidate, 0, Reason::Unavailable)
+        };
+        #[cfg(unix)]
+        let (candidate, failure_detail, failure_reason) = {
+            let mut candidate = None;
+            let mut failure = (0, Reason::Unavailable);
+            // Unix never uses the Windows fallback or driver diagnosis. Only
+            // explicit local native selection and an independent installed profile.
+            for profile in unix::profiles() {
+                match unix::prepare(*profile, None) {
+                    Ok(guard) => {
+                        let Some(hash) = digest(guard.sha256()) else {
+                            failure = (11, Reason::Integrity);
+                            continue;
+                        };
+                        if candidate.is_some() {
+                            return Err(err(VendorStage::Discover, Reason::Conflict));
+                        }
+                        candidate = Some((profile.id, hash, guard, 5));
+                    }
+                    Err(e) => {
+                        failure = match e.kind() {
+                            io::ErrorKind::NotFound => (10, Reason::Unavailable),
+                            io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData => {
+                                (11, Reason::Integrity)
+                            }
+                            io::ErrorKind::TimedOut => (12, Reason::Timeout),
+                            _ => (13, Reason::Io),
+                        };
+                    }
+                }
+            }
+            (candidate, failure.0, failure.1)
+        };
+        let Some((profile_id, hash, guard, source_detail)) = candidate else {
+            vendor_report(VendorReport {
+                id: incident.id,
+                stage: VendorStage::Discover,
+                success: false,
+                elapsed_ms: start.elapsed().as_millis() as u32,
+                version: 0,
+                detail: failure_detail,
+                source: None,
+            });
+            return Err(err(VendorStage::Discover, failure_reason));
+        };
         vendor_report(VendorReport {
             id: incident.id,
             stage: VendorStage::Discover,
-            success: false,
+            success: true,
             elapsed_ms: start.elapsed().as_millis() as u32,
-            version: 0,
-            detail: 0,
+            version: profile_id,
+            detail: source_detail,
             source: None,
         });
-        return Err(err(VendorStage::Discover, Reason::Unavailable));
-    };
-    vendor_report(VendorReport {
-        id: incident.id,
-        stage: VendorStage::Discover,
-        success: true,
-        elapsed_ms: start.elapsed().as_millis() as u32,
-        version: profile_id,
-        detail: match guard.source() {
-            discovery::DiscoverySource::Standard => 1,
-            discovery::DiscoverySource::RegistryOfficial => 2,
-            discovery::DiscoverySource::RegistryUninstall => 3,
-            discovery::DiscoverySource::RegistryUser => 4,
-        },
-        source: None,
-    });
-    let request = wire::OpenRequest {
-        profile_id,
-        expected_digest: hash,
-        expected_file: guard.identity_key(),
-        vendor: identity.vendor,
-        product: identity.product,
-        interface: identity.interface,
-        usb_serial: serial,
-        config: wire::Config {
-            serial: numeric,
-            device: config.chip.trim().to_owned(),
-            speed_khz: rate,
-            address: addr,
-            up: if inspect_only { None } else { config.up },
-            additional_up: if inspect_only {
-                vec![]
-            } else {
-                config.additional_up.clone()
+        let request = wire::OpenRequest {
+            profile_id,
+            expected_digest: hash,
+            expected_file: guard.identity_key(),
+            explicit,
+            vendor: config.probe.vendor,
+            product: config.probe.product,
+            interface: config.probe.interface,
+            usb_serial: serial,
+            config: wire::Config {
+                serial: numeric,
+                device: config.chip.trim().to_owned(),
+                speed_khz: rate,
+                address: addr,
+                up: if inspect_only { None } else { config.up },
+                additional_up: if inspect_only {
+                    vec![]
+                } else {
+                    config.additional_up.clone()
+                },
+                down: if inspect_only { None } else { config.down },
+                inspect_only,
             },
-            down: if inspect_only { None } else { config.down },
-            inspect_only,
-        },
-    };
-    let payload = request
-        .encode()
-        .map_err(|_| err(VendorStage::Open, Reason::Invalid))?;
-    guard
-        .revalidate()
-        .map_err(|_| err(VendorStage::Discover, Reason::Integrity))?;
-    let mut command = ProcessCommand::new(
-        std::env::current_exe().map_err(|_| err(VendorStage::Launch, Reason::Unavailable))?,
-    );
-    command
-        .arg("--janus-rtt-vendor-worker")
-        .creation_flags(0x08000000);
-    let start = Instant::now();
-    if cancelled() {
-        return Err(err(VendorStage::Open, Reason::Cancelled));
-    }
-    let mut process = WorkerProcess::spawn(command, rtt_vendor_worker::HELLO, OPEN_TIMEOUT)
-        .map_err(|e| call_error(VendorStage::Launch, e))?;
-    if cancelled() {
-        let _ = process.finish(CLOSE_TIMEOUT);
-        return Err(err(VendorStage::Open, Reason::Cancelled));
-    }
-    let mut io = VendorIo {
-        process,
-        claim: Some(claim),
-        up: vec![],
-        next: 0,
-        down: !inspect_only && config.down.is_some(),
-        id: incident.id,
-        closed: false,
-    };
-    io.report(VendorStage::Launch, start, true);
-    if cancelled() {
-        io.closed = true;
-        let _ = io.process.finish(CLOSE_TIMEOUT);
-        io.claim.take();
-        return Err(err(VendorStage::Open, Reason::Cancelled));
-    }
-    let start = Instant::now();
-    let reply = io
-        .process
-        .call(wire::Opcode::Open, payload, OPEN_TIMEOUT)
-        .map_err(|e| call_error(VendorStage::Open, e))?;
-    io.report(VendorStage::Open, start, reply.payload.first() == Some(&0));
-    if reply.payload.first() != Some(&0) {
-        let code = i32::from_le_bytes(reply.payload[1..].try_into().unwrap());
-        if (-2016..=-2000).contains(&code) {
-            io.report(VendorStage::Phase((-2000 - code) as u8), start, false);
+        };
+        let payload = request
+            .encode()
+            .map_err(|_| err(VendorStage::Open, Reason::Invalid))?;
+        #[cfg(windows)]
+        guard
+            .revalidate()
+            .map_err(|_| err(VendorStage::Discover, Reason::Integrity))?;
+        #[cfg(unix)]
+        guard
+            .verify_mapped_identity(guard.path())
+            .map_err(|_| err(VendorStage::Discover, Reason::Integrity))?;
+        let mut command = ProcessCommand::new(
+            std::env::current_exe().map_err(|_| err(VendorStage::Launch, Reason::Unavailable))?,
+        );
+        command.arg("--janus-rtt-vendor-worker");
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        #[cfg(unix)]
+        command
+            .env_clear()
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .current_dir("/");
+        let start = Instant::now();
+        if cancelled() {
+            return Err(err(VendorStage::Open, Reason::Cancelled));
         }
-        let terminal = io.process.finish(CLOSE_TIMEOUT);
-        io.closed = true;
-        if code != -1005 && terminal.is_ok_and(|e| e.status.success() && !e.forced && e.clean_pipe)
-        {
+        let mut process = WorkerProcess::spawn(command, rtt_vendor_worker::HELLO, OPEN_TIMEOUT)
+            .map_err(|e| call_error(VendorStage::Launch, e))?;
+        if cancelled() {
+            let _ = process.finish(CLOSE_TIMEOUT);
+            return Err(err(VendorStage::Open, Reason::Cancelled));
+        }
+        let mut io = VendorIo {
+            process,
+            claim: Some(claim),
+            up: vec![],
+            next: 0,
+            down: !inspect_only && config.down.is_some(),
+            id: incident.id,
+            closed: false,
+        };
+        io.report(VendorStage::Launch, start, true);
+        if cancelled() {
+            io.closed = true;
+            let _ = io.process.finish(CLOSE_TIMEOUT);
             io.claim.take();
-        } else if let Some(claim) = io.claim.take() {
-            claim.quarantine();
+            return Err(err(VendorStage::Open, Reason::Cancelled));
         }
-        return Err(err(VendorStage::Open, Reason::Failed));
-    }
-    if cancelled() {
-        io.close()?;
-        return Err(err(VendorStage::Open, Reason::Cancelled));
-    }
-    let trace = wire::decode_stage_trace(&reply.payload[1..])
-        .ok_or_else(|| err(VendorStage::Open, Reason::InvalidResponse))?;
-    for (stage, elapsed_ms) in trace {
+        let start = Instant::now();
+        let reply = io
+            .process
+            .call(wire::Opcode::Open, payload, NATIVE_OPEN_TIMEOUT)
+            .map_err(|e| call_error(VendorStage::Open, e))?;
+        io.report(VendorStage::Open, start, reply.payload.first() == Some(&0));
+        if reply.payload.first() != Some(&0) {
+            let code = i32::from_le_bytes(reply.payload[1..].try_into().unwrap());
+            if (-2016..=-2000).contains(&code) {
+                io.report(VendorStage::Phase((-2000 - code) as u8), start, false);
+            }
+            let terminal = io.process.finish(CLOSE_TIMEOUT);
+            io.closed = true;
+            if code != -1005
+                && terminal.is_ok_and(|e| e.status.success() && !e.forced && e.clean_pipe)
+            {
+                io.claim.take();
+            } else if let Some(claim) = io.claim.take() {
+                claim.quarantine();
+            }
+            return Err(err(VendorStage::Open, Reason::Failed));
+        }
+        if cancelled() {
+            io.close()?;
+            return Err(err(VendorStage::Open, Reason::Cancelled));
+        }
+        let trace = wire::decode_stage_trace(&reply.payload[1..])
+            .ok_or_else(|| err(VendorStage::Open, Reason::InvalidResponse))?;
+        for (stage, elapsed_ms) in trace {
+            vendor_report(VendorReport {
+                id: incident.id,
+                stage: VendorStage::Phase(stage),
+                success: true,
+                elapsed_ms,
+                version: profile_id,
+                detail: 0,
+                source: None,
+            });
+        }
         vendor_report(VendorReport {
             id: incident.id,
-            stage: VendorStage::Phase(stage),
+            stage: VendorStage::Address,
             success: true,
-            elapsed_ms,
+            elapsed_ms: 0,
             version: profile_id,
-            detail: 0,
+            detail: addr,
             source: None,
         });
-    }
-    vendor_report(VendorReport {
-        id: incident.id,
-        stage: VendorStage::Address,
-        success: true,
-        elapsed_ms: 0,
-        version: profile_id,
-        detail: addr,
-        source: None,
-    });
-    let start = Instant::now();
-    let response = io
-        .process
-        .call(wire::Opcode::Catalog, vec![], CLOSE_TIMEOUT)
-        .map_err(|e| call_error(VendorStage::Catalog, e))?;
-    let catalog = parse_catalog(&response.payload, config, addr, rate)?;
-    if !inspect_only {
-        io.up = selected_ups(&catalog.up, config.up, &config.additional_up)?
-            .into_iter()
-            .map(|(i, r)| (catalog.up[i].number as u8, r))
-            .collect();
-        channel_index(&catalog.down, config.down)?;
-    }
-    io.report(VendorStage::Catalog, start, true);
-    vendor_report(VendorReport {
-        id: incident.id,
-        stage: VendorStage::Channels,
-        success: true,
-        elapsed_ms: 0,
-        version: profile_id,
-        detail: (catalog.up.len() as u32) << 16 | catalog.down.len() as u32,
-        source: None,
-    });
-    // Child has independently reopened and pinned matching file by digest.
-    drop(guard);
-    Ok((io, catalog))
+        let start = Instant::now();
+        let response = io
+            .process
+            .call(wire::Opcode::Catalog, vec![], CLOSE_TIMEOUT)
+            .map_err(|e| call_error(VendorStage::Catalog, e))?;
+        let catalog = parse_catalog(&response.payload, config, addr, rate)?;
+        if !inspect_only {
+            io.up = selected_ups(&catalog.up, config.up, &config.additional_up)?
+                .into_iter()
+                .map(|(i, r)| (catalog.up[i].number as u8, r))
+                .collect();
+            channel_index(&catalog.down, config.down)?;
+        }
+        io.report(VendorStage::Catalog, start, true);
+        vendor_report(VendorReport {
+            id: incident.id,
+            stage: VendorStage::Channels,
+            success: true,
+            elapsed_ms: 0,
+            version: profile_id,
+            detail: (catalog.up.len() as u32) << 16 | catalog.down.len() as u32,
+            source: None,
+        });
+        // Child has independently reopened and pinned matching file by digest.
+        drop(guard);
+        Ok((io, catalog))
+    })()
+    .map_err(|e| correlate(e, incident.id))
 }
 pub(super) fn run(
     config: &Config,
-    original: &TransportError,
+    original: Option<&TransportError>,
     cache: &OnceLock<Catalog>,
     commands: flume::Receiver<Command>,
     out: Output,

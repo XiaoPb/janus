@@ -40,6 +40,8 @@ pub struct WorkerProcess {
     seq: Sequence,
     active: bool,
     exit: Option<ProcessExit>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    shutdown: std::os::unix::net::UnixStream,
 }
 
 fn invalid() -> io::Error {
@@ -60,16 +62,39 @@ impl WorkerProcess {
         hello: [u8; 16],
         startup_timeout: Duration,
     ) -> io::Result<Self> {
-        let child = trusted_command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut child = child;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let (child, mut input, output) = {
+            let mut child = trusted_command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let input = child.stdin.take().expect("piped stdin");
+            let output = child.stdout.take().expect("piped stdout");
+            (child, input, output)
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (child, mut input, output, shutdown) = {
+            use std::os::{fd::OwnedFd, unix::net::UnixStream};
+            // Both peer credentials refer to this parent at socketpair creation.
+            // Rust creates close-on-exec descriptors; only child stdin/out are passed.
+            let (parent, peer) = UnixStream::pair()?;
+            let input = parent.try_clone()?;
+            let shutdown = parent.try_clone()?;
+            let read = Stdio::from(OwnedFd::from(peer.try_clone()?));
+            let write = Stdio::from(OwnedFd::from(peer));
+            let child = trusted_command
+                .stdin(read)
+                .stdout(write)
+                .stderr(Stdio::null())
+                .spawn()?;
+            (child, input, parent, shutdown)
+        };
+        // Command retains configured socket descriptors; release them before any
+        // handshake or error-cleanup join to ensure child exit produces EOF.
+        drop(trusted_command);
         let (tx, outgoing) = mpsc::sync_channel::<Out>(1);
         let (incoming, rx) = mpsc::sync_channel::<In>(1);
-        let mut input = child.stdin.take().expect("piped stdin");
-        let output = child.stdout.take().expect("piped stdout");
         // Establish ownership before any fallible thread creation; Drop handles
         // partial initialization, handshake mismatch and startup timeout.
         let mut process = Self {
@@ -81,6 +106,8 @@ impl WorkerProcess {
             seq: Sequence::default(),
             active: false,
             exit: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            shutdown,
         };
         process.writer = Some(
             thread::Builder::new()
@@ -93,6 +120,8 @@ impl WorkerProcess {
                         }
                         input.flush()?;
                     }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let _ = input.shutdown(std::net::Shutdown::Write);
                     Ok(())
                 })?,
         );
@@ -229,6 +258,30 @@ impl WorkerProcess {
                 }
             }
         };
+        // A vendor library must not retain IPC via another process. If a fork
+        // nevertheless holds a descriptor, child reaping alone cannot yield EOF.
+        // Bound the join and actively break the local socket, marking closure
+        // unconfirmed (never turn a forced transport shutdown into clean Close).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let socket_broken = {
+            let until =
+                Instant::now() + grace.clamp(Duration::from_millis(100), Duration::from_secs(2));
+            let unfinished = || {
+                self.writer.as_ref().is_some_and(|h| !h.is_finished())
+                    || self.reader.as_ref().is_some_and(|h| !h.is_finished())
+            };
+            while !forced && unfinished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if forced || unfinished() {
+                let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let socket_broken = false;
         let writer_clean = self
             .writer
             .take()
@@ -241,7 +294,7 @@ impl WorkerProcess {
         let exit = ProcessExit {
             status,
             forced,
-            clean_pipe: writer_clean && reader_clean && no_unread_frames,
+            clean_pipe: !socket_broken && writer_clean && reader_clean && no_unread_frames,
         };
         self.exit = Some(exit);
         Ok(exit)

@@ -5140,29 +5140,44 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         .map_or((None, true, None), |net| net.rtt_entry(en));
     let port_label = if en { "Port" } else { "端口" };
     let usb = ui.network.as_ref().and_then(|net| net.rtt_usb.as_ref());
-    let use_usb = usb.is_some_and(|draft| draft.mode_usb);
+    use network::rtt::Mode;
+    let selected = usb.map_or(Mode::Auto, |draft| draft.mode);
+    let use_usb = selected.is_usb();
+    let native_hint = (selected == Mode::SeggerNative).then(|| {
+        if cfg!(windows) {
+            if en {
+                "Installed SEGGER 9.80 • explicit RTT address and channels"
+            } else {
+                "已安装 SEGGER 9.80 · 指定地址和通道"
+            }
+        } else if en {
+            "Experimental • protected SEGGER 9.80 installation required"
+        } else {
+            "实验性支持 · 需要受保护的 SEGGER 9.80 安装"
+        }
+    });
+    let mode_busy = busy || usb.is_some_and(|draft| draft.mode_busy());
     let driver_hint = ui.network.as_ref().and_then(|net| net.rtt_driver_hint(en));
-    let mode = |id, label, selected, want_usb| {
-        let button = crate::ui::regular_button(Button::new(id)).label(label);
-        let button = if selected { button.primary() } else { button };
+    let mode = |id, choice: Mode| {
+        let button = crate::ui::regular_button(Button::new(id)).label(choice.label(en));
+        let button = if selected == choice {
+            button.primary()
+        } else {
+            button
+        };
         button
-            .disabled(busy)
+            .disabled(mode_busy || !choice.available())
             .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                app.set_rtt_usb_mode(want_usb, cx)
+                app.set_rtt_mode(choice, cx)
             }))
     };
-    let bridge = mode(
-        "rtt-mode-bridge",
-        if en { "J-Link Bridge" } else { "J-Link 桥接" },
-        !use_usb,
-        false,
-    );
-    let direct = mode(
-        "rtt-mode-usb",
-        if en { "USB Direct" } else { "USB 直连" },
-        use_usb,
-        true,
-    );
+    let modes = line()
+        .gap(px(space::SM))
+        .flex_wrap()
+        .child(mode("rtt-mode-usb", Mode::Auto))
+        .child(mode("rtt-mode-probe-rs", Mode::ProbeRs))
+        .child(mode("rtt-mode-segger-native", Mode::SeggerNative))
+        .child(mode("rtt-mode-bridge", Mode::Bridge));
     col()
         .size_full()
         .p(px(space::MD))
@@ -5177,9 +5192,9 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                         )
                         .child(text("RTT", t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD)),
                 )
-                .child(line().gap(px(space::SM)).child(bridge).child(direct))
+                .child(modes)
                 .children(
-                    usb.filter(|draft| draft.mode_usb)
+                    usb.filter(|draft| draft.mode.is_usb())
                         .map(|draft| draft.page(busy, t, en, cx)),
                 )
                 .children((!use_usb).then(|| {
@@ -5209,6 +5224,7 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                         )
                 }))
                 .children(error.map(|error| text(error, t.danger)))
+                .children(native_hint.map(|hint| text(hint, t.ink_muted)))
                 .children(driver_hint.map(|hint| {
                     col().gap(px(space::SM)).child(text(hint,t.ink_muted)).child(
                         line().justify_end().child(crate::ui::regular_button(Button::new("rtt-driver-guide"))

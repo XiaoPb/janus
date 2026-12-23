@@ -2,6 +2,9 @@
 #![allow(dead_code)] // Pure contract symbols not all needed by this fixture.
 #[path = "../src/rtt_vendor_contract.rs"]
 mod rtt_vendor_contract;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../src/rtt_vendor_parent_unix.rs"]
+mod rtt_vendor_parent;
 #[path = "../src/rtt_vendor_process.rs"]
 mod rtt_vendor_process;
 use rtt_vendor_contract::{Config, Frame, Opcode, OpenRequest};
@@ -12,7 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const HELLO: [u8; 16] = *b"JRTT-MOCK-V2-001";
+const HELLO: [u8; 16] = *b"JRTT-MOCK-V3-001";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -23,6 +26,10 @@ fn start(mode: &str) -> std::io::Result<WorkerProcess> {
     WorkerProcess::spawn(command, HELLO, START_TIMEOUT)
 }
 fn peer(mode: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if rtt_vendor_parent::verify().is_err() {
+        std::process::exit(87);
+    }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let mut challenge = [0; 16];
@@ -73,6 +80,19 @@ fn peer(mode: &str) {
                 vec![0, 2, 0, 0, 0] // partial local acknowledgement
             }
             Opcode::Close => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if mode == "fork-hold" {
+                    // Synthetic, time-bounded descendant holds inherited fd on fork.
+                    // No executable, network, or hardware is accessed by it.
+                    let pid = unsafe { libc::fork() };
+                    assert!(pid >= 0);
+                    if pid == 0 {
+                        unsafe {
+                            libc::sleep(2);
+                            libc::_exit(0);
+                        }
+                    }
+                }
                 if mode == "close-fail" {
                     vec![1, 255, 255, 255, 255]
                 } else {
@@ -123,11 +143,39 @@ fn peer(mode: &str) {
     }
 }
 fn normal() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--janus-test-only-peer", "normal"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(87),
+            "manual worker invocation must fail before protocol hello"
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut p = start("fork-hold").unwrap();
+        let start = Instant::now();
+        assert!(p.close(IO_TIMEOUT, SHORT_TIMEOUT).is_err());
+        let exit = p.finish(Duration::ZERO).unwrap();
+        assert!(!exit.clean_pipe && !exit.forced && exit.status.success());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "inherited socket must not stall cleanup"
+        );
+    }
     let mut p = start("normal").unwrap();
     let request = OpenRequest {
         profile_id: 1,
         expected_digest: [7; 32],
         expected_file: [8; 24],
+        explicit: true,
         vendor: 0x1366,
         product: 1,
         interface: None,
@@ -250,6 +298,7 @@ fn main() {
         assert!(matches!(
             mode.as_str(),
             "normal"
+                | "fork-hold"
                 | "bad-hello"
                 | "wrong-seq"
                 | "crash"

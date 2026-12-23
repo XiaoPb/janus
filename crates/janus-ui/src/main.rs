@@ -1,7 +1,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 fn main() {
-    #[cfg(all(windows, feature = "rtt-vendor-native"))]
+    #[cfg(all(
+        any(windows, target_os = "linux", target_os = "macos"),
+        feature = "rtt-vendor-native"
+    ))]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--janus-rtt-vendor-worker"))
     {

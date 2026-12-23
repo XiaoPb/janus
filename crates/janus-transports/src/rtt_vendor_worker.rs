@@ -4,7 +4,7 @@
 use super::rtt_vendor_contract as wire;
 use std::io::{self, Read, Write};
 use wire::{Catalog, Config, Error, Frame, Opcode, OpenRequest, Session, Vendor};
-pub const HELLO: [u8; 16] = *b"JANUS-RTT-V2-001";
+pub const HELLO: [u8; 16] = *b"JANUS-RTT-V3-001";
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid RTT worker request")
 }

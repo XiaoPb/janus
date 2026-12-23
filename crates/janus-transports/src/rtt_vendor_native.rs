@@ -1,10 +1,19 @@
 //! Installed-only SEGGER RTT adapter. No profile may be activated until vendor
 //! permission, exact ABI, pre-open firmware, attach/close and dependency evidence
 //! are approved. This module contains no user hardware identity or test path.
+use super::rtt_vendor_contract as wire;
+#[cfg(unix)]
+use super::rtt_vendor_unix as discovery;
+#[cfg(windows)]
 use super::{
-    rtt_vendor_contract as wire, rtt_vendor_discovery::windows_observation as discovery,
-    rtt_vendor_policy as policy, windows_driver,
+    rtt_vendor_discovery::windows_observation as discovery, rtt_vendor_policy as policy,
+    windows_driver,
 };
+#[cfg(unix)]
+use discovery::ProbeReservation;
+#[cfg(unix)]
+use libloading::os::unix::Library;
+#[cfg(windows)]
 use libloading::os::windows::Library;
 use probe_rs::probe::list::Lister;
 use std::{
@@ -56,7 +65,9 @@ pub(super) struct NativeVendor {
     // A halt observation before verified target data and at stop must agree.
     was_halted: Option<bool>,
 }
+#[cfg(windows)]
 struct ProbeReservation(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
 impl ProbeReservation {
     fn take(serial: u32) -> Result<Self, Error> {
         use sha2::{Digest, Sha256};
@@ -85,6 +96,7 @@ impl ProbeReservation {
         Ok(Self(mutex))
     }
 }
+#[cfg(windows)]
 impl Drop for ProbeReservation {
     fn drop(&mut self) {
         use windows::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
@@ -92,6 +104,7 @@ impl Drop for ProbeReservation {
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
+#[cfg(windows)]
 fn reject_redirect() -> Result<(), Error> {
     use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::w};
     // The OS can redirect even an absolute LoadLibrary path using an exe.local
@@ -121,10 +134,12 @@ fn same_probe(request: &OpenRequest, fixture: bool) -> bool {
     let Some(p) = matching.next() else {
         return false;
     };
-    matching.next().is_none()
+    let exact = matching.next().is_none()
         && p.product_id == request.product
         && p.interface == request.interface
-        && p.serial_number.as_deref() == Some(request.usb_serial.as_str())
+        && p.serial_number.as_deref() == Some(request.usb_serial.as_str());
+    #[cfg(windows)]
+    return exact
         && (windows_driver::query_vendor_binding(
             request.vendor,
             request.product,
@@ -132,7 +147,7 @@ fn same_probe(request: &OpenRequest, fixture: bool) -> bool {
             request.interface,
         )
         .is_some()
-            || (fixture
+            || ((fixture || request.explicit)
                 && windows_driver::query(
                     request.vendor,
                     request.product,
@@ -140,7 +155,12 @@ fn same_probe(request: &OpenRequest, fixture: bool) -> bool {
                     request.interface,
                 )
                 .status
-                    == janus_core::diagnostic::DriverStatus::Compatible))
+                    == janus_core::diagnostic::DriverStatus::Compatible));
+    #[cfg(unix)]
+    {
+        let _ = fixture;
+        exact && request.explicit
+    }
 }
 fn status(f: Query) -> Result<bool, ()> {
     match unsafe { [f(), f(), f()] } {
@@ -153,7 +173,7 @@ fn rc(value: i32) -> Result<(), ()> {
     if value < 0 { Err(()) } else { Ok(()) }
 }
 fn checked_command(call: Cmd, command: &[u8]) -> Result<(), ()> {
-    let mut error = [0i8; 1024];
+    let mut error = [0 as c_char; 1024];
     let actual = unsafe {
         call(
             command.as_ptr().cast(),
@@ -167,7 +187,7 @@ fn checked_command(call: Cmd, command: &[u8]) -> Result<(), ()> {
         Ok(())
     }
 }
-fn bounded_text(buf: &[i8]) -> Result<String, ()> {
+fn bounded_text(buf: &[c_char]) -> Result<String, ()> {
     let Some(n) = buf.iter().position(|x| *x == 0) else {
         return Err(());
     };
@@ -189,15 +209,27 @@ impl NativeVendor {
     }
     fn verified_impl(request: &OpenRequest, fixture: bool) -> Result<Self, Error> {
         // No profile, no filesystem discovery, PnP probe or DLL execution.
+        #[cfg(windows)]
         let profile = policy::profile_by_id(request.profile_id).ok_or(Error::Unverified)?;
+        #[cfg(unix)]
+        let profile = discovery::profile(request.profile_id).ok_or(Error::Unverified)?;
         if !request.config.valid() || !same_probe(request, fixture) {
             return Err(Error::Unverified);
-        };
+        }
         let reservation = ProbeReservation::take(request.config.serial)?;
+        #[cfg(windows)]
         let guard =
             discovery::prepare_vendor_profile(profile.file_version(), &profile.certificate())
                 .map_err(|_| Error::Unverified)?;
+        #[cfg(unix)]
+        let guard = discovery::prepare(profile, Some(request.expected_digest))
+            .map_err(|_| Error::Unverified)?;
+        #[cfg(windows)]
         guard.revalidate().map_err(|_| Error::Unverified)?;
+        #[cfg(unix)]
+        guard
+            .verify_mapped_identity(guard.path())
+            .map_err(|_| Error::Unverified)?;
         let expected = request
             .expected_digest
             .iter()
@@ -211,40 +243,53 @@ impl NativeVendor {
         // Actual Windows worker should restrict all later dynamic resolutions to
         // System32. The reviewed profile must prove the selected DLL works under
         // that restriction. Never search CWD/PATH or unsigned companion modules.
-        reject_redirect()?;
-        use windows::Win32::System::LibraryLoader::{
-            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
-        };
-        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }
-            .map_err(|_| Error::Unverified)?;
-        let lib = unsafe { Library::load_with_flags(guard.path(), 0x800) }
-            .map_err(|_| Error::Unverified)?;
-        let raw = lib.into_raw();
-        let lib = unsafe { Library::from_raw(raw) };
-        let mut name = [0u16; 32768];
-        let n = unsafe {
-            windows::Win32::System::LibraryLoader::GetModuleFileNameW(
-                Some(windows::Win32::Foundation::HMODULE(raw as *mut c_void)),
-                &mut name,
-            )
-        } as usize;
-        if n == 0 || n >= name.len() {
-            return Err(Error::Unverified);
-        }
-        use std::os::windows::ffi::OsStringExt;
-        guard
-            .verify_mapped_file(&std::path::PathBuf::from(std::ffi::OsString::from_wide(
-                &name[..n],
-            )))
-            .map_err(|_| Error::Unverified)?;
-        macro_rules! sym {
-            ($name:literal,$ty:ty) => {
-                *unsafe { lib.get::<$ty>(concat!($name, "\0").as_bytes()) }
-                    .map_err(|_| Error::Unverified)?
+        #[cfg(windows)]
+        let lib = {
+            reject_redirect()?;
+            use windows::Win32::System::LibraryLoader::{
+                LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
             };
+            unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map_err(|_| Error::Unverified)?;
+            let lib = unsafe { Library::load_with_flags(guard.path(), 0x800) }
+                .map_err(|_| Error::Unverified)?;
+            let raw = lib.into_raw();
+            let lib = unsafe { Library::from_raw(raw) };
+            let mut name = [0u16; 32768];
+            let n = unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleFileNameW(
+                    Some(windows::Win32::Foundation::HMODULE(raw as *mut c_void)),
+                    &mut name,
+                )
+            } as usize;
+            if n == 0 || n >= name.len() {
+                return Err(Error::Unverified);
+            }
+            use std::os::windows::ffi::OsStringExt;
+            guard
+                .verify_mapped_file(&std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                    &name[..n],
+                )))
+                .map_err(|_| Error::Unverified)?;
+            lib
+        };
+        #[cfg(unix)]
+        let lib = discovery::load(&guard)?;
+        macro_rules! sym {
+            ($name:literal,$ty:ty) => {{
+                let symbol = *unsafe { lib.get::<$ty>(concat!($name, "\0").as_bytes()) }
+                    .map_err(|_| Error::Unverified)?;
+                #[cfg(unix)]
+                discovery::verify_symbol(&guard, symbol as *const c_void)?;
+                symbol
+            }};
         }
         let version = sym!("JLINKARM_GetDLLVersion", Query);
-        if unsafe { version() } != profile.library().version as i32 {
+        #[cfg(windows)]
+        let expected_version = profile.library().version;
+        #[cfg(unix)]
+        let expected_version = profile.version;
+        if unsafe { version() } != expected_version as i32 {
             return Err(Error::Unverified);
         };
         Ok(Self {
@@ -302,8 +347,8 @@ impl Vendor for NativeVendor {
                 }
             }
             Stage::VerifyFirmware => {
-                let mut actual = [0i8; 1024];
-                let mut expected = [0i8; 1024];
+                let mut actual = [0 as c_char; 1024];
+                let mut expected = [0 as c_char; 1024];
                 unsafe { (self.firmware)(actual.as_mut_ptr(), actual.len() as i32) };
                 let text = bounded_text(&actual)?;
                 let (prefix, _) = text.split_once("compiled").ok_or(())?;

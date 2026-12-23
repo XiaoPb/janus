@@ -10,12 +10,57 @@ use gpui_kit::{
     relative,
 };
 use janus_services::rtt::{
-    Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_SPEED_KHZ, MIN_SPEED_KHZ, ProbeChoice,
-    ProbeId, RateInfo,
+    Backend, Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_SPEED_KHZ, MIN_SPEED_KHZ,
+    ProbeChoice, ProbeId, RateInfo,
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Auto,
+    ProbeRs,
+    SeggerNative,
+    Bridge,
+}
+impl Mode {
+    pub(crate) fn is_usb(self) -> bool {
+        self != Self::Bridge
+    }
+    pub(crate) fn available(self) -> bool {
+        self != Self::SeggerNative || janus_services::rtt::vendor_backend_available()
+    }
+    fn backend(self) -> Option<Backend> {
+        match self {
+            Self::Auto => Some(Backend::Auto),
+            Self::ProbeRs => Some(Backend::ProbeRs),
+            Self::SeggerNative => Some(Backend::SeggerNative),
+            Self::Bridge => None,
+        }
+    }
+    fn permits_target(self, core: usize, location: &Location) -> bool {
+        match self {
+            Self::Bridge => false,
+            Self::SeggerNative => {
+                core == 0
+                    && matches!(location, Location::Address(addr) if *addr != 0 && *addr % 4 == 0 && u32::try_from(*addr).is_ok())
+            }
+            _ => true,
+        }
+    }
+    pub(crate) fn label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Auto, true) => "Auto USB",
+            (Self::Auto, false) => "USB 自动",
+            (Self::ProbeRs, _) => "probe-rs",
+            (Self::SeggerNative, true) => "SEGGER Native",
+            (Self::SeggerNative, false) => "SEGGER 原厂",
+            (Self::Bridge, true) => "J-Link Bridge",
+            (Self::Bridge, false) => "J-Link 桥接",
+        }
+    }
+}
 pub(crate) struct Draft {
-    pub mode_usb: bool,
+    pub mode: Mode,
     pub defmt: bool,
     initial_scan_queued: bool,
     scanning: bool,
@@ -136,7 +181,7 @@ impl Draft {
             }),
         );
         Self {
-            mode_usb: true,
+            mode: Mode::Auto,
             defmt: false,
             initial_scan_queued: false,
             scanning: false,
@@ -159,7 +204,7 @@ impl Draft {
     }
 
     fn needs_initial_scan(&self) -> bool {
-        self.mode_usb && !self.scanning && !self.scanned && !self.reading_channels
+        self.mode.is_usb() && !self.scanning && !self.scanned && !self.reading_channels
     }
 
     fn queue_initial_scan(&mut self) -> bool {
@@ -186,17 +231,31 @@ impl Draft {
         if chip.is_empty() {
             return None;
         }
+        let core = self.core.read(cx).value().trim().parse().ok()?;
+        let location = parse_location(self.location.read(cx).value().trim())?;
+        let probe = self.probe.clone()?;
+        if !self.mode.available()
+            || !self.mode.permits_target(core, &location)
+            || (self.mode == Mode::SeggerNative && !probe.supports_vendor_native())
+        {
+            return None;
+        }
         Some(Config {
-            probe: self.probe.clone()?,
+            backend: self.mode.backend()?,
+            probe,
             chip,
-            core: self.core.read(cx).value().trim().parse().ok()?,
+            core,
             speed_khz: parse_speed(self.speed.read(cx).value().trim())?,
-            location: parse_location(self.location.read(cx).value().trim())?,
+            location,
             up: None,
             additional_up: Vec::new(),
             down: None,
-            allow_vendor_fallback: true,
+            allow_vendor_fallback: self.mode != Mode::ProbeRs,
         })
+    }
+
+    pub(crate) fn mode_busy(&self) -> bool {
+        self.scanning || self.reading_channels || self.elf.pending()
     }
 
     pub fn config(&self, cx: &Cx<'_>) -> Option<Config> {
@@ -258,7 +317,7 @@ impl Draft {
                 };
                 if app.route != Route::Rtt
                     || app.devices_ui.active_tab("rtt").is_some()
-                    || !draft.mode_usb
+                    || !draft.mode.is_usb()
                     || draft.reading_channels
                     || draft.elf.pending()
                     || net.busy.contains(&Route::Rtt)
@@ -289,7 +348,17 @@ impl Draft {
         let w = move |zh, english| if en { english } else { zh };
         let busy = busy || self.reading_channels || self.elf.pending();
         let invalid_speed = parse_speed(self.speed.read(cx).value().trim()).is_none();
-        let invalid_location = parse_location(self.location.read(cx).value().trim()).is_none();
+        let native = self.mode == Mode::SeggerNative;
+        let invalid_location =
+            parse_location(self.location.read(cx).value().trim()).is_none_or(|location| {
+                self.core
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse()
+                    .ok()
+                    .is_none_or(|core| !self.mode.permits_target(core, &location))
+            });
         let field = |label: &'static str, value: &Entity<InputState>| {
             col()
                 .flex_1()
@@ -368,21 +437,25 @@ impl Draft {
                 let quick = location_input.clone();
                 let manual = location_input.clone();
                 let file = open_file.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("Auto")
-                        .checked(current == Some(Location::Auto))
-                        .on_click(move |_, window, cx| {
-                            auto.update(cx, |input, cx| input.set_value("Auto", window, cx))
-                        }),
-                );
-                let quick_label = w("快速定位", "Quick locate");
-                menu = menu.item(
-                    PopupMenuItem::new(quick_label)
-                        .checked(current == Some(Location::Quick))
-                        .on_click(move |_, window, cx| {
-                            quick.update(cx, |input, cx| input.set_value(quick_label, window, cx))
-                        }),
-                );
+                if !native {
+                    menu = menu.item(
+                        PopupMenuItem::new("Auto")
+                            .checked(current == Some(Location::Auto))
+                            .on_click(move |_, window, cx| {
+                                auto.update(cx, |input, cx| input.set_value("Auto", window, cx))
+                            }),
+                    );
+                    let quick_label = w("快速定位", "Quick locate");
+                    menu = menu.item(
+                        PopupMenuItem::new(quick_label)
+                            .checked(current == Some(Location::Quick))
+                            .on_click(move |_, window, cx| {
+                                quick.update(cx, |input, cx| {
+                                    input.set_value(quick_label, window, cx)
+                                })
+                            }),
+                    );
+                }
                 menu = menu.item(
                     PopupMenuItem::new(w("手动输入 (0x…)", "Enter hex address (0x…)"))
                         .checked(!elf_selected && matches!(current, Some(Location::Address(_))))
@@ -414,6 +487,15 @@ impl Draft {
                 .disabled(busy)
                 .suffix(location_menu),
         );
+        let location = location.children((native && invalid_location).then(|| {
+            text(
+                w(
+                    "原厂后端需要核 0 和明确地址",
+                    "Native requires core 0 and an explicit address",
+                ),
+                t.danger,
+            )
+        }));
         let location = location.children(match &self.elf {
             ElfSelection::Pending => Some(text(
                 w("正在读取 ELF/AXF…", "Reading ELF/AXF…"),
@@ -481,7 +563,7 @@ impl Draft {
                                 return;
                             };
                             if app.route != Route::Rtt
-                                || !draft.mode_usb
+                                || !draft.mode.is_usb()
                                 || draft.reading_channels
                                 || draft.elf.pending()
                                 || net.busy.contains(&Route::Rtt)
@@ -580,7 +662,7 @@ impl Draft {
                     if let Some(net) = app.devices_ui.network.as_mut()
                         && !net.busy.contains(&Route::Rtt)
                         && let Some(draft) = net.rtt_usb.as_mut()
-                        && draft.mode_usb
+                        && draft.mode.is_usb()
                         && !draft.reading_channels
                     {
                         draft.defmt = !draft.defmt;
@@ -590,7 +672,12 @@ impl Draft {
         let inspect = crate::ui::regular_button(Button::new("rtt-read-channels"))
             .label(w("读取通道", "Read channels"))
             .disabled(
-                busy || self.scanning || self.probe.is_none() || invalid_speed || invalid_location,
+                native
+                    || busy
+                    || self.scanning
+                    || self.probe.is_none()
+                    || invalid_speed
+                    || invalid_location,
             )
             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                 app.inspect_rtt_channels(cx)
@@ -711,7 +798,8 @@ fn toggle_extra_up(channels: Vec<u8>, primary: Option<u8>, n: u8) -> Option<Vec<
 }
 
 fn same_target(a: &Config, b: &Config) -> bool {
-    a.probe == b.probe
+    a.backend == b.backend
+        && a.probe == b.probe
         && a.chip == b.chip
         && a.core == b.core
         && a.location == b.location
@@ -1028,7 +1116,7 @@ impl JanusApp {
             return None;
         }
         let draft = self.devices_ui.network.as_ref()?.rtt_usb.as_ref()?;
-        if !draft.mode_usb {
+        if !draft.mode.is_usb() {
             return None;
         }
         let catalog = draft.channel_catalog(cx)?;
@@ -1052,8 +1140,11 @@ impl JanusApp {
         ))
     }
 
-    pub(crate) fn set_rtt_usb_mode(&mut self, usb: bool, cx: &mut Cx<'_>) {
-        if self.route != Route::Rtt || self.devices_ui.active_tab("rtt").is_some() {
+    pub(crate) fn set_rtt_mode(&mut self, mode: Mode, cx: &mut Cx<'_>) {
+        if self.route != Route::Rtt
+            || self.devices_ui.active_tab("rtt").is_some()
+            || !mode.available()
+        {
             return;
         }
         let Some(net) = self.devices_ui.network.as_mut() else {
@@ -1065,12 +1156,18 @@ impl JanusApp {
         let Some(draft) = net.rtt_usb.as_mut() else {
             return;
         };
-        if draft.mode_usb == usb || draft.reading_channels || draft.elf.pending() {
+        if draft.mode == mode || draft.mode_busy() {
             return;
         }
-        draft.mode_usb = usb;
+        draft.mode = mode;
+        draft.catalog = None;
+        draft.probe = None;
+        draft.probes.clear();
+        draft.scanned = false;
+        draft.initial_scan_queued = false;
+        draft.extra_open = false;
         net.errors.remove(&Route::Rtt);
-        if usb {
+        if mode.is_usb() {
             self.scan_rtt_probes(cx);
         }
         cx.notify();
@@ -1089,7 +1186,7 @@ impl JanusApp {
         let Some(draft) = net
             .rtt_usb
             .as_mut()
-            .filter(|d| d.mode_usb && !d.elf.pending() && !d.reading_channels)
+            .filter(|d| d.mode.is_usb() && !d.elf.pending() && !d.reading_channels)
         else {
             return;
         };
@@ -1153,7 +1250,8 @@ impl JanusApp {
                 else {
                     return;
                 };
-                if !active || busy || !draft.mode_usb || field.read(cx).value().trim() != "0x" {
+                if !active || busy || !draft.mode.is_usb() || field.read(cx).value().trim() != "0x"
+                {
                     draft.elf = ElfSelection::Cancelled;
                 } else if let ElfSelection::Resolved { address, .. } = &result {
                     let value = address_text(*address);
@@ -1178,7 +1276,8 @@ impl JanusApp {
         let Some(draft) = net.rtt_usb.as_mut() else {
             return;
         };
-        if !draft.mode_usb
+        if !draft.mode.is_usb()
+            || draft.mode == Mode::SeggerNative
             || draft.scanning
             || draft.reading_channels
             || draft.elf.pending()
@@ -1208,7 +1307,7 @@ impl JanusApp {
                     return;
                 };
                 draft.reading_channels = false;
-                if draft.mode_usb
+                if draft.mode.is_usb()
                     && draft
                         .target(cx)
                         .is_some_and(|current| same_target(&current, &target))
@@ -1246,7 +1345,7 @@ impl JanusApp {
         let Some(draft) = net.rtt_usb.as_mut() else {
             return;
         };
-        if !draft.mode_usb
+        if !draft.mode.is_usb()
             || draft.scanning
             || draft.reading_channels
             || draft.elf.pending()
@@ -1254,13 +1353,18 @@ impl JanusApp {
         {
             return;
         }
+        let mode = draft.mode;
+        let field = draft.location.clone();
         draft.scanning = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let probes = cx
+            let mut probes = cx
                 .background_executor()
                 .spawn(async { janus_services::rtt::list_probes() })
                 .await;
+            if mode == Mode::SeggerNative {
+                probes.retain(|p| p.id.supports_vendor_native());
+            }
             let _ = this.update(cx, |app, cx| {
                 let Some(draft) = app
                     .devices_ui
@@ -1270,6 +1374,9 @@ impl JanusApp {
                 else {
                     return;
                 };
+                if draft.mode != mode || draft.location != field {
+                    return;
+                }
                 draft.scanning = false;
                 draft.scanned = true;
                 let next = probe_selection(draft.probe.as_ref(), probes.iter().map(|p| &p.id));
@@ -1331,7 +1438,11 @@ mod tests {
                     .rtt_usb
                     .as_mut()
                     .unwrap();
-                assert!(draft.mode_usb, "a new setup must start with USB Direct");
+                assert_eq!(
+                    draft.mode,
+                    Mode::Auto,
+                    "a new setup must start with Auto USB"
+                );
                 assert!(draft.config(cx).is_none());
                 assert!(!draft.scanning && !draft.scanned && !draft.reading_channels);
                 assert!(draft.probe.is_none() && draft.catalog.is_none());
@@ -1342,10 +1453,10 @@ mod tests {
                 // A route change before the deferred callback starts may
                 // consume the queue; returning can schedule the still-unscanned draft.
                 assert!(draft.queue_initial_scan());
-                draft.mode_usb = false;
+                draft.mode = Mode::Bridge;
                 assert!(!draft.take_initial_scan());
                 assert!(!draft.queue_initial_scan());
-                draft.mode_usb = true;
+                draft.mode = Mode::Auto;
                 assert!(draft.queue_initial_scan());
                 draft.scanning = true;
                 assert!(!draft.take_initial_scan());
@@ -1373,6 +1484,23 @@ mod tests {
             });
         });
     }
+    #[test]
+    fn backend_selection_is_explicit_and_native_requires_known_address() {
+        assert_eq!(Mode::default(), Mode::Auto);
+        assert_eq!(Mode::Auto.backend(), Some(Backend::Auto));
+        assert_eq!(Mode::ProbeRs.backend(), Some(Backend::ProbeRs));
+        assert_eq!(Mode::SeggerNative.backend(), Some(Backend::SeggerNative));
+        assert_eq!(Mode::Bridge.backend(), None);
+        assert!(!Mode::Bridge.is_usb());
+        assert!(Mode::Auto.permits_target(1, &Location::Auto));
+        assert!(Mode::ProbeRs.permits_target(1, &Location::Quick));
+        assert!(!Mode::SeggerNative.permits_target(1, &Location::Address(0x20001100)));
+        assert!(!Mode::SeggerNative.permits_target(0, &Location::Auto));
+        assert!(!Mode::SeggerNative.permits_target(0, &Location::Quick));
+        assert!(Mode::SeggerNative.permits_target(0, &Location::Address(0x20001100)));
+        assert!(!Mode::SeggerNative.permits_target(0, &Location::Address(0)));
+    }
+
     #[test]
     fn channel_form_layout_keeps_visible_labels_in_both_states() {
         // This checks the form's render topology; the hardware acceptance

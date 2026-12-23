@@ -5,7 +5,7 @@ use std::io;
 pub const MAX_IO: usize = 16 * 1024;
 pub const MAX_CHANNELS: usize = 16;
 pub const MAX_FRAME: usize = MAX_IO + 8;
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -383,8 +383,9 @@ impl<V: Vendor> Drop for Session<'_, V> {
 pub struct OpenRequest {
     pub profile_id: u32,
     pub expected_digest: [u8; 32],
-    /// The exact host-pinned NTFS volume/file identity. Never logged.
+    /// Exact host-pinned platform file identity. Never logged.
     pub expected_file: [u8; 24],
+    pub explicit: bool,
     pub vendor: u16,
     pub product: u16,
     pub interface: Option<u8>,
@@ -408,7 +409,7 @@ impl OpenRequest {
         }
         let c = &self.config;
         let mut out =
-            Vec::with_capacity(84 + c.additional_up.len() + c.device.len() + self.usb_serial.len());
+            Vec::with_capacity(85 + c.additional_up.len() + c.device.len() + self.usb_serial.len());
         out.extend(self.profile_id.to_le_bytes());
         out.extend(self.vendor.to_le_bytes());
         out.extend(self.product.to_le_bytes());
@@ -425,13 +426,19 @@ impl OpenRequest {
         out.push(self.usb_serial.len() as u8);
         out.extend(self.expected_digest);
         out.extend(self.expected_file);
+        out.push(u8::from(self.explicit));
         out.extend(&c.additional_up);
         out.extend(c.device.as_bytes());
         out.extend(self.usb_serial.as_bytes());
         Ok(out)
     }
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() < 84 || bytes[8] > 1 || (bytes[8] == 0 && bytes[9] != 0) || bytes[22] > 1 {
+        if bytes.len() < 85
+            || bytes[84] > 1
+            || bytes[8] > 1
+            || (bytes[8] == 0 && bytes[9] != 0)
+            || bytes[22] > 1
+        {
             return Err(invalid());
         }
         let more = usize::from(bytes[25]);
@@ -440,7 +447,7 @@ impl OpenRequest {
         if more > MAX_CHANNELS
             || name > 128
             || id_len > 16
-            || bytes.len() != 84 + more + name + id_len
+            || bytes.len() != 85 + more + name + id_len
         {
             return Err(invalid());
         }
@@ -448,10 +455,11 @@ impl OpenRequest {
             profile_id: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
             expected_digest: bytes[28..60].try_into().unwrap(),
             expected_file: bytes[60..84].try_into().unwrap(),
+            explicit: bytes[84] == 1,
             vendor: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
             product: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
             interface: (bytes[8] == 1).then_some(bytes[9]),
-            usb_serial: std::str::from_utf8(&bytes[84 + more + name..])
+            usb_serial: std::str::from_utf8(&bytes[85 + more + name..])
                 .map_err(|_| invalid())?
                 .to_owned(),
             config: Config {
@@ -461,8 +469,8 @@ impl OpenRequest {
                 inspect_only: bytes[22] == 1,
                 up: (bytes[23] != 255).then_some(bytes[23]),
                 down: (bytes[24] != 255).then_some(bytes[24]),
-                additional_up: bytes[84..84 + more].to_vec(),
-                device: std::str::from_utf8(&bytes[84 + more..84 + more + name])
+                additional_up: bytes[85..85 + more].to_vec(),
+                device: std::str::from_utf8(&bytes[85 + more..85 + more + name])
                     .map_err(|_| invalid())?
                     .to_owned(),
             },

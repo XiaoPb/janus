@@ -32,6 +32,12 @@ fn main() {
         println!("real vendor hardware fixture skipped (explicit local authorization required)");
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--janus-rtt-vendor-worker") {
+        // Real production host launches exactly this same executable. Use its
+        // production worker entry, not the fixture-only driver admission.
+        let result = janus_transports::rtt::vendor_worker_entry();
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     if std::env::args().nth(1).as_deref() == Some("--actual-worker") {
         rtt_vendor_parent::verify().expect("same-image pipe parent");
         let result = rtt_vendor_worker::serve(
@@ -88,6 +94,7 @@ fn main() {
         profile_id: profile.id(),
         expected_digest: digest,
         expected_file: guard.identity_key(),
+        explicit: true,
         vendor: probe.vendor_id,
         product: probe.product_id,
         interface: probe.interface,
@@ -103,8 +110,12 @@ fn main() {
             down: Some(0),
         },
     };
-    if std::env::var("JANUS_RTT_LAB_MODE").as_deref() == Ok("probe-rs") {
-        return native_probe_rs(&request);
+    match std::env::var("JANUS_RTT_LAB_MODE").as_deref() {
+        Ok("probe-rs") => return native_session(&request, janus_transports::rtt::Backend::ProbeRs),
+        Ok("segger-native-session") => {
+            return native_session(&request, janus_transports::rtt::Backend::SeggerNative);
+        }
+        _ => (),
     }
     let mut prior = None;
     for iteration in 0..2 {
@@ -199,7 +210,10 @@ fn main() {
     }
 }
 #[cfg(windows)]
-fn native_probe_rs(request: &rtt_vendor_contract::OpenRequest) {
+fn native_session(
+    request: &rtt_vendor_contract::OpenRequest,
+    backend: janus_transports::rtt::Backend,
+) {
     use janus_core::Direction;
     use janus_transports::{
         rtt,
@@ -216,9 +230,14 @@ fn native_probe_rs(request: &rtt_vendor_contract::OpenRequest) {
     let probes = rtt::list_probes();
     assert_eq!(probes.len(), 1, "only exact previously checked fixture");
     let cfg = rtt::Config {
+        backend,
         probe: probes[0].id.clone(),
-        chip: std::env::var("JANUS_RTT_LAB_PROBE_RS_CHIP")
-            .expect("exact native probe-rs chip database name"),
+        chip: if backend == rtt::Backend::SeggerNative {
+            request.config.device.clone()
+        } else {
+            std::env::var("JANUS_RTT_LAB_PROBE_RS_CHIP")
+                .expect("exact native probe-rs chip database name")
+        },
         core: 0,
         speed_khz: request.config.speed_khz,
         location: rtt::Location::Address(u64::from(request.config.address)),
@@ -249,7 +268,7 @@ fn native_probe_rs(request: &rtt_vendor_contract::OpenRequest) {
                     }
                     opened = true;
                     println!(
-                        "ordinary probe-rs open {} ms",
+                        "{backend:?} production session open {} ms",
                         started.elapsed().as_millis()
                     );
                 }
@@ -291,14 +310,14 @@ fn native_probe_rs(request: &rtt_vendor_contract::OpenRequest) {
                 && raw[2].contains(&255)
             {
                 println!(
-                    "ordinary probe-rs PONG and 3Up actual RX {:?}; no DLL report",
+                    "{backend:?} production session PONG and 3Up actual RX {:?}",
                     raw.iter().map(Vec::len).collect::<Vec<_>>()
                 );
                 return Ok(());
             }
         }
         Err(format!(
-            "ordinary probe-rs RTT timeout: opened={opened} submitted={submitted} tx={tx} rx={:?} pong={} binary00={} binaryff={}",
+            "{backend:?} RTT timeout: opened={opened} submitted={submitted} tx={tx} rx={:?} pong={} binary00={} binaryff={}",
             raw.iter().map(Vec::len).collect::<Vec<_>>(),
             raw[0].windows(10).any(|b| b == b"event=PONG"),
             raw[2].contains(&0),
@@ -316,8 +335,13 @@ fn native_probe_rs(request: &rtt_vendor_contract::OpenRequest) {
     }
     result.unwrap();
     assert!(closed);
-    assert_eq!(FALLBACKS.load(Ordering::Relaxed), 0);
-    println!("ordinary probe-rs confirmed closed");
+    let reports = FALLBACKS.load(Ordering::Relaxed);
+    if backend == rtt::Backend::SeggerNative {
+        assert!(reports > 0);
+    } else {
+        assert_eq!(reports, 0);
+    }
+    println!("{backend:?} confirmed closed; native diagnostic reports={reports}");
 }
 #[cfg(not(windows))]
 fn main() {
