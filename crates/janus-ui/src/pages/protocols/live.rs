@@ -393,11 +393,15 @@ impl Editor {
     }
 }
 impl ProtocolPanel {
+    pub(super) fn is_live_library(&self) -> bool {
+        self.live.desk.current().is_none()
+    }
     pub(crate) fn dismiss_previews(&mut self) {
         self.live.preview = None;
         self.live.desk.clear_tickets();
     }
     pub(crate) fn retire_live(&mut self, id: u64) {
+        self.modbus.retire(id);
         self.live.desk.disconnect(id);
         self.live.applied.remove(&id);
         self.live.sidebars.remove(&id);
@@ -724,6 +728,9 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     if let Some(tab) = e.desk.current() {
         return workspace::render(app, tab, t, cx);
     }
+    if app.protocol_panel.modbus.shown {
+        return modbus::render(app, t, cx);
+    }
     let options = targets(app);
     let active = e
         .target
@@ -877,7 +884,11 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     if matches!(e.id, "gh-uprotocol" | "gh-rpc") {
         card = card.child(declaration::controls(app, t, cx));
     }
-    let mut root = stack().w_full().gap(px(space::MD)).child(card);
+    let mut root = stack()
+        .w_full()
+        .gap(px(space::MD))
+        .child(modbus::switcher(app, t, cx))
+        .child(card);
     if !gh_sources.is_empty() {
         let mut bar = row()
             .flex_wrap()

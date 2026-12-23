@@ -476,10 +476,13 @@ impl JanusApp {
                     view.poll_uart_modem_indicators(Instant::now());
                     let events =
                         view.drain_event_slice(Instant::now(), cx.background_executor().now());
+                    let modbus_changed =
+                        !view.is_mock() && view.service.modbus_tick(Instant::now());
                     if (!view.is_mock()
                         && (view.validate_live_repeats(cx)
                             | view.service.automation_tick_non_timers(Instant::now())))
                         | (view.is_mock() && view.devices_ui.tick(cx))
+                        | (modbus_changed && view.route == Route::Protocols)
                         | show_clock
                     {
                         cx.notify();

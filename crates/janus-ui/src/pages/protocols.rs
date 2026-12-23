@@ -21,6 +21,7 @@ use crate::{
 mod parity;
 use parity::View;
 mod live;
+mod modbus;
 pub(crate) use live::{
     TargetCaption, applied_protocol_name, live_library, protocol_display_name, protocol_sidebar,
     target_captions, waveform_action,
@@ -38,6 +39,7 @@ use janus_services::{
 /// The model deliberately has no reference to a transport or a real session.
 pub struct ProtocolPanel {
     live: live::Editor,
+    modbus: modbus::Editor,
     scope: Scope,
     receive: Entity<InputState>,
     command: Entity<InputState>,
@@ -74,6 +76,7 @@ impl ProtocolPanel {
             field: Field::default(),
             staged: None,
             live: live::Editor::new(window, cx),
+            modbus: modbus::Editor::new(window, cx),
             scope: Scope::default(),
             receive,
             command,
