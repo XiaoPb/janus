@@ -230,6 +230,20 @@ fn invalid_destinations_rejected_before_bind() {
     );
 }
 
+// Keep the actual fallback assertions type-checked on all test targets;
+// on non-Darwin systems no error can enter the fallback path.
+fn native_macos_message_limit(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        error.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 #[test]
 fn ipv6_loopback_when_available_and_large_datagram_not_truncated() {
     let bind: SocketAddr = "[::1]:0".parse().unwrap();
@@ -249,9 +263,71 @@ fn ipv6_loopback_when_available_and_large_datagram_not_truncated() {
     let (local, mut session) = listener(bind, Some(peer_addr), true);
     let events = session.take_events().unwrap();
     open(&mut session, &events);
-    let bytes = vec![0xA5; 65507];
-    assert_eq!(peer.send_to(&bytes, local).unwrap(), bytes.len());
+    let maximum = vec![0xA5; 65_507];
+    let bytes = match peer.send_to(&maximum, local) {
+        Ok(n) => {
+            assert_eq!(n, maximum.len());
+            maximum
+        }
+        // On Darwin a configured socket buffer or route can reject a legal
+        // UDP payload before the receiver sees any bytes. Do not change sysctl
+        // or split packets to manufacture a successful test. Only the exact
+        // native EMSGSIZE response permits this platform-specific branch.
+        Err(error) if native_macos_message_limit(&error) => {
+            eprintln!("native IPv6 loopback 65507-byte send rejected: {error}");
+            assert_eq!(session.stats(), (0, 0));
+            assert!(events.try_recv().is_err());
+            let id = session.send(SendRequest::bytes(maximum)).unwrap();
+            assert_eq!(
+                events.recv_timeout(WAIT).unwrap(),
+                Event::SendFailed {
+                    request_id: id,
+                    error: TransportError::Io(error.kind(), error.to_string()),
+                }
+            );
+            assert_eq!(session.stats(), (0, 0), "failed TX is not counted");
+            assert_eq!(session.state(), State::Open);
+            peer.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let mut no_packet = [0u8; 1];
+            let no_packet = peer.recv_from(&mut no_packet).unwrap_err();
+            assert!(matches!(
+                no_packet.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            assert!(
+                events.try_recv().is_err(),
+                "no duplicate completion or automatic retry"
+            );
+            let smaller = vec![0x5A; 8_192];
+            assert_eq!(peer.send_to(&smaller, local).unwrap(), smaller.len());
+            smaller
+        }
+        Err(error) => panic!("unexpected IPv6 maximum datagram send error: {error}"),
+    };
     received(&events, peer_addr, &bytes);
+    // Verify the full payload in both directions, not just RX. The same
+    // native buffer limits apply to Janus as to the independent socket.
+    peer.set_read_timeout(Some(WAIT)).unwrap();
+    let id = session.send(SendRequest::bytes(bytes.as_slice())).unwrap();
+    let mut reply = vec![0u8; 65_535];
+    let (n, source) = peer.recv_from(&mut reply).unwrap();
+    assert_eq!(source, local);
+    assert_eq!(&reply[..n], bytes.as_slice());
+    let Event::Data {
+        packet,
+        request_id: Some(got),
+    } = events.recv_timeout(WAIT).unwrap()
+    else {
+        panic!("expected one successful local datagram completion")
+    };
+    assert_eq!(got, id);
+    assert_eq!(packet.route, Route::UdpPeer(peer_addr));
+    assert_eq!(packet.direction, Direction::Tx);
+    assert_eq!(packet.boundary, Boundary::Datagram);
+    assert_eq!(&*packet.payload, bytes.as_slice());
+    assert_eq!(session.stats(), (bytes.len() as u64, bytes.len() as u64));
+    assert!(events.try_recv().is_err(), "one completion per send");
     close(&session, &events);
 }
 
