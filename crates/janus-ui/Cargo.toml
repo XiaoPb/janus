@@ -81,6 +81,7 @@ objc2-uniform-type-identifiers = { version = "=0.3.2", default-features = false,
 raw-window-handle = "=0.6.2"
 
 [dev-dependencies]
+janus-services = { workspace = true, features = ["test-fixtures"] }
 # The real-file cross-platform fixture hashes its source before and after import.
 sha2 = "=0.10.9"
 janus-transports.workspace = true

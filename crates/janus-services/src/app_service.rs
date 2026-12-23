@@ -839,6 +839,14 @@ impl AppService {
         self.devices.live_session(key)
     }
 
+    /// Fixture-only instantaneous L0 waterline. This neither drains nor
+    /// prioritizes events; state, byte counters and wakes can lead this queue.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn fixture_queued_l0_events(&self, key: crate::SessionKey) -> Option<usize> {
+        self.devices.fixture_queued_l0_events(key)
+    }
+
     pub fn capabilities(&self, id: DeviceId) -> Option<&crate::Capabilities> {
         self.devices.capabilities(id)
     }

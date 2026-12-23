@@ -18,6 +18,8 @@ janus-protocols.workspace = true
 janus-tools = { path = "../janus-tools" }
 
 [features]
+# Read-only queue observation for explicitly enabled cross-crate test fixtures.
+test-fixtures = []
 mcp-local-dev = ["janus-transports/mcp-serial-configured-handoff"]
 ble-native = ["janus-transports/ble-native","dep:futures-util","dep:tokio"]
 

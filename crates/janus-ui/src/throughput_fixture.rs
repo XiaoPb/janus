@@ -212,7 +212,7 @@ fn ui_last_sample_refreshes_without_another_transport_wake(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn ui_timer_settles_queued_ack_before_timeout_with_fifo_backlog(cx: &mut TestAppContext) {
     use janus_services::{
-        AppEventKind, EventFilter, SendRequest, TransportEvent, TransportState,
+        AppEventKind, EventFilter, SendRequest, SessionKey, TransportEvent, TransportState,
         automation::AutomationState,
     };
     use std::{
@@ -221,48 +221,68 @@ fn ui_timer_settles_queued_ack_before_timeout_with_fifo_backlog(cx: &mut TestApp
     };
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut service = AppService::new();
+    let ready = service.wakeups();
+    let observed = service.subscribe(EventFilter::all().event_kind(AppEventKind::Transport));
+    let wait_open = |service: &mut AppService, key: SessionKey| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            service.dispatch_ready();
+            if observed.try_iter().any(|event| {
+                matches!(event,
+                    AppEvent::Transport { session, event: TransportEvent::Opened, .. }
+                    if session == key
+                )
+            }) {
+                break;
+            }
+            ready.recv_deadline(until).expect("fixture Opened event");
+        }
+        assert_eq!(
+            service.live_session(key).unwrap().state,
+            TransportState::Open
+        );
+        assert_eq!(service.fixture_queued_l0_events(key), Some(0));
+    };
     let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
     let (mut peer, _) = listener.accept().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let key = service.session_key(id).unwrap();
-    let ready = service.wakeups();
-    let init_deadline = Instant::now() + Duration::from_secs(2);
-    while !service
-        .live_session(key)
-        .is_some_and(|session| session.state == TransportState::Open)
-    {
-        service.dispatch_ready();
-        assert!(
-            Instant::now() < init_deadline,
-            "fixture session did not open"
-        );
-        let _ = ready.recv_timeout(Duration::from_millis(2));
-    }
+    wait_open(&mut service, key);
     let other_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let other_id = service
         .connect_tcp(other_listener.local_addr().unwrap())
         .unwrap();
     let (mut other_peer, _) = other_listener.accept().unwrap();
     let other_key = service.session_key(other_id).unwrap();
-    while !service
-        .live_session(other_key)
-        .is_some_and(|session| session.state == TransportState::Open)
-    {
-        service.dispatch_ready();
-        assert!(Instant::now() < init_deadline, "other session did not open");
-        let _ = ready.recv_timeout(Duration::from_millis(2));
-    }
-    service.dispatch_ready();
-    while ready.try_recv().is_ok() {
-        service.dispatch_ready();
-    }
-    let observed = service.subscribe(EventFilter::all().event_kind(AppEventKind::Transport));
-    // A receive on the timer session is queued *before* the TX completion:
-    // the priority dispatch must preserve both original bytes and ordering.
+    wait_open(&mut service, other_key);
+    // Opened state/counters can precede enqueue and capacity-one wakeups are
+    // shared. Do not mistake a wake from another epoch for an admitted RX.
+    while ready.try_recv().is_ok() {}
+    let wait_queued = |service: &AppService, key: SessionKey, expected: usize, until: Instant| {
+        loop {
+            let count = service.fixture_queued_l0_events(key).expect("live epoch");
+            assert!(count <= expected, "unexpected L0 events: {count}");
+            if count == expected {
+                break;
+            }
+            ready
+                .recv_deadline(until)
+                .expect("fixture L0 event watermark");
+        }
+    };
+    // Deterministically demonstrate the old wake-based barrier is invalid.
+    // Ordinary RX is independently admitted, yet the timer epoch has no RX.
+    other_peer.write_all(b"o").unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    ready.recv_deadline(until).expect("shared wake");
+    wait_queued(&service, other_key, 1, until);
+    assert_eq!(service.live_session(other_key).unwrap().rx_bytes, 1);
+    assert_eq!(service.fixture_queued_l0_events(key), Some(0));
+    // Queue the actual RX before submitting the timer write. No normal drain
+    // is permitted between the observed prefix and the simulated deadline.
     peer.write_all(b"p").unwrap();
-    ready
-        .recv_timeout(Duration::from_secs(2))
-        .expect("prefix readiness");
+    wait_queued(&service, key, 1, Instant::now() + Duration::from_secs(2));
+    assert_eq!(service.live_session(key).unwrap().rx_bytes, 1);
     let now = Instant::now();
     let run = service
         .automation_start(
@@ -283,17 +303,13 @@ fn ui_timer_settles_queued_ack_before_timeout_with_fifo_backlog(cx: &mut TestApp
     let mut received = [0; 11];
     peer.read_exact(&mut received).unwrap();
     assert_eq!(&received, b"ACK fixture");
-    ready
-        .recv_timeout(Duration::from_secs(2))
-        .expect("L0 acknowledged readiness");
+    wait_queued(&service, key, 2, deadline);
     assert!(
         Instant::now() < deadline,
         "fixture completion missed real deadline"
     );
-    other_peer.write_all(b"o").unwrap();
-    ready
-        .recv_timeout(Duration::from_secs(2))
-        .expect("ordinary readiness");
+    assert_eq!(service.live_session(key).unwrap().tx_bytes, 11);
+    assert_eq!(service.fixture_queued_l0_events(other_key), Some(1));
 
     let (owner, mut visual) = setup(cx);
     visual.update(|_, cx| {

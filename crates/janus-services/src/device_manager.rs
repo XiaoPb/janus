@@ -421,6 +421,12 @@ impl SessionManager {
         ids.sort_unstable();
         ids
     }
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn fixture_queued_l0_events(&self, key: SessionKey) -> Option<usize> {
+        let h = self.devices.get(&key.session_id).filter(|h| h.key == key)?;
+        Some(h.startup.len().saturating_add(h.events.len()))
+    }
+
     pub(crate) fn live_session(&self, key: SessionKey) -> Option<LiveSession> {
         let h = self.devices.get(&key.session_id).filter(|h| h.key == key)?;
         let (rx_bytes, tx_bytes) = h.session.stats();
