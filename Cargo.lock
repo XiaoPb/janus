@@ -4454,7 +4454,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "janus-automation-lua"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "encoding_rs",
  "mlua",
@@ -4464,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "janus-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "jiff 0.2.46",
  "ring",
@@ -4475,7 +4475,7 @@ dependencies = [
 
 [[package]]
 name = "janus-protocols"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "ciborium",
  "gh-rpc",
@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "janus-services"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "crc32fast",
  "flume 0.12.0",
@@ -4509,7 +4509,7 @@ dependencies = [
 
 [[package]]
 name = "janus-tools"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "ciborium",
@@ -4538,7 +4538,7 @@ dependencies = [
 
 [[package]]
 name = "janus-transports"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "bluest",
  "bytes",
@@ -4561,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "janus-ui"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "ashpd 0.11.1",
