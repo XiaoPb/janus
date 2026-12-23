@@ -156,6 +156,20 @@ impl Manager {
     fn timer_next_wake(&self) -> Option<Instant> {
         self.runs.values().filter_map(Run::timer_wake).min()
     }
+    /// Exact transport epochs with an admitted periodic write. A GUI backlog
+    /// must not delay an already queued ACK past its write deadline.
+    pub(crate) fn pending_timer_sessions(&self) -> Vec<SessionKey> {
+        let mut keys: Vec<_> = self
+            .runs
+            .iter()
+            .filter_map(|(&key, run)| {
+                (run.is_timer() && run.snap.active() && run.snap.pending.is_some()).then_some(key)
+            })
+            .collect();
+        keys.sort_unstable_by_key(|key| (key.session_id, key.epoch));
+        keys
+    }
+
     pub(crate) fn any_active(&self) -> bool {
         self.runs.values().any(|run| run.snap.active())
     }

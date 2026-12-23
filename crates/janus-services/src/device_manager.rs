@@ -261,6 +261,51 @@ impl SessionManager {
         self.drain_limit(id, available)
     }
 
+    /// Timer completion is latency-sensitive while GUI FIFO work is queued.
+    /// Take only the currently admitted L0 waterline for this session, with
+    /// a hard bound of one transport queue plus one normal startup budget.
+    /// Never select an ACK out of order or ingest arrivals indefinitely.
+    pub(crate) fn drain_timer_ready_snapshot(&mut self, id: DeviceId) -> Vec<DeviceEvent> {
+        let available = self.devices.get(&id).map_or(0, |h| {
+            let cap = h
+                .events
+                .capacity()
+                .unwrap_or(EVENT_BUDGET)
+                .saturating_add(EVENT_BUDGET);
+            h.startup.len().saturating_add(h.events.len()).min(cap)
+        });
+        self.drain_limit(id, available)
+    }
+
+    /// Sparse round-robin progress during an extended GUI backlog. Select
+    /// only a currently ready exact epoch, excluding pending timer sessions
+    /// (they have their own waterline). One raw L0 event, never a whole batch.
+    pub(crate) fn drain_deferred_ui_one(
+        &mut self,
+        after: Option<SessionKey>,
+        pending_timers: &[SessionKey],
+    ) -> Option<(SessionKey, Vec<DeviceEvent>)> {
+        let ordinal = |key: SessionKey| (key.session_id, key.epoch);
+        let mut keys: Vec<_> = self
+            .devices
+            .values()
+            .filter_map(|h| {
+                ((!h.startup.is_empty() || !h.events.is_empty())
+                    && !pending_timers.contains(&h.key))
+                .then_some(h.key)
+            })
+            .collect();
+        keys.sort_unstable_by_key(|&key| ordinal(key));
+        let key = after
+            .and_then(|after| {
+                keys.iter()
+                    .copied()
+                    .find(|&key| ordinal(key) > ordinal(after))
+            })
+            .or_else(|| keys.first().copied())?;
+        Some((key, self.drain_limit(key.session_id, 1)))
+    }
+
     fn drain_limit(&mut self, id: DeviceId, limit: usize) -> Vec<DeviceEvent> {
         let Some(handle) = self.devices.get_mut(&id) else {
             return vec![];
@@ -631,6 +676,90 @@ mod tests {
             matches!(events.as_slice(), [DeviceEvent::Transport(_, 1, Event::Data { packet, .. })]
             if packet.route == Route::RttUp(3) && packet.payload.as_ref() == b"distinct\n")
         );
+    }
+
+    #[test]
+    fn sparse_cursor_tracks_current_epochs_skips_pending_and_rotates_one_event() {
+        let mut manager = SessionManager::default();
+        let a = SessionKey {
+            session_id: 1,
+            epoch: 1,
+        };
+        let b = SessionKey {
+            session_id: 2,
+            epoch: 3,
+        };
+        let c = SessionKey {
+            session_id: 3,
+            epoch: 1,
+        };
+        let insert = |manager: &mut SessionManager, key, items: Vec<Event>| {
+            let (tx, events) = flume::bounded(items.len());
+            for item in items {
+                tx.send(item).unwrap();
+            }
+            manager.register_opened(
+                key,
+                DeviceHandle {
+                    key,
+                    events,
+                    session: Session::from(SerialTransport::new(SerialConfig::default())),
+                    startup: VecDeque::new(),
+                    protocol: PlainTextProtocol::default(),
+                    sequence: 0,
+                    closed: false,
+                    ble: false,
+                },
+            );
+        };
+        let data = |value| Event::Data {
+            packet: Packet {
+                timestamp: Instant::now(),
+                direction: Direction::Rx,
+                route: Route::Default,
+                boundary: Boundary::Stream,
+                payload: Arc::from([value]),
+                retain: false,
+                mqtt_qos: None,
+            },
+            request_id: None,
+        };
+        insert(
+            &mut manager,
+            a,
+            vec![
+                data(1),
+                Event::Closed {
+                    reason: "old epoch".into(),
+                },
+            ],
+        );
+        insert(&mut manager, b, vec![data(2), data(3)]);
+        insert(&mut manager, c, vec![data(4)]);
+        let take = |manager: &mut SessionManager, after, pending: &[SessionKey], expected, seq| {
+            let (key, events) = manager.drain_deferred_ui_one(after, pending).unwrap();
+            assert_eq!(key, expected);
+            let transport: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    DeviceEvent::Transport(k, sequence, _) => Some((*k, *sequence)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(transport, [(expected, seq)]);
+            key
+        };
+        let cursor = take(&mut manager, None, &[c], a, 1);
+        let cursor = take(&mut manager, Some(cursor), &[c], b, 1);
+        let cursor = take(&mut manager, Some(cursor), &[c], a, 2);
+        assert!(manager.key(a.session_id).is_none());
+        let replacement = SessionKey { epoch: 2, ..a };
+        insert(&mut manager, replacement, vec![data(5)]);
+        let cursor = take(&mut manager, Some(cursor), &[c], replacement, 1);
+        let cursor = take(&mut manager, Some(cursor), &[c], b, 2);
+        assert!(manager.drain_deferred_ui_one(Some(cursor), &[c]).is_none());
+        let _ = take(&mut manager, Some(cursor), &[], c, 1);
+        assert!(manager.drain_deferred_ui_one(None, &[]).is_none());
     }
 
     #[test]

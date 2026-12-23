@@ -951,6 +951,44 @@ impl AppService {
         self.reap_lua_closing_guards();
     }
 
+    /// Settle already-admitted periodic writes when a reliable GUI FIFO
+    /// backlog temporarily defers normal dispatch. Only exact current timer
+    /// sessions with pending ACKs are eligible, using their bounded waterline.
+    /// All preceding events still go through the same recording, protocol,
+    /// automation, and EventBus path; other sessions stay queued for the
+    /// ordinary fair dispatcher. This is not permission to submit a write.
+    pub fn dispatch_pending_timer_ready(&mut self) {
+        if self.mode != ServiceMode::Hardware {
+            return;
+        }
+        for key in self.automation.pending_timer_sessions() {
+            if self.devices.key(key.session_id) != Some(key) {
+                continue;
+            }
+            for event in self.devices.drain_timer_ready_snapshot(key.session_id) {
+                self.handle_device_event(key.session_id, event);
+            }
+        }
+    }
+
+    /// Sparse ordinary-session progress even while GUI work remains. A
+    /// caller maintains the exact-epoch cursor; a disconnected or replaced
+    /// session cannot consume a turn reserved for its old handle.
+    pub fn dispatch_deferred_ui_one(
+        &mut self,
+        after: Option<crate::SessionKey>,
+    ) -> Option<crate::SessionKey> {
+        if self.mode != ServiceMode::Hardware {
+            return None;
+        }
+        let pending = self.automation.pending_timer_sessions();
+        let (key, events) = self.devices.drain_deferred_ui_one(after, &pending)?;
+        for event in events {
+            self.handle_device_event(key.session_id, event);
+        }
+        Some(key)
+    }
+
     fn handle_device_event(&mut self, device_id: DeviceId, event: DeviceEvent) {
         #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if let Some((expected_key, binding)) = self
