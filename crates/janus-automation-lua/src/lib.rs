@@ -354,7 +354,14 @@ fn grant<'a>(devices: &'a [Device], id: &str) -> Result<&'a Device, String> {
         .ok_or_else(|| "unknown device".into())
 }
 fn valid_serial_config(params: &Value) -> bool {
-    let Some(params) = params.as_object().filter(|obj| obj.len() == 4) else {
+    let Some(params) = params.as_object().filter(|obj| {
+        obj.len() == 4 && !obj.contains_key("flow_control")
+            || obj.len() == 5
+                && matches!(
+                    obj.get("flow_control").and_then(Value::as_str),
+                    Some("none" | "xon_xoff" | "rts_cts")
+                )
+    }) else {
         return false;
     };
     let n = |key| params.get(key).and_then(Value::as_u64);
@@ -764,9 +771,12 @@ fn run_inner(
                         if !valid_serial_config(&params) {
                             Err("invalid_argument".into())
                         } else {
+                            let requested_flow = params.get("flow_control").cloned();
                             let applied = host.transport(&id, &op, params);
                             applied.and_then(|applied| {
-                                if valid_serial_config(&applied) {
+                                if valid_serial_config(&applied)
+                                    && applied.get("flow_control") == requested_flow.as_ref()
+                                {
                                     Ok(Response::Value(applied))
                                 } else {
                                     Err("invalid_response".into())

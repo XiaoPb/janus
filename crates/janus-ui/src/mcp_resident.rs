@@ -962,7 +962,7 @@ fn direct_tools(mask: u16) -> Vec<Value> {
         })),
         tool("uart_open", "Open one enumerated serial port using the supplied settings.", &["port"], json!({
             "port":string(),"baud_rate":number(1,4_000_000),"data_bits":number(5,8),
-            "parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2)
+            "parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2),"flow_control":{"enum":["none","xon_xoff","rts_cts"]}
         })),
         tool("ble_scan", "Start a bounded local BLE scan.", &[], json!({"seconds":number(1,20)})),
         tool("ble_scan_results", "Check a scan from this client. Use the scan and result IDs to connect.", &["scan"], json!({"scan":number(1,u32::MAX.into())})),
@@ -979,7 +979,7 @@ fn direct_tools(mask: u16) -> Vec<Value> {
         })),
         tool("rfc2217_open", "Open an RFC 2217 client data stream at an IP address or localhost.", &["host","port"], json!({
             "host":string(),"port":number(1,65_535),"baud_rate":number(1,4_000_000),
-            "data_bits":number(5,8),"parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2)
+            "data_bits":number(5,8),"parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2),"flow_control":{"enum":["none","xon_xoff","rts_cts"]}
         })),
         tool("mqtt_open", "Connect to one MQTT broker. Configure the exact topics used by this connection; TLS/WSS use a local saved profile.", &[], json!({
             "host":string(),"port":number(1,65_535),"profile_name":string(),
@@ -1031,12 +1031,19 @@ fn direct_serial(
         "odd" => janus_services::Parity::Odd,
         _ => return None,
     };
+    let flow_control = janus_services::SerialFlowControl::from_wire_name(direct_string(
+        args,
+        "flow_control",
+        Some("none"),
+        8,
+    )?)?;
     Some(janus_services::ConnectParams {
         port_name: port.to_owned(),
         baud_rate,
         data_bits,
         parity,
         stop_bits,
+        flow_control,
     })
 }
 
@@ -1133,7 +1140,16 @@ fn execute_direct(
                 json!({"port":port.port_name,"manufacturer":port.manufacturer,"product":port.product})
             }).collect::<Vec<_>>() }));
         }
-        "uart_open" if only(&["port", "baud_rate", "data_bits", "parity", "stop_bits"]) => {
+        "uart_open"
+            if only(&[
+                "port",
+                "baud_rate",
+                "data_bits",
+                "parity",
+                "stop_bits",
+                "flow_control",
+            ]) =>
+        {
             let Some(port) = direct_string(args, "port", None, 256) else {
                 return failure("Invalid serial port");
             };
@@ -1371,6 +1387,7 @@ fn execute_direct(
                 "data_bits",
                 "parity",
                 "stop_bits",
+                "flow_control",
             ]) =>
         {
             let Some((host, _)) = direct_string(args, "host", None, 64)
@@ -2819,6 +2836,43 @@ mod tests {
         assert!(!scope.receive(&packet));
         packet.route = janus_services::Route::Default;
         assert!(scope.receive(&packet));
+    }
+
+    #[test]
+    fn direct_serial_flow_is_optional_strict_and_bound_to_target() {
+        use janus_services::SerialFlowControl;
+        let parse = |value: Value| direct_serial(value.as_object().unwrap(), "COM9");
+        let old = parse(json!({})).unwrap();
+        assert_eq!(old.flow_control, SerialFlowControl::None);
+        for flow in [
+            SerialFlowControl::None,
+            SerialFlowControl::XonXoff,
+            SerialFlowControl::RtsCts,
+        ] {
+            let params = parse(json!({"flow_control":flow.wire_name()})).unwrap();
+            assert_eq!(params.flow_control, flow);
+            let target = connection::Target::Uart(params.clone());
+            assert_eq!(
+                target == connection::Target::Uart(old.clone()),
+                flow == SerialFlowControl::None
+            );
+            assert!(target.label().contains(flow.wire_name()));
+            let rfc = connection::Target::Rfc2217("localhost".into(), 2217, params);
+            assert!(rfc.label().contains(flow.wire_name()));
+            assert_eq!(
+                rfc == connection::Target::Rfc2217("localhost".into(), 2217, old.clone()),
+                flow == SerialFlowControl::None
+            );
+        }
+        for value in [
+            json!(null),
+            json!("RTS_CTS"),
+            json!("hardware"),
+            json!(1),
+            json!(true),
+        ] {
+            assert!(parse(json!({"flow_control":value})).is_none());
+        }
     }
 
     #[test]

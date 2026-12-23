@@ -33,7 +33,15 @@ impl Candidate {
     }
     pub(super) fn label(&self) -> String {
         match self {
-            Self::Uart(p) => format!("{} · {} · {:?}", self.alias(), p.baud_rate, p.parity),
+            Self::Uart(p) => format!(
+                "{} / {} / {}{:?}{} / {}",
+                self.alias(),
+                p.baud_rate,
+                p.data_bits,
+                p.parity,
+                p.stop_bits,
+                p.flow_control.wire_name()
+            ),
             Self::Tcp(..) | Self::Listen(..) => self.alias(),
             Self::Mqtt(profile, tx, rx) => format!(
                 "{} · {}:{} · TX {} · RX {}",

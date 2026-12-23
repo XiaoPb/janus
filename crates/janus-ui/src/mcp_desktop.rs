@@ -248,8 +248,13 @@ fn uart_open_label(draft: &ConnectParams) -> String {
         janus_services::Parity::Odd => "O",
     };
     format!(
-        "{} / {} / {}{}{}",
-        draft.port_name, draft.baud_rate, draft.data_bits, parity, draft.stop_bits
+        "{} / {} / {}{}{} / {}",
+        draft.port_name,
+        draft.baud_rate,
+        draft.data_bits,
+        parity,
+        draft.stop_bits,
+        draft.flow_control.wire_name()
     )
 }
 
@@ -3033,7 +3038,8 @@ mod tests {
         };
         let b = ConnectParams {
             port_name: "COM71".into(),
-            baud_rate: 115_200,
+            baud_rate: 9600,
+            flow_control: janus_services::SerialFlowControl::RtsCts,
             ..Default::default()
         };
         assert!(desktop.refresh_uart_open(&[a.clone(), b.clone()]));

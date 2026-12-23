@@ -59,7 +59,15 @@ impl Eq for Target {}
 impl Target {
     pub(super) fn label(&self) -> String {
         match self {
-            Self::Uart(p) => format!("{} · {} bps", p.port_name, p.baud_rate),
+            Self::Uart(p) => format!(
+                "{} · {} bps / {}{:?}{} / {}",
+                p.port_name,
+                p.baud_rate,
+                p.data_bits,
+                p.parity,
+                p.stop_bits,
+                p.flow_control.wire_name()
+            ),
             Self::DirectTcp(host, port, _) if host.contains(':') => {
                 format!("[{host}]:{port}")
             }
@@ -67,7 +75,14 @@ impl Target {
             #[cfg(test)]
             Self::Tcp(host, port) => format!("{host}:{port}"),
             Self::Rfc2217(host, port, params) => {
-                format!("RFC 2217 {host}:{port} · {} bps", params.baud_rate)
+                format!(
+                    "RFC 2217 {host}:{port} · {} bps / {}{:?}{} / {}",
+                    params.baud_rate,
+                    params.data_bits,
+                    params.parity,
+                    params.stop_bits,
+                    params.flow_control.wire_name()
+                )
             }
             Self::Mqtt(profile, ..) => format!("MQTT {}:{}", profile.host, profile.port),
             Self::Ble(peer, rx, tx) => format!(

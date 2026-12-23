@@ -720,7 +720,12 @@ impl Bridge {
                     .copied()
                     .unwrap_or(now + TIMEOUT)
                     .min(now + TIMEOUT);
-                match service.execute(key, crate::Control::ConfigureSerial(params)) {
+                let control = if cfg.flow_control.is_some() {
+                    crate::Control::ConfigureSerial(params)
+                } else {
+                    crate::Control::ConfigureSerialFraming(params)
+                };
+                match service.execute(key, control) {
                     Ok(id) => {
                         self.serial = Some(SerialCall::pending(id, cfg, reply, until));
                     }
@@ -1086,6 +1091,7 @@ mod tests {
             data_bits: 8,
             parity: crate::Parity::None,
             stop_bits: 1,
+            flow_control: None,
         };
         host.set_deadline(now + Duration::from_secs(3));
         let (answer, wait) = flume::bounded(1);

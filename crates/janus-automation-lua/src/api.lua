@@ -296,8 +296,11 @@ local function wrap(g,index,alias,owned_peer)
            type(params.stop_bits)~="number" then
             return nil,"invalid_argument"
         end
+        if params.flow_control~=nil and params.flow_control~="none" and params.flow_control~="xon_xoff" and params.flow_control~="rts_cts" then
+            return nil,"invalid_argument"
+        end
         for k in pairs(params) do
-            if k~="baud_rate" and k~="data_bits" and k~="parity" and k~="stop_bits" then
+            if k~="baud_rate" and k~="data_bits" and k~="parity" and k~="stop_bits" and k~="flow_control" then
                 return nil,"invalid_argument"
             end
         end

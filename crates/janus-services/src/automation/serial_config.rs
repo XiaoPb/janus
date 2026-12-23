@@ -1,5 +1,5 @@
 //! Typed, port-preserving UART configuration for a granted script connection.
-use crate::{ConnectParams, Parity, RequestId};
+use crate::{ConnectParams, Parity, RequestId, SerialFlowControl};
 use flume::Sender;
 use std::time::Instant;
 
@@ -9,6 +9,7 @@ pub struct LuaSerialConfig {
     pub data_bits: u8,
     pub parity: Parity,
     pub stop_bits: u8,
+    pub flow_control: Option<SerialFlowControl>,
 }
 
 impl LuaSerialConfig {
@@ -31,6 +32,7 @@ impl LuaSerialConfig {
             data_bits: self.data_bits,
             parity: self.parity,
             stop_bits: self.stop_bits,
+            flow_control: self.flow_control.unwrap_or_default(),
         })
     }
 }
@@ -103,6 +105,7 @@ mod tests {
             data_bits: 7,
             parity: Parity::Even,
             stop_bits: 2,
+            flow_control: None,
         }
     }
 
@@ -114,6 +117,18 @@ mod tests {
             (p.baud_rate, p.data_bits, p.parity, p.stop_bits),
             (460_800, 7, Parity::Even, 2)
         );
+        assert_eq!(cfg().flow_control, None);
+        for flow in [
+            SerialFlowControl::None,
+            SerialFlowControl::XonXoff,
+            SerialFlowControl::RtsCts,
+        ] {
+            let config = LuaSerialConfig {
+                flow_control: Some(flow),
+                ..cfg()
+            };
+            assert_eq!(config.on_port("fixture-origin").unwrap().flow_control, flow);
+        }
         for bad in [
             LuaSerialConfig {
                 baud_rate: 0,

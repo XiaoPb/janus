@@ -695,14 +695,17 @@ impl Host for Live {
             });
         }
         if op == "serial_configure" {
-            use janus_core::Parity;
+            use janus_core::{Parity, SerialFlowControl};
             use janus_services::automation::LuaSerialConfig;
             if !id.starts_with("provisioned-") {
                 return Err("permission_denied".into());
             }
             let fields = params
                 .as_object()
-                .filter(|p| p.len() == 4)
+                .filter(|p| {
+                    p.len() == 4 && !p.contains_key("flow_control")
+                        || p.len() == 5 && p.contains_key("flow_control")
+                })
                 .ok_or_else(|| "invalid_argument".to_owned())?;
             let unsigned = |key| {
                 fields
@@ -716,11 +719,21 @@ impl Host for Live {
                 Some("even") => Parity::Even,
                 _ => return Err("invalid_argument".into()),
             };
+            let flow_control = match fields.get("flow_control") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .and_then(SerialFlowControl::from_wire_name)
+                        .ok_or("invalid_argument")?,
+                ),
+            };
             let config = LuaSerialConfig {
                 baud_rate: u32::try_from(unsigned("baud_rate")?).map_err(|_| "invalid_argument")?,
                 data_bits: u8::try_from(unsigned("data_bits")?).map_err(|_| "invalid_argument")?,
                 stop_bits: u8::try_from(unsigned("stop_bits")?).map_err(|_| "invalid_argument")?,
                 parity,
+                flow_control,
             };
             let applied = self
                 .authorized_host(id, false, true)?
@@ -730,9 +743,13 @@ impl Host for Live {
                 Parity::Odd => "odd",
                 Parity::Even => "even",
             };
-            return Ok(serde_json::json!({
+            let mut result = serde_json::json!({
                 "baud_rate":applied.baud_rate,"data_bits":applied.data_bits,"stop_bits":applied.stop_bits,"parity":parity,
-            }));
+            });
+            if let Some(flow) = applied.flow_control {
+                result["flow_control"] = serde_json::Value::String(flow.wire_name().to_owned());
+            }
+            return Ok(result);
         }
         if op == "ble_services" {
             self.authorized_host(id, true, false)?;

@@ -238,6 +238,7 @@ fn serial_config(params: &ConnectParams) -> SerialConfig {
         parity: params.parity,
         data_bits: params.data_bits,
         stop_bits: params.stop_bits,
+        flow_control: params.flow_control,
     }
 }
 

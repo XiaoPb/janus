@@ -790,6 +790,11 @@ fn serial_configuration_is_typed_and_restricted_to_writable_owned_uart() {
             assert_eq!(id, "uart:editable");
             self.operations.push(params.clone());
             Ok(match op {
+                "serial_configure" if params["baud_rate"] == 12345 => {
+                    let mut applied = params;
+                    applied["flow_control"] = serde_json::Value::String("none".into());
+                    applied
+                }
                 "serial_configure" => params,
                 "serial_dtr" | "serial_rts" => serde_json::Value::Bool(true),
                 "serial_line_status" => {
@@ -823,6 +828,24 @@ assert(unsupported=="unsupported")
 local serial=assert(janus.serial.open("uart:editable"))
 local applied=assert(serial:configure_serial(settings))
 assert(applied.baud_rate==57600 and applied.data_bits==7 and applied.parity=="even" and applied.stop_bits==2)
+assert(applied.flow_control==nil)
+for _, flow in ipairs({"none","xon_xoff","rts_cts"}) do
+    settings.flow_control=flow
+    local readout=assert(serial:configure_serial(settings))
+    assert(readout.flow_control==flow)
+end
+settings.baud_rate=12345
+settings.flow_control="rts_cts"
+local _, mismatched=serial:configure_serial(settings)
+assert(mismatched=="invalid_response")
+settings.baud_rate=57600
+settings.flow_control="hardware"
+local _, flow_error=serial:configure_serial(settings)
+assert(flow_error=="invalid_argument")
+settings.flow_control=true
+local _, flow_type_error=serial:configure_serial(settings)
+assert(flow_type_error=="invalid_argument")
+settings.flow_control=nil
 settings.dtr=true
 local _,extra=serial:configure_serial(settings)
 assert(extra=="invalid_argument")
@@ -851,6 +874,10 @@ assert(lines.cts and not lines.dsr and lines.dcd and not lines.ri)
         host.operations,
         [
             serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2}),
+            serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2,"flow_control":"none"}),
+            serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2,"flow_control":"xon_xoff"}),
+            serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2,"flow_control":"rts_cts"}),
+            serde_json::json!({"baud_rate":12345,"data_bits":7,"parity":"even","stop_bits":2,"flow_control":"rts_cts"}),
             serde_json::json!({"level":true}),
             serde_json::json!({"level":false}),
             serde_json::json!({"level":false})
