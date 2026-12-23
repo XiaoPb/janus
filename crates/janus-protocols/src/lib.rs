@@ -26,3 +26,5 @@ pub mod csv_projection;
 pub mod ota;
 pub mod profile;
 pub mod simple_schema;
+
+pub mod modbus;
