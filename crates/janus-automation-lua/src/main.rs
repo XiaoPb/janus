@@ -242,7 +242,7 @@ fn execute(source: &str, opt: Options, seq: Rc<Cell<u64>>) -> Result<Report> {
         lua.create_function(|_, name: String| Ok(codec(&name)?.0))?,
     )?;
     api.set("_safe", globals.get::<mlua::Function>("pcall")?)?;
-    api.set("api_version", lua.create_function(|_, ()| Ok("1.1"))?)?;
+    api.set("api_version", lua.create_function(|_, ()| Ok("1.2"))?)?;
     api.set(
         "param",
         lua.create_function(move |lua, key: String| {
@@ -334,9 +334,8 @@ fn execute(source: &str, opt: Options, seq: Rc<Cell<u64>>) -> Result<Report> {
                     "next_message" | "next_notification" | "mqtt_publish" | "serial_configure"
                     | "serial_dtr" | "serial_rts" | "serial_line_status" | "ble_services"
                     | "ble_write" | "ble_read" | "ble_notify_start" | "ble_notify_next"
-                    | "ble_notify_stop" | "mqtt_subscribe" | "mqtt_unsubscribe" => {
-                        Request::Transport(id, op, body)
-                    }
+                    | "ble_notify_stop" | "mqtt_subscribe" | "mqtt_unsubscribe" | "modbus_read"
+                    | "udp_send" | "udp_read" => Request::Transport(id, op, body),
                     _ => Request::Protocol(id, op, body),
                 }
             };

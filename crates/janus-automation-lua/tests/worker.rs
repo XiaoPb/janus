@@ -254,7 +254,7 @@ fn default_handle_is_legacy_session_with_independent_text_encoding() {
     test(
         r#"
 local dev = janus.device.current()
-assert(janus.api_version()=="1.1" and dev:get_encoding()=="UTF-8")
+assert(janus.api_version()=="1.2" and dev:get_encoding()=="UTF-8")
 assert(dev:set_encoding("gbk") and dev:get_encoding()=="GBK")
 assert(dev:send_text("中","\r\n"))
 assert(dev:send_text("中",nil,"UTF-8"))
@@ -1348,4 +1348,144 @@ assert(closed=="closed")
     );
     assert_eq!(host.denied_routes, 1);
     assert_eq!(host.closed, ["ble:owned", "ble:unsupported", "ble:no_read"]);
+}
+
+// Typed profiles are independent of legacy raw RX/TX permission.
+#[test]
+fn typed_profiles_modbus_udp_and_strict_replies() {
+    use janus_automation_lua::TypedPurpose;
+    use serde_json::{Value, json};
+    #[derive(Default)]
+    struct TypedHost {
+        calls: usize,
+        udp_reads: usize,
+        closed: Vec<String>,
+    }
+    impl Host for TypedHost {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("raw send forbidden")
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("raw read forbidden")
+        }
+        fn connect(&mut self, alias: &str, _: u64) -> Result<Device, String> {
+            let transport = alias.split(':').next().unwrap();
+            Ok(Device {
+                id: alias.into(),
+                name: alias.into(),
+                transport: transport.into(),
+                read: false,
+                write: false,
+            })
+        }
+        fn close_device(&mut self, id: &str) -> Result<(), String> {
+            self.closed.push(id.into());
+            Ok(())
+        }
+        fn transport(&mut self, id: &str, op: &str, params: Value) -> Result<Value, String> {
+            self.calls += 1;
+            match op {
+                "modbus_read" => {
+                    assert!(id.starts_with("modbus_tcp:"));
+                    match params["address"].as_u64().unwrap() {
+                        0 => {
+                            assert_eq!(
+                                params,
+                                json!({"unit":255,"function":3,"address":0,"quantity":2,"timeout_ms":1000})
+                            );
+                            Ok(json!({"kind":"registers","values":[0,65535]}))
+                        }
+                        1 => Ok(json!({"kind":"registers","values":[65536]})),
+                        2 => Ok(json!({"kind":"exception","code":2})),
+                        _ => panic!("invalid modbus request reached host"),
+                    }
+                }
+                "udp_send" => {
+                    assert_eq!(id, "udp:fixed");
+                    let hex = params["value_hex"].as_str().unwrap();
+                    Ok(json!(hex.len() / 2))
+                }
+                "udp_read" => {
+                    self.udp_reads += 1;
+                    match self.udp_reads {
+                        1 => Ok(json!({"source":"127.0.0.1:12","value_hex":""})),
+                        2 => Ok(json!({"source":"[::1]:13","value_hex":"00FF"})),
+                        3 => Ok(Value::Null),
+                        4 => Err("udp_receive_overflow".into()),
+                        5 => Ok(json!({"source":"example.com:3","value_hex":"FF"})),
+                        6 => Ok(json!({"source":"127.0.0.1:23","value_hex":"AA".repeat(65507)})),
+                        _ => panic!("unexpected read"),
+                    }
+                }
+                _ => panic!("unknown op {op}"),
+            }
+        }
+    }
+    let options = Options {
+        read: true,
+        write: true,
+        connect_aliases: vec![
+            "modbus_tcp:test".into(),
+            "udp:fixed".into(),
+            "udp:rx".into(),
+            "modbus_rtu:test".into(),
+        ],
+        typed_aliases: [
+            ("modbus_tcp:test".into(), TypedPurpose::ModbusTcpRead),
+            ("modbus_rtu:test".into(), TypedPurpose::ModbusRtuRead),
+            ("udp:fixed".into(), TypedPurpose::UdpFixedPeer),
+            ("udp:rx".into(), TypedPurpose::UdpReceiveOnly),
+        ]
+        .into(),
+        ..Options::default()
+    };
+    let mut host = TypedHost::default();
+    let report = run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        r#"
+assert(janus.api_version()=="1.2")
+local current=janus.device.current()
+assert(not current:modbus_read(1,3,0,1))
+local m=assert(janus.modbus.connect("modbus_tcp:test"))
+assert(not m:send("raw") and not m:read(1))
+assert(not m:modbus_read(1,5,0,1))
+assert(not m:modbus_read(1,3,65535,2))
+assert(not m:modbus_read(1,1,0,2001))
+assert(not m:modbus_read(1,3,0,126))
+local reply=assert(m:modbus_read(255,3,0,2))
+assert(reply.kind=="registers" and reply.values[1]==0 and reply.values[2]==65535)
+local invalid,why=m:modbus_read(1,3,1,1)
+assert(not invalid and why=="invalid_response")
+local ex=assert(m:modbus_read(1,3,2,1))
+assert(ex.kind=="exception" and ex.code==2)
+local rtu=assert(janus.modbus.connect("modbus_rtu:test"))
+assert(not rtu:modbus_read(255,3,0,1))
+local rx=assert(janus.udp.open("udp:rx"))
+assert(not rx:udp_send("x"))
+local udp=assert(janus.udp.open("udp:fixed"))
+assert(not udp:send("raw") and not udp:read(1))
+assert(udp:udp_send("")==0)
+assert(udp:udp_send("00 ff","hex")==2)
+local large="x"
+for i=1,16 do large=large..large end
+assert(#large==65536)
+assert(udp:udp_send(large:sub(1,65507))==65507)
+assert(not udp:udp_send(large:sub(1,65508)))
+local p=assert(rx:udp_read()); assert(p.source=="127.0.0.1:12" and #p.bytes==0)
+p=assert(udp:udp_read()); assert(p.source=="[::1]:13" and janus.to_hex(p.bytes)=="00FF")
+local n,e=udp:udp_read(); assert(not n and e=="timeout")
+n,e=udp:udp_read(); assert(not n and e=="udp_receive_overflow")
+n,e=udp:udp_read(); assert(not n and e=="invalid_response")
+p=assert(udp:udp_read()); assert(#p.bytes==65507)
+janus.result("ok",true)
+"#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(report.results["ok"], true);
+    assert_eq!(host.calls, 12);
+    assert_eq!(host.closed.len(), 4);
 }

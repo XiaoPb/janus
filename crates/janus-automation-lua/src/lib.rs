@@ -23,6 +23,37 @@ pub struct Device {
     pub write: bool,
 }
 
+/// Explicit run-frozen capabilities, independent of ordinary byte-stream grants.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TypedPurpose {
+    ModbusTcpRead,
+    ModbusRtuRead,
+    UdpReceiveOnly,
+    UdpFixedPeer,
+}
+impl TypedPurpose {
+    pub const fn transport(self) -> &'static str {
+        match self {
+            Self::ModbusTcpRead => "modbus_tcp",
+            Self::ModbusRtuRead => "modbus_rtu",
+            Self::UdpReceiveOnly | Self::UdpFixedPeer => "udp",
+        }
+    }
+    fn accepts(self, alias: &str) -> bool {
+        alias
+            .split_once(':')
+            .is_some_and(|(prefix, suffix)| prefix == self.transport() && !suffix.is_empty())
+    }
+}
+fn special_transport(transport: &str) -> bool {
+    matches!(transport, "modbus_tcp" | "modbus_rtu" | "udp")
+}
+fn special_alias(alias: &str) -> bool {
+    alias
+        .split_once(':')
+        .is_some_and(|(prefix, _)| special_transport(prefix))
+}
 /// A run-owned TCP listener, never a device ID or a caller-supplied endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Listener {
@@ -54,6 +85,7 @@ pub struct Options {
     pub devices: Vec<Device>,
     /// Stable aliases alone authorize an attempt; credentials and addresses stay in the host.
     pub connect_aliases: Vec<String>,
+    pub typed_aliases: BTreeMap<String, TypedPurpose>,
     pub listen_aliases: Vec<String>,
     pub commands: BTreeMap<String, Vec<u8>>,
 }
@@ -70,6 +102,7 @@ impl Default for Options {
             commands: BTreeMap::new(),
             devices: vec![],
             connect_aliases: vec![],
+            typed_aliases: BTreeMap::new(),
             listen_aliases: vec![],
         }
     }
@@ -96,6 +129,20 @@ impl Options {
         {
             return Err("invalid connection aliases".into());
         }
+        if self.typed_aliases.len() > MAX_PROVISIONED_IDS
+            || self.typed_aliases.iter().any(|(alias, purpose)| {
+                !aliases.contains(alias)
+                    || !purpose.accepts(alias)
+                    || alias.trim() != alias
+                    || alias.chars().any(char::is_control)
+            })
+            || self
+                .connect_aliases
+                .iter()
+                .any(|alias| special_alias(alias) && !self.typed_aliases.contains_key(alias))
+        {
+            return Err("invalid typed aliases".into());
+        }
         let mut listeners = BTreeSet::new();
         if self.listen_aliases.len() > MAX_PROVISIONED_IDS
             || self.listen_aliases.iter().any(|alias| {
@@ -108,6 +155,9 @@ impl Options {
             })
         {
             return Err("invalid listener aliases".into());
+        }
+        if special_transport(&self.transport) {
+            return Err("invalid borrowed device grant".into());
         }
         if self.devices.is_empty() {
             return Ok(vec![Device {
@@ -123,7 +173,7 @@ impl Options {
             || self
                 .devices
                 .iter()
-                .any(|d| !d.valid() || !ids.insert(&d.id))
+                .any(|d| !d.valid() || special_transport(&d.transport) || !ids.insert(&d.id))
         {
             return Err("invalid device grants".into());
         }
@@ -264,9 +314,9 @@ pub fn get<T: serde::de::DeserializeOwned>(input: &mut impl Read) -> Result<T, S
 }
 // Negotiate before sending source or any device grants. v1.0 expects a tuple
 // (script, options) and therefore rejects this structurally different first frame.
-pub const WORKER_MISMATCH: &str = "Lua worker API 1.1 handshake failed";
-const HELLO: &str = "janus/lua-host/1.1";
-const READY: &str = "janus/lua-worker/1.1";
+pub const WORKER_MISMATCH: &str = "Lua worker API 1.2 handshake failed";
+const HELLO: &str = "janus/lua-host/1.2";
+const READY: &str = "janus/lua-worker/1.2";
 fn negotiate(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
     put(output, &HELLO).map_err(|_| WORKER_MISMATCH.to_owned())?;
     if get::<String>(input).is_ok_and(|reply| reply == READY) {
@@ -324,6 +374,7 @@ pub fn run(
 #[derive(Default)]
 struct Leases {
     devices: Vec<String>,
+    typed: BTreeMap<String, TypedPurpose>,
     listeners: BTreeMap<String, Vec<String>>,
 }
 fn register_device(
@@ -332,6 +383,7 @@ fn register_device(
     owned: &mut Vec<String>,
     dev: Device,
     tcp_only: bool,
+    purpose: Option<TypedPurpose>,
 ) -> Result<Response, String> {
     if !seen.insert(dev.id.clone()) {
         // Do not close a borrowed or still-owned live ID on a buggy allocation.
@@ -341,7 +393,11 @@ fn register_device(
         return Err("device_id_collision".into());
     }
     owned.push(dev.id.clone());
-    if !dev.valid() || tcp_only && dev.transport != "tcp" {
+    let purpose_valid = match purpose {
+        Some(purpose) => dev.transport == purpose.transport() && !dev.read && !dev.write,
+        None => !special_transport(&dev.transport),
+    };
+    if !dev.valid() || tcp_only && dev.transport != "tcp" || !purpose_valid {
         return Err("invalid_device".into());
     }
     devices.push(dev.clone());
@@ -487,6 +543,142 @@ fn secondary_notify(
         .ok_or_else(|| "invalid_response".into())
 }
 
+const UDP_MAX: usize = 65_507;
+fn valid_hex(v: &Value) -> Option<usize> {
+    let s = v.as_str()?;
+    (s.len() <= UDP_MAX * 2
+        && s.len().is_multiple_of(2)
+        && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(s.len() / 2)
+}
+fn typed_transport(
+    host: &mut dyn Host,
+    id: &str,
+    purpose: TypedPurpose,
+    op: &str,
+    mut params: Value,
+    deadline: Instant,
+) -> Result<Response, String> {
+    let obj = params.as_object().ok_or("invalid_argument")?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if remaining == 0 {
+        return Err("timeout".into());
+    }
+    let uint = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_u64)
+            .ok_or("invalid_argument")
+    };
+    let (kind, quantity) = match op {
+        "modbus_read"
+            if matches!(
+                purpose,
+                TypedPurpose::ModbusTcpRead | TypedPurpose::ModbusRtuRead
+            ) =>
+        {
+            if obj.len() != 5 {
+                return Err("invalid_argument".into());
+            }
+            let unit = uint("unit")?;
+            let function = uint("function")?;
+            let address = uint("address")?;
+            let count = uint("quantity")?;
+            let timeout = uint("timeout_ms")?;
+            let limit = match function {
+                1 | 2 => 2000,
+                3 | 4 => 125,
+                _ => return Err("invalid_argument".into()),
+            };
+            if !(1..=247).contains(&unit)
+                && !(purpose == TypedPurpose::ModbusTcpRead && unit == 255)
+                || address > 65535
+                || !(1..=limit).contains(&count)
+                || address + count > 65536
+                || !(1..=60_000).contains(&timeout)
+            {
+                return Err("invalid_argument".into());
+            }
+            params["timeout_ms"] = Value::from(timeout.min(remaining));
+            (
+                if function <= 2 { "bits" } else { "registers" },
+                count as usize,
+            )
+        }
+        "udp_send" if purpose == TypedPurpose::UdpFixedPeer => {
+            if obj.len() != 1 {
+                return Err("invalid_argument".into());
+            }
+            (
+                "send",
+                valid_hex(obj.get("value_hex").ok_or("invalid_argument")?)
+                    .ok_or("invalid_argument")?,
+            )
+        }
+        "udp_read"
+            if matches!(
+                purpose,
+                TypedPurpose::UdpReceiveOnly | TypedPurpose::UdpFixedPeer
+            ) =>
+        {
+            if obj.len() != 1 {
+                return Err("invalid_argument".into());
+            }
+            let timeout = uint("timeout_ms")?;
+            if timeout > 60_000 {
+                return Err("invalid_argument".into());
+            }
+            params["timeout_ms"] = Value::from(timeout.min(remaining));
+            ("datagram", 0)
+        }
+        _ => return Err("permission_denied".into()),
+    };
+    let reply = host.transport(id, op, params)?;
+    let valid = match kind {
+        "send" => reply.as_u64() == Some(quantity as u64),
+        "datagram" => {
+            reply.is_null()
+                || reply.as_object().is_some_and(|r| {
+                    r.len() == 2
+                        && r.get("source").and_then(Value::as_str).is_some_and(|s| {
+                            s.len() <= 128
+                                && s.parse::<std::net::SocketAddr>()
+                                    .is_ok_and(|addr| addr.port() != 0)
+                        })
+                        && r.get("value_hex").and_then(valid_hex).is_some()
+                })
+        }
+        "bits" | "registers" => reply.as_object().is_some_and(|r| {
+            if r.len() != 2 {
+                return false;
+            }
+            match r.get("kind").and_then(Value::as_str) {
+                Some("exception") => r
+                    .get("code")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v <= 255),
+                Some(actual) if kind == actual => {
+                    r.get("values").and_then(Value::as_array).is_some_and(|v| {
+                        v.len() == quantity
+                            && v.iter().all(|n| {
+                                if kind == "bits" {
+                                    n.is_boolean()
+                                } else {
+                                    n.as_u64().is_some_and(|n| n <= 65535)
+                                }
+                            })
+                    })
+                }
+                _ => false,
+            }
+        }),
+        _ => false,
+    };
+    valid
+        .then_some(Response::Value(reply))
+        .ok_or_else(|| "invalid_response".into())
+}
 fn check_deadline_and_stop(deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
     // A blocking bridge may set the stop flag to wake itself at the deadline.
     // Classify that wake as a timeout, not as an explicit user stop.
@@ -635,7 +827,22 @@ fn run_inner(
                     Err("device_limit".into())
                 } else {
                     host.connect(&alias, ms.min(remaining)).and_then(|dev| {
-                        register_device(&mut devices, &mut seen, &mut owned.devices, dev, false)
+                        let purpose = options.typed_aliases.get(&alias).copied();
+                        let id = dev.id.clone();
+                        let result = register_device(
+                            &mut devices,
+                            &mut seen,
+                            &mut owned.devices,
+                            dev,
+                            false,
+                            purpose,
+                        );
+                        if result.is_ok()
+                            && let Some(purpose) = purpose
+                        {
+                            owned.typed.insert(id, purpose);
+                        }
+                        result
                     })
                 }
             }
@@ -686,8 +893,14 @@ fn run_inner(
                     host.accept(&id, ms.min(remaining)).and_then(|dev| {
                         let dev_id = dev.id.clone();
                         let fresh = !seen.contains(&dev_id);
-                        let response =
-                            register_device(&mut devices, &mut seen, &mut owned.devices, dev, true);
+                        let response = register_device(
+                            &mut devices,
+                            &mut seen,
+                            &mut owned.devices,
+                            dev,
+                            true,
+                            None,
+                        );
                         if fresh {
                             // Even an invalid grant still requires retirement by its owner.
                             owned
@@ -717,6 +930,7 @@ fn run_inner(
                 if let Some(i) = owned.devices.iter().position(|active| active == &id) {
                     host.close_device(&id).map(|()| {
                         owned.devices.remove(i);
+                        owned.typed.remove(&id);
                         for peers in owned.listeners.values_mut() {
                             peers.retain(|peer| peer != &id);
                         }
@@ -731,6 +945,16 @@ fn run_inner(
                 grant(&devices, &id)?;
                 host.device_status(&id)
                     .map(|()| Response::Value(Value::Bool(true)))
+            }
+            Request::Transport(id, op, params)
+                if !options.check_only
+                    && matches!(op.as_str(), "modbus_read" | "udp_send" | "udp_read") =>
+            {
+                grant(&devices, &id)?;
+                match owned.typed.get(&id).copied() {
+                    Some(purpose) => typed_transport(host, &id, purpose, &op, params, deadline),
+                    None => Err("permission_denied".into()),
+                }
             }
             Request::Transport(id, op, params) if !options.check_only && params.is_object() => {
                 let d = grant(&devices, &id)?;
@@ -822,13 +1046,14 @@ fn run_inner(
             }
             Request::Protocol(id, op, params) if !options.check_only && params.is_object() => {
                 let dev = grant(&devices, &id)?;
-                let allowed = match op.as_str() {
-                    "list" | "current" | "schema" | "commands" | "close" => true,
-                    "next_frame" | "bind" | "configure" => dev.read,
-                    "send" | "send_frame" => dev.write,
-                    "request" => dev.read && dev.write,
-                    _ => false,
-                };
+                let allowed = !special_transport(&dev.transport)
+                    && match op.as_str() {
+                        "list" | "current" | "schema" | "commands" | "close" => true,
+                        "next_frame" | "bind" | "configure" => dev.read,
+                        "send" | "send_frame" => dev.write,
+                        "request" => dev.read && dev.write,
+                        _ => false,
+                    };
                 if allowed {
                     host.protocol(&id, &op, params).map(Response::Value)
                 } else {
@@ -848,6 +1073,87 @@ fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_alias_and_descriptor_cannot_inherit_raw_grants() {
+        let mut opts = Options {
+            connect_aliases: vec!["udp:fixture".into()],
+            ..Options::default()
+        };
+        assert!(opts.checked_devices().is_err());
+        opts.typed_aliases
+            .insert("udp:fixture".into(), TypedPurpose::ModbusTcpRead);
+        assert!(opts.checked_devices().is_err());
+        opts.typed_aliases
+            .insert("udp:fixture".into(), TypedPurpose::UdpFixedPeer);
+        assert!(opts.checked_devices().is_ok());
+        opts.devices = vec![Device {
+            id: "borrowed".into(),
+            name: "borrowed".into(),
+            transport: "udp".into(),
+            read: false,
+            write: false,
+        }];
+        assert!(opts.checked_devices().is_err());
+        let mut devices = vec![];
+        let mut seen = BTreeSet::new();
+        let mut owned = vec![];
+        let device = |id: &str, transport: &str, read: bool, write: bool| Device {
+            id: id.into(),
+            name: "fixture".into(),
+            transport: transport.into(),
+            read,
+            write,
+        };
+        for (id, transport, read, write, purpose) in [
+            ("unscoped", "udp", false, false, None),
+            (
+                "wrong-kind",
+                "tcp",
+                false,
+                false,
+                Some(TypedPurpose::UdpFixedPeer),
+            ),
+            (
+                "raw-read",
+                "udp",
+                true,
+                false,
+                Some(TypedPurpose::UdpFixedPeer),
+            ),
+            (
+                "raw-write",
+                "modbus_tcp",
+                false,
+                true,
+                Some(TypedPurpose::ModbusTcpRead),
+            ),
+        ] {
+            assert!(
+                register_device(
+                    &mut devices,
+                    &mut seen,
+                    &mut owned,
+                    device(id, transport, read, write),
+                    false,
+                    purpose
+                )
+                .is_err()
+            );
+        }
+        assert!(devices.is_empty());
+        assert_eq!(owned.len(), 4); // rejected allocated IDs must still be retired
+        assert!(
+            register_device(
+                &mut devices,
+                &mut seen,
+                &mut owned,
+                device("good", "udp", false, false),
+                false,
+                Some(TypedPurpose::UdpReceiveOnly)
+            )
+            .is_ok()
+        );
+    }
     #[test]
     fn absent_worker_is_disabled_and_only_adjacent_regular_file_is_discovered() {
         let root = std::env::temp_dir().join(format!(
@@ -875,7 +1181,14 @@ mod tests {
     }
     #[test]
     fn no_source_or_grants_before_matching_handshake() {
-        for peer in ["", "janus/lua-worker/1.0", "janus/lua-host/1.1", READY] {
+        for peer in [
+            "",
+            "janus/lua-worker/1.0",
+            "janus/lua-worker/1.1",
+            "janus/lua-host/1.1",
+            "janus/lua-host/1.2",
+            READY,
+        ] {
             let mut input = vec![];
             if !peer.is_empty() {
                 put(&mut input, &peer).unwrap();

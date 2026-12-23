@@ -105,6 +105,45 @@ local function wrap(g,index,alias,owned_peer)
         d.encoding = name
         return true
     end
+    -- Typed profiles have no ordinary stream read/write grant. The host checks
+    -- their separately frozen purpose on every call, including receive-only UDP.
+    local function unsigned(v,max)
+        return type(v)=="number" and v>=0 and v<=max and v%1==0
+    end
+    function dev:modbus_read(unit,fn,address,quantity,timeout_ms)
+        if d.closed then return nil,"closed" end
+        if g.transport~="modbus_tcp" and g.transport~="modbus_rtu" then return nil,"permission_denied" end
+        if not unsigned(unit,255) or (unit<1 or unit>247 and not (unit==255 and g.transport=="modbus_tcp")) or
+           not unsigned(fn,4) or fn<1 or not unsigned(address,65535) or
+           not unsigned(quantity,2000) or quantity<1 or quantity>(fn<=2 and 2000 or 125) or address+quantity>65536 then
+            return nil,"invalid_argument"
+        end
+        if timeout_ms==nil then timeout_ms=1000 end
+        if not unsigned(timeout_ms,60000) or timeout_ms<1 then return nil,"invalid_argument" end
+        return call(g.id,"modbus_read",{unit=unit,["function"]=fn,address=address,quantity=quantity,timeout_ms=timeout_ms})
+    end
+    function dev:udp_send(data,format)
+        if d.closed then return nil,"closed" end
+        if g.transport~="udp" then return nil,"permission_denied" end
+        if type(data)~="string" then return nil,"invalid_argument" end
+        format=format or "raw"
+        if format=="hex" then
+            local ok,decoded=safe(from_hex,data)
+            if not ok then return nil,"invalid_argument" end
+            data=decoded
+        elseif format~="raw" then return nil,"invalid_argument" end
+        if #data>65507 then return nil,"invalid_argument" end
+        return call(g.id,"udp_send",{value_hex=to_hex(data)})
+    end
+    function dev:udp_read(timeout_ms)
+        if d.closed then return nil,"closed" end
+        if g.transport~="udp" then return nil,"permission_denied" end
+        if timeout_ms==nil then timeout_ms=1000 end
+        if not unsigned(timeout_ms,60000) then return nil,"invalid_argument" end
+        local result,code=call(g.id,"udp_read",{timeout_ms=timeout_ms})
+        if result==nil then return nil,code or "timeout" end
+        return {source=result.source,bytes=from_hex(result.value_hex)}
+    end
     function dev:send(b)
         if d.closed then return nil,"closed" end
         if not g.write then return nil,"permission_denied" end
@@ -448,6 +487,13 @@ local list_devices = j.device.list
 j.serial={list=function() return list_devices({transport="uart"}) end, open=typed_connect("uart")}
 j.ble={connect=typed_connect("ble")}
 j.tcp={connect=typed_connect("tcp")}
+j.modbus={connect=function(alias,opts)
+    if type(alias)~="string" then return nil,"invalid_argument" end
+    if alias:sub(1,11)=="modbus_tcp:" then return connect_device(alias,opts,"modbus_tcp") end
+    if alias:sub(1,11)=="modbus_rtu:" then return connect_device(alias,opts,"modbus_rtu") end
+    return nil,"transport_mismatch"
+end}
+j.udp={open=typed_connect("udp")}
 -- Listener handles own a distinct scope, and accepted peers are ordinary TCP
 -- devices whose authorizations were selected with the listener profile.
 local listeners={}
