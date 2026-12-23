@@ -321,6 +321,11 @@ fn frame_body(
         data_bits: t!("data_bits", locale = locale).to_string(),
         parity: t!("parity", locale = locale).to_string(),
         stop_bits: t!("stop_bits", locale = locale).to_string(),
+        flow_control: if locale == "en" {
+            "Flow control".into()
+        } else {
+            "流控".into()
+        },
     };
     let rows = form::frame_rows(params, &labels, locale, tokens, |field| {
         use form::FrameField;
@@ -330,6 +335,7 @@ fn frame_body(
                 FrameField::DataBits(bits) => this.set_data_bits(bits),
                 FrameField::Parity(parity) => this.set_parity(parity),
                 FrameField::StopBits(bits) => this.set_stop_bits(bits),
+                FrameField::FlowControl(flow) => this.serial_params.flow_control = flow,
             }
             cx.notify();
         }))

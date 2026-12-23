@@ -8,10 +8,12 @@
 //! Strings and per-option click handlers both arrive from the caller, so this
 //! module holds no copy and no app state.
 
+use super::profiles::Profile;
 use gpui_kit::{
     App, ClickEvent, Div, ElementId, IntoElement, ParentElement, Styled, Window,
     component::button::Button, component::label::Label, div, px, rgb,
 };
+use janus_core::SerialFlowControl;
 use janus_services::{ConnectParams, Parity};
 
 use super::models::{
@@ -29,14 +31,16 @@ pub struct Labels {
     pub data_bits: String,
     pub parity: String,
     pub stop_bits: String,
+    pub flow_control: String,
 }
 
 // GPUI Label defaults to a call-site ID. These rows share one render site.
-const FRAME_IDS: [&str; 4] = [
+const FRAME_IDS: [&str; 5] = [
     "connect-baud-rate",
     "connect-data-bits",
     "connect-parity",
     "connect-stop-bits",
+    "connect-flow-control",
 ];
 
 /// One labelled row of segmented choices.
@@ -165,11 +169,31 @@ pub fn frame_rows(
         },
     );
 
+    let flows = [
+        SerialFlowControl::None,
+        SerialFlowControl::RtsCts,
+        SerialFlowControl::XonXoff,
+    ]
+    .into_iter()
+    .fold(
+        OptionRow::new(
+            FRAME_IDS[4],
+            labels.flow_control.clone(),
+            Profile::flow_index(params.flow_control),
+        ),
+        |row, flow| {
+            row.choice(
+                Profile::flow_label(flow, locale == "en").to_owned(),
+                pick(FrameField::FlowControl(flow)),
+            )
+        },
+    );
     vec![
         bauds.render(tokens),
         widths.render(tokens),
         parities.render(tokens),
         stops.render(tokens),
+        flows.render(tokens),
     ]
 }
 
@@ -180,6 +204,7 @@ pub enum FrameField {
     DataBits(u8),
     Parity(Parity),
     StopBits(u8),
+    FlowControl(SerialFlowControl),
 }
 
 #[cfg(test)]
@@ -194,6 +219,7 @@ mod tests {
             DATA_BIT_OPTIONS.len(),
             PARITY_OPTIONS.len(),
             STOP_BIT_OPTIONS.len(),
+            3,
         ]) {
             assert!(ids.insert(id.to_owned()));
             for i in 0..count {

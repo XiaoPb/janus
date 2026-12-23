@@ -380,8 +380,13 @@ impl JanusApp {
         cx: &App,
     ) -> impl IntoElement + use<> {
         let status = self.tab_status();
-        let uart_modem = if !self.is_mock() && self.route == Route::Uart {
-            self.live_tab
+        let modem_id = match self.route {
+            Route::Uart => self.live_tab,
+            Route::Tcp => self.devices_ui.active_tab("tcp"),
+            _ => None,
+        };
+        let uart_modem = if !self.is_mock() {
+            modem_id
                 .and_then(|id| self.service.session_key(id))
                 .and_then(|key| {
                     self.devices_ui.collapsed_uart_modem_indicators(

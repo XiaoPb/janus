@@ -48,6 +48,7 @@ fn params(port: String, p: &Profile) -> Result<ConnectParams, &'static str> {
             .get(p.parity)
             .ok_or("Invalid parity")?,
         stop_bits: p.stop as u8 + 1,
+        flow_control: p.flow_control().ok_or("Invalid flow control")?,
     })
 }
 impl DeviceWorkspace {
@@ -148,8 +149,7 @@ impl JanusApp {
             return;
         };
         let mut p = e.snapshot(cx);
-        // The driver contract has no modem-line or flow controls yet.
-        p.flow = 0;
+        // Initial modem outputs remain transport-owned; retain selected flow.
         p.rts = false;
         p.dtr = false;
         match params(port.to_owned(), &p) {
@@ -201,7 +201,7 @@ impl JanusApp {
         profile.bits = params.data_bits;
         profile.parity = parity;
         profile.stop = stop as usize;
-        profile.flow = 0;
+        profile.flow = Profile::flow_index(params.flow_control);
         profile.dtr = false;
         profile.rts = false;
         self.live_configs.insert(id, params);
@@ -232,6 +232,9 @@ impl JanusApp {
         self.devices_ui.create_fields(&s, w, cx);
         if let Some(f) = self.devices_ui.fields.get_mut(&id) {
             f.applied_serial = self.live_configs.get(&id).cloned();
+            if let Some(params) = &f.applied_serial {
+                f.tools.uart_lines.set_flow(params.flow_control);
+            }
             f.capture = Some(capture::Capture::new(
                 "uart",
                 port,
@@ -360,7 +363,7 @@ impl JanusApp {
                 let Some(f) = ui.fields.get_mut(&id) else {
                     return;
                 };
-                if f.tools.serial_pending.is_some() {
+                if f.tools.serial_pending.is_some() || f.tools.uart_lines.pending.is_some() {
                     return;
                 }
                 let mut profile = s.staged.clone();
@@ -425,31 +428,56 @@ impl JanusApp {
             _ => {}
         }
     }
+    /// Only a local UART or an explicitly opened RFC2217 client can expose
+    /// modem controls. A raw TCP or RTT bridge is never a serial endpoint.
+    fn serial_line_target(
+        &self,
+        id: u64,
+    ) -> Option<(
+        crate::Route,
+        janus_services::SessionKey,
+        janus_core::SerialFlowControl,
+    )> {
+        if self.is_mock() {
+            return None;
+        }
+        let s = self.devices_ui.mock.sessions.get(&id)?;
+        if !s.hardware || !s.online {
+            return None;
+        }
+        let key = self.service.session_key(id)?;
+        if s.kind == "uart" {
+            let flow = self.live_configs.get(&id)?.flow_control;
+            return Some((crate::Route::Uart, key, flow));
+        }
+        let (expected, flow) = session_params::rfc_line_target(s)?;
+        (expected == key).then_some((crate::Route::Tcp, key, flow))
+    }
+
     fn uart_modem_visible(&self, id: u64) -> bool {
         #[cfg(windows)]
         if self.mcp_window.hidden() {
             return false;
         }
-        if self.is_mock() || !self.live_configs.contains_key(&id) {
+        let Some((route, _, _)) = self.serial_line_target(id) else {
             return false;
-        }
-        let shown = self.session_windows.away(crate::Route::Uart, id)
-            || (self.route == crate::Route::Uart && self.live_tab == Some(id));
-        shown
-            && self
-                .devices_ui
-                .mock
-                .sessions
-                .get(&id)
-                .is_some_and(|s| s.hardware && s.online && s.kind == "uart")
+        };
+        self.session_windows.away(route, id)
+            || (self.route == route
+                && if route == crate::Route::Uart {
+                    self.live_tab == Some(id)
+                } else {
+                    self.devices_ui.active_tab(route.key()) == Some(id)
+                })
     }
 
     pub(crate) fn poll_uart_modem_indicators(&mut self, now: Instant) {
-        for id in self.live_configs.keys().copied() {
+        let ids: Vec<_> = self.devices_ui.mock.sessions.keys().copied().collect();
+        for id in ids {
             if !self.uart_modem_visible(id) {
                 continue;
             }
-            let Some(key) = self.service.session_key(id) else {
+            let Some((route, key, flow)) = self.serial_line_target(id) else {
                 continue;
             };
             let Some(f) = self.devices_ui.fields.get_mut(&id) else {
@@ -460,14 +488,19 @@ impl JanusApp {
                 *state = session_params::UartLines::default();
                 state.owner = Some(key);
             }
+            state.set_flow(flow);
             if !state.schedule_poll(now, f.tools.serial_pending.is_some()) {
                 continue;
             }
-            if let Ok(request) = self
+            match self
                 .service
                 .execute(key, janus_services::Control::ReadSerialLines)
             {
-                state.poll_request = Some(request);
+                Ok(request) => state.poll_request = Some(request),
+                Err(_) if route == crate::Route::Tcp => {
+                    state.note_rfc_read_result(now, false);
+                }
+                Err(_) => {}
             }
         }
     }
@@ -480,28 +513,24 @@ impl JanusApp {
         command: Option<janus_services::SerialLineControl>,
         window: &Window,
     ) {
-        if self.is_mock()
-            || self.route != crate::Route::Uart
-            || self.live_tab != Some(id)
+        let Some((route, key, flow)) = self.serial_line_target(id) else {
+            return;
+        };
+        if self.route != route
+            || (route == crate::Route::Uart && self.live_tab != Some(id))
+            || (route == crate::Route::Tcp && self.devices_ui.active_tab(route.key()) != Some(id))
             || self.searching
-            || self.session_action_window(crate::Route::Uart, id) != window.window_handle()
-            || !self.live_configs.contains_key(&id)
+            || self.session_action_window(route, id) != window.window_handle()
             || !self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
-                s.hardware
-                    && s.online
-                    && s.kind == "uart"
-                    && if inline {
-                        s.epoch == epoch && s.panel.is_none()
-                    } else {
-                        s.panel == Some(Panel::Config) && s.config_epoch == epoch
-                    }
+                if inline {
+                    s.epoch == epoch && s.panel.is_none()
+                } else {
+                    s.panel == Some(Panel::Config) && s.config_epoch == epoch
+                }
             })
         {
             return;
         }
-        let Some(key) = self.service.session_key(id) else {
-            return;
-        };
         let Some(f) = self.devices_ui.fields.get_mut(&id) else {
             return;
         };
@@ -513,6 +542,12 @@ impl JanusApp {
         if state.pending.is_some() || f.tools.serial_pending.is_some() {
             return;
         }
+        state.set_flow(flow);
+        if flow == janus_core::SerialFlowControl::RtsCts
+            && matches!(command, Some(janus_services::SerialLineControl::Rts(_)))
+        {
+            return;
+        }
         let control = command.map_or(
             janus_services::Control::ReadSerialLines,
             janus_services::Control::SetSerialLine,
@@ -522,7 +557,12 @@ impl JanusApp {
                 state.pending = Some((request, command));
                 state.failed = false;
             }
-            Err(_) => state.failed = true,
+            Err(_) => {
+                state.failed = true;
+                if route == crate::Route::Tcp && command.is_none() {
+                    state.note_rfc_read_result(Instant::now(), false);
+                }
+            }
         }
     }
     pub(crate) fn observe_serial_settings(
@@ -543,8 +583,11 @@ impl JanusApp {
         }
         let id = key.session_id;
         let visible = self.uart_modem_visible(id);
+        let serial = self
+            .serial_line_target(id)
+            .filter(|(_, current, _)| *current == key);
         let output_ack = matches!(event, TransportEvent::SerialLineSet { .. });
-        if output_ack && self.service.session_key(id) != Some(key) {
+        if output_ack && serial.is_none() {
             return false;
         }
         let Some(f) = self.devices_ui.fields.get_mut(&id) else {
@@ -554,7 +597,14 @@ impl JanusApp {
             f.tools.uart_lines = session_params::UartLines::default();
             f.tools.uart_lines.owner = Some(key);
         }
-        let changed = f.tools.uart_lines.observe(key, event) && visible;
+        if let Some((_, _, flow)) = serial {
+            f.tools.uart_lines.set_flow(flow);
+        }
+        let changed = if serial.is_some_and(|(route, _, _)| route == crate::Route::Tcp) {
+            f.tools.uart_lines.observe_rfc(key, event, Instant::now())
+        } else {
+            f.tools.uart_lines.observe(key, event)
+        } && visible;
         let Some((pending, request, _, _)) = &f.tools.serial_pending else {
             return changed;
         };
@@ -577,6 +627,7 @@ impl JanusApp {
         if success {
             if let Some(applied) = self.live_configs.get_mut(&id) {
                 *applied = next.clone();
+                f.tools.uart_lines.set_flow(next.flow_control);
                 f.applied_serial = Some(next);
                 s.configure(profile);
                 if s.panel == Some(Panel::Config) {
@@ -846,6 +897,22 @@ mod tests {
             .map(|device| device.device_id)
             .collect();
         assert_eq!(rows, [9]);
+    }
+
+    #[test]
+    fn hardware_uart_preserves_all_flow_modes() {
+        use janus_core::SerialFlowControl;
+        let mut p = Profile::sample("uart", 0);
+        for (index, flow) in [
+            (0, SerialFlowControl::None),
+            (1, SerialFlowControl::RtsCts),
+            (2, SerialFlowControl::XonXoff),
+        ] {
+            p.flow = index;
+            assert_eq!(params("COM9".into(), &p).unwrap().flow_control, flow);
+        }
+        p.flow = 3;
+        assert!(params("COM9".into(), &p).is_err());
     }
 
     #[test]

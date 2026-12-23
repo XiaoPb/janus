@@ -11,6 +11,7 @@ fn framing(p: &Profile) -> Option<ConnectParams> {
         data_bits: (5..=8).contains(&p.bits).then_some(p.bits)?,
         parity: *[Parity::None, Parity::Even, Parity::Odd].get(p.parity)?,
         stop_bits: *[1, 2].get(p.stop)?,
+        flow_control: p.flow_control()?,
     })
 }
 
@@ -21,6 +22,7 @@ pub(super) struct Draft {
     data: u8,
     parity: usize,
     stop: usize,
+    flow: usize,
 }
 impl Draft {
     pub(super) fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
@@ -32,6 +34,7 @@ impl Draft {
             data: 8,
             parity: 0,
             stop: 0,
+            flow: 0,
         }
     }
     pub(super) fn profile(&self, cx: &Cx<'_>) -> Profile {
@@ -42,6 +45,7 @@ impl Draft {
         p.bits = self.data;
         p.parity = self.parity;
         p.stop = self.stop;
+        p.flow = self.flow;
         p
     }
 }
@@ -102,7 +106,9 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
                         match idx {
                             0 => d.data = value as u8,
                             1 => d.parity = value,
-                            _ => d.stop = value,
+                            2 => d.stop = value,
+                            3 if value < 3 => d.flow = value,
+                            _ => {}
                         }
                         cx.notify();
                     }
@@ -158,6 +164,17 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
                     cx,
                 )),
         )
+        .child(super::tcp_server::server_fields().child(pick(
+            3,
+            l("流控", "Flow control"),
+            d.flow,
+            vec![
+                (0, l("无", "None").into()),
+                (1, "RTS/CTS".into()),
+                (2, "XON/XOFF".into()),
+            ],
+            cx,
+        )))
         .children(server.then(|| net.rfc_server.serial_picker(t, en, cx)))
         .child(text(
             l(
@@ -544,4 +561,29 @@ fn bridge_rescan_distinguishes_failed_scan_from_missing_exact_port() {
     }]));
     assert_eq!(ui.error, Some(ListenerStartReason::SerialPortUnavailable));
     assert!(ui.selected.is_none());
+}
+
+#[test]
+fn rfc_client_server_flow_modes_are_identical_and_strict() {
+    use janus_core::SerialFlowControl;
+    let mut p = Profile::sample("tcp", 0);
+    p.host = "127.0.0.1".into();
+    p.port = "2217".into();
+    for (index, flow) in [
+        (0, SerialFlowControl::None),
+        (1, SerialFlowControl::RtsCts),
+        (2, SerialFlowControl::XonXoff),
+    ] {
+        p.flow = index;
+        assert!(
+            matches!(target(&p), Ok(NetworkTarget::Rfc2217 { serial, .. }) if serial.flow_control == flow)
+        );
+        assert_eq!(
+            server_config(&p, Some("COM9")).unwrap().1.flow_control,
+            flow
+        );
+    }
+    p.flow = 3;
+    assert!(target(&p).is_err());
+    assert!(server_config(&p, Some("COM9")).is_err());
 }

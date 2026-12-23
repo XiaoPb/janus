@@ -62,7 +62,8 @@ pub(super) fn session_form(
         field: f.config.clone(),
         busy: !s.online
             || (!inline && s.config_epoch != s.epoch)
-            || f.tools.serial_pending.is_some(),
+            || f.tools.serial_pending.is_some()
+            || f.tools.uart_lines.pending.is_some(),
         hardware: s.hardware && s.kind == "uart",
         advanced: f.tools.advanced || (s.hardware && s.kind == "uart"),
         en,
@@ -280,7 +281,7 @@ impl Form {
             )));
         }
         for key in ordered_options(p, self.kind, self.row, self.advanced) {
-            if self.hardware && matches!(key, Flow | Dtr | Rts) {
+            if self.hardware && matches!(key, Dtr | Rts) {
                 continue;
             }
             let (label, values, current): (&str, &[&str], usize) = match key {

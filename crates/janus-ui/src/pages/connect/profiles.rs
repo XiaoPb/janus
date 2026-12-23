@@ -34,6 +34,34 @@ pub(super) enum OptionKey {
     Auth,
 }
 impl Profile {
+    /// Historical saved indices: 0=no flow, 1=hardware, 2=software.
+    pub fn flow_control(&self) -> Option<janus_core::SerialFlowControl> {
+        use janus_core::SerialFlowControl::*;
+        match self.flow {
+            0 => Some(None),
+            1 => Some(RtsCts),
+            2 => Some(XonXoff),
+            _ => Option::None,
+        }
+    }
+    pub fn flow_index(flow: janus_core::SerialFlowControl) -> usize {
+        use janus_core::SerialFlowControl::*;
+        match flow {
+            None => 0,
+            RtsCts => 1,
+            XonXoff => 2,
+        }
+    }
+    pub fn flow_label(flow: janus_core::SerialFlowControl, en: bool) -> &'static str {
+        use janus_core::SerialFlowControl::*;
+        match flow {
+            None if en => "None",
+            None => "无",
+            RtsCts => "RTS/CTS",
+            XonXoff => "XON/XOFF",
+        }
+    }
+
     pub fn frame_shorthand(&self) -> String {
         format!(
             "{}{}{}",
@@ -224,5 +252,30 @@ impl Profile {
             }
             _ => i == j,
         }
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use janus_core::SerialFlowControl;
+
+    #[test]
+    fn historical_flow_indices_are_not_enum_discriminants() {
+        for (index, value) in [
+            (0, SerialFlowControl::None),
+            (1, SerialFlowControl::RtsCts),
+            (2, SerialFlowControl::XonXoff),
+        ] {
+            let mut p = Profile::sample("uart", 0);
+            p.rts = true;
+            p.select(OptionKey::Flow, index);
+            assert_eq!(p.flow_control(), Some(value));
+            assert_eq!(Profile::flow_index(value), index);
+            assert_eq!(p.rts, value != SerialFlowControl::RtsCts);
+        }
+        let mut p = Profile::sample("uart", 0);
+        p.flow = 3;
+        assert_eq!(p.flow_control(), None);
     }
 }

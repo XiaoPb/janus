@@ -97,7 +97,7 @@ pub fn frame_shorthand(params: &ConnectParams) -> String {
 
 /// A readable frame line: `115200 baud · 8N1`.
 pub fn frame_summary(params: &ConnectParams, locale: &str) -> String {
-    rust_i18n::t!(
+    let framing = rust_i18n::t!(
         "frame_summary",
         locale = locale,
         baud = params.baud_rate,
@@ -105,7 +105,11 @@ pub fn frame_summary(params: &ConnectParams, locale: &str) -> String {
         parity = parity_letter(params.parity),
         stop = params.stop_bits
     )
-    .to_string()
+    .to_string();
+    format!(
+        "{framing} · {}",
+        super::profiles::Profile::flow_label(params.flow_control, locale == "en")
+    )
 }
 
 /// Secondary line for a port row: manufacturer and product when known.
@@ -276,6 +280,7 @@ mod tests {
             data_bits: 7,
             parity: Parity::Even,
             stop_bits: 2,
+            flow_control: janus_core::SerialFlowControl::RtsCts,
         };
 
         let applied = apply_recent(&current, &recent);
@@ -285,5 +290,6 @@ mod tests {
         assert_eq!(applied.data_bits, 7);
         assert_eq!(applied.parity, Parity::Even);
         assert_eq!(applied.stop_bits, 2);
+        assert_eq!(applied.flow_control, recent.flow_control);
     }
 }

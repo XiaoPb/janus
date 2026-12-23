@@ -797,9 +797,8 @@ impl DeviceWorkspace {
         let id = key.session_id;
         let s = self.mock.sessions.get(&id)?;
         let f = self.fields.get(&id)?;
-        (s.kind == "uart"
-            && s.hardware
-            && s.online
+        ((s.kind == "uart" && s.hardware && s.online
+            || session_params::rfc_line_target(s).is_some_and(|(expected, _)| expected == key))
             && s.panel != Some(Panel::Config)
             && f.sidebar.visible_width(width).is_none())
         .then(|| {
@@ -1029,6 +1028,11 @@ impl DeviceWorkspace {
             }
         })
         .detach();
+        let mut tools = LogTools::default();
+        if let Some((key, flow)) = session_params::rfc_line_target(fixture) {
+            tools.uart_lines.owner = Some(key);
+            tools.uart_lines.set_flow(flow);
+        }
         self.fields.insert(
             id,
             Fields {
@@ -1043,7 +1047,7 @@ impl DeviceWorkspace {
                 interval,
                 repeat: None,
                 log_filter: Default::default(),
-                tools: LogTools::default(),
+                tools,
                 log: live_log::LiveLog::new(id, w, cx),
                 modal_focus: cx.focus_handle(),
                 screen_focus: cx.focus_handle(),

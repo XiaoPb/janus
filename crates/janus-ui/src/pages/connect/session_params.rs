@@ -10,6 +10,7 @@ pub(super) struct UartLines {
     pub owner: Option<SessionKey>,
     pub pending: Option<(RequestId, Option<SerialLineControl>)>,
     pub failed: bool,
+    pub(super) rts_managed: bool,
     status: Option<SerialLineStatus>,
     outputs: [bool; 3],
     shown_outputs: [Option<bool>; 2],
@@ -17,7 +18,18 @@ pub(super) struct UartLines {
     pub next_poll: Option<Instant>,
 }
 
+use janus_core::SerialFlowControl;
+
 impl UartLines {
+    pub(super) fn set_flow(&mut self, flow: SerialFlowControl) {
+        let managed = flow == SerialFlowControl::RtsCts;
+        if self.rts_managed != managed {
+            self.rts_managed = managed;
+            self.shown_outputs[1] = None;
+            self.outputs[1] = false;
+        }
+    }
+
     pub(super) fn observe(&mut self, key: SessionKey, event: &TransportEvent) -> bool {
         if self.owner != Some(key) {
             return false;
@@ -32,6 +44,7 @@ impl UartLines {
         if let TransportEvent::SerialLineSet { control, .. } = event {
             let (index, level) = match control {
                 SerialLineControl::Dtr(level) => (0, *level),
+                SerialLineControl::Rts(_) if self.rts_managed => return false,
                 SerialLineControl::Rts(level) => (1, *level),
                 SerialLineControl::Break(_) => return false,
             };
@@ -70,7 +83,8 @@ impl UartLines {
                 if result.is_ok() {
                     match command {
                         Some(SerialLineControl::Dtr(v)) => self.outputs[0] = v,
-                        Some(SerialLineControl::Rts(v)) => self.outputs[1] = v,
+                        Some(SerialLineControl::Rts(v)) if !self.rts_managed => self.outputs[1] = v,
+                        Some(SerialLineControl::Rts(_)) => {}
                         Some(SerialLineControl::Break(v)) => self.outputs[2] = v,
                         None => {}
                     }
@@ -80,6 +94,47 @@ impl UartLines {
             _ => false,
         }
     }
+    /// Optional RFC2217 modem queries may time out on a valid peer. Back off
+    /// automatic requests while keeping explicit Read available; unknown is
+    /// never displayed as a deasserted input.
+    pub(super) fn note_rfc_read_result(&mut self, now: Instant, success: bool) -> bool {
+        self.next_poll = Some(
+            now + if success {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            },
+        );
+        !success && self.status.take().is_some()
+    }
+
+    pub(super) fn observe_rfc(
+        &mut self,
+        key: SessionKey,
+        event: &TransportEvent,
+        now: Instant,
+    ) -> bool {
+        let read_completion = if self.owner == Some(key) {
+            match event {
+                TransportEvent::CommandCompleted { request_id, result }
+                    if self.poll_request == Some(*request_id)
+                        || self.pending == Some((*request_id, None)) =>
+                {
+                    Some(result.is_ok())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let changed = self.observe(key, event);
+        if let Some(success) = read_completion {
+            changed | self.note_rfc_read_result(now, success)
+        } else {
+            changed
+        }
+    }
+
     pub(super) fn schedule_poll(&mut self, now: Instant, configuring: bool) -> bool {
         if configuring
             || self.pending.is_some()
@@ -112,18 +167,27 @@ pub(super) fn uart_modem_indicators(
     expanded: bool,
 ) -> Div {
     let labels = ["CTS", "DSR", "DCD", "RI", "DTR", "RTS"];
+    let rts_managed = state.rts_managed;
     let mut items = labels
         .into_iter()
         .zip(state.indicators(owner))
         .enumerate()
         .map(move |(i, (name, state))| {
-            let meaning = match (state, en) {
-                (Some(true), true) => "Asserted",
-                (Some(false), true) => "Deasserted",
-                (None, true) => "Unavailable",
-                (Some(true), false) => "有效",
-                (Some(false), false) => "无效",
-                (None, false) => "未知",
+            let meaning = if i == 5 && rts_managed {
+                if en {
+                    "Driver-controlled (RTS/CTS)"
+                } else {
+                    "驱动控制 (RTS/CTS)"
+                }
+            } else {
+                match (state, en) {
+                    (Some(true), true) => "Asserted",
+                    (Some(false), true) => "Deasserted",
+                    (None, true) => "Unavailable",
+                    (Some(true), false) => "有效",
+                    (Some(false), false) => "无效",
+                    (None, false) => "未知",
+                }
             };
             let direction = match (i < 4, en) {
                 (true, true) => "Input",
@@ -192,6 +256,12 @@ fn line_controls(
 ) -> Div {
     use SerialLineControl::{Break, Dtr, Rts};
     let state = &f.tools.uart_lines;
+    let rts_managed = f
+        .applied_serial
+        .as_ref()
+        .map(|p| p.flow_control)
+        .or_else(|| rfc_line_target(s).map(|(_, flow)| flow))
+        == Some(SerialFlowControl::RtsCts);
     let id = s.id;
     let epoch = if inline { s.epoch } else { s.config_epoch };
     let busy = state.pending.is_some() || f.tools.serial_pending.is_some();
@@ -218,14 +288,19 @@ fn line_controls(
         .chain([None])
         .enumerate()
         .map(|(index, command)| {
-            let pressed = state.outputs.get(index).copied();
-            let label = match pressed {
-                Some(true) => clear[index],
-                Some(false) => labels[index],
-                None => l("读取线路状态", "Read line status"),
+            let managed = index == 1 && rts_managed;
+            let pressed = state.outputs.get(index).copied().map(|v| v && !managed);
+            let label = if managed {
+                l("驱动控制 (RTS/CTS)", "Driver-controlled (RTS/CTS)")
+            } else {
+                match pressed {
+                    Some(true) => clear[index],
+                    Some(false) => labels[index],
+                    None => l("读取线路状态", "Read line status"),
+                }
             };
             let button = crate::ui::regular_button(Button::new(format!("uart-line-{id}-{index}")))
-                .disabled(busy)
+                .disabled(busy || managed)
                 .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                     app.uart_line_action(id, epoch, inline, command, w);
                     cx.notify();
@@ -266,6 +341,14 @@ fn line_controls(
 }
 
 const PARAMETER_LABEL_WIDTH: f32 = 110.;
+pub(super) fn rfc_line_target(s: &Session) -> Option<(SessionKey, SerialFlowControl)> {
+    if !(s.hardware && s.online && s.kind == "tcp") {
+        return None;
+    }
+    let link = s.network.as_ref().filter(|l| l.rfc2217 && !l.rtt_bridge)?;
+    Some((link.session_key(), s.profile.flow_control()?))
+}
+
 pub(super) fn available(s: &Session) -> bool {
     s.hardware && matches!(s.kind, "uart" | "tcp")
 }
@@ -291,11 +374,28 @@ pub(super) fn rows(
                 .to_owned(),
             ),
             (l("停止位", "Stop bits"), p.stop_bits.to_string()),
+            (
+                l("流控", "Flow control"),
+                Profile::flow_label(p.flow_control, en).to_owned(),
+            ),
         ],
-        ("tcp", _) => vec![
-            (l("主机", "Host"), s.profile.host.clone()),
-            (l("端口", "Port"), s.profile.port.clone()),
-        ],
+        ("tcp", _) => {
+            let mut fields = vec![
+                (l("主机", "Host"), s.profile.host.clone()),
+                (l("端口", "Port"), s.profile.port.clone()),
+            ];
+            if s.network.as_ref().is_some_and(|link| link.rfc2217)
+                && let Some(flow) = s.profile.flow_control()
+            {
+                fields.push((l("波特率", "Baud rate"), s.profile.baud.clone()));
+                fields.push((l("串口参数", "Frame"), s.profile.frame_shorthand()));
+                fields.push((
+                    l("流控", "Flow control"),
+                    Profile::flow_label(flow, en).to_owned(),
+                ));
+            }
+            fields
+        }
         _ => vec![],
     }
 }
@@ -315,7 +415,7 @@ pub(super) fn sidebar(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx
         body = body.child(
             crate::ui::regular_button(Button::new(("uart-inline-apply", id)))
                 .label(l("应用", "Apply"))
-                .disabled(f.tools.serial_pending.is_some())
+                .disabled(f.tools.serial_pending.is_some() || f.tools.uart_lines.pending.is_some())
                 .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                     app.inline_serial_apply(id, epoch, w, cx);
                     cx.notify();
@@ -338,6 +438,12 @@ pub(super) fn sidebar(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx
                     .child(text(value, t.ink).min_w_0()),
             );
         }
+    }
+    if let Some((key, _)) = rfc_line_target(s) {
+        let state = &f.tools.uart_lines;
+        body = body
+            .child(uart_modem_indicators(state, Some(key), *t, en, true))
+            .child(line_controls(s, f, t, en, true, cx));
     }
     if s.kind == "ble"
         && let Some(gatt) = s.network.as_ref().and_then(|link| link.gatt.as_ref())
@@ -390,7 +496,7 @@ pub(super) fn render(
     let (id, epoch, kind) = (s.id, s.epoch, s.kind);
     card = card.gap(px(space::MD));
     if kind == "uart" && s.online {
-        let busy = f.tools.serial_pending.is_some();
+        let busy = f.tools.serial_pending.is_some() || f.tools.uart_lines.pending.is_some();
         card = card
             .max_w(px(PARAMETER_DIALOG_MAX_WIDTH))
             .child(text(
@@ -437,6 +543,17 @@ pub(super) fn render(
                 .child(text(label, t.ink_muted).w(px(PARAMETER_LABEL_WIDTH)))
                 .child(text(value, t.ink).min_w_0().flex_1()),
         );
+    }
+    if let Some((key, _)) = rfc_line_target(s) {
+        card = card
+            .child(uart_modem_indicators(
+                &f.tools.uart_lines,
+                Some(key),
+                *t,
+                en,
+                true,
+            ))
+            .child(line_controls(s, f, t, en, false, cx));
     }
     let setup = Button::new(("next-connection", id))
         .label(match (s.online, en) {
@@ -492,14 +609,51 @@ mod tests {
             data_bits: 7,
             parity: Parity::Even,
             stop_bits: 2,
+            flow_control: SerialFlowControl::RtsCts,
         };
         let fields = rows(&s, Some(&params), true);
         assert_eq!(
             fields.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
-            ["COM37", "230400", "7", "Even", "2"]
+            ["COM37", "230400", "7", "Even", "2", "RTS/CTS"]
         );
         assert!(rows(&s, None, true).is_empty());
     }
+    #[test]
+    fn rfc_controls_only_belong_to_live_exact_rfc_client_link() {
+        let key = SessionKey {
+            session_id: 74,
+            epoch: 2,
+        };
+        let mut s = Session::new(key.session_id, "tcp", 0);
+        s.hardware = true;
+        s.profile.flow = 1;
+        assert!(rfc_line_target(&s).is_none());
+        let mut link = crate::pages::connect::workspace::network::Link::new(key, "fixture".into());
+        assert!(!link.rfc2217);
+        s.network = Some(link);
+        assert!(rfc_line_target(&s).is_none());
+        link = s.network.take().unwrap();
+        link.rfc2217 = true;
+        s.network = Some(link);
+        assert_eq!(rfc_line_target(&s), Some((key, SerialFlowControl::RtsCts)));
+        let fields = rows(&s, None, true);
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| *name == "Flow control" && value == "RTS/CTS")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| *name == "Frame" && value == "8N1")
+        );
+        s.online = false;
+        assert!(rfc_line_target(&s).is_none());
+        s.online = true;
+        s.network.as_mut().unwrap().rtt_bridge = true;
+        assert!(rfc_line_target(&s).is_none());
+    }
+
     #[test]
     fn tcp_keeps_last_applied_endpoint_across_disconnect() {
         let mut s = Session::new(74, "tcp", 0);
@@ -572,6 +726,62 @@ mod line_control_tests {
     }
 
     #[test]
+    fn rfc_optional_modem_query_failure_backs_off_and_explicit_read_recovers() {
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 2,
+        };
+        let stale = SessionKey { epoch: 1, ..key };
+        let now = Instant::now();
+        let failed_at = now + Duration::from_secs(1);
+        let mut state = UartLines {
+            owner: Some(key),
+            ..Default::default()
+        };
+        assert!(state.schedule_poll(now, false));
+        state.poll_request = Some(9);
+        let status = SerialLineStatus {
+            cts: true,
+            dsr: false,
+            dcd: true,
+            ri: false,
+        };
+        let input = TransportEvent::SerialLinesRead {
+            request_id: 9,
+            status,
+        };
+        assert!(state.observe_rfc(key, &input, now));
+        let err = TransportEvent::CommandCompleted {
+            request_id: 9,
+            result: Err(janus_transports::TransportError::Unsupported),
+        };
+        assert!(!state.observe_rfc(stale, &err, failed_at));
+        assert_eq!(state.poll_request, Some(9));
+        assert!(state.observe_rfc(key, &err, failed_at));
+        assert_eq!(state.indicators(Some(key)), [None; 6]);
+        assert!(!state.schedule_poll(failed_at + Duration::from_millis(4999), false));
+        // Explicit Read does not consult the automatic polling deadline.
+        let manual_at = failed_at + Duration::from_secs(1);
+        state.pending = Some((10, None));
+        assert!(state.observe_rfc(
+            key,
+            &TransportEvent::SerialLinesRead {
+                request_id: 10,
+                status
+            },
+            manual_at
+        ));
+        let ok = TransportEvent::CommandCompleted {
+            request_id: 10,
+            result: Ok(()),
+        };
+        assert!(state.observe_rfc(key, &ok, manual_at));
+        assert!(!state.schedule_poll(manual_at + Duration::from_millis(499), false));
+        assert!(state.schedule_poll(manual_at + Duration::from_millis(500), false));
+        assert_eq!(state.indicators(Some(key))[0], Some(true));
+    }
+
+    #[test]
     fn modem_outputs_report_only_acknowledged_controls_and_never_change_manual_toggles() {
         let key = SessionKey {
             session_id: 1,
@@ -597,6 +807,36 @@ mod line_control_tests {
         assert_eq!(state.indicators(Some(stale)), [None; 6]);
         assert!(state.observe(key, &TransportEvent::Closing));
         assert_eq!(state.indicators(Some(key)), [None; 6]);
+    }
+
+    #[test]
+    fn managed_rts_never_displays_or_accepts_old_manual_level() {
+        let key = SessionKey {
+            session_id: 7,
+            epoch: 1,
+        };
+        let mut state = UartLines {
+            owner: Some(key),
+            outputs: [false, true, false],
+            shown_outputs: [Some(true), Some(true)],
+            ..Default::default()
+        };
+        state.set_flow(SerialFlowControl::RtsCts);
+        assert!(state.rts_managed);
+        assert_eq!(state.indicators(Some(key))[5], None);
+        assert!(!state.observe(
+            key,
+            &TransportEvent::SerialLineSet {
+                request_id: 5,
+                control: SerialLineControl::Rts(true)
+            }
+        ));
+        assert_eq!(state.indicators(Some(key))[5], None);
+        state.set_flow(SerialFlowControl::XonXoff);
+        assert!(!state.rts_managed);
+        assert_eq!(state.indicators(Some(key))[5], None);
+        assert!(!state.outputs[1]);
+        assert_eq!(state.indicators(Some(key))[4], Some(true));
     }
 
     #[test]
