@@ -77,8 +77,14 @@ fn io_error(err: io::Error) -> TransportError {
 }
 
 fn bind_socket(addr: SocketAddr) -> Result<UdpSocket, TransportError> {
-    let socket =
-        UdpSocket::bind(addr).map_err(|err| TransportError::OpenFailed(err.to_string()))?;
+    let socket = UdpSocket::bind(addr).map_err(|err| {
+        TransportError::diagnosed_io(
+            janus_core::diagnostic::Domain::Udp,
+            janus_core::diagnostic::Operation::Bind,
+            &err,
+            format!("open failed: {err}"),
+        )
+    })?;
     // IPv6 has no broadcast; SO_BROADCAST is an IPv4-specific option
     // on some platforms. Never opt into broadcast transmission.
     if addr.is_ipv4() {

@@ -90,6 +90,94 @@ pub enum TransportError {
     QueueFull,
     #[error("operation failed: {0}")]
     Operation(String),
+    #[error("{message}")]
+    Diagnosed {
+        incident: janus_core::diagnostic::Incident,
+        message: String,
+    },
+}
+
+impl TransportError {
+    /// Never derive a diagnostic from free-form transport error text.
+    pub fn diagnostic(
+        &self,
+        domain: janus_core::diagnostic::Domain,
+        operation: janus_core::diagnostic::Operation,
+    ) -> janus_core::diagnostic::Incident {
+        use janus_core::diagnostic::{Incident, Reason, Severity, reason_from_io};
+        let reason = match self {
+            Self::Diagnosed { incident, .. } => {
+                let mut incident = *incident;
+                if incident.domain == janus_core::diagnostic::Domain::Other {
+                    incident.domain = domain;
+                }
+                if incident.operation == janus_core::diagnostic::Operation::Unknown {
+                    incident.operation = operation;
+                }
+                return incident;
+            }
+            Self::NotOpen => Reason::NotOpen,
+            Self::AlreadyOpen => Reason::AlreadyOpen,
+            Self::InvalidConfiguration(_) => Reason::Invalid,
+            Self::Unsupported => Reason::Unsupported,
+            Self::QueueFull => Reason::QueueFull,
+            Self::Io(kind, _) => reason_from_io(*kind),
+            Self::Serial(SerialError::Io(_) | SerialError::Reader(_)) => Reason::Io,
+            Self::Serial(_) | Self::OpenFailed(_) | Self::Operation(_) => Reason::Failed,
+        };
+        let severity = match reason {
+            Reason::Invalid
+            | Reason::AlreadyOpen
+            | Reason::NotOpen
+            | Reason::Unsupported
+            | Reason::PermissionDenied
+            | Reason::QueueFull
+            | Reason::Cancelled => Severity::Warn,
+            _ => Severity::Error,
+        };
+        let incident = Incident::new(domain, operation, reason, severity);
+        if let Self::Io(kind, _) = self {
+            incident.with_io(*kind, None)
+        } else {
+            incident
+        }
+    }
+
+    /// UI display of an incident already classified by the terminal owner.
+    /// Plain errors retain their original display without allocating an ID.
+    pub fn display_with_diagnostic(&self) -> String {
+        match self {
+            Self::Diagnosed { incident, .. } => format!("{self} [{}]", incident.id),
+            _ => self.to_string(),
+        }
+    }
+
+    /// Attach identity at the causal driver failure before cloning to completion
+    /// and terminal lifecycle events. Preserve the original Display message.
+    pub(crate) fn diagnosed(
+        self,
+        domain: janus_core::diagnostic::Domain,
+        operation: janus_core::diagnostic::Operation,
+    ) -> Self {
+        if matches!(self, Self::Diagnosed { .. }) {
+            return self;
+        }
+        Self::Diagnosed {
+            incident: self.diagnostic(domain, operation),
+            message: self.to_string(),
+        }
+    }
+
+    pub(crate) fn diagnosed_io(
+        domain: janus_core::diagnostic::Domain,
+        operation: janus_core::diagnostic::Operation,
+        error: &std::io::Error,
+        message: String,
+    ) -> Self {
+        let mut incident = Self::Io(error.kind(), String::new()).diagnostic(domain, operation);
+        incident.os_code = error.raw_os_error();
+        Self::Diagnosed { incident, message }
+    }
 }
 
 /// One chunk of bytes observed on a transport, in either direction.
@@ -202,3 +290,31 @@ impl<T: Clone + Send + 'static> Subscribers<T> {
 #[cfg(feature = "ble-native")]
 pub mod ble;
 pub mod rfc2217;
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use janus_core::diagnostic::{Domain, Operation, Reason};
+    #[test]
+    fn typed_os_error_and_causal_identity_are_preserved_without_message_leakage() {
+        let error = TransportError::diagnosed_io(
+            Domain::Tcp,
+            Operation::Open,
+            &std::io::Error::from_raw_os_error(5),
+            "secret host or path".into(),
+        );
+        let first = error.diagnostic(Domain::Other, Operation::Unknown);
+        let duplicate = error.clone().diagnostic(Domain::Ble, Operation::Send);
+        assert_eq!(first, duplicate);
+        assert_eq!(first.os_code, Some(5));
+        assert_eq!(first.domain, Domain::Tcp);
+        assert!(!first.to_string().contains("secret"));
+        assert_eq!(error.to_string(), "secret host or path");
+        assert_eq!(
+            TransportError::QueueFull
+                .diagnostic(Domain::Uart, Operation::Send)
+                .reason,
+            Reason::QueueFull
+        );
+    }
+}

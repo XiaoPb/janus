@@ -114,7 +114,12 @@ pub struct Rfc2217Client {
 }
 
 fn operation(error: io::Error) -> TransportError {
-    TransportError::Operation(format!("RFC 2217: {error}"))
+    TransportError::diagnosed_io(
+        janus_core::diagnostic::Domain::Rfc2217,
+        janus_core::diagnostic::Operation::Unknown,
+        &error,
+        format!("operation failed: RFC 2217: {error}"),
+    )
 }
 
 fn settings(p: &ConnectParams) -> Result<[Command; 5]> {
@@ -143,7 +148,19 @@ fn settings(p: &ConnectParams) -> Result<[Command; 5]> {
 
 fn wait<T>(rx: &flume::Receiver<T>, deadline: Instant) -> Result<T> {
     rx.recv_deadline(deadline).map_err(|error| {
-        TransportError::Operation(format!("RFC 2217 control negotiation failed: {error}"))
+        use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity};
+        TransportError::Diagnosed {
+            incident: Incident::new(
+                Domain::Rfc2217,
+                Operation::Unknown,
+                match error {
+                    flume::RecvTimeoutError::Timeout => Reason::Timeout,
+                    flume::RecvTimeoutError::Disconnected => Reason::Disconnected,
+                },
+                Severity::Error,
+            ),
+            message: format!("operation failed: RFC 2217 control negotiation failed: {error}"),
+        }
     })
 }
 
@@ -248,6 +265,17 @@ impl Rfc2217Client {
     fn fail_control<T>(&mut self, error: TransportError) -> Result<T> {
         // Never retry on this socket. Late replies cannot be associated with
         // the next request and partial settings may already have been applied.
+        let error = error.diagnosed(
+            janus_core::diagnostic::Domain::Rfc2217,
+            janus_core::diagnostic::Operation::Configure,
+        );
+        let error = TransportError::Diagnosed {
+            incident: error.diagnostic(
+                janus_core::diagnostic::Domain::Rfc2217,
+                janus_core::diagnostic::Operation::Configure,
+            ),
+            message: error.to_string(),
+        };
         let mut state = self.state.lock();
         if state.active {
             state.emit(TransportEvent::Error(error.clone()));
@@ -306,7 +334,22 @@ impl Rfc2217Client {
 }
 
 fn wire(error: super::WireError) -> TransportError {
-    TransportError::Operation(format!("RFC 2217 protocol: {error:?}"))
+    use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity};
+    TransportError::Diagnosed {
+        incident: Incident::new(
+            Domain::Rfc2217,
+            Operation::Unknown,
+            match error {
+                super::WireError::Malformed | super::WireError::UnexpectedReply => {
+                    Reason::InvalidResponse
+                }
+                super::WireError::Unsupported => Reason::Unsupported,
+                super::WireError::Refused => Reason::Denied,
+            },
+            Severity::Error,
+        ),
+        message: format!("operation failed: RFC 2217 protocol: {error:?}"),
+    }
 }
 
 fn reader_loop(
@@ -464,7 +507,13 @@ impl Transport for Rfc2217Client {
         self.close()?;
         if let Err(error) = self.establish() {
             let _ = self.close();
-            return Err(TransportError::OpenFailed(error.to_string()));
+            return Err(TransportError::Diagnosed {
+                incident: error.diagnostic(
+                    janus_core::diagnostic::Domain::Rfc2217,
+                    janus_core::diagnostic::Operation::Open,
+                ),
+                message: format!("open failed: {error}"),
+            });
         }
         Ok(())
     }

@@ -3,7 +3,31 @@ use bluest::{Adapter, Characteristic, ConnectionEvent, Device, DeviceId};
 use futures_util::stream;
 
 fn error(e: bluest::Error) -> Error {
-    Error::Operation(e.to_string())
+    use bluest::error::ErrorKind as K;
+    use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity};
+    let reason = match e.kind() {
+        K::AdapterUnavailable | K::NotReady => Reason::Unavailable,
+        K::AlreadyScanning => Reason::Busy,
+        K::ConnectionFailed => Reason::Network,
+        K::NotConnected => Reason::Disconnected,
+        K::NotSupported => Reason::Unsupported,
+        K::NotAuthorized => Reason::PermissionDenied,
+        K::NotFound => Reason::NotFound,
+        K::InvalidParameter => Reason::Invalid,
+        K::Timeout => Reason::Timeout,
+        K::Protocol(_) => Reason::ProtocolException,
+        _ => Reason::Failed,
+    };
+    let severity = match reason {
+        Reason::Busy | Reason::Invalid | Reason::PermissionDenied | Reason::Unsupported => {
+            Severity::Warn
+        }
+        _ => Severity::Error,
+    };
+    Error::Diagnosed {
+        incident: Incident::new(Domain::Ble, Operation::Unknown, reason, severity),
+        message: format!("operation failed: {e}"),
+    }
 }
 
 #[derive(Clone)]

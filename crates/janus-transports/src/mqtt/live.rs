@@ -547,6 +547,12 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
 }
 
 fn transport_error(e: io::Error) -> TransportError {
+    if let Some(error) = e
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<TransportError>())
+    {
+        return error.clone();
+    }
     TransportError::Io(e.kind(), e.to_string())
 }
 
@@ -1270,12 +1276,14 @@ async fn exchange(
                             let Kind::Publish { request, .. } = pending.kind else {
                                 unreachable!()
                             };
-                            out.sent(
-                                id,
-                                request,
-                                Err(TransportError::Io(e.kind(), e.to_string())),
+                            let error = TransportError::diagnosed_io(
+                                janus_core::diagnostic::Domain::Mqtt,
+                                janus_core::diagnostic::Operation::Send,
+                                &e,
+                                e.to_string(),
                             );
-                            return Err(e);
+                            out.sent(id, request, Err(error.clone()));
+                            return Err(io::Error::new(e.kind(), error));
                         }
                         outbound = Instant::now();
                         flights.insert(

@@ -64,7 +64,10 @@ pub(crate) fn run<T: Transport + Send>(
                 out.sent(id, request, Err(TransportError::Unsupported));
                 return Ok(());
             }
-            let result = t.send(&request.payload);
+            let result = t.send(&request.payload).map_err(|e| {
+                use janus_core::diagnostic::{Domain, Operation};
+                e.diagnosed(Domain::Other, Operation::Send)
+            });
             out.sent(id, request, result.clone());
             result
         },
@@ -104,16 +107,40 @@ pub(crate) fn run_with<T: Transport + Send>(
             }
             Selected::Command(Ok(Command::ConfigureSerial(id, params))) => {
                 let result = transport.configure_serial(params);
+                let fatal = matches!(&result, Err(TransportError::Operation(_)))
+                    || matches!(&result, Err(TransportError::Diagnosed { incident, .. })
+                        if incident.domain == janus_core::diagnostic::Domain::Rfc2217
+                           && incident.operation == janus_core::diagnostic::Operation::Configure);
+                let result = result.map_err(|e| {
+                    use janus_core::diagnostic::{Domain, Operation};
+                    if fatal {
+                        e.diagnosed(Domain::Other, Operation::Configure)
+                    } else {
+                        e
+                    }
+                });
                 out.completed(id, result.clone());
-                if let Err(e @ TransportError::Operation(_)) = result {
-                    break Err(e);
+                if fatal {
+                    break result;
                 }
             }
             Selected::Command(Ok(Command::ConfigureSerialFraming(id, params))) => {
                 let result = transport.configure_serial_framing(params);
+                let fatal = matches!(&result, Err(TransportError::Operation(_)))
+                    || matches!(&result, Err(TransportError::Diagnosed { incident, .. })
+                        if incident.domain == janus_core::diagnostic::Domain::Rfc2217
+                           && incident.operation == janus_core::diagnostic::Operation::Configure);
+                let result = result.map_err(|e| {
+                    use janus_core::diagnostic::{Domain, Operation};
+                    if fatal {
+                        e.diagnosed(Domain::Other, Operation::Configure)
+                    } else {
+                        e
+                    }
+                });
                 out.completed(id, result.clone());
-                if let Err(e @ TransportError::Operation(_)) = result {
-                    break Err(e);
+                if fatal {
+                    break result;
                 }
             }
             Selected::Command(Ok(

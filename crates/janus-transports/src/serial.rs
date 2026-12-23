@@ -465,7 +465,7 @@ impl SerialTransport {
     }
 
     #[cfg(unix)]
-    fn open_port(&self) -> Result<serialport::TTYPort, SerialError> {
+    fn open_port(&self) -> Result<serialport::TTYPort, TransportError> {
         serialport::new(&self.config.port_name, self.config.baud_rate)
             .data_bits(match self.config.data_bits {
                 5 => serialport::DataBits::Five,
@@ -498,10 +498,35 @@ impl SerialTransport {
                 }
                 Ok(port)
             })
-            .map_err(|error| SerialError::Open {
-                port: self.config.port_name.clone(),
-                message: error.to_string(),
-            })
+            .map_err(|error| serial_open_diagnostic(&self.config.port_name, error))
+    }
+}
+
+#[cfg(unix)]
+fn serial_open_diagnostic(port: &str, error: serialport::Error) -> TransportError {
+    use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity, reason_from_io};
+    let (reason, kind) = match error.kind() {
+        serialport::ErrorKind::NoDevice => (Reason::Unavailable, None),
+        serialport::ErrorKind::InvalidInput => (Reason::Invalid, Some(ErrorKind::InvalidInput)),
+        serialport::ErrorKind::Io(kind) => (reason_from_io(kind), Some(kind)),
+        serialport::ErrorKind::Unknown => (Reason::Failed, None),
+    };
+    let severity = if matches!(reason, Reason::Invalid | Reason::PermissionDenied) {
+        Severity::Warn
+    } else {
+        Severity::Error
+    };
+    let mut incident = Incident::new(Domain::Uart, Operation::Open, reason, severity);
+    if let Some(kind) = kind {
+        incident = incident.with_io(kind, None);
+    }
+    TransportError::Diagnosed {
+        incident,
+        message: TransportError::Serial(SerialError::Open {
+            port: port.to_owned(),
+            message: error.to_string(),
+        })
+        .to_string(),
     }
 }
 
@@ -756,11 +781,18 @@ impl Transport for SerialTransport {
                 // prepared non-inheritable pair and cannot reach this branch.
                 #[cfg(windows)]
                 {
-                    let pair =
-                        windows_io::open(&self.config).map_err(|error| SerialError::Open {
-                            port: self.config.port_name.clone(),
-                            message: error.to_string(),
-                        })?;
+                    let pair = windows_io::open(&self.config).map_err(|error| {
+                        TransportError::diagnosed_io(
+                            janus_core::diagnostic::Domain::Uart,
+                            janus_core::diagnostic::Operation::Open,
+                            &error,
+                            TransportError::Serial(SerialError::Open {
+                                port: self.config.port_name.clone(),
+                                message: error.to_string(),
+                            })
+                            .to_string(),
+                        )
+                    })?;
                     self.native_stop = Some(pair.stop);
                     use std::os::windows::io::AsRawHandle;
                     let wrap = |(port, io): (serialport::COMPort, _)| SerialHandle {
@@ -778,10 +810,7 @@ impl Transport for SerialTransport {
                     let writer = self.open_port()?;
                     let reader = writer
                         .try_clone_native()
-                        .map_err(|error| SerialError::Open {
-                            port: self.config.port_name.clone(),
-                            message: error.to_string(),
-                        })?;
+                        .map_err(|error| serial_open_diagnostic(&self.config.port_name, error))?;
                     let wrap = |port: serialport::TTYPort| SerialHandle {
                         native_fd: port.as_raw_fd(),
                         port: Box::new(port),
@@ -852,8 +881,13 @@ impl Transport for SerialTransport {
                             if !stop.load(Ordering::Acquire)
                                 && let Some(sender) = &event_sender
                             {
-                                let terminal =
-                                    TransportError::Serial(SerialError::Reader(error.to_string()));
+                                let terminal = TransportError::diagnosed_io(
+                                    janus_core::diagnostic::Domain::Uart,
+                                    janus_core::diagnostic::Operation::Receive,
+                                    &error,
+                                    TransportError::Serial(SerialError::Reader(error.to_string()))
+                                        .to_string(),
+                                );
                                 let _ = sender.send(TransportEvent::Error(terminal.clone()));
                                 if error.kind() == ErrorKind::BrokenPipe
                                     || error.kind() == ErrorKind::NotConnected
@@ -890,7 +924,12 @@ impl Transport for SerialTransport {
             let mut guard = self.write_port.lock();
             let port = guard.as_mut().ok_or(TransportError::NotOpen)?;
             port.write_complete(data).map_err(|error| {
-                TransportError::Operation(format!("serial write failed: {error}"))
+                TransportError::diagnosed_io(
+                    janus_core::diagnostic::Domain::Uart,
+                    janus_core::diagnostic::Operation::Send,
+                    &error,
+                    format!("operation failed: serial write failed: {error}"),
+                )
             })?;
         }
         self.tx_bytes

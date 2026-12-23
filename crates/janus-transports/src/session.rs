@@ -379,11 +379,24 @@ impl Output {
         };
         self.emit(Event::Closing);
         for (request_id, op) in pending {
-            let error = TransportError::Operation(if recovering {
-                "MQTT operation outcome unknown after recovery ended".into()
+            use janus_core::diagnostic::{
+                Domain, Incident, Operation as DiagnosticOp, Reason, Severity,
+            };
+            let error = if recovering {
+                TransportError::Operation(
+                    "MQTT operation outcome unknown after recovery ended".into(),
+                )
             } else {
-                "cancelled on close".into()
-            });
+                TransportError::Diagnosed {
+                    incident: Incident::new(
+                        Domain::Other,
+                        DiagnosticOp::Unknown,
+                        Reason::Cancelled,
+                        Severity::Warn,
+                    ),
+                    message: "operation failed: cancelled on close".into(),
+                }
+            };
             self.emit(match op {
                 Operation::Write => Event::SendFailed { request_id, error },
                 Operation::Control => Event::CommandCompleted {

@@ -1,4 +1,8 @@
 //! Native RTT owns a single probe and never exposes general memory operations.
+
+#[cfg(any(windows, test))]
+#[path = "rtt_windows_driver.rs"]
+mod windows_driver;
 use crate::{
     TransportError,
     session::{Boundary, Capabilities, Command, Output, Route, Session},
@@ -49,6 +53,149 @@ impl From<&DebugProbeInfo> for ProbeId {
     }
 }
 
+use janus_core::diagnostic::{Domain, Incident, Operation, ProbeKind, Reason, Severity};
+pub use janus_core::diagnostic::{DriverDiagnostic, DriverStatus};
+
+fn probe_kind(id: &ProbeId) -> ProbeKind {
+    match id.kind.as_str() {
+        "J-Link" => ProbeKind::JLink,
+        "CMSIS-DAP" => ProbeKind::CmsisDap,
+        "ST-Link" => ProbeKind::StLink,
+        _ => ProbeKind::Other,
+    }
+}
+
+fn observe_driver(id: &ProbeId) -> DriverDiagnostic {
+    if probe_kind(id) != ProbeKind::JLink || id.vendor != 0x1366 {
+        return DriverDiagnostic::new(DriverStatus::NotApplicable);
+    }
+    #[cfg(windows)]
+    {
+        windows_driver::query(id.vendor, id.product, id.serial.as_deref(), id.interface)
+    }
+    #[cfg(not(windows))]
+    {
+        DriverDiagnostic::new(DriverStatus::NotApplicable)
+    }
+}
+
+/// Reports selected-probe driver metadata without opening the probe, selecting
+/// a target, or modifying the OS. Compatible is not proof of access.
+pub fn probe_driver_status(id: &ProbeId) -> DriverDiagnostic {
+    #[cfg(windows)]
+    if probe_kind(id) == ProbeKind::JLink && id.vendor == 0x1366 && OPEN.lock().contains(id) {
+        return DriverDiagnostic::new(DriverStatus::Busy);
+    }
+    observe_driver(id)
+}
+
+fn probe_incident(operation: Operation, error: &(dyn std::error::Error + 'static)) -> Incident {
+    // Read the typed source chain before any Display/Debug conversion.
+    // Only a bounded kind and the real numeric OS error are retained.
+    let mut reason = Reason::Failed;
+    let mut usb = false;
+    let mut io = None;
+    let mut current = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else { break };
+        if let Some(probe) = error.downcast_ref::<DebugProbeError>() {
+            match probe {
+                DebugProbeError::Usb(source) => {
+                    usb = true;
+                    io = Some((source.kind(), source.raw_os_error()));
+                }
+                DebugProbeError::Timeout => reason = Reason::Timeout,
+                DebugProbeError::TargetNotFound => reason = Reason::NotFound,
+                DebugProbeError::ProbeCouldNotBeCreated(_) => reason = Reason::Unavailable,
+                DebugProbeError::UnsupportedProtocol(_)
+                | DebugProbeError::UnsupportedSpeed(_)
+                | DebugProbeError::InterfaceNotAvailable { .. }
+                | DebugProbeError::NotImplemented { .. }
+                | DebugProbeError::CommandNotSupportedByProbe { .. } => {
+                    reason = Reason::Unsupported
+                }
+                DebugProbeError::NotAttached => reason = Reason::NotOpen,
+                DebugProbeError::Attached => reason = Reason::Busy,
+                _ => {}
+            }
+        }
+        if let Some(probe) = error.downcast_ref::<probe_rs::Error>() {
+            match probe {
+                probe_rs::Error::Timeout => reason = Reason::Timeout,
+                probe_rs::Error::CoreNotFound(_) | probe_rs::Error::ChipNotFound(_) => {
+                    reason = Reason::NotFound
+                }
+                probe_rs::Error::MissingPermissions(_) => reason = Reason::PermissionDenied,
+                _ => {}
+            }
+        }
+        if let Some(source) = error.downcast_ref::<std::io::Error>() {
+            if io.is_none() {
+                io = Some((source.kind(), source.raw_os_error()));
+            }
+            if reason == Reason::Failed {
+                reason = janus_core::diagnostic::reason_from_io(source.kind());
+            }
+        }
+        current = error.source();
+    }
+    if usb {
+        reason = Reason::UsbCommunication;
+    }
+    let incident = Incident::new(Domain::Rtt, operation, reason, Severity::Error);
+    match io {
+        Some((kind, code)) => incident.with_io(kind, code),
+        None => incident,
+    }
+}
+
+// Only Windows J-Link gets a driver observation. This is a non-blocking
+// decision with respect to access: no outcome (even Missing) blocks an open.
+fn preflight_driver(id: &ProbeId, uniquely_selected: bool) -> Option<DriverDiagnostic> {
+    if cfg!(windows) && probe_kind(id) == ProbeKind::JLink && id.vendor == 0x1366 {
+        Some(if uniquely_selected {
+            // This invocation owns Claim; do not misclassify our own local
+            // reservation as another user. Only PnP metadata is read here.
+            observe_driver(id)
+        } else {
+            DriverDiagnostic::new(DriverStatus::Unknown)
+        })
+    } else {
+        None
+    }
+}
+
+fn failed_probe_selection(id: &ProbeId, reason: Reason, message: &'static str) -> TransportError {
+    let incident = Incident::new(Domain::Rtt, Operation::ProbeOpen, reason, Severity::Error)
+        .with_probe(probe_kind(id));
+    let incident = match preflight_driver(id, false) {
+        Some(driver) => incident.with_driver(driver),
+        None => incident,
+    };
+    TransportError::Diagnosed {
+        incident,
+        message: format!("open failed: {message}"),
+    }
+}
+
+fn typed_probe_error(
+    id: &ProbeId,
+    operation: Operation,
+    error: &(dyn std::error::Error + 'static),
+    original_message: String,
+    driver: Option<DriverDiagnostic>,
+) -> TransportError {
+    let mut incident = probe_incident(operation, error).with_probe(probe_kind(id));
+    if operation == Operation::ProbeOpen
+        && let Some(driver) = driver
+    {
+        incident = incident.with_driver(driver);
+    }
+    TransportError::Diagnosed {
+        incident,
+        message: original_message,
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ProbeChoice {
     pub id: ProbeId,
@@ -1047,19 +1194,53 @@ fn with_rtt<T>(
         "RTT resolved control block {addr:x?}, target {}, core {}",
         config.chip, config.core
     );
-    let _owner = Claim::take(&config.probe)?;
+    let _owner = Claim::take(&config.probe).map_err(|error| {
+        let incident = Incident::new(
+            Domain::Rtt,
+            Operation::ProbeOpen,
+            Reason::Busy,
+            Severity::Error,
+        )
+        .with_probe(probe_kind(&config.probe));
+        #[cfg(windows)]
+        let incident =
+            if probe_kind(&config.probe) == ProbeKind::JLink && config.probe.vendor == 0x1366 {
+                incident.with_driver(DriverDiagnostic::new(DriverStatus::Busy))
+            } else {
+                incident
+            };
+        TransportError::Diagnosed {
+            incident,
+            message: error.to_string(),
+        }
+    })?;
     let lister = Lister::new();
     let probes = lister.list_all();
     let mut matches = probes.iter().filter(|p| ProbeId::from(*p) == config.probe);
     let Some(info) = matches.next() else {
-        return Err(open_error("selected USB probe is no longer available"));
+        return Err(failed_probe_selection(
+            &config.probe,
+            Reason::NotFound,
+            "selected USB probe is no longer available",
+        ));
     };
     if matches.next().is_some() {
-        return Err(open_error("selected USB probe identity is ambiguous"));
+        return Err(failed_probe_selection(
+            &config.probe,
+            Reason::Conflict,
+            "selected USB probe identity is ambiguous",
+        ));
     }
-    let mut probe = info
-        .open()
-        .map_err(|e| open_error(format!("open probe: {e}")))?;
+    let driver = preflight_driver(&config.probe, true);
+    let mut probe = info.open().map_err(|e| {
+        typed_probe_error(
+            &config.probe,
+            Operation::ProbeOpen,
+            &e,
+            format!("open failed: open probe: {e}"),
+            driver,
+        )
+    })?;
     // The actual physical interface is selected only during normal attach.
     let jlink_swd = probe.get_name() == "J-Link" && probe.protocol() == Some(WireProtocol::Swd);
     let auto = config.speed_khz == 0;
@@ -1078,7 +1259,15 @@ fn with_rtt<T>(
     let attach_start = std::time::Instant::now();
     let mut session = probe
         .attach(config.chip.trim(), Permissions::default())
-        .map_err(|e| open_error(format!("attach target: {e:#?}")))?;
+        .map_err(|e| {
+            typed_probe_error(
+                &config.probe,
+                Operation::Attach,
+                &e,
+                format!("open failed: attach target: {e:#?}"),
+                None,
+            )
+        })?;
     #[cfg(test)]
     eprintln!(
         "RTT target attach {:.3} ms",
@@ -1228,6 +1417,7 @@ fn pump_inner(
                         ))),
                     ),
                     Err(error) => {
+                        let error = error.diagnosed(Domain::Rtt, Operation::Send);
                         out.sent(id, request, Err(error.clone()));
                         return Err(error);
                     }
@@ -1262,6 +1452,84 @@ mod tests {
     use crate::session::{Event, SendRequest, Transport};
     use janus_core::Direction;
 
+    #[test]
+    fn probe_error_metadata_uses_typed_usb_source_and_redacts_display() {
+        let error = probe_rs::Error::Probe(DebugProbeError::Usb(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "private path / token / serial 12345",
+        )));
+        let incident = probe_incident(Operation::ProbeOpen, &error);
+        assert_eq!(incident.reason, Reason::UsbCommunication);
+        assert_eq!(incident.operation, Operation::ProbeOpen);
+        assert_eq!(incident.io_kind, Some(std::io::ErrorKind::PermissionDenied));
+        assert!(!incident.to_string().contains("private"));
+        let fake = DebugProbeError::Other("USB Communication Error".into());
+        assert_eq!(
+            probe_incident(Operation::ProbeOpen, &fake).reason,
+            Reason::Failed
+        );
+        let timeout = DebugProbeError::Timeout;
+        assert_eq!(
+            probe_incident(Operation::Attach, &timeout).reason,
+            Reason::Timeout
+        );
+    }
+
+    #[test]
+    fn preflight_observation_is_attached_only_to_probe_open_incident() {
+        let id = ProbeId {
+            vendor: 0x1366,
+            product: 0x0101,
+            serial: Some("private-serial".into()),
+            interface: None,
+            kind: "J-Link".into(),
+        };
+        let driver = DriverDiagnostic {
+            status: DriverStatus::Missing,
+            problem: Some(28),
+            node_status: Some(1024),
+        };
+        let source = DebugProbeError::Timeout;
+        let TransportError::Diagnosed { incident, message } = typed_probe_error(
+            &id,
+            Operation::ProbeOpen,
+            &source,
+            "open failed: open probe: timeout".into(),
+            Some(driver),
+        ) else {
+            panic!("expected diagnosed failure")
+        };
+        assert_eq!(incident.reason, Reason::Timeout); // diagnosis never guesses cause
+        assert_eq!(incident.driver, Some(driver));
+        assert_eq!(message, "open failed: open probe: timeout");
+        assert!(!incident.to_string().contains("private-serial"));
+        let TransportError::Diagnosed { incident, .. } = typed_probe_error(
+            &id,
+            Operation::Attach,
+            &source,
+            "open failed: attach target: timeout".into(),
+            Some(driver),
+        ) else {
+            panic!("expected diagnosed failure")
+        };
+        assert_eq!(incident.driver, None);
+        let TransportError::Diagnosed { incident, .. } = failed_probe_selection(
+            &id,
+            Reason::NotFound,
+            "selected USB probe is no longer available",
+        ) else {
+            panic!("expected diagnosed failure")
+        };
+        assert_eq!(incident.probe, Some(ProbeKind::JLink));
+        if cfg!(windows) {
+            assert_eq!(
+                incident.driver,
+                Some(DriverDiagnostic::new(DriverStatus::Unknown))
+            );
+        } else {
+            assert_eq!(incident.driver, None);
+        }
+    }
     struct Fake {
         inbound: Option<Vec<u8>>,
         outbound: Arc<parking_lot::Mutex<Vec<u8>>>,

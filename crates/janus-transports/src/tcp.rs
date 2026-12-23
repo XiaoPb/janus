@@ -275,7 +275,12 @@ impl TcpTransport {
                 }
                 Err(e) => {
                     let reason = format!("TCP read failed: {e}");
-                    let error = TransportError::Operation(reason.clone());
+                    let error = TransportError::diagnosed_io(
+                        janus_core::diagnostic::Domain::Other,
+                        janus_core::diagnostic::Operation::Receive,
+                        &e,
+                        format!("operation failed: {reason}"),
+                    );
                     let session = {
                         let mut state = shared.lock();
                         let session = state.session.clone();
@@ -298,7 +303,19 @@ impl TcpTransport {
             return Err(TransportError::AlreadyOpen);
         }
         self.close()?; // Join a prior EOF reader before publishing a new session.
-        let fail = |e: io::Error| TransportError::OpenFailed(format!("TCP {}: {e}", self.endpoint));
+        let domain = if self.rtt_bridge {
+            janus_core::diagnostic::Domain::RttBridge
+        } else {
+            janus_core::diagnostic::Domain::Tcp
+        };
+        let fail = |e: io::Error| {
+            TransportError::diagnosed_io(
+                domain,
+                janus_core::diagnostic::Operation::Open,
+                &e,
+                format!("open failed: TCP {}: {e}", self.endpoint),
+            )
+        };
         let writer = if self.server_peer {
             self.incoming.take().ok_or_else(|| {
                 fail(io::Error::new(
@@ -357,7 +374,12 @@ impl Transport for TcpTransport {
         }
         if let Err(e) = writer.write_all(data) {
             let reason = format!("TCP write failed: {e}");
-            let err = TransportError::Operation(reason.clone());
+            let err = TransportError::diagnosed_io(
+                janus_core::diagnostic::Domain::Other,
+                janus_core::diagnostic::Operation::Send,
+                &e,
+                format!("operation failed: {reason}"),
+            );
             state.disconnect(&reason, Some(err.clone()));
             return Err(err);
         }
@@ -423,8 +445,15 @@ impl TcpTransport {
                 let address = self.open_with_peer()?;
                 let _ = record.0.set(address);
                 out.opened();
-                driver::run(&mut self, commands, notice_rx, out, Route::Default)
-                    .map_err(|e| TransportError::Operation(format!("TCP session {endpoint}: {e}")))
+                driver::run(&mut self, commands, notice_rx, out, Route::Default).map_err(|e| {
+                    TransportError::Diagnosed {
+                        incident: e.diagnostic(
+                            janus_core::diagnostic::Domain::Other,
+                            janus_core::diagnostic::Operation::Unknown,
+                        ),
+                        message: format!("operation failed: TCP session {endpoint}: {e}"),
+                    }
+                })
             },
         );
         (session, peer)
