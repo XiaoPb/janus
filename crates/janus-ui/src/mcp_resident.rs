@@ -1568,8 +1568,84 @@ fn execute_direct(
     output(json!({"profile":id,"status":"connecting"}))
 }
 
+fn failure_reason(message: &'static str) -> janus_core::diagnostic::Reason {
+    use janus_core::diagnostic::Reason;
+    // Existing failure strings are all static, but only a finite semantic
+    // category reaches the diagnostic sink. Never pass the text itself.
+    if message.starts_with("Invalid") {
+        Reason::Invalid
+    } else if matches!(
+        message,
+        "Tool not enabled in Janus" | "Capability not enabled for this client"
+    ) || message.contains("not authorized")
+        || message.contains("not enabled")
+        || message.contains("disabled")
+    {
+        Reason::Denied
+    } else if message.contains("timed out") || message.contains("expired") {
+        Reason::Timeout
+    } else if message.contains("limit") || message.contains("exhausted") {
+        Reason::ResourceLimit
+    } else if message.contains("busy") {
+        Reason::Busy
+    } else if message.contains("unavailable") || message.contains("closed") {
+        Reason::Unavailable
+    } else {
+        Reason::Failed
+    }
+}
+
+#[derive(Default)]
+struct McpFailureLimiter {
+    recent: VecDeque<(
+        janus_core::diagnostic::Reason,
+        Instant,
+        janus_core::diagnostic::DiagnosticId,
+    )>,
+}
+
+impl McpFailureLimiter {
+    fn receipt(
+        &mut self,
+        reason: janus_core::diagnostic::Reason,
+        now: Instant,
+        emit: impl FnOnce() -> janus_core::diagnostic::DiagnosticId,
+    ) -> janus_core::diagnostic::DiagnosticId {
+        const WINDOW: Duration = Duration::from_secs(5);
+        self.recent
+            .retain(|(_, at, _)| now.saturating_duration_since(*at) < WINDOW);
+        if let Some((_, _, id)) = self.recent.iter().find(|(kind, _, _)| *kind == reason) {
+            return *id;
+        }
+        let id = emit();
+        if self.recent.len() == 16 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((reason, now, id));
+        id
+    }
+}
+
 fn failure(message: &'static str) -> Value {
-    json!({"isError":true,"content":[{"type":"text","text":message}]})
+    use janus_core::diagnostic::{Domain, Incident, Operation, Severity, report};
+    static LIMITER: std::sync::OnceLock<Mutex<McpFailureLimiter>> = std::sync::OnceLock::new();
+    let reason = failure_reason(message);
+    let emit = || {
+        report(Incident::new(
+            Domain::Mcp,
+            Operation::Request,
+            reason,
+            Severity::Warn,
+        ))
+    };
+    // Repeated failures of the same finite class return the same receipt, not
+    // an unlogged unique number. No client ID or caller data in limiter keys.
+    let id = if let Ok(mut guard) = LIMITER.get_or_init(Default::default).lock() {
+        guard.receipt(reason, Instant::now(), emit)
+    } else {
+        emit()
+    };
+    json!({"isError":true,"content":[{"type":"text","text":message}],"diagnostic_id":id.to_string()})
 }
 fn output(value: Value) -> Value {
     json!({"content":[{"type":"text","text":value.to_string()}]})
@@ -2913,6 +2989,47 @@ mod tests {
         ] {
             assert!(parse(json!({"flow_control":value})).is_none());
         }
+    }
+
+    #[test]
+    fn failure_limiter_reuses_receipt_per_reason_without_unbounded_state() {
+        use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity};
+        let now = Instant::now();
+        let mut limiter = McpFailureLimiter::default();
+        let make =
+            |reason| Incident::new(Domain::Mcp, Operation::Request, reason, Severity::Warn).id;
+        let first = limiter.receipt(Reason::Invalid, now, || make(Reason::Invalid));
+        for _ in 0..1000 {
+            assert_eq!(
+                limiter.receipt(Reason::Invalid, now, || panic!("duplicate emission")),
+                first
+            );
+        }
+        let denied = limiter.receipt(Reason::Denied, now, || make(Reason::Denied));
+        assert_ne!(denied, first);
+        assert_eq!(limiter.recent.len(), 2);
+        assert_ne!(
+            limiter.receipt(Reason::Invalid, now + Duration::from_secs(5), || make(
+                Reason::Invalid
+            )),
+            first
+        );
+    }
+
+    #[test]
+    fn failure_receipt_is_additive_and_preserves_existing_text() {
+        use janus_core::diagnostic::Reason;
+        assert_eq!(failure_reason("Invalid arguments"), Reason::Invalid);
+        assert_eq!(failure_reason("Tool not enabled in Janus"), Reason::Denied);
+        assert_eq!(failure_reason("Connection open timed out"), Reason::Timeout);
+        let response = failure("Invalid arguments");
+        assert_eq!(response["isError"], true);
+        assert_eq!(response["content"][0]["text"], "Invalid arguments");
+        assert!(
+            response["diagnostic_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
     }
 
     #[test]

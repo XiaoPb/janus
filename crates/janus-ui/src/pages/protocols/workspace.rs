@@ -14,6 +14,7 @@ use janus_services::SessionKey;
 struct Capture {
     functions: std::collections::BTreeSet<u8>,
     feedback: Option<CaptureActionFailure>,
+    diagnostic: Option<janus_core::diagnostic::DiagnosticId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +57,26 @@ impl Capture {
         Self {
             functions,
             feedback: None,
+            diagnostic: None,
         }
+    }
+
+    fn set_failure(&mut self, failure: Option<CaptureActionFailure>) {
+        use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity, report};
+        self.feedback = failure;
+        self.diagnostic = failure.map(|failure| {
+            let (operation, reason) = match failure {
+                CaptureActionFailure::Directory => (Operation::CaptureStart, Reason::Invalid),
+                CaptureActionFailure::Start => (Operation::CaptureStart, Reason::Failed),
+                CaptureActionFailure::Stop => (Operation::CaptureStop, Reason::Failed),
+            };
+            report(Incident::new(
+                Domain::Protocol,
+                operation,
+                reason,
+                Severity::Warn,
+            ))
+        });
     }
 
     fn after_binding(
@@ -76,8 +96,7 @@ impl Capture {
             if let Some(path) = capture_root(folder, std::env::home_dir(), None) {
                 capture.start(service, binding, &path, name);
             } else {
-                capture.feedback = Some(CaptureActionFailure::Directory);
-                crate::runtime_log::emit(crate::runtime_log::Event::ProtocolCaptureFailed);
+                capture.set_failure(Some(CaptureActionFailure::Directory));
             }
         }
         capture
@@ -99,7 +118,7 @@ impl Capture {
         path: &std::path::Path,
         name: &str,
     ) {
-        self.feedback = if simple_schema::builtin(binding.protocol.id).is_some() {
+        let failure = if simple_schema::builtin(binding.protocol.id).is_some() {
             service.start_simple_protocol_csv(binding, path, name)
         } else {
             let ids = self.functions.iter().copied().collect::<Vec<_>>();
@@ -107,9 +126,7 @@ impl Capture {
         }
         .err()
         .map(|_| CaptureActionFailure::Start);
-        if self.feedback.is_some() {
-            crate::runtime_log::emit(crate::runtime_log::Event::ProtocolCaptureFailed);
-        }
+        self.set_failure(failure);
     }
 }
 
@@ -302,6 +319,9 @@ impl ProtocolPanel {
         if let Some(failure) = tab.capture.feedback {
             label.push_str(" · CSV · ");
             label.push_str(failure.label(app.language));
+            if let Some(id) = tab.capture.diagnostic {
+                label.push_str(&format!(" ({id})"));
+            }
         } else if let Some(csv) = app.service.protocol_csv_status(b) {
             label.push_str(" · ");
             label.push_str(&csv_text(Some(&csv), app.language));
@@ -746,11 +766,12 @@ fn capture(
                     cx,
                     move |app, _, _, cx| {
                         if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                            tab.capture.feedback = app
+                            let failure = app
                                 .service
                                 .stop_protocol_csv(b)
                                 .err()
                                 .map(|_| CaptureActionFailure::Stop);
+                            tab.capture.set_failure(failure);
                             cx.notify();
                         }
                     },

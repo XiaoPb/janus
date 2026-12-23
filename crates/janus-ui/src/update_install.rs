@@ -35,6 +35,8 @@ use windows::{
 const MARKER: &str = "janus-delivery-kind";
 const HELPER: &str = "janus-update-helper.exe";
 const JOB: &str = "job.json";
+const DIAGNOSTIC_RECEIPT: &str = "diagnostic-v1.receipt";
+const DIAGNOSTIC_CLAIM: &str = "diagnostic-v1.imported";
 const PREFIX: &str = "janus-update-";
 const REQUIRED: [&str; 5] = [
     "janus-ui.exe",
@@ -465,6 +467,105 @@ fn read_job(dir: &Path, apply: bool) -> io::Result<Job> {
     Ok(job)
 }
 
+// Only the established, verified update-cleanup handoff can import this fixed-size
+// receipt. It contains no paths, messages, package contents, or authorization.
+use janus_core::diagnostic::{DiagnosticId, Domain, Incident, Operation, Reason, Severity};
+const RECEIPT_MAGIC: &[u8; 8] = b"JANUSDR1";
+fn encode_receipt(incident: Incident) -> Option<[u8; 21]> {
+    let code = match incident.reason {
+        Reason::Failed => 1,
+        Reason::NeedsRestart => 2,
+        Reason::RecoveryRequired => 3,
+        _ => return None,
+    };
+    let (pid, seq) = incident.id.parts();
+    let mut data = [0; 21];
+    data[..8].copy_from_slice(RECEIPT_MAGIC);
+    data[8..12].copy_from_slice(&pid.to_le_bytes());
+    data[12..20].copy_from_slice(&seq.to_le_bytes());
+    data[20] = code;
+    Some(data)
+}
+fn decode_receipt(data: &[u8], helper_pid: u32) -> Option<Incident> {
+    if data.len() != 21 || data.get(..8)? != RECEIPT_MAGIC {
+        return None;
+    }
+    let pid = u32::from_le_bytes(data.get(8..12)?.try_into().ok()?);
+    if pid != helper_pid {
+        return None;
+    }
+    let seq = u64::from_le_bytes(data.get(12..20)?.try_into().ok()?);
+    let reason = match data[20] {
+        1 => Reason::Failed,
+        2 => Reason::NeedsRestart,
+        3 => Reason::RecoveryRequired,
+        _ => return None,
+    };
+    let mut incident = Incident::new(Domain::Install, Operation::Upgrade, reason, Severity::Error);
+    incident.id = DiagnosticId::from_parts(pid, seq)?;
+    Some(incident)
+}
+fn write_receipt(dir: &Path, incident: Incident) -> io::Result<()> {
+    let _guard = janus_services::guard_existing_diagnostic_directory(dir)?;
+    let data = encode_receipt(incident).ok_or_else(invalid)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(1)
+        .custom_flags(0x0020_0000)
+        .open(dir.join(DIAGNOSTIC_RECEIPT))?;
+    file.write_all(&data)?;
+    file.sync_all()
+}
+fn read_receipt(dir: &Path, helper_pid: u32) -> Option<Incident> {
+    let _guard = janus_services::guard_existing_diagnostic_directory(dir).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x0020_0000)
+        .open(dir.join(DIAGNOSTIC_RECEIPT))
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !ordinary(&meta) || !meta.is_file() || meta.len() != 21 {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(22).read_to_end(&mut data).ok()?;
+    let incident = decode_receipt(&data, helper_pid)?;
+    // Claim atomically under the validated existing directory. An existing or
+    // uncreatable marker prevents repeated import; do not remove foreign files.
+    let mut claim = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(1)
+        .custom_flags(0x0020_0000)
+        .open(dir.join(DIAGNOSTIC_CLAIM))
+        .ok()?;
+    claim.write_all(b"JANUSDR1").ok()?;
+    claim.sync_all().ok()?;
+    Some(incident)
+}
+// One authenticated handoff per process. If cleanup finishes while the logger
+// is starting, the same lock transfers the incident exactly once.
+static IMPORT: std::sync::Mutex<(bool, Option<Incident>)> = std::sync::Mutex::new((false, None));
+fn import_receipt(incident: Incident) {
+    if let Ok(mut state) = IMPORT.lock() {
+        if state.0 {
+            janus_core::diagnostic::report(incident);
+        } else {
+            state.1 = Some(incident);
+        }
+    }
+}
+pub(crate) fn diagnostic_log_ready() {
+    if let Ok(mut state) = IMPORT.lock() {
+        state.0 = true;
+        if let Some(incident) = state.1.take() {
+            janus_core::diagnostic::report(incident);
+        }
+    }
+}
+
 /// Returns true only for the private helper invocation, before GPUI starts.
 /// Normal startup may also collect the exact completed download's temp files.
 pub(crate) fn entry() -> bool {
@@ -494,8 +595,17 @@ pub(crate) fn entry() -> bool {
             && let Ok(job) = read_job(&dir, false)
             && std::env::current_exe().is_ok_and(|p| same_path(&p, &job.exe))
         {
+            // The helper created any terminal receipt before restarting us. Read
+            // only after validating the exact live helper/job/executable handoff;
+            // an error MessageBox may delay its exit indefinitely.
+            if let Some(incident) = read_receipt(&dir, pid) {
+                import_receipt(incident);
+            }
             std::thread::spawn(move || {
                 if unsafe { WaitForSingleObject(raw(&handle), 60_000) } == WAIT_OBJECT_0 {
+                    // Existing cleanup stays limited to validated known job files.
+                    // Leave a diagnostic receipt under its exact temp job path;
+                    // never remove an unverified replacement or scan other jobs.
                     for name in [job.package.name(), JOB, HELPER] {
                         let _ = fs::remove_file(dir.join(name));
                     }
@@ -587,9 +697,22 @@ fn apply(pid: u32) -> io::Result<()> {
     if let Err(error) = &result {
         let unrecovered = error.get_ref().is_some_and(|e| e.is::<DoNotRestart>());
         let needs_restart = error.get_ref().is_some_and(|e| e.is::<NeedsRestart>());
+        let reason = if needs_restart {
+            Reason::NeedsRestart
+        } else if unrecovered {
+            Reason::RecoveryRequired
+        } else {
+            Reason::Failed
+        };
+        let incident = Incident::new(Domain::Install, Operation::Upgrade, reason, Severity::Error);
+        // The job, executable/process, signed package and GO handshake have
+        // been validated above. A receipt cannot redirect any filesystem write.
+        let _ = write_receipt(dir, incident);
         if !unrecovered && !needs_restart {
             let _ = restart(&job.exe, dir);
         }
+        let title = format!("Janus update [{}]", incident.id);
+        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         unsafe {
             MessageBoxW(
                 None,
@@ -606,7 +729,7 @@ fn apply(pid: u32) -> io::Result<()> {
                         "Janus 更新失败，原有文件已保留。\nJanus could not complete the update. The previous files were retained."
                     )
                 },
-                w!("Janus update"),
+                windows::core::PCWSTR(title.as_ptr()),
                 MB_OK | MB_ICONERROR,
             );
         }
@@ -1113,5 +1236,46 @@ mod tests {
             fs::read(root.join("settings.json")).unwrap(),
             b"user config"
         );
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_receipt_tests {
+    use super::*;
+    #[test]
+    fn verified_directory_receipt_import_is_once_and_preserves_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let incident = Incident::new(
+            Domain::Install,
+            Operation::Upgrade,
+            Reason::Failed,
+            Severity::Error,
+        );
+        let (pid, _) = incident.id.parts();
+        write_receipt(dir.path(), incident).unwrap();
+        assert_eq!(read_receipt(dir.path(), pid).unwrap().id, incident.id);
+        assert!(read_receipt(dir.path(), pid).is_none());
+        assert_eq!(
+            fs::read(dir.path().join(DIAGNOSTIC_RECEIPT)).unwrap(),
+            encode_receipt(incident).unwrap()
+        );
+    }
+    #[test]
+    fn strict_receipt_is_typed_bounded_and_pid_bound() {
+        let incident = Incident::new(
+            Domain::Install,
+            Operation::Upgrade,
+            Reason::RecoveryRequired,
+            Severity::Error,
+        );
+        let (pid, _) = incident.id.parts();
+        let bytes = encode_receipt(incident).unwrap();
+        assert_eq!(decode_receipt(&bytes, pid).unwrap().id, incident.id);
+        assert!(decode_receipt(&bytes, pid.wrapping_add(1)).is_none());
+        assert!(decode_receipt(&bytes[..20], pid).is_none());
+        let mut bad = bytes;
+        bad[20] = 99;
+        assert!(decode_receipt(&bad, pid).is_none());
+        assert!(decode_receipt(b"C:\\private\\token", pid).is_none());
     }
 }

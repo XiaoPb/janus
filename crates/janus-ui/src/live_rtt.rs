@@ -1056,8 +1056,15 @@ impl JanusApp {
                         Ok(catalog) => draft.catalog = Some((target, catalog)),
                         Err(error) => {
                             draft.catalog = None;
-                            net.errors
-                                .insert(Route::Rtt, UiNotice::Raw(error.to_string()));
+                            use janus_core::diagnostic::{Domain, Operation, report};
+                            let incident = error.diagnostic(Domain::Rtt, Operation::Inspect);
+                            let id = report(incident);
+                            let message = format!("{error} [{id}]");
+                            let notice = match incident.driver {
+                                Some(driver) => UiNotice::RttDriverFailure(message, driver),
+                                None => UiNotice::Raw(message),
+                            };
+                            net.errors.insert(Route::Rtt, notice);
                         }
                     }
                 }

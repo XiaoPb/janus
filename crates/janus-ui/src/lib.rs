@@ -1825,12 +1825,15 @@ pub fn run() {
             .then(runtime_log::start)
             .flatten();
             if started_log.is_some() {
+                let _ = janus_core::diagnostic::install_sink(runtime_log::diagnostic);
                 let applied = preferences.applied();
                 runtime_log::configure(
                     applied.storage_root().map(runtime_log::directory),
                     applied.app_log_level,
                 );
                 runtime_log::emit(runtime_log::Event::Started);
+                #[cfg(windows)]
+                update_install::diagnostic_log_ready();
                 let previous = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
                     runtime_log::panic_marker();

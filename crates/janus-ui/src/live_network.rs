@@ -43,13 +43,13 @@ enum UiNotice {
     ClientIdInUse,
     DeviceConnected,
     InvalidConnection,
-    RttConnectionFailed,
     RttUsbInvalid,
     RttDefmtElf,
     CloseProfileTab,
     ProfileNameRequired,
     ProfileSaveFailed,
     ProfileSaved,
+    RttDriverFailure(String, janus_core::diagnostic::DriverDiagnostic),
     Raw(String),
 }
 impl UiNotice {
@@ -81,7 +81,6 @@ impl UiNotice {
                 "检查芯片、核、调试速率、控制块和通道",
                 "Check chip, core, debug speed, control block and channels",
             ),
-            Self::RttConnectionFailed => ("RTT 连接失败", "RTT connection failed"),
             Self::InvalidConnection => ("连接参数无效", "Invalid connection parameters"),
             Self::CloseProfileTab => (
                 "请先关闭对应会话标签",
@@ -93,7 +92,7 @@ impl UiNotice {
                 "Save failed; check values and directory.",
             ),
             Self::ProfileSaved => ("已保存到本机", "Saved locally"),
-            Self::Raw(value) => return value,
+            Self::Raw(value) | Self::RttDriverFailure(value, _) => return value,
         };
         if en { english } else { zh }
     }
@@ -103,6 +102,45 @@ impl From<UiNotice> for String {
     fn from(notice: UiNotice) -> Self {
         notice.diagnostic().to_owned()
     }
+}
+
+fn scan_failure(message: String) -> String {
+    use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity, report};
+    let id = report(Incident::new(
+        Domain::Ble,
+        Operation::Scan,
+        Reason::Failed,
+        Severity::Error,
+    ));
+    format!("{message} [{id}]")
+}
+
+fn rtt_driver_hint(status: janus_core::diagnostic::DriverStatus, en: bool) -> Option<&'static str> {
+    use janus_core::diagnostic::DriverStatus::*;
+    let labels = match status {
+        Missing => (
+            "所选 J-Link USB 接口缺少驱动。USB 直连请按指南配置 WinUSB；使用 SEGGER 官方驱动则可通过 J-Link Bridge。",
+            "No driver is installed for the selected J-Link USB interface. Follow the guide to configure WinUSB for USB Direct, or use the official SEGGER driver with J-Link Bridge.",
+        ),
+        Incompatible => (
+            "所选 J-Link USB 接口不是 WinUSB。切换驱动可能影响 SEGGER 官方工具，请优先使用 J-Link Bridge。",
+            "The selected J-Link USB interface is not using WinUSB. Changing the driver may affect SEGGER tools; prefer J-Link Bridge.",
+        ),
+        Compatible => (
+            "已识别 WinUSB 驱动，但 USB 打开失败。请检查其他调试工具占用、连接或权限。",
+            "WinUSB was detected, but USB open failed. Check competing debug tools, connection, or permissions.",
+        ),
+        Busy => (
+            "所选探针已被占用。请确认其他调试会话已结束，或使用 J-Link Bridge。",
+            "The selected probe is busy. End the competing debug session or use J-Link Bridge.",
+        ),
+        Unknown => (
+            "无法确认所选 J-Link USB 接口的驱动。请检查设备管理器，或使用 J-Link Bridge。",
+            "The selected J-Link USB interface driver could not be identified. Check Device Manager or use J-Link Bridge.",
+        ),
+        NotApplicable => return None,
+    };
+    Some(if en { labels.1 } else { labels.0 })
 }
 
 static BLE_SCAN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -998,8 +1036,6 @@ impl DeviceWorkspace {
         else {
             return false;
         };
-        use crate::runtime_log::{Event as AppLog, Transport, emit};
-        let transport = Transport::network(s.kind);
         let link = s.network.as_mut().unwrap();
         match event {
             TransportEvent::Data { packet, .. } => {
@@ -1068,17 +1104,14 @@ impl DeviceWorkspace {
                     return false;
                 };
                 if let Err(e) = result {
-                    emit(AppLog::TransportError(transport));
-                    link.error = Some(e.to_string())
+                    link.error = Some(e.display_with_diagnostic())
                 }
             }
             TransportEvent::Error(e) | TransportEvent::SendFailed { error: e, .. } => {
-                emit(AppLog::TransportError(transport));
-                link.error = Some(e.to_string())
+                link.error = Some(e.display_with_diagnostic())
             }
             TransportEvent::Closing => s.disconnect_after_flush = true,
             TransportEvent::Closed { reason } => {
-                emit(AppLog::TransportClosed(transport));
                 if link.close_tab {
                     let k = s.workspace_kind();
                     self.close_tab(k, key.session_id);
@@ -1631,8 +1664,7 @@ impl JanusApp {
                 rx
             }
             Err(e) => {
-                crate::runtime_log::emit(crate::runtime_log::Event::BleScanFailed);
-                net.scan.result = Some(Err(e));
+                net.scan.result = Some(Err(scan_failure(e)));
                 cx.notify();
                 return;
             }
@@ -1683,10 +1715,9 @@ impl JanusApp {
                                 scan.result = Some(Ok(current));
                             }
                             Err(e) => {
-                                crate::runtime_log::emit(crate::runtime_log::Event::BleScanFailed);
                                 scan.list = None;
                                 scan.selected = None;
-                                scan.result = Some(Err(e));
+                                scan.result = Some(Err(scan_failure(e)));
                             }
                         }
                         if done {
@@ -1830,15 +1861,9 @@ impl JanusApp {
                         if ui.active_tab("tcp").is_none() {
                             ui.select_tab("tcp", Some(id));
                         }
-                        crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
-                            crate::runtime_log::Transport::network("udp"),
-                        ));
                     }
                     Err(e) => {
                         net.errors.insert(Route::Tcp, UiNotice::Raw(e));
-                        crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
-                            crate::runtime_log::Transport::network("udp"),
-                        ));
                     }
                 }
                 cx.notify();
@@ -1984,14 +2009,8 @@ impl JanusApp {
                             TerminalStartup::from(app.preferences.applied()).apply(&mut s);
                             ui.mock.sessions.insert(id, s);
                             ui.select_tab("ble", Some(id));
-                            crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
-                                crate::runtime_log::Transport::Ble,
-                            ));
                         }
                         Err(e) => {
-                            crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
-                                crate::runtime_log::Transport::Ble,
-                            ));
                             net.errors.insert(route, UiNotice::Raw(e));
                         }
                     }
@@ -2221,7 +2240,23 @@ impl JanusApp {
             let (ready, failed_defmt) = cx
                 .background_executor()
                 .spawn(async move {
-                    let decoder = rtt_defmt.as_deref().map(rtt_defmt::Log::open).transpose();
+                    let decoder = rtt_defmt
+                        .as_deref()
+                        .map(rtt_defmt::Log::open)
+                        .transpose()
+                        .map_err(|error| {
+                            use janus_core::diagnostic::{
+                                self as d, Domain, Incident, Operation, Severity,
+                            };
+                            let incident = Incident::new(
+                                Domain::Rtt,
+                                Operation::Decode,
+                                d::reason_from_io(error.kind()),
+                                Severity::Error,
+                            )
+                            .with_io(error.kind(), error.raw_os_error());
+                            d::reported_io(incident, error)
+                        });
                     let failed_defmt = decoder.is_err();
                     let ready = decoder
                         .and_then(|decoder| target.open().map(|prepared| (prepared, decoder)));
@@ -2232,6 +2267,15 @@ impl JanusApp {
                 let ui = &mut app.devices_ui;
                 let Some(net) = &mut ui.network else { return };
                 net.busy.remove(&route);
+                let rtt_driver = if rtt_is_usb {
+                    ready
+                        .as_ref()
+                        .err()
+                        .and_then(janus_core::diagnostic::incident_from_io)
+                        .and_then(|incident| incident.driver)
+                } else {
+                    None
+                };
                 match ready
                     .map_err(|e| e.to_string())
                     .and_then(|(prepared, decoder)| {
@@ -2315,25 +2359,23 @@ impl JanusApp {
                         {
                             ui.select_tab(k, Some(id));
                         }
-                        crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
-                            crate::runtime_log::Transport::network(k),
-                        ));
                     }
                     Err(e) => {
-                        crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
-                            crate::runtime_log::Transport::network(k),
-                        ));
                         if rfc {
                             net.tcp_server.rfc_failure = Some(false);
+                            net.errors.insert(route, UiNotice::Raw(e));
                         } else if rtt_bridge {
                             net.errors.insert(
                                 route,
                                 if failed_defmt {
-                                    UiNotice::RttDefmtElf
-                                } else if rtt_is_usb {
                                     UiNotice::Raw(e)
+                                } else if rtt_is_usb {
+                                    match rtt_driver {
+                                        Some(driver) => UiNotice::RttDriverFailure(e, driver),
+                                        None => UiNotice::Raw(e),
+                                    }
                                 } else {
-                                    UiNotice::RttConnectionFailed
+                                    UiNotice::Raw(e)
                                 },
                             );
                         } else if let Some((id, epoch)) = source {
@@ -2345,6 +2387,9 @@ impl JanusApp {
                                 } else {
                                     "连接失败"
                                 };
+                                if let Some(link) = s.network.as_mut() {
+                                    link.error = Some(e);
+                                }
                             }
                         } else {
                             net.errors.insert(route, UiNotice::Raw(e));
@@ -2789,6 +2834,13 @@ impl Network {
                 .get(&Route::Rtt)
                 .map(|error| error.localized(en).to_owned()),
         )
+    }
+
+    pub(super) fn rtt_driver_hint(&self, en: bool) -> Option<&'static str> {
+        let UiNotice::RttDriverFailure(_, driver) = self.errors.get(&Route::Rtt)? else {
+            return None;
+        };
+        rtt_driver_hint(driver.status, en)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3713,5 +3765,36 @@ mod tests {
         for value in ["", "a/+", "#", "a\0b"] {
             assert!(!exact(value));
         }
+    }
+}
+
+#[cfg(test)]
+mod driver_diagnostic_ui_tests {
+    use super::*;
+    use janus_core::diagnostic::DriverStatus::*;
+    #[test]
+    fn driver_hints_are_exact_and_bilingual() {
+        for status in [Missing, Incompatible, Compatible, Busy, Unknown] {
+            let en = rtt_driver_hint(status, true).unwrap();
+            let zh = rtt_driver_hint(status, false).unwrap();
+            assert_ne!(en, zh);
+            assert!(!en.contains("install automatically"));
+        }
+        assert!(rtt_driver_hint(NotApplicable, true).is_none());
+        assert!(
+            rtt_driver_hint(Missing, true)
+                .unwrap()
+                .contains("No driver is installed")
+        );
+        assert!(
+            rtt_driver_hint(Incompatible, true)
+                .unwrap()
+                .contains("may affect SEGGER tools")
+        );
+        assert!(
+            rtt_driver_hint(Unknown, true)
+                .unwrap()
+                .contains("could not be identified")
+        );
     }
 }

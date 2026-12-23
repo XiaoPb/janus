@@ -5141,6 +5141,7 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     let port_label = if en { "Port" } else { "端口" };
     let usb = ui.network.as_ref().and_then(|net| net.rtt_usb.as_ref());
     let use_usb = usb.is_some_and(|draft| draft.mode_usb);
+    let driver_hint = ui.network.as_ref().and_then(|net| net.rtt_driver_hint(en));
     let mode = |id, label, selected, want_usb| {
         let button = crate::ui::regular_button(Button::new(id)).label(label);
         let button = if selected { button.primary() } else { button };
@@ -5207,7 +5208,14 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                                 })),
                         )
                 }))
-                .children(error.map(|error| text(error, t.danger))),
+                .children(error.map(|error| text(error, t.danger)))
+                .children(driver_hint.map(|hint| {
+                    col().gap(px(space::SM)).child(text(hint,t.ink_muted)).child(
+                        line().justify_end().child(crate::ui::regular_button(Button::new("rtt-driver-guide"))
+                            .label(if en {"Driver guide"} else {"驱动指南"})
+                            .on_click(|_,_,cx|cx.open_url("https://probe.rs/docs/getting-started/probe-setup/#segger-j-link")))
+                    )
+                })),
         )
         .into_any_element()
 }

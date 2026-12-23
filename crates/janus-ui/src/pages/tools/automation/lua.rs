@@ -114,6 +114,7 @@ pub(super) struct Editor {
     mqtt_rx: Entity<InputState>,
     cancel: Option<Arc<AtomicBool>>,
     output: Vec<String>,
+    diagnostic: Option<janus_core::diagnostic::DiagnosticId>,
 }
 impl Editor {
     pub(super) fn new(w: &mut Window, cx: &mut Context<JanusApp>, owner: u64) -> Self {
@@ -175,6 +176,7 @@ impl Editor {
             mqtt_rx,
             cancel: None,
             output: vec![],
+            diagnostic: None,
         }
     }
     fn file_choice(&self) -> ScriptChoice {
@@ -1230,8 +1232,38 @@ fn parse_parameters(text: &str, options: &mut Options) -> Result<(), ()> {
     }
     Ok(())
 }
+fn lua_failure(
+    operation: janus_core::diagnostic::Operation,
+    reason: janus_core::diagnostic::Reason,
+) -> janus_core::diagnostic::DiagnosticId {
+    use janus_core::diagnostic::{Domain, Incident, Severity, report};
+    report(Incident::new(
+        Domain::Lua,
+        operation,
+        reason,
+        Severity::Warn,
+    ))
+}
+
+fn worker_failure(error: &str) -> Option<janus_core::diagnostic::Reason> {
+    use janus_core::diagnostic::Reason;
+    Some(match error {
+        "cancelled" => return None,
+        "timeout" => Reason::Timeout,
+        WORKER_MISMATCH => Reason::WorkerMismatch,
+        _ => Reason::Failed,
+    })
+}
+
 fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
-    let Some(path) = worker_path() else { return };
+    use janus_core::diagnostic::{Operation, Reason};
+    let Some(path) = worker_path() else {
+        if let Some(ws) = app.toolbox.automation.as_mut() {
+            ws.lua.diagnostic = Some(lua_failure(Operation::Launch, Reason::Unavailable));
+            cx.notify();
+        }
+        return;
+    };
     let Some(owner) = app.toolbox.automation.as_ref().map(|ws| ws.owner) else {
         return;
     };
@@ -1243,6 +1275,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         && !ws.saved_library_current()
     {
         ws.refresh_saved_library();
+        ws.lua.diagnostic = Some(lua_failure(Operation::Launch, Reason::Unavailable));
         ws.notice = Some(("无法启动", "Could not start"));
         cx.notify();
         return;
@@ -1267,6 +1300,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
     if action != Action::Check {
         let params = ws.lua.parameters.read(cx).value();
         if parse_parameters(&params, &mut options).is_err() {
+            app.toolbox.automation.as_mut().unwrap().lua.diagnostic =
+                Some(lua_failure(Operation::Launch, Reason::Invalid));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("参数无效", "Invalid parameters"));
             cx.notify();
@@ -1300,6 +1335,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                         .is_err()
                 })
         {
+            app.toolbox.automation.as_mut().unwrap().lua.diagnostic =
+                Some(lua_failure(Operation::Launch, Reason::Unavailable));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
             cx.notify();
@@ -1316,6 +1353,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                     .is_err()
             })
         {
+            app.toolbox.automation.as_mut().unwrap().lua.diagnostic =
+                Some(lua_failure(Operation::Launch, Reason::Unavailable));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
             cx.notify();
@@ -1362,6 +1401,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         })();
         let extras = rights.additional.clone();
         let Some((metadata, requests)) = planned else {
+            app.toolbox.automation.as_mut().unwrap().lua.diagnostic =
+                Some(lua_failure(Operation::Launch, Reason::Unavailable));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
             cx.notify();
@@ -1401,6 +1442,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 });
             }
             Err(_) => {
+                app.toolbox.automation.as_mut().unwrap().lua.diagnostic =
+                    Some(lua_failure(Operation::Launch, Reason::Unavailable));
                 app.toolbox.automation.as_mut().unwrap().notice =
                     Some(("会话不可用", "Session unavailable"));
                 cx.notify();
@@ -1474,6 +1517,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             Err(_) => {
                 cancel.store(true, Ordering::Release);
                 host.finish(Err("profile unavailable".into()));
+                app.toolbox.automation.as_mut().unwrap().lua.diagnostic =
+                    Some(lua_failure(Operation::Launch, Reason::Unavailable));
                 app.toolbox.automation.as_mut().unwrap().notice =
                     Some(("会话不可用", "Session unavailable"));
                 cx.notify();
@@ -1485,6 +1530,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
     ws.lua.cancel = Some(cancel.clone());
     ws.lua.grant = Grant::default();
     ws.lua.output.clear();
+    ws.lua.diagnostic = None;
     ws.notice = None;
     let owner = ws.owner;
     let expected_cancel = cancel.clone();
@@ -1516,6 +1562,13 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 result.map(|report| (failed(&report), output(report, preview)))
             })
             .await;
+        let diagnostic = match &result {
+            Ok((true, _)) => Some(lua_failure(Operation::Execute, Reason::Failed)),
+            Err(error) => {
+                worker_failure(error).map(|reason| lua_failure(Operation::Execute, reason))
+            }
+            _ => None,
+        };
         let _ = this.update(cx, |app, cx| {
             if let Some(ws) = app.toolbox.editor_for_mut(owner)
                 && ws
@@ -1525,6 +1578,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                     .is_some_and(|cancel| Arc::ptr_eq(cancel, &expected_cancel))
             {
                 ws.lua.cancel = None;
+                ws.lua.diagnostic = diagnostic;
                 match result {
                     Ok((failure, rows)) => {
                         ws.lua.output = rows;
@@ -1867,6 +1921,13 @@ pub(super) fn view(
         .child(actions)
         .children(additional)
         .children(opening);
+    if let Some(id) = e.diagnostic {
+        page = page.child(
+            div()
+                .min_w_0()
+                .child(format!("{}: {id}", tr("诊断编号", "Diagnostic ID"))),
+        );
+    }
     for v in e.output.iter().take(64) {
         page = page.child(div().min_w_0().truncate().child(v.clone()));
     }

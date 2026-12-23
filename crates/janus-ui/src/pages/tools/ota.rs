@@ -3,6 +3,7 @@ use super::*;
 use crate::ui::grid::{Columns, Grid};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::checkbox::Checkbox;
+use janus_core::diagnostic::{DiagnosticId, Domain, Incident, Operation, Reason, Severity, report};
 use janus_services::{OtaEvent, OtaJob, ota::UpgradeOptions};
 use janus_services::{
     SessionKey,
@@ -64,6 +65,7 @@ struct Draft {
     pending: bool,
     package: Option<Arc<Package>>,
     error: Option<OtaError>,
+    diagnostic: Option<DiagnosticId>,
     running: Option<Arc<Run>>,
     finished: Option<Result<(), OtaError>>,
 }
@@ -91,6 +93,7 @@ impl Draft {
         self.stage.clear();
         self.bytes = None;
         self.outcome = None;
+        self.diagnostic = None;
     }
     fn record(&mut self, text: String, error: bool) {
         self.history.push_front((
@@ -129,6 +132,14 @@ impl Draft {
             Err(err) => {
                 self.package = None;
                 self.error = Some(err);
+                self.diagnostic = ota_package_reason(err).map(|reason| {
+                    report(Incident::new(
+                        Domain::Ota,
+                        Operation::Validate,
+                        reason,
+                        Severity::Warn,
+                    ))
+                });
             }
         }
     }
@@ -268,6 +279,17 @@ fn rehearse(app: &mut JanusApp, p: Protocol, cx: &mut Context<JanusApp>) {
     })
     .detach();
 }
+fn ota_package_reason(error: OtaError) -> Option<Reason> {
+    Some(match error {
+        OtaError::Io => Reason::Io,
+        OtaError::TooLarge => Reason::ResourceLimit,
+        OtaError::InvalidPackage | OtaError::InvalidImage | OtaError::Ambiguous => Reason::Invalid,
+        OtaError::Integrity => Reason::Integrity,
+        OtaError::Cancelled => return None,
+        OtaError::Protocol => Reason::InvalidResponse,
+    })
+}
+
 fn message(e: OtaError, en: bool) -> &'static str {
     let (zh, eng) = match e {
         OtaError::Io => ("固件读取失败", "Cannot read firmware"),
@@ -366,6 +388,22 @@ fn stage_label(stage: &str, en: bool) -> &str {
 impl Draft {
     fn finish(&mut self, r: Result<String, String>, en: bool) {
         self.live = None;
+        self.diagnostic = r
+            .as_ref()
+            .err()
+            .filter(|err| !err.eq_ignore_ascii_case("cancelled"))
+            .map(|_| {
+                report(Incident::new(
+                    Domain::Ota,
+                    if self.probing {
+                        Operation::Probe
+                    } else {
+                        Operation::Upgrade
+                    },
+                    Reason::Failed,
+                    Severity::Error,
+                ))
+            });
         let tr = |zh, eng| if en { eng } else { zh };
         let r = r
             .map_err(|err| {
@@ -781,7 +819,12 @@ fn progress(
     }
     match &d.outcome {
         Some(Ok(msg)) if !d.probing => panel.child(div().text_color(rgb(t.ok)).child(msg.clone())),
-        Some(Err(msg)) => panel.child(div().text_color(rgb(t.danger)).child(msg.clone())),
+        Some(Err(msg)) => panel.child(
+            div().text_color(rgb(t.danger)).child(
+                d.diagnostic
+                    .map_or_else(|| msg.clone(), |id| format!("{msg} ({id})")),
+            ),
+        ),
         _ => panel,
     }
 }
@@ -872,7 +915,14 @@ pub(super) fn view(
     if draft.pending {
         firmware = firmware.child(tr("读取中", "Reading"));
     } else if let Some(error) = draft.error {
-        firmware = firmware.child(div().text_color(rgb(t.warn)).child(message(error, en)));
+        let label = message(error, en);
+        firmware = firmware.child(
+            div().text_color(rgb(t.warn)).child(
+                draft
+                    .diagnostic
+                    .map_or_else(|| label.to_owned(), |id| format!("{label} ({id})")),
+            ),
+        );
     } else if let Some(pkg) = draft.package.as_ref() {
         let info = pkg.info();
         firmware = firmware

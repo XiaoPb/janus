@@ -199,9 +199,6 @@ impl Capture {
         let status_changed = next.is_some() && next != self.status;
         self.segment = path;
         if status_changed {
-            if matches!(next, Some(Status::Failed(_))) {
-                crate::runtime_log::emit(crate::runtime_log::Event::CaptureFailed);
-            }
             self.status = next;
         }
         path_changed || status_changed
@@ -254,10 +251,26 @@ impl Capture {
                         self.status = Some(Status::Starting);
                     })
                 };
-                if result.is_err() {
-                    crate::runtime_log::emit(crate::runtime_log::Event::CaptureFailed);
-                }
-                self.request_error = result.err().map(|e| e.to_string());
+                let operation = if self.locked() {
+                    janus_core::diagnostic::Operation::CaptureStop
+                } else {
+                    janus_core::diagnostic::Operation::CaptureStart
+                };
+                self.request_error = result.err().map(|e| {
+                    use janus_core::diagnostic::{self as d, Domain, Incident, Severity};
+                    let incident = Incident::new(
+                        Domain::Capture,
+                        operation,
+                        d::reason_from_io(e.kind()),
+                        Severity::Error,
+                    )
+                    .with_session(janus_core::SessionKey {
+                        session_id: id,
+                        epoch: session.epoch,
+                    })
+                    .with_io(e.kind(), e.raw_os_error());
+                    d::reported_io(incident, e).to_string()
+                });
             }
             _ => {}
         }

@@ -12,6 +12,57 @@ use std::time::{Duration, Instant};
 const CHANNELS: [Channel; 3] = [Channel::Stable, Channel::Rc, Channel::Nightly];
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+use janus_core::diagnostic::{DiagnosticId, Domain, Incident, Operation, Reason, Severity, report};
+
+fn feed_reason(error: release_feed::FeedError) -> Option<Reason> {
+    use release_feed::FeedError;
+    Some(match error {
+        FeedError::DisabledForDelivery => return None,
+        FeedError::Network | FeedError::Http(_) => Reason::Network,
+        FeedError::Timeout => Reason::Timeout,
+        FeedError::Invalid | FeedError::TooLarge => Reason::Invalid,
+        FeedError::UnverifiableRelease => Reason::Integrity,
+        #[cfg(windows)]
+        FeedError::Local => Reason::Io,
+        #[cfg(windows)]
+        FeedError::Cancelled => return None,
+    })
+}
+
+fn feed_diagnostic(operation: Operation, error: release_feed::FeedError) -> Option<DiagnosticId> {
+    feed_reason(error).map(|reason| {
+        report(Incident::new(
+            Domain::Update,
+            operation,
+            reason,
+            Severity::Warn,
+        ))
+    })
+}
+
+#[cfg(windows)]
+fn update_io_diagnostic(operation: Operation, error: &std::io::Error) -> Option<DiagnosticId> {
+    if let Some(feed) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<release_feed::FeedError>())
+    {
+        return feed_diagnostic(operation, *feed);
+    }
+    Some(report(
+        Incident::new(
+            Domain::Update,
+            operation,
+            janus_core::diagnostic::reason_from_io(error.kind()),
+            Severity::Error,
+        )
+        .with_io(error.kind(), error.raw_os_error()),
+    ))
+}
+
+fn with_diagnostic(text: &str, id: Option<DiagnosticId>) -> String {
+    id.map_or_else(|| text.to_owned(), |id| format!("{text} ({id})"))
+}
+
 #[derive(Default)]
 pub(super) struct State {
     in_flight: bool,
@@ -19,6 +70,9 @@ pub(super) struct State {
     last_started: Option<Instant>,
     checked_at: Option<jiff::Zoned>,
     result: Option<Result<Check, release_feed::FeedError>>,
+    check_diagnostic: Option<DiagnosticId>,
+    #[cfg(windows)]
+    download_diagnostic: Option<DiagnosticId>,
     save_failed: bool,
     #[cfg(windows)]
     download: Download,
@@ -115,8 +169,10 @@ impl State {
         self.last_started = None;
         self.checked_at = None;
         self.result = None;
+        self.check_diagnostic = None;
         #[cfg(windows)]
         {
+            self.download_diagnostic = None;
             self.download = Download::Idle;
             self.restart_blocked = false;
             self.auto_attempt = None;
@@ -465,6 +521,7 @@ fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>, _automatic: bool)
         .unwrap_or(Channel::Stable);
     let state = &mut app.preferences.updates;
     state.in_flight = true;
+    state.check_diagnostic = None;
     state.last_started = Some(Instant::now());
     let generation = state.generation;
     cx.notify();
@@ -477,6 +534,10 @@ fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>, _automatic: bool)
             state.in_flight = false;
             if state.generation == generation {
                 state.checked_at = Some(janus_core::time::local_now());
+                state.check_diagnostic = outcome
+                    .as_ref()
+                    .err()
+                    .and_then(|error| feed_diagnostic(Operation::Check, *error));
                 state.result = Some(outcome);
                 #[cfg(windows)]
                 {
@@ -544,6 +605,7 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>, automatic: boo
         state.auto_attempt = Some((tag.clone(), now));
     }
     state.restart_blocked = false;
+    state.download_diagnostic = None;
     state.download = Download::Fetching {
         progress: progress.clone(),
         cancel: cancel.clone(),
@@ -577,7 +639,11 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>, automatic: boo
                 } else {
                     match result {
                         Ok(ready) => Download::Ready(Box::new(ready)),
-                        Err(_) => Download::Failed,
+                        Err(error) => {
+                            state.download_diagnostic =
+                                update_io_diagnostic(Operation::Download, &error);
+                            Download::Failed
+                        }
                     }
                 };
                 cx.notify();
@@ -642,6 +708,7 @@ fn start_restart(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
         unreachable!()
     };
     state.restart_blocked = false;
+    state.download_diagnostic = None;
     let generation = state.generation;
     cx.notify();
     cx.spawn(async move |entity, cx| {
@@ -654,16 +721,28 @@ fn start_restart(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
             }
             // No async work between the second safety check, GO and the quit.
             match outcome {
-                Ok(launch) if safe => {
-                    if launch.commit().is_ok() {
-                        cx.quit();
-                    } else {
+                Ok(launch) if safe => match launch.commit() {
+                    Ok(()) => cx.quit(),
+                    Err(error) => {
+                        state.download_diagnostic =
+                            update_io_diagnostic(Operation::Restart, &error);
                         state.download = Download::Failed;
                     }
-                }
-                _ => {
+                },
+                Err(error) => {
+                    state.download_diagnostic = update_io_diagnostic(Operation::Restart, &error);
                     state.download = Download::Failed;
                     state.restart_blocked = !safe;
+                }
+                Ok(_) => {
+                    state.download_diagnostic = Some(report(Incident::new(
+                        Domain::Update,
+                        Operation::Restart,
+                        Reason::Busy,
+                        Severity::Warn,
+                    )));
+                    state.download = Download::Failed;
+                    state.restart_blocked = true;
                 }
             }
             cx.notify();
@@ -788,7 +867,10 @@ pub(super) fn panel(
         Some(Ok(Check::Empty)) => {
             Some(w("此通道暂无发布", "No releases in this channel").to_owned())
         }
-        Some(Err(_)) => Some(w("检查更新失败", "Couldn't check for updates").to_owned()),
+        Some(Err(_)) => Some(with_diagnostic(
+            w("检查更新失败", "Couldn't check for updates"),
+            state.check_diagnostic,
+        )),
         None => None,
     };
     div()
@@ -916,7 +998,7 @@ pub(super) fn panel(
                     }
                     Download::Ready(_) => Some(w("更新已验证","Update verified").to_owned()),
                     Download::Preparing => Some(w("正在准备更新","Preparing update").to_owned()),
-                    Download::Failed => Some(w("更新处理失败","Could not prepare update").to_owned()),
+                    Download::Failed => Some(with_diagnostic(w("更新处理失败","Could not prepare update"), state.download_diagnostic)),
                     _ => None,
                 };
                 status.map(|value| note(t,value).whitespace_normal())
@@ -1135,6 +1217,25 @@ mod tests {
         assert!(p.applied().update_download_route.is_empty());
         assert!(super::set_route_mode(&mut p, true, ""));
         assert!(p.updates.can_download());
+    }
+
+    #[test]
+    fn update_failure_categories_do_not_include_transfer_data() {
+        use super::{feed_reason, release_feed::FeedError};
+        use janus_core::diagnostic::Reason;
+        assert_eq!(feed_reason(FeedError::Network), Some(Reason::Network));
+        assert_eq!(feed_reason(FeedError::Timeout), Some(Reason::Timeout));
+        assert_eq!(
+            feed_reason(FeedError::UnverifiableRelease),
+            Some(Reason::Integrity)
+        );
+        assert_eq!(feed_reason(FeedError::Http(503)), Some(Reason::Network));
+        assert_eq!(feed_reason(FeedError::DisabledForDelivery), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(feed_reason(FeedError::Cancelled), None);
+            assert_eq!(feed_reason(FeedError::Local), Some(Reason::Io));
+        }
     }
 
     #[test]
