@@ -302,6 +302,229 @@ pub mod windows_observation {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DiscoverySource {
+        Standard,
+        RegistryOfficial,
+        RegistryUninstall,
+        RegistryUser,
+    }
+    // Registry records are discovery hints, never evidence of trust. Reject
+    // dangerous path syntax before accessing even the first child directory.
+    fn registry_directory(value: &str) -> Option<PathBuf> {
+        let value = value.trim_end_matches('\\');
+        let bytes = value.as_bytes();
+        if bytes.len() < 4
+            || bytes.len() > 4096
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return None;
+        }
+        if value[3..].split('\\').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.ends_with(['.', ' '])
+                || reserved_device_name(part)
+                || part.chars().any(|ch| {
+                    ch.is_control()
+                        || matches!(ch, ':' | '/' | '"' | '<' | '>' | '|' | '*' | '?' | '%')
+                })
+        }) {
+            return None;
+        }
+        Some(PathBuf::from(value))
+    }
+    fn reserved_device_name(part: &str) -> bool {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+    }
+    fn segger_uninstall(publisher: &str, display: &str) -> bool {
+        if !publisher.eq_ignore_ascii_case("SEGGER")
+            && !publisher.eq_ignore_ascii_case("SEGGER Microcontroller GmbH")
+        {
+            return false;
+        }
+        let Some(version) = display.strip_prefix("J-Link V") else {
+            return false;
+        };
+        let version = version
+            .strip_suffix(" (64bit Windows)")
+            .or_else(|| version.strip_suffix(" (32bit Windows)"))
+            .unwrap_or(version);
+        plausible_version(&format!("JLink_V{version}"))
+    }
+    #[derive(Default)]
+    struct RegistryHints {
+        official: Vec<PathBuf>,
+        uninstall: Vec<PathBuf>,
+        user: Vec<PathBuf>,
+    }
+    fn registry_hints() -> RegistryHints {
+        use windows::{
+            Win32::{Foundation::ERROR_SUCCESS, System::Registry::*},
+            core::{PCWSTR, PWSTR, w},
+        };
+        struct Key(HKEY);
+        impl Drop for Key {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+        fn open(hive: HKEY, path: PCWSTR, view: REG_SAM_FLAGS) -> Option<Key> {
+            let mut key = HKEY::default();
+            let code = unsafe { RegOpenKeyExW(hive, path, None, KEY_READ | view, &mut key) };
+            (code == ERROR_SUCCESS).then(|| Key(key))
+        }
+        fn value(key: HKEY, name: PCWSTR) -> Option<String> {
+            let mut buf = [0u16; 4096];
+            let mut bytes = (buf.len() * 2) as u32;
+            if unsafe {
+                RegGetValueW(
+                    key,
+                    PCWSTR::null(),
+                    name,
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(buf.as_mut_ptr().cast()),
+                    Some(&mut bytes),
+                )
+            } != ERROR_SUCCESS
+                || bytes < 2
+                || bytes % 2 != 0
+            {
+                return None;
+            }
+            let chars = buf.get(..bytes as usize / 2)?;
+            if chars.last() != Some(&0) || chars[..chars.len() - 1].contains(&0) {
+                return None;
+            }
+            String::from_utf16(&chars[..chars.len() - 1]).ok()
+        }
+        fn add(out: &mut Vec<PathBuf>, value: String) {
+            if let Some(path) = registry_directory(&value)
+                && !out.contains(&path)
+            {
+                out.push(path);
+            }
+        }
+        let mut hints = RegistryHints::default();
+        for (hive, user) in [(HKEY_LOCAL_MACHINE, false), (HKEY_CURRENT_USER, true)] {
+            for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+                if let Some(key) = open(hive, w!("SOFTWARE\\SEGGER\\J-Link"), view)
+                    && let Some(path) = value(key.0, w!("InstallPath"))
+                {
+                    add(
+                        if user {
+                            &mut hints.user
+                        } else {
+                            &mut hints.official
+                        },
+                        path,
+                    );
+                }
+                let Some(key) = open(
+                    hive,
+                    w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+                    view,
+                ) else {
+                    continue;
+                };
+                let mut entries = Vec::new();
+                // Limit registry enumeration and discard incomplete results rather
+                // than select an arbitrary prefix of an oversized candidate set.
+                let mut complete = false;
+                for index in 0..4096 {
+                    let mut name = [0u16; 256];
+                    let mut len = name.len() as u32;
+                    let code = unsafe {
+                        RegEnumKeyExW(
+                            key.0,
+                            index,
+                            Some(PWSTR(name.as_mut_ptr())),
+                            &mut len,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    };
+                    if code.0 == 259 {
+                        complete = true;
+                        break;
+                    }
+                    if code != ERROR_SUCCESS || len as usize >= name.len() {
+                        break;
+                    }
+                    name[len as usize] = 0;
+                    let Some(entry) = open(key.0, PCWSTR(name.as_ptr()), view) else {
+                        continue;
+                    };
+                    let (Some(publisher), Some(display)) = (
+                        value(entry.0, w!("Publisher")),
+                        value(entry.0, w!("DisplayName")),
+                    ) else {
+                        continue;
+                    };
+                    if segger_uninstall(&publisher, &display)
+                        && let Some(path) = value(entry.0, w!("InstallLocation"))
+                    {
+                        add(&mut entries, path);
+                    }
+                    if entries.len() > 64 {
+                        break;
+                    }
+                }
+                if complete {
+                    let out = if user {
+                        &mut hints.user
+                    } else {
+                        &mut hints.uninstall
+                    };
+                    for path in entries {
+                        if !out.contains(&path) {
+                            out.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        hints
+    }
+    fn accept_unique<T>(
+        found: &mut Option<(Identity, T)>,
+        id: Identity,
+        candidate: T,
+    ) -> io::Result<()> {
+        match found {
+            Some((old, _)) if *old != id => Err(denied()),
+            Some(_) => Ok(()),
+            None => {
+                *found = Some((id, candidate));
+                Ok(())
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Identity {
         volume: u64,
         id: [u8; 16],
@@ -658,8 +881,18 @@ pub mod windows_observation {
         reviewed: String,
         publisher: String,
         version: Option<[u16; 4]>,
+        source: DiscoverySource,
     }
     impl PreparedCandidate {
+        pub fn source(&self) -> DiscoverySource {
+            self.source
+        }
+        pub fn identity_key(&self) -> [u8; 24] {
+            let mut key = [0u8; 24];
+            key[..8].copy_from_slice(&self.asset.id.volume.to_le_bytes());
+            key[8..].copy_from_slice(&self.asset.id.id);
+            key
+        }
         pub fn verify_mapped_file(&self, path: &Path) -> io::Result<()> {
             let current = exclusive_read(path, false)?;
             if identity(&current)? != self.asset.id {
@@ -696,8 +929,8 @@ pub mod windows_observation {
         }
     }
 
-    /// Search only the system-known Program Files x64 / SEGGER root and accept
-    /// exactly one matching reviewed DLL digest and leaf certificate SHA256.
+    /// Search protected installed directories from the known folder or
+    /// registry hints; accept a unique reviewed digest and leaf certificate.
     /// No caller path, dynamic cert acceptance, or trust override.
     pub fn prepare_vendor_candidate(
         reviewed_sha256: &str,
@@ -727,52 +960,110 @@ pub mod windows_observation {
         if !cfg!(target_arch = "x86_64") || !digest_valid(reviewed_signer_sha256) {
             return Err(denied());
         }
-        let root = installed_root()?;
-        let ancestors = pin_root(&root)?;
-        let mut found = None;
-        for (index, entry) in fs::read_dir(&root)?.enumerate() {
-            if index >= 256 {
-                return Err(denied());
-            }
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
+        let hints = registry_hints();
+        let select =
+            |paths: Vec<(PathBuf, DiscoverySource)>| -> io::Result<Option<PreparedCandidate>> {
+                let mut found = None;
+                for (directory, source) in paths {
+                    // Invalid/missing/untrusted hints cannot override a valid installation.
+                    if let Ok(candidate) = prepare_at(
+                        &directory,
+                        source,
+                        version,
+                        reviewed_sha256,
+                        reviewed_signer_sha256,
+                    ) {
+                        accept_unique(&mut found, candidate.asset.id, candidate)?;
+                    }
+                }
+                Ok(found.map(|(_, candidate)| candidate))
             };
-            if !plausible_version(name) {
-                continue;
-            }
-            // Keep the directory locked before opening the asset; an
-            // unexpected reparse/ACL/identity state fails this preparation.
-            let release = Pinned::open(entry.path(), true)?;
-            let asset = match Pinned::open(release.path.join("JLink_x64.dll"), false) {
-                Ok(asset) => asset,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let (info, digest) = hash_pe(&asset.file)?;
-            if reviewed_sha256.is_some_and(|reviewed| !reviewed_match(&digest, reviewed)) {
-                continue;
-            }
-            if let Some(expected) = version
-                && file_version(&asset)? != expected
-            {
-                continue;
-            }
-            let signature = offline_signature(&asset.path, &asset.file);
-            if !eligible(
-                info,
-                &digest,
-                &signature,
-                reviewed_sha256.unwrap_or(&digest),
-                reviewed_signer_sha256,
-            ) || found.is_some()
-            {
-                return Err(denied());
-            }
-            found = Some((release, asset, digest));
+        // Official HKLM points to the current installer selection. Conflicting
+        // valid official paths fail closed; HKCU never overrides machine state.
+        if let Some(found) = select(
+            hints
+                .official
+                .into_iter()
+                .map(|p| (p, DiscoverySource::RegistryOfficial))
+                .collect(),
+        )? {
+            return Ok(found);
         }
-        let (release, asset, digest) = found.ok_or_else(denied)?;
+        let mut machine = Vec::new();
+        if let Ok(root) = installed_root()
+            && let Ok(_pins) = pin_root(&root)
+            && let Ok(entries) = fs::read_dir(&root)
+        {
+            let mut complete = true;
+            for (index, entry) in entries.enumerate() {
+                if index >= 256 {
+                    complete = false;
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    complete = false;
+                    break;
+                };
+                if entry.file_name().to_str().is_some_and(plausible_version) {
+                    machine.push((entry.path(), DiscoverySource::Standard));
+                }
+            }
+            if !complete {
+                machine.clear();
+            }
+        }
+        machine.extend(
+            hints
+                .uninstall
+                .into_iter()
+                .map(|p| (p, DiscoverySource::RegistryUninstall)),
+        );
+        if let Some(found) = select(machine)? {
+            return Ok(found);
+        }
+        select(
+            hints
+                .user
+                .into_iter()
+                .map(|p| (p, DiscoverySource::RegistryUser))
+                .collect(),
+        )?
+        .ok_or_else(denied)
+    }
+    fn prepare_at(
+        dir: &Path,
+        source: DiscoverySource,
+        version: Option<[u16; 4]>,
+        reviewed_sha256: Option<&str>,
+        reviewed_signer_sha256: &str,
+    ) -> io::Result<PreparedCandidate> {
+        // All directory ancestors are pinned and individually checked before
+        // the DLL pathname is opened. This applies identically to custom drives.
+        let mut ancestors = pin_root(dir)?;
+        let release = ancestors.pop().ok_or_else(denied)?;
+        if ancestors.is_empty() {
+            return Err(denied());
+        }
+        let asset = Pinned::open(release.path.join("JLink_x64.dll"), false)?;
+        let (info, digest) = hash_pe(&asset.file)?;
+        if reviewed_sha256.is_some_and(|reviewed| !reviewed_match(&digest, reviewed)) {
+            return Err(denied());
+        }
+        if let Some(expected) = version
+            && file_version(&asset)? != expected
+        {
+            return Err(denied());
+        }
+        let signature = offline_signature(&asset.path, &asset.file);
+        if !eligible(
+            info,
+            &digest,
+            &signature,
+            reviewed_sha256.unwrap_or(&digest),
+            reviewed_signer_sha256,
+        ) {
+            return Err(denied());
+        }
         let prepared = PreparedCandidate {
             ancestors,
             release,
@@ -780,6 +1071,7 @@ pub mod windows_observation {
             reviewed: digest,
             publisher: reviewed_signer_sha256.into(),
             version,
+            source,
         };
         prepared.revalidate()?;
         Ok(prepared)
@@ -869,6 +1161,88 @@ pub mod windows_observation {
     #[cfg(test)]
     mod load_guard_tests {
         use super::*;
+        #[test]
+        fn registry_hints_are_strict_local_paths_and_exact_product_names() {
+            assert_eq!(
+                registry_directory(r"D:\Vendor Tools\J-Link\").unwrap(),
+                PathBuf::from(r"D:\Vendor Tools\J-Link")
+            );
+            for bad in [
+                r"\\server\share\J-Link",
+                r"\\?\C:\SEGGER",
+                r"D:SEGGER",
+                r"D:\SEGGER\..\Other",
+                r"D:\SEGGER\.",
+                r"D:\",
+                r"D:\SEGGER:stream",
+                r"D:\SEGGER ",
+                r"D:\SEGGER\A.",
+                r"%ProgramFiles%\SEGGER",
+                r"D:\SEGGER\NUL.txt",
+                r"D:\SEGGER\COM1",
+            ] {
+                assert!(registry_directory(bad).is_none(), "{bad}");
+            }
+            assert!(segger_uninstall("SEGGER", "J-Link V980 (64bit Windows)"));
+            assert!(segger_uninstall("SEGGER", "J-Link V794i (64bit Windows)"));
+            assert!(!segger_uninstall("Other", "J-Link V980 (64bit Windows)"));
+            assert!(!segger_uninstall("SEGGER", "J-Link Education Course"));
+        }
+        #[test]
+        fn duplicate_identity_is_not_ambiguous_but_distinct_ids_are() {
+            let a = Identity {
+                volume: 1,
+                id: [1; 16],
+            };
+            let b = Identity {
+                volume: 1,
+                id: [2; 16],
+            };
+            let mut found = None;
+            accept_unique(&mut found, a, "first").unwrap();
+            accept_unique(&mut found, a, "alias").unwrap();
+            assert_eq!(found, Some((a, "first")));
+            assert!(accept_unique(&mut found, b, "different").is_err());
+        }
+        #[test]
+        fn registry_candidate_must_be_protected_before_asset_access() {
+            let invalid = PathBuf::from(r"\\remote\share\J-Link");
+            assert!(
+                prepare_at(
+                    &invalid,
+                    DiscoverySource::RegistryUser,
+                    Some([9, 80, 0, 0]),
+                    None,
+                    &"b".repeat(64)
+                )
+                .is_err()
+            );
+            // A real ordinary user fixture is not an approved candidate regardless
+            // of its pathname: no DLL is loaded and no system registry is changed.
+            let dir = std::env::temp_dir().join(format!(
+                "janus-untrusted-vendor-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("JLink_x64.dll");
+            fs::write(&path, b"unsigned fixture").unwrap();
+            assert!(
+                prepare_at(
+                    &dir,
+                    DiscoverySource::RegistryUninstall,
+                    Some([9, 80, 0, 0]),
+                    None,
+                    &"b".repeat(64)
+                )
+                .is_err()
+            );
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(&dir).unwrap();
+        }
         #[test]
         fn immutable_review_requires_both_exact_hashes_and_cached_signature_success() {
             let digest = "a".repeat(64);

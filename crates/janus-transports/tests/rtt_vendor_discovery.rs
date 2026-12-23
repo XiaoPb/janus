@@ -125,7 +125,7 @@ fn invalid_profile_cannot_probe_an_installation_or_admit_a_publisher() {
 #[test]
 #[ignore = "explicit read-only installed reviewed V9.80 profile preparation; no DLL load or probe access"]
 fn prepare_installed_reviewed_vendor_profile_readonly() {
-    use discovery::windows_observation::prepare_vendor_profile;
+    use discovery::windows_observation::{DiscoverySource, prepare_vendor_profile};
     assert_eq!(
         std::env::var("JANUS_TEST_JLINK_REVIEWED_VERSION").unwrap(),
         "9.80.0.0"
@@ -138,6 +138,11 @@ fn prepare_installed_reviewed_vendor_profile_readonly() {
     );
     let candidate = prepare_vendor_profile([9, 80, 0, 0], &signer).unwrap();
     assert_eq!(candidate.version(), Some([9, 80, 0, 0]));
+    assert_ne!(candidate.identity_key(), [0; 24]);
+    // Explicitly selected actual installed profile can come from registry or known folder.
+    if std::env::var_os("JANUS_TEST_JLINK_EXPECT_REGISTRY_OFFICIAL").is_some() {
+        assert_eq!(candidate.source(), DiscoverySource::RegistryOfficial);
+    }
     assert_eq!(candidate.path().file_name().unwrap(), "JLink_x64.dll");
     assert_eq!(candidate.sha256().len(), 64);
     assert!(candidate.sha256().bytes().all(|b| b.is_ascii_hexdigit()));

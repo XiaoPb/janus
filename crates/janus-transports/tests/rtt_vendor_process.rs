@@ -127,6 +127,7 @@ fn normal() {
     let request = OpenRequest {
         profile_id: 1,
         expected_digest: [7; 32],
+        expected_file: [8; 24],
         vendor: 0x1366,
         product: 1,
         interface: None,

@@ -281,12 +281,18 @@ fn open(
         success: true,
         elapsed_ms: start.elapsed().as_millis() as u32,
         version: profile_id,
-        detail: 0,
+        detail: match guard.source() {
+            discovery::DiscoverySource::Standard => 1,
+            discovery::DiscoverySource::RegistryOfficial => 2,
+            discovery::DiscoverySource::RegistryUninstall => 3,
+            discovery::DiscoverySource::RegistryUser => 4,
+        },
         source: None,
     });
     let request = wire::OpenRequest {
         profile_id,
         expected_digest: hash,
+        expected_file: guard.identity_key(),
         vendor: identity.vendor,
         product: identity.product,
         interface: identity.interface,

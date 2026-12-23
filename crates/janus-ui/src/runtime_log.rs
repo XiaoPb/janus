@@ -1434,6 +1434,7 @@ mod tests {
         });
         for (stage, success, detail, source) in [
             (VendorStage::Fallback, true, 0, Some(incident)),
+            (VendorStage::Discover, true, 2, None),
             (VendorStage::Phase(8), true, 0, None),
             (VendorStage::Address, true, 0x20000100, None),
             (VendorStage::Channels, true, (3 << 16) | 2, None),
@@ -1465,6 +1466,7 @@ mod tests {
         )));
         assert!(text.contains("reason=driver_incompatible"));
         assert!(text.contains("stage=verify_firmware result=ok"));
+        assert!(text.contains("source=registry_official"));
         assert!(text.contains("rtt_address=0x20000100"));
         assert!(text.contains("up_count=3 down_count=2"));
         assert!(text.contains("stage=close result=failed"));

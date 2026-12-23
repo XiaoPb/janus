@@ -203,7 +203,9 @@ impl NativeVendor {
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect::<String>();
-        if !guard.sha256().eq_ignore_ascii_case(&expected) {
+        if !guard.sha256().eq_ignore_ascii_case(&expected)
+            || guard.identity_key() != request.expected_file
+        {
             return Err(Error::Unverified);
         };
         // Actual Windows worker should restrict all later dynamic resolutions to

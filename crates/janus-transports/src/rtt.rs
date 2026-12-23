@@ -153,6 +153,17 @@ impl std::fmt::Display for VendorReport {
         )?;
         match self.stage {
             VendorStage::Address => write!(f, " rtt_address=0x{:08X}", self.detail)?,
+            VendorStage::Discover => write!(
+                f,
+                " source={}",
+                match self.detail {
+                    1 => "standard",
+                    2 => "registry_official",
+                    3 => "registry_uninstall",
+                    4 => "registry_user_hint",
+                    _ => "none",
+                }
+            )?,
             VendorStage::Channels => write!(
                 f,
                 " up_count={} down_count={}",

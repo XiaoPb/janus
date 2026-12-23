@@ -479,6 +479,7 @@ fn open_wire_is_bounded_and_no_raw_command_or_path_is_accepted() {
     let request = OpenRequest {
         profile_id: 1,
         expected_digest: [7; 32],
+        expected_file: [8; 24],
         vendor: 0x1366,
         product: 1,
         interface: Some(2),
@@ -496,6 +497,12 @@ fn open_wire_is_bounded_and_no_raw_command_or_path_is_accepted() {
     let mut extra = payload.clone();
     extra.push(0);
     assert!(OpenRequest::decode(&extra).is_err());
+    let mut unknown = request.clone();
+    unknown.expected_file = [0; 24];
+    assert!(unknown.encode().is_err());
+    let mut changed = payload.clone();
+    changed[60..84].fill(0);
+    assert!(OpenRequest::decode(&changed).is_err());
     let mut bad = request.clone();
     bad.config.device = "Device=bad/path".into();
     assert!(bad.encode().is_err());

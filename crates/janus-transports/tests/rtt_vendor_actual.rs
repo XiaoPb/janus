@@ -76,6 +76,10 @@ fn main() {
         &profile.certificate(),
     )
     .unwrap();
+    println!(
+        "installed DLL source {:?}; protected runtime identity checked",
+        guard.source()
+    );
     let mut digest = [0; 32];
     for (i, b) in digest.iter_mut().enumerate() {
         *b = u8::from_str_radix(&guard.sha256()[i * 2..i * 2 + 2], 16).unwrap()
@@ -83,6 +87,7 @@ fn main() {
     let request = OpenRequest {
         profile_id: profile.id(),
         expected_digest: digest,
+        expected_file: guard.identity_key(),
         vendor: probe.vendor_id,
         product: probe.product_id,
         interface: probe.interface,
