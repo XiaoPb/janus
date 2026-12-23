@@ -202,6 +202,23 @@ impl SessionManager {
             .send(request)
             .map_err(|e| Error::Operation(e.to_string()))
     }
+    pub(crate) fn send_typed(
+        &mut self,
+        key: SessionKey,
+        request: SendRequest,
+        owner: &std::sync::Arc<()>,
+        active: impl FnOnce() -> bool,
+    ) -> Result<RequestId, Error> {
+        let handle = self
+            .devices
+            .get(&key.session_id)
+            .filter(|h| h.key == key)
+            .ok_or(Error::Disconnected(key.session_id))?;
+        handle
+            .session
+            .send_typed(owner, request, active)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
     pub(crate) fn send_default_stream_before(
         &mut self,
         key: SessionKey,
@@ -453,7 +470,7 @@ impl SessionManager {
         ids.sort_unstable();
         ids
     }
-    #[cfg(feature = "test-fixtures")]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn fixture_queued_l0_events(&self, key: SessionKey) -> Option<usize> {
         let h = self.devices.get(&key.session_id).filter(|h| h.key == key)?;
         Some(h.startup.len().saturating_add(h.events.len()))
@@ -515,6 +532,16 @@ pub(crate) fn report_transport_io(
 }
 
 impl DeviceHandle {
+    pub(crate) fn is_typed_sealed(&self) -> bool {
+        self.session.is_typed_sealed()
+    }
+
+    pub(crate) fn seal_typed(&self, owner: &std::sync::Arc<()>) -> Result<(), Error> {
+        self.session
+            .seal_typed(owner)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
+
     #[cfg(all(windows, feature = "mcp-local-dev"))]
     pub(crate) fn is_open(&self) -> bool {
         self.session.state() == crate::TransportState::Open

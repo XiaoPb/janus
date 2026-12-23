@@ -82,10 +82,14 @@ fn busy() -> Error {
 }
 
 impl AppService {
-    fn modbus_target(&self, key: SessionKey) -> Option<ModbusTarget> {
+    fn modbus_target(&self, key: SessionKey, typed: bool) -> Option<ModbusTarget> {
         if self.mode != ServiceMode::Hardware
             || self.session_key(key.session_id) != Some(key)
-            || self.lua_owns_session(key)
+            || if typed {
+                !self.lua_typed_session(key)
+            } else {
+                self.lua_owns_session(key)
+            }
         {
             return None;
         }
@@ -124,7 +128,7 @@ impl AppService {
             .keys()
             .filter_map(|id| {
                 self.session_key(*id)
-                    .and_then(|key| self.modbus_target(key))
+                    .and_then(|key| self.modbus_target(key, false))
             })
             .collect();
         result.sort_unstable_by_key(|v| (v.key.session_id, v.key.epoch));
@@ -134,7 +138,7 @@ impl AppService {
         self.session_key(key.session_id) == Some(key)
             && matches!(self.connections.get(&key.session_id),Some(Connection::Hardware{stream,..}) if stream.history.transactions.modbus.blocks_external())
     }
-    fn settle_modbus_events(&mut self, key: SessionKey) {
+    pub(super) fn settle_modbus_events(&mut self, key: SessionKey) {
         if self.session_key(key.session_id) == Some(key) {
             // Exact bounded waterline: do not skip a queued response when
             // claiming a session or expiring a request. Never dispatch a
@@ -147,7 +151,7 @@ impl AppService {
     /// Explicit UI switch only; no hidden profile mutation during a Read.
     pub fn modbus_use_raw(&mut self, key: SessionKey) -> Result<(), Error> {
         self.settle_modbus_events(key);
-        let target = self.modbus_target(key).ok_or_else(unavailable)?;
+        let target = self.modbus_target(key, false).ok_or_else(unavailable)?;
         if target.raw {
             return Ok(());
         }
@@ -164,12 +168,13 @@ impl AppService {
         key: SessionKey,
         operation: &Operation,
         timeout_ms: u64,
+        typed: bool,
     ) -> Result<(ModbusTarget, AdmissionStamp), Error> {
         if !(1..=60_000).contains(&timeout_ms) {
             return Err(Error::InvalidConfiguration("Invalid Modbus timeout".into()));
         }
         self.settle_modbus_events(key);
-        let target = self.modbus_target(key).ok_or_else(unavailable)?;
+        let target = self.modbus_target(key, typed).ok_or_else(unavailable)?;
         operation
             .validate(target.mode)
             .map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
@@ -188,7 +193,7 @@ impl AppService {
         if !target.claimed && stream.history.transactions.busy() {
             return Err(busy());
         }
-        let status = self.modbus_status(key);
+        let status = self.modbus_status_inner(key);
         if status.as_ref().is_some_and(|s| s.reconnect_required) {
             return Err(Error::Operation("Reconnect required".into()));
         }
@@ -235,7 +240,7 @@ impl AppService {
         // An invalid new draft invalidates any earlier user-visible preview.
         self.modbus_write_tickets.pending = None;
         let operation = Operation::Write(request.clone());
-        let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms)?;
+        let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms, false)?;
         let id = self
             .modbus_write_tickets
             .sequence
@@ -333,7 +338,7 @@ impl AppService {
             return Err(stale_preview());
         }
         let operation = Operation::Write(preview.request);
-        let (target, stamp) = self.modbus_admission(key, &operation, preview.timeout_ms)?;
+        let (target, stamp) = self.modbus_admission(key, &operation, preview.timeout_ms, false)?;
         if stamp != prepared.stamp || target.mode != preview.mode || target.label != preview.label {
             return Err(stale_preview());
         }
@@ -346,6 +351,7 @@ impl AppService {
             target,
             stamp,
             Some(preview.expires_at),
+            None,
             &mut clock,
         )
     }
@@ -367,9 +373,36 @@ impl AppService {
         operation: Operation,
         timeout_ms: u64,
     ) -> Result<crate::RequestId, Error> {
-        let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms)?;
+        let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms, false)?;
         let mut clock = Instant::now;
-        self.queue_modbus_operation(key, operation, timeout_ms, target, stamp, None, &mut clock)
+        self.queue_modbus_operation(
+            key, operation, timeout_ms, target, stamp, None, None, &mut clock,
+        )
+    }
+    pub(super) fn lua_modbus_read(
+        &mut self,
+        key: SessionKey,
+        request: ReadRequest,
+        timeout_ms: u64,
+        permit: &super::lua_connect::TypedPermit,
+        active: &dyn Fn() -> bool,
+    ) -> Result<crate::RequestId, Error> {
+        if !permit.active() {
+            return Err(unavailable());
+        }
+        let operation = Operation::Read(request);
+        let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms, true)?;
+        let mut clock = Instant::now;
+        self.queue_modbus_operation(
+            key,
+            operation,
+            timeout_ms,
+            target,
+            stamp,
+            None,
+            Some((permit, active)),
+            &mut clock,
+        )
     }
     /// The only engine admission path. Writes reach here only after the
     /// single-use immutable preview has been consumed and revalidated.
@@ -382,6 +415,7 @@ impl AppService {
         target: ModbusTarget,
         stamp: AdmissionStamp,
         expires_at: Option<Instant>,
+        permit: Option<(&super::lua_connect::TypedPermit, &dyn Fn() -> bool)>,
         clock: &mut impl FnMut() -> Instant,
     ) -> Result<crate::RequestId, Error> {
         let binding = stamp.binding;
@@ -413,13 +447,18 @@ impl AppService {
             return Err(stale_preview());
         }
         let request = crate::SendRequest::bytes(bytes);
-        let queued = match expires_at {
-            // Recheck the actual monotonic deadline inside the L0 admission
-            // lock, after any contention and immediately before try_send.
-            Some(deadline) => self
-                .devices
-                .send_default_stream_before(key, request, deadline),
-            None => self.devices.send_request(key, request),
+        let queued = if let Some((permit, active)) = permit {
+            self.devices
+                .send_typed(key, request, &permit.token, || permit.active() && active())
+        } else {
+            match expires_at {
+                // Recheck the actual monotonic deadline inside the L0 admission
+                // lock, after any contention and immediately before try_send.
+                Some(deadline) => self
+                    .devices
+                    .send_default_stream_before(key, request, deadline),
+                None => self.devices.send_request(key, request),
+            }
         };
         let runtime = &mut self.checked_stream(binding)?.history.transactions.modbus;
         match queued {
@@ -443,6 +482,12 @@ impl AppService {
         }
     }
     pub fn modbus_status(&self, key: SessionKey) -> Option<ModbusStatus> {
+        if self.lua_typed_session(key) {
+            return None;
+        }
+        self.modbus_status_inner(key)
+    }
+    pub(super) fn modbus_status_inner(&self, key: SessionKey) -> Option<ModbusStatus> {
         if self.session_key(key.session_id) != Some(key) {
             return None;
         }
@@ -451,10 +496,27 @@ impl AppService {
         };
         stream.history.transactions.modbus.status(Instant::now())
     }
+    /// The owner has already validated its exact lease before and after the
+    /// bounded queue drain. Finalize only this runtime's actual deadline.
+    pub(super) fn lua_modbus_settled_status(
+        &mut self,
+        key: SessionKey,
+        now: Instant,
+    ) -> Option<ModbusStatus> {
+        if self.session_key(key.session_id) != Some(key) || !self.lua_typed_session(key) {
+            return None;
+        }
+        let Connection::Hardware { stream, .. } = self.connections.get_mut(&key.session_id)? else {
+            return None;
+        };
+        let runtime = &mut stream.history.transactions.modbus;
+        runtime.tick(now);
+        runtime.status(now)
+    }
     pub fn modbus_release(&mut self, key: SessionKey) -> Result<(), Error> {
         self.cancel_modbus_write_for(key);
         self.settle_modbus_events(key);
-        let _ = self.modbus_target(key).ok_or_else(unavailable)?;
+        let _ = self.modbus_target(key, false).ok_or_else(unavailable)?;
         let binding = self.stream_binding(key.session_id)?;
         let runtime = &mut self.checked_stream(binding)?.history.transactions.modbus;
         runtime.tick(Instant::now());

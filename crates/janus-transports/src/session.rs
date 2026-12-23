@@ -184,6 +184,7 @@ struct Progress {
     // A failed write might have transmitted a partial request. Track actual
     // write admission, not only successful byte totals, per open cycle.
     write_admitted: bool,
+    typed_owner: Option<Weak<()>>,
     rx: u64,
     tx: u64,
 }
@@ -565,6 +566,63 @@ impl Session {
         }
     }
 
+    /// Irreversible for this prepared session: generic writes and controls
+    /// are denied even if the owner later drops its capability.
+    pub fn seal_typed(&self, owner: &Arc<()>) -> Result<()> {
+        let mut p = self.output.progress.lock();
+        if p.state != State::Open
+            || p.write_admitted
+            || !p.pending.is_empty()
+            || p.typed_owner.is_some()
+        {
+            return Err(TransportError::Unsupported);
+        }
+        p.typed_owner = Some(Arc::downgrade(owner));
+        Ok(())
+    }
+
+    /// True only for the irreversible typed-session seal.
+    pub fn is_typed_sealed(&self) -> bool {
+        self.output.progress.lock().typed_owner.is_some()
+    }
+
+    /// Typed owner admission. Only the immutable default stream or configured
+    /// UDP peer is permitted, and the active lease is rechecked under the
+    /// same progress lock immediately before admission to the driver FIFO.
+    pub fn send_typed(
+        &self,
+        owner: &Arc<()>,
+        mut request: SendRequest,
+        active: impl FnOnce() -> bool,
+    ) -> Result<RequestId> {
+        let caps = &self.capabilities;
+        if request.retain || caps.topics {
+            return Err(TransportError::Unsupported);
+        }
+        match caps.boundary {
+            Boundary::Stream
+                if caps.tx == Route::Default
+                    && caps.rx == Route::Default
+                    && request.route == Route::Default => {}
+            Boundary::Datagram => {
+                let Route::UdpPeer(peer) = &caps.tx else {
+                    return Err(TransportError::Unsupported);
+                };
+                if request.route != Route::Default && request.route != Route::UdpPeer(*peer) {
+                    return Err(TransportError::Unsupported);
+                }
+                if request.payload.len() > crate::udp::MAX_UDP_PAYLOAD {
+                    return Err(TransportError::Unsupported);
+                }
+                request.route = Route::UdpPeer(*peer);
+            }
+            _ => return Err(TransportError::Unsupported),
+        }
+        self.submit_guarded(Operation::Write, None, Some(owner), active, |id| {
+            Command::Send(id, request)
+        })
+    }
+
     /// Admit an already-validated exact default byte-stream request only
     /// before its monotonic operator deadline; never marks a failed admission
     /// as an admitted write. Other routes keep their existing send API.
@@ -597,9 +655,24 @@ impl Session {
         deadline: Option<Instant>,
         make: impl FnOnce(RequestId) -> Command,
     ) -> Result<RequestId> {
+        self.submit_guarded(op, deadline, None, || true, make)
+    }
+    fn submit_guarded(
+        &self,
+        op: Operation,
+        deadline: Option<Instant>,
+        owner: Option<&Arc<()>>,
+        active: impl FnOnce() -> bool,
+        make: impl FnOnce(RequestId) -> Command,
+    ) -> Result<RequestId> {
         let mut p = self.output.progress.lock();
         if p.state != State::Open || p.mqtt_recovering {
             return Err(TransportError::NotOpen);
+        }
+        match (&p.typed_owner, owner) {
+            (None, None) => {}
+            (Some(stored), Some(owner)) if stored.ptr_eq(&Arc::downgrade(owner)) => {}
+            _ => return Err(TransportError::Unsupported),
         }
         if p.pending.len() >= LIMIT {
             return Err(TransportError::QueueFull);
@@ -607,7 +680,7 @@ impl Session {
         p.next += 1;
         let id = p.next;
         let command = make(id);
-        if deadline.is_some_and(|at| Instant::now() >= at) {
+        if deadline.is_some_and(|at| Instant::now() >= at) || !active() {
             return Err(TransportError::Operation(
                 "send admission deadline expired".into(),
             ));
@@ -851,6 +924,46 @@ mod tests {
             tx: Route::Default,
             topics: false,
         }
+    }
+
+    #[test]
+    fn typed_owner_is_exclusive_and_guard_checked_under_admission() {
+        let mut session = Session::new(stream_caps(), move |commands, out| {
+            out.opened();
+            assert!(matches!(
+                commands.recv_timeout(WAIT).unwrap(),
+                Command::Close
+            ));
+            Ok(())
+        });
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+        let owner = Arc::new(());
+        session.seal_typed(&owner).unwrap();
+        assert!(session.send(SendRequest::bytes([1])).is_err());
+        assert!(
+            session
+                .send_default_stream_before(SendRequest::bytes([1]), Instant::now() + WAIT)
+                .is_err()
+        );
+        assert!(
+            session
+                .send_typed(&Arc::new(()), SendRequest::bytes([1]), || true)
+                .is_err()
+        );
+        assert!(
+            session
+                .send_typed(&owner, SendRequest::bytes([1]), || {
+                    assert!(session.output.progress.try_lock().is_none());
+                    false
+                })
+                .is_err()
+        );
+        assert!(session.protocol_admission_idle(true));
+        session.close().unwrap();
+        while !matches!(events.recv_timeout(WAIT).unwrap(), Event::Closed { .. }) {}
     }
 
     #[test]

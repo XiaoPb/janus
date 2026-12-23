@@ -613,6 +613,7 @@ impl AppService {
         let profile = self.bound_profile(binding)?;
         let route = self.protocol_route(binding)?;
         let session = self.session_key(binding.device_id).ok_or_else(denied)?;
+        self.reject_lua_typed(session)?;
         if !self
             .live_session(session)
             .is_some_and(|v| v.state == TransportState::Open)
@@ -657,6 +658,7 @@ impl AppService {
         })
     }
     pub fn submit_typed(&mut self, ticket: TypedPreview) -> Result<RequestId, Error> {
+        self.reject_lua_typed(ticket.session)?;
         if self.automation.active(ticket.session) {
             return Err(Error::Operation("automation busy".into()));
         }

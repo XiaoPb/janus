@@ -83,11 +83,21 @@ pub struct PreparedNetwork {
     started: Instant,
     pub endpoint: String,
     pub peer_endpoint: Option<SocketAddr>,
+    udp_local: Option<SocketAddr>,
     pub rtt_channels: Option<janus_transports::rtt::Catalog>,
     identity: Option<crate::automation_plans::DeviceIdentity>,
     mqtt_ready: Option<MqttReady>,
     mqtt_version: MqttVersion,
     diagnostic_domain: janus_core::diagnostic::Domain,
+}
+
+impl PreparedNetwork {
+    pub(super) fn seal_typed(&self, owner: &Arc<()>) -> Result<(), Error> {
+        self.handle.seal_typed(owner)
+    }
+    pub(super) fn typed_udp_local(&self) -> Option<SocketAddr> {
+        self.udp_local
+    }
 }
 
 impl NetworkTarget {
@@ -200,6 +210,7 @@ impl NetworkTarget {
         let mut rfc_probe = None;
         let mut peer_probe = None;
         let mut udp_peer = None;
+        let mut udp_local = None;
         let rfc = matches!(&self, Self::Rfc2217 { .. });
         let mut rtt_catalog = None;
         let (session, kind, endpoint) = match self {
@@ -336,7 +347,9 @@ impl NetworkTarget {
                 udp_peer = config.peer;
                 let socket = janus_transports::UdpTransport::bind(config)
                     .map_err(crate::device_manager::transport_io)?;
-                let endpoint = socket.local_addr().to_string();
+                let local = socket.local_addr();
+                udp_local = Some(local);
+                let endpoint = local.to_string();
                 (socket.into_session(), TransportType::Udp, endpoint)
             }
             Self::Rfc2217 { host, port, serial } => {
@@ -432,6 +445,7 @@ impl NetworkTarget {
             started,
             endpoint,
             peer_endpoint,
+            udp_local,
             rtt_channels: rtt_catalog.and_then(|catalog| catalog.get().cloned()),
             identity,
             mqtt_ready,
@@ -457,8 +471,13 @@ impl AppService {
             TransportType::Udp => "udp",
             _ => "tcp",
         };
+        let typed = ready.handle.is_typed_sealed();
         self.devices.register_opened(key, ready.handle);
         let mut stream = PlainStream::new(stream_kind, ready.started);
+        if typed {
+            stream.protocol = &binding::RAW;
+        }
+
         stream.diagnostic_domain = ready.diagnostic_domain;
         if ready.kind == TransportType::Udp {
             stream.udp_multi_source = self
@@ -553,6 +572,7 @@ impl LuaAcceptedSocket {
                 started: self.watermark,
                 endpoint: self.endpoint.to_string(),
                 peer_endpoint: Some(self.endpoint),
+                udp_local: None,
                 rtt_channels: None,
                 identity: None,
                 mqtt_ready: None,
@@ -780,6 +800,7 @@ impl AppService {
                 started: Instant::now(),
                 endpoint: endpoint.to_string(),
                 peer_endpoint: Some(endpoint),
+                udp_local: None,
                 rtt_channels: None,
                 // Ephemeral remote ports cannot identify a durable automation target.
                 identity: None,

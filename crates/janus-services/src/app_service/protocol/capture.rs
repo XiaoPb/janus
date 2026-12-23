@@ -67,6 +67,9 @@ impl AppService {
         functions: &[u8],
         display_name: &str,
     ) -> Result<(), Error> {
+        if let Some(key) = self.session_key(binding.device_id) {
+            self.reject_lua_typed(key)?;
+        }
         self.require_idle_csv(binding.device_id)?;
         let profile = self.bound_profile(binding)?;
         if !self
@@ -99,6 +102,9 @@ impl AppService {
         root: &Path,
         display_name: &str,
     ) -> Result<(), Error> {
+        if let Some(key) = self.session_key(binding.device_id) {
+            self.reject_lua_typed(key)?;
+        }
         self.require_idle_csv(binding.device_id)?;
         if !self
             .session_key(binding.device_id)

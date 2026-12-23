@@ -8,7 +8,8 @@ use crate::{
     TransportState, TransportType, device_manager::DeviceHandle,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -24,8 +25,16 @@ const INVALID: &str = "invalid connection grant";
 
 type Opener = Box<dyn FnOnce(&dyn Fn() -> bool) -> Outcome<Ready> + Send>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Purpose {
+    Raw,
+    Modbus,
+    Udp,
+}
+
 /// Deliberately neither serializable, cloneable nor printable.
 pub struct LuaProfile {
+    purpose: Purpose,
     transient_mqtt: bool,
     transport: TransportType,
     prepare: Opener,
@@ -43,6 +52,7 @@ impl LuaProfile {
     pub fn serial(params: ConnectParams) -> Outcome<Self> {
         validate_params(&params).map_err(|_| INVALID)?;
         Ok(Self {
+            purpose: Purpose::Raw,
             transient_mqtt: false,
             transport: TransportType::Serial,
             serial_port: Some(params.port_name.clone()),
@@ -91,6 +101,7 @@ impl LuaProfile {
             _ => false,
         };
         Ok(Self {
+            purpose: Purpose::Raw,
             transient_mqtt,
             transport,
             serial_port: None,
@@ -115,6 +126,7 @@ impl LuaProfile {
             return Err(INVALID);
         }
         Ok(Self {
+            purpose: Purpose::Raw,
             transient_mqtt: false,
             transport: TransportType::BleNative,
             serial_port: None,
@@ -137,6 +149,7 @@ impl LuaProfile {
             parse_characteristic(write).map_err(|_| INVALID)?,
         );
         Ok(Self {
+            purpose: Purpose::Raw,
             transient_mqtt: false,
             transport: TransportType::BleNative,
             serial_port: None,
@@ -149,6 +162,65 @@ impl LuaProfile {
         })
     }
 
+    pub fn modbus_serial(params: ConnectParams) -> Outcome<Self> {
+        if super::modbus_read::serial_gap(&params).is_none() {
+            return Err(INVALID);
+        }
+        let mut profile = Self::serial(params)?;
+        profile.purpose = Purpose::Modbus;
+        Ok(profile)
+    }
+
+    pub fn modbus_tcp(target: NetworkTarget) -> Outcome<Self> {
+        match &target {
+            NetworkTarget::Tcp(addr)
+                if addr.ip().to_canonical() == addr.ip()
+                    && crate::DialScope::Local.allows(addr.ip()) => {}
+            NetworkTarget::TcpScoped { host, scope, .. } => {
+                if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                    if ip.to_canonical() != ip || !scope.allows(ip) {
+                        return Err(INVALID);
+                    }
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        let mut profile = Self::network(target)?;
+        profile.purpose = Purpose::Modbus;
+        Ok(profile)
+    }
+
+    pub fn udp(config: crate::UdpConfig, scope: crate::DialScope) -> Outcome<Self> {
+        config.validate().map_err(|_| INVALID)?;
+        let bind = config.bind.ip();
+        if bind.to_canonical() != bind || !crate::DialScope::Local.allows(bind) {
+            return Err(INVALID);
+        }
+        match config.peer {
+            Some(peer)
+                if config.receive_from_peer_only
+                    && peer.ip().to_canonical() == peer.ip()
+                    && scope.allows(peer.ip()) => {}
+            None if !config.receive_from_peer_only && bind.is_loopback() => {}
+            _ => return Err(INVALID),
+        }
+        Ok(Self {
+            purpose: Purpose::Udp,
+            transient_mqtt: false,
+            transport: TransportType::Udp,
+            serial_port: None,
+            prepare: Box::new(move |_| {
+                NetworkTarget::Udp(config)
+                    .open()
+                    .map(|p| Ready::Network(Box::new(p)))
+                    .map_err(|_| UNAVAILABLE)
+            }),
+        })
+    }
+
+    pub fn is_typed(&self) -> bool {
+        self.purpose != Purpose::Raw
+    }
     pub fn transport(&self) -> TransportType {
         self.transport
     }
@@ -173,9 +245,13 @@ pub(super) struct Leases {
     service: Arc<()>,
     owned: HashMap<SessionKey, Lease>,
     closing_guards: HashMap<SessionKey, Arc<()>>,
+    typed_epochs: HashSet<SessionKey>,
 }
 
 struct Lease {
+    purpose: Purpose,
+    typed_token: Option<Arc<()>>,
+    udp_local: Option<SocketAddr>,
     run: Weak<Run>,
     transient_mqtt: bool,
     retire: Arc<AtomicBool>,
@@ -193,13 +269,43 @@ impl Lease {
     }
 }
 
+/// Exact private capability; active flags are checked by the actual L0
+/// admission, not solely by the caller-side alias lookup.
+pub(super) struct TypedPermit {
+    pub(super) token: Arc<()>,
+    run: Weak<Run>,
+    retire: Arc<AtomicBool>,
+}
+impl TypedPermit {
+    pub(super) fn active(&self) -> bool {
+        !self.retire.load(Ordering::Acquire) && self.run.upgrade().is_some_and(|r| r.active())
+    }
+}
+
 impl AppService {
+    /// Identify an exact exclusive typed session without exposing its token.
+    pub fn is_typed_lua_session(&self, key: SessionKey) -> bool {
+        self.lua_typed_session(key)
+    }
+    pub(super) fn lua_typed_session(&self, key: SessionKey) -> bool {
+        self.lua_leases.typed_epochs.contains(&key)
+    }
+    pub(super) fn reject_lua_typed(&self, key: SessionKey) -> Result<(), crate::Error> {
+        if self.lua_typed_session(key) {
+            Err(crate::Error::Operation(
+                "typed Lua session is exclusive".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
     /// True for a currently owned or retiring exact Worker/agent session.
     pub(super) fn lua_owns_session(&self, key: SessionKey) -> bool {
         // Retired leases may still own the exact transport until their close
         // tail is drained; never adopt one as a local Modbus session.
         self.lua_leases.owned.contains_key(&key)
             || self.lua_leases.closing_guards.contains_key(&key)
+            || self.lua_typed_session(key)
     }
 
     /// Prove this exact session is script-owned and has no persistent broker state.
@@ -304,10 +410,16 @@ impl AppService {
         if self.session_key(key.session_id) != Some(key) || !lease.active() {
             return None;
         }
+        if lease.purpose != Purpose::Raw {
+            return None;
+        }
         lease.serial_port.as_deref()
     }
 
     pub(super) fn reap_lua_closing_guards(&mut self) {
+        self.lua_leases
+            .typed_epochs
+            .retain(|key| self.devices.key(key.session_id) == Some(*key));
         self.lua_leases
             .closing_guards
             .retain(|key, _| self.devices.key(key.session_id) == Some(*key));
@@ -367,6 +479,7 @@ enum State {
     Spent,
 }
 struct Grant {
+    purpose: Purpose,
     transient_mqtt: bool,
     transport: TransportType,
     state: State,
@@ -385,6 +498,21 @@ impl Ready {
     fn serial_port(&self) -> Option<&str> {
         match self {
             Self::Serial(params, ..) => Some(&params.port_name),
+            _ => None,
+        }
+    }
+
+    fn seal_typed(&self, owner: &Arc<()>) -> Outcome<()> {
+        match self {
+            Self::Serial(_, handle, _) => handle.seal_typed(owner).map_err(|_| UNAVAILABLE),
+            Self::Network(ready) => ready.seal_typed(owner).map_err(|_| UNAVAILABLE),
+            #[cfg(feature = "ble-native")]
+            Self::Ble(_) => Err(INVALID),
+        }
+    }
+    fn udp_local(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Network(ready) => ready.typed_udp_local(),
             _ => None,
         }
     }
@@ -436,6 +564,7 @@ impl LuaConnections {
             grants.insert(
                 alias,
                 Grant {
+                    purpose: profile.purpose,
                     transient_mqtt: profile.transient_mqtt,
                     transport: profile.transport(),
                     state: State::Frozen(profile),
@@ -461,6 +590,129 @@ impl LuaConnections {
         self.grants.get(alias).map(|g| g.transport)
     }
 
+    pub fn is_typed(&self, alias: &str) -> bool {
+        self.grants
+            .get(alias)
+            .is_some_and(|g| g.purpose != Purpose::Raw)
+    }
+    fn typed(
+        &self,
+        app: &AppService,
+        alias: &str,
+        purpose: Purpose,
+    ) -> Outcome<(SessionKey, TypedPermit)> {
+        self.check_service(app)?;
+        if !self.run.active() {
+            return Err(EXPIRED);
+        }
+        let grant = self
+            .grants
+            .get(alias)
+            .filter(|g| g.purpose == purpose)
+            .ok_or(INVALID)?;
+        let State::Live(key) = grant.state else {
+            return Err(UNAVAILABLE);
+        };
+        Self::check_live(app, &self.run, key)?;
+        let lease = app
+            .lua_leases
+            .owned
+            .get(&key)
+            .filter(|l| l.purpose == purpose && l.active())
+            .ok_or(UNAVAILABLE)?;
+        let permit = TypedPermit {
+            token: lease.typed_token.clone().ok_or(INVALID)?,
+            run: lease.run.clone(),
+            retire: lease.retire.clone(),
+        };
+        Ok((key, permit))
+    }
+    pub fn modbus_read(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        request: janus_protocols::modbus::ReadRequest,
+        timeout_ms: u64,
+    ) -> Outcome<crate::RequestId> {
+        self.modbus_read_guarded(app, alias, request, timeout_ms, || true)
+    }
+    /// Additional authority (e.g. resident client wall-clock trust) is
+    /// rechecked at actual L0 admission, not merely at RPC dispatch.
+    pub fn modbus_read_guarded(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        request: janus_protocols::modbus::ReadRequest,
+        timeout_ms: u64,
+        active: impl Fn() -> bool,
+    ) -> Outcome<crate::RequestId> {
+        let (key, permit) = self.typed(app, alias, Purpose::Modbus)?;
+        if !active() {
+            return Err(EXPIRED);
+        }
+        app.lua_modbus_read(key, request, timeout_ms, &permit, &active)
+            .map_err(|_| UNAVAILABLE)
+    }
+    pub fn modbus_status(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+    ) -> Outcome<Option<crate::ModbusStatus>> {
+        self.modbus_status_at(app, alias, Instant::now())
+    }
+    fn modbus_status_at(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        now: Instant,
+    ) -> Outcome<Option<crate::ModbusStatus>> {
+        let (key, _) = self.typed(app, alias, Purpose::Modbus)?;
+        // Drain a bounded exact-session waterline before presenting a terminal
+        // status. An RX packet timestamped before its deadline may be queued.
+        app.settle_modbus_events(key);
+        let (current, permit) = self.typed(app, alias, Purpose::Modbus)?;
+        if current != key || !permit.active() {
+            return Err(UNAVAILABLE);
+        }
+        Ok(app.lua_modbus_settled_status(key, now))
+    }
+    pub fn udp_send(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        data: Vec<u8>,
+    ) -> Outcome<crate::RequestId> {
+        self.udp_send_guarded(app, alias, data, || true)
+    }
+    pub fn udp_send_guarded(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        data: Vec<u8>,
+        active: impl Fn() -> bool,
+    ) -> Outcome<crate::RequestId> {
+        let (key, permit) = self.typed(app, alias, Purpose::Udp)?;
+        if data.len() > crate::MAX_UDP_PAYLOAD {
+            return Err(INVALID);
+        }
+        if !active() {
+            return Err(EXPIRED);
+        }
+        app.devices
+            .send_typed(key, crate::SendRequest::bytes(data), &permit.token, || {
+                permit.active() && active()
+            })
+            .map_err(|_| UNAVAILABLE)
+    }
+    pub fn udp_local(&self, app: &AppService, alias: &str) -> Outcome<SocketAddr> {
+        let (key, _) = self.typed(app, alias, Purpose::Udp)?;
+        app.lua_leases
+            .owned
+            .get(&key)
+            .and_then(|l| l.udp_local)
+            .ok_or(UNAVAILABLE)
+    }
+
     /// Actual (TX, RX) routes for the live grant. MQTT topics must be
     /// explicitly supplied by the host; a connection does not authorize one.
     pub fn routes(&self, app: &AppService, alias: &str) -> Outcome<(Route, Route)> {
@@ -473,7 +725,7 @@ impl LuaConnections {
             return Err(UNAVAILABLE);
         };
         Self::check_live(app, &self.run, key)?;
-        if grant.transport == TransportType::Mqtt {
+        if grant.transport == TransportType::Mqtt || grant.purpose != Purpose::Raw {
             return Err(INVALID);
         }
         let caps = app.capabilities(key.session_id).ok_or(UNAVAILABLE)?;
@@ -496,7 +748,8 @@ impl LuaConnections {
             return Err(UNAVAILABLE);
         };
         Self::check_live(app, &self.run, key)?;
-        if self.transport(alias) != Some(TransportType::Serial)
+        if grant.purpose != Purpose::Raw
+            || self.transport(alias) != Some(TransportType::Serial)
             || app.lua_serial_port(key).is_none()
         {
             return Err(INVALID);
@@ -614,7 +867,7 @@ impl LuaConnections {
             .lua_leases
             .owned
             .get(&key)
-            .is_some_and(|lease| lease.belongs_to(run))
+            .is_some_and(|lease| lease.belongs_to(run) && lease.active())
             && app
                 .live_session(key)
                 .is_some_and(|v| v.state == TransportState::Open)
@@ -724,10 +977,22 @@ impl LuaConnections {
         }
         let (ready, guard) = prepared.take()?;
         let serial_port = ready.serial_port().map(str::to_owned);
+        let typed_token = (grant.purpose != Purpose::Raw).then(|| Arc::new(()));
+        let udp_local = ready.udp_local();
+        if let Some(token) = &typed_token {
+            ready.seal_typed(token)?;
+        }
         let key = ready.attach(app)?;
+        if typed_token.is_some() {
+            app.lua_leases.typed_epochs.insert(key);
+        }
+
         app.lua_leases.owned.insert(
             key,
             Lease {
+                purpose: grant.purpose,
+                typed_token,
+                udp_local,
                 run: Arc::downgrade(&self.run),
                 transient_mqtt: grant.transient_mqtt,
                 retire: Arc::new(AtomicBool::new(false)),
@@ -761,6 +1026,9 @@ impl LuaConnections {
                     .get(&key)
                     .is_some_and(|lease| lease.belongs_to(&self.run))
                 {
+                    if let Some(lease) = app.lua_leases.owned.get(&key) {
+                        lease.retire.store(true, Ordering::Release);
+                    }
                     if app.session_key(key.session_id) == Some(key) {
                         app.request_disconnect(key).map_err(|_| UNAVAILABLE)?;
                     }
@@ -854,6 +1122,232 @@ mod tests {
             app.pump();
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn typed_modbus_read_only_lease_blocks_raw_before_first_claim() {
+        use janus_protocols::modbus::ReadRequest;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = AppService::new();
+        let mut owner = roster(
+            LuaProfile::modbus_tcp(NetworkTarget::Tcp(listener.local_addr().unwrap())).unwrap(),
+        );
+        let mut other = roster(profile(&listener));
+        owner.begin(&app, "aux").unwrap();
+        let key = opened(&mut owner, &mut app);
+        let mut peer = accept(&listener);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = ReadRequest {
+            unit: 1,
+            function: janus_protocols::modbus::ReadFunction::HoldingRegisters,
+            address: 0,
+            quantity: 1,
+        };
+        assert!(owner.routes(&app, "aux").is_err());
+        assert!(app.send_request(key, SendRequest::bytes([1])).is_err());
+        assert!(
+            app.devices
+                .send_request(key, SendRequest::bytes([1]))
+                .is_err()
+        );
+        assert!(!app.automation_ready(key));
+        assert!(app.execute(key, crate::Control::ReadSerialLines).is_err());
+        let binding = app.stream_binding(key.session_id).unwrap();
+        assert_eq!(binding.protocol.id, "raw");
+        assert!(app.bind_protocol(binding, "gh-rpc", 1, None).is_err());
+        assert!(app.modbus_status(key).is_none());
+
+        assert!(app.modbus_read(key, req, 1000).is_err());
+        assert!(app.modbus_targets().iter().all(|t| t.key != key));
+        assert!(other.modbus_read(&mut app, "aux", req, 1000).is_err());
+        let checks = std::cell::Cell::new(0);
+        assert!(
+            owner
+                .modbus_read_guarded(&mut app, "aux", req, 1000, || {
+                    let seen = checks.get();
+                    checks.set(seen + 1);
+                    seen == 0
+                })
+                .is_err()
+        );
+        assert_eq!(
+            checks.get(),
+            2,
+            "authorization checked before and at L0 admission"
+        );
+        assert!(
+            !app.modbus_claimed(key),
+            "failed admission cannot retain a fresh claim"
+        );
+        assert!(
+            app.devices.protocol_admission_idle(key, true),
+            "no wire write admitted"
+        );
+        owner.modbus_read(&mut app, "aux", req, 1000).unwrap();
+        let mut wire = [0u8; 12];
+        peer.read_exact(&mut wire).unwrap();
+        assert_eq!(&wire[2..], &[0, 0, 0, 6, 1, 3, 0, 0, 0, 1]);
+        peer.write_all(&[wire[0], wire[1], 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34])
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            app.pump();
+            if owner
+                .modbus_status(&mut app, "aux")
+                .unwrap()
+                .is_some_and(|s| s.phase == crate::ModbusPhase::Matched)
+            {
+                break;
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(2));
+        }
+        owner.shutdown(&mut app);
+        assert!(owner.modbus_read(&mut app, "aux", req, 1000).is_err());
+        other.shutdown(&mut app);
+    }
+
+    #[test]
+    fn typed_modbus_status_settles_timely_queued_reply_at_deadline() {
+        use janus_protocols::modbus::{ReadFunction, ReadRequest};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = AppService::new();
+        let mut owner = roster(
+            LuaProfile::modbus_tcp(NetworkTarget::Tcp(listener.local_addr().unwrap())).unwrap(),
+        );
+        owner.begin(&app, "aux").unwrap();
+        let key = opened(&mut owner, &mut app);
+        let mut peer = accept(&listener);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        owner
+            .modbus_read(
+                &mut app,
+                "aux",
+                ReadRequest {
+                    unit: 1,
+                    function: ReadFunction::HoldingRegisters,
+                    address: 0,
+                    quantity: 1,
+                },
+                4000,
+            )
+            .unwrap();
+        let mut wire = [0u8; 12];
+        peer.read_exact(&mut wire).unwrap();
+        peer.write_all(&[wire[0], wire[1], 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34])
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        // Wait for actual ordered L0 TX and RX, not an assumed wall delay.
+        // No service dispatcher is called between admission and this check.
+        while app.devices.fixture_queued_l0_events(key).unwrap_or(0) < 2 {
+            assert!(Instant::now() < until, "TX and RX did not reach the queue");
+            thread::yield_now();
+        }
+        let future = Instant::now() + Duration::from_secs(5);
+        let stream = app
+            .checked_stream(app.stream_binding(key.session_id).unwrap())
+            .unwrap();
+        assert_eq!(
+            stream
+                .history
+                .transactions
+                .modbus
+                .status(future)
+                .unwrap()
+                .phase,
+            crate::ModbusPhase::TimedOut
+        );
+        let status = owner
+            .modbus_status_at(&mut app, "aux", future)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.phase, crate::ModbusPhase::Matched);
+        assert!(!status.reconnect_required);
+        owner.shutdown(&mut app);
+    }
+
+    #[test]
+    fn typed_udp_scope_and_mode_validation() {
+        fn config(bind: &str, peer: Option<&str>, only: bool) -> crate::UdpConfig {
+            crate::UdpConfig {
+                bind: bind.parse().unwrap(),
+                peer: peer.map(|s| s.parse().unwrap()),
+                receive_from_peer_only: only,
+            }
+        }
+        for invalid in [
+            config("0.0.0.0:0", None, false),
+            config("192.168.1.2:0", None, false),
+            config("127.0.0.1:0", Some("127.0.0.1:4000"), false),
+            config("127.0.0.1:0", Some("8.8.8.8:4000"), true),
+            config("[::ffff:127.0.0.1]:0", None, false),
+            config("169.254.0.1:0", None, false),
+        ] {
+            assert!(LuaProfile::udp(invalid, crate::DialScope::Local).is_err());
+        }
+        assert!(
+            LuaProfile::udp(config("127.0.0.1:0", None, false), crate::DialScope::Local).is_ok()
+        );
+        assert!(
+            LuaProfile::udp(
+                config("192.168.1.2:0", Some("8.8.8.8:4000"), true),
+                crate::DialScope::Public
+            )
+            .is_ok()
+        );
+        assert!(LuaProfile::modbus_tcp(NetworkTarget::LocalEcho).is_err());
+    }
+
+    #[test]
+    fn typed_udp_fixed_peer_and_receive_only_do_not_authorize_raw_send() {
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let config = crate::UdpConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            peer: Some(peer.local_addr().unwrap()),
+            receive_from_peer_only: true,
+        };
+        let mut app = AppService::new();
+        let mut owner = roster(LuaProfile::udp(config.clone(), crate::DialScope::Local).unwrap());
+        owner.begin(&app, "aux").unwrap();
+        let key = opened(&mut owner, &mut app);
+        let local = owner.udp_local(&app, "aux").unwrap();
+        assert_ne!(local.port(), 0);
+        assert!(app.send_request(key, SendRequest::bytes([9])).is_err());
+        assert!(owner.routes(&app, "aux").is_err());
+        let checks = std::cell::Cell::new(0);
+        assert!(
+            owner
+                .udp_send_guarded(&mut app, "aux", vec![9], || {
+                    let seen = checks.get();
+                    checks.set(seen + 1);
+                    seen == 0
+                })
+                .is_err()
+        );
+        assert_eq!(checks.get(), 2);
+        assert!(app.devices.protocol_admission_idle(key, true));
+        owner.udp_send(&mut app, "aux", Vec::new()).unwrap();
+        let mut out = [0u8; 8];
+        let (count, src) = peer.recv_from(&mut out).unwrap();
+        assert_eq!((count, src), (0, local));
+        owner.shutdown(&mut app);
+        assert!(owner.udp_send(&mut app, "aux", vec![1]).is_err());
+        let mut listen = roster(
+            LuaProfile::udp(
+                crate::UdpConfig {
+                    peer: None,
+                    receive_from_peer_only: false,
+                    ..config
+                },
+                crate::DialScope::Local,
+            )
+            .unwrap(),
+        );
+        listen.begin(&app, "aux").unwrap();
+        let _ = opened(&mut listen, &mut app);
+        assert!(listen.udp_send(&mut app, "aux", vec![]).is_err());
+        listen.shutdown(&mut app);
     }
 
     #[test]

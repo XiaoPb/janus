@@ -699,9 +699,16 @@ impl AppService {
             session_id: id,
             epoch: 1,
         };
+        let typed = ready.is_typed_sealed();
         self.devices.register_opened(key, ready);
         self.next_device_id = next;
         let mut stream = PlainStream::new("serial", started);
+        // A sealed typed lease starts in Raw before any connection event or
+        // packet can reach the normal dispatcher. Legacy profiles keep Text.
+        if typed {
+            stream.protocol = &binding::RAW;
+        }
+
         stream.modbus_serial_gap = modbus_read::serial_gap(params);
         self.connections.insert(
             id,
@@ -878,6 +885,9 @@ impl AppService {
                 Ok(())
             }
             ServiceMode::Hardware => {
+                if let Some(key) = self.session_key(device_id) {
+                    self.reject_lua_typed(key)?;
+                }
                 if let Some(Connection::Hardware { stream, .. }) =
                     self.connections.get_mut(&device_id)
                 {
@@ -904,6 +914,9 @@ impl AppService {
     /// forwarded. Consumers must compare BOTH device ID and returned generation:
     /// reconnect allocates a new device ID and starts at generation zero.
     pub fn bind_plot_key(&mut self, device_id: DeviceId, key: &str) -> Result<u64, Error> {
+        if let Some(session) = self.session_key(device_id) {
+            self.reject_lua_typed(session)?;
+        }
         let key = key.trim();
         if key.is_empty()
             || key.contains('=')
@@ -931,6 +944,9 @@ impl AppService {
     }
 
     fn require_idle_protocol_operation(&self, device_id: DeviceId) -> Result<(), Error> {
+        if let Some(key) = self.session_key(device_id) {
+            self.reject_lua_typed(key)?;
+        }
         if let Some(Connection::Hardware { stream, .. }) = self.connections.get(&device_id)
             && stream.history.transactions.blocks_reset()
         {
@@ -1009,6 +1025,9 @@ impl AppService {
     }
 
     pub(crate) fn automation_ready(&self, key: crate::SessionKey) -> bool {
+        if self.lua_typed_session(key) {
+            return false;
+        }
         if let Some(Connection::Hardware { stream, .. }) = self.connections.get(&key.session_id)
             && stream.history.transactions.check_external().is_err()
         {
@@ -1035,6 +1054,7 @@ impl AppService {
     }
 
     fn ensure_manual_send(&mut self, key: crate::SessionKey) -> Result<(), Error> {
+        self.reject_lua_typed(key)?;
         if self.automation.exclusive(key) {
             return Err(Error::Operation("automation busy".into()));
         }
@@ -1065,6 +1085,7 @@ impl AppService {
     ) -> Result<crate::RequestId, Error> {
         // Native UI, Lua, MCP and automatic modem polls also use this direct
         // control entry. Do not let any one of them bypass a Modbus owner.
+        self.reject_lua_typed(key)?;
         if self.modbus_claimed(key) {
             return Err(Error::Operation("Modbus session is exclusive".into()));
         }
@@ -1514,6 +1535,9 @@ impl AppService {
                     .is_some_and(|session| session.state == crate::TransportState::Open)
             })
             .ok_or_else(|| Error::new(ErrorKind::NotConnected, "terminal session is not open"))?;
+        if self.lua_typed_session(key) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         if !final_path.is_absolute()
             || final_path
                 .extension()
@@ -1548,6 +1572,12 @@ impl AppService {
         text: bool,
         flat: bool,
     ) -> std::io::Result<()> {
+        if self
+            .session_key(id)
+            .is_some_and(|key| self.lua_typed_session(key))
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let Some(Connection::Hardware { stream, .. }) = self.connections.get(&id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
