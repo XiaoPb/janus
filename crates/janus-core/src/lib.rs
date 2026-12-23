@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use thiserror::Error;
 
+pub mod diagnostic;
 pub mod mcp_bridge;
 mod source;
 pub mod time;
