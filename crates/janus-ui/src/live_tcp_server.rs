@@ -2023,10 +2023,48 @@ fn inline_tcp_selection_routes_real_loopback_both_ways_and_rejects_stale_targets
 /// Actual UDP sockets and production connect/send/receive UI, rendered in an
 /// isolated GPUI window. The test never uses the installed app's history.
 #[cfg(all(test, feature = "fixture-driver"))]
-#[gpui_kit::test]
-fn udp_same_tcp_workspace_binds_renders_and_sends_real_datagrams(
-    cx: &mut gpui_kit::TestAppContext,
-) {
+#[test]
+fn udp_same_tcp_workspace_binds_renders_and_sends_real_datagrams() {
+    // Full debug workspace construction and rendering exceeds libtest's
+    // default stack on Windows and Linux. Scope a finite stack to this exact
+    // fixture; leave the production renderer and the CI test environment alone.
+    std::thread::Builder::new()
+        .name("udp-workspace-gpui-fixture".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            // Match the pinned GPUI sync test macro, including its entity leak
+            // check, task draining, application quit and scheduler teardown.
+            gpui_kit::run_test(
+                1,
+                &[],
+                0,
+                &mut |dispatcher, _seed| {
+                    let mut cx = gpui_kit::TestAppContext::build(
+                        dispatcher.clone(),
+                        Some("udp_same_tcp_workspace_binds_renders_and_sends_real_datagrams"),
+                    );
+                    let _entity_refcounts = cx.app.borrow().ref_counts_drop_handle();
+                    udp_workspace_fixture(&mut cx);
+                    cx.run_until_parked();
+                    cx.update(|cx| {
+                        cx.background_executor().forbid_parking();
+                        cx.quit();
+                    });
+                    cx.run_until_parked();
+                    drop(cx);
+                    dispatcher.drain_tasks();
+                    drop(dispatcher);
+                },
+                None,
+            );
+        })
+        .expect("start UDP workspace fixture")
+        .join()
+        .unwrap();
+}
+
+#[cfg(all(test, feature = "fixture-driver"))]
+fn udp_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{Entity, IntoElement, ParentElement, Render, Styled, VisualTestContext};
     use std::{
         net::UdpSocket,
