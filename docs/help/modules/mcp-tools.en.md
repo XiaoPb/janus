@@ -139,7 +139,7 @@ Enable global **Manage connections** and **Send data**, and the client's **Send 
 
 UDP shares the local network page with TCP, but does not inherit TCP agent permissions. UDP bind and data exchange are local UI only in this release; existing TCP scopes, protocol and automation tools cannot discover, borrow, or operate UDP datagram sessions. No UDP MCP tool is exposed without future independent authorization.
 
-There is no dedicated Modbus MCP interface in this release. Existing grants do not authorize the claimed UI Modbus session: raw sends, controls and automation are blocked on that exact session; grants for other sessions are unchanged.
+There is no dedicated Modbus MCP interface in this release. Existing grants do not authorize the claimed UI Modbus session: raw sends, controls and automation are blocked on that exact session; grants for other sessions are unchanged. Typed Modbus writes require a one-time local UI preview and confirmation; simulator management is not exposed. Existing raw-byte grants outside a claimed session are unchanged and are not a new typed write grant.
 
 - **UART:** use `uart_discover` and `uart_open` to establish a client-owned stream. Changing DTR or RTS can affect hardware; only enable Advanced when necessary.
 - **TCP:** use `tcp_open` or `rfc2217_open` to establish a client-owned connection, then `tcp_*` for data only. Remote serial line control and listener/server administration are not exposed. Existing GUI-opened TCP sessions and accepted peers cannot be attached through the current MCP settings.

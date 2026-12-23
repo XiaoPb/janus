@@ -374,3 +374,35 @@
 | Modbus RTU/TCP | `modbus_results_are_unsigned_exact_rows_and_paginate_without_loss` | `janus-ui / protocols::modbus` | 界面夹具 |
 | Modbus RTU/TCP | `known_modbus_error_details_are_localized_without_raw_diagnostics` | `janus-ui / protocols::modbus` | 界面夹具 |
 | Modbus RTU/TCP | `modbus_live_library_reads_and_releases_real_tcp_peer` | `janus-ui / protocols::modbus` | 离屏 GPUI + 本机 TCP |
+
+## Modbus 写主站与模拟从站测试
+
+下列新增 25 项具名用例覆盖写帧、一次性预览及实际入队截止、变更控制失效、独立本机模拟器。此前实际 GPUI TCP 夹具也扩展了预览不发送、明确确认、精确回显及模拟器启停。虚拟串口单独启用，未对实际硬件执行写入。
+
+| 协议 | 测试用例 | 模块或目标 | 验证方式 |
+| --- | --- | --- | --- |
+| Modbus RTU/TCP | `exact_ack_rejects_mismatch_and_noise` | `janus-protocols / modbus_write` | 编解码夹具 |
+| Modbus RTU/TCP | `exact_requests_and_ack_all_functions` | `janus-protocols / modbus_write` | 编解码夹具 |
+| Modbus RTU/TCP | `limits_and_no_address_wrap` | `janus-protocols / modbus_write` | 编解码夹具 |
+| Modbus RTU/TCP | `stale_write_ack_shapes_checked` | `janus-protocols / modbus_write` | 编解码夹具 |
+| Modbus RTU/TCP | `multiple_write_ack_validates_quantity_not_payload` | `janus-services / protocol::modbus` | 类型化事件及模拟时钟 |
+| Modbus RTU/TCP | `write_ack_requires_exact_session_ack_and_echo_in_both_modes` | `janus-services / protocol::modbus` | 类型化事件及模拟时钟 |
+| Modbus RTU/TCP | `write_tid_exhaustion_does_not_wrap_after_successful_read` | `janus-services / protocol::modbus` | 类型化事件及模拟时钟 |
+| Modbus RTU/TCP | `write_timeout_and_disconnect_never_admit_late_ack` | `janus-services / protocol::modbus` | 类型化事件及模拟时钟 |
+| Modbus RTU/TCP | `write_wrong_echo_or_pre_ack_reply_is_uncertain_and_never_retries` | `janus-services / protocol::modbus` | 类型化事件及模拟时钟 |
+| Modbus RTU/TCP | `admitted_control_invalidates_only_exact_mutating_preview` | `janus-services / modbus_read` | 软件确认票据夹具 |
+| Modbus RTU/TCP | `expiry_crossing_admission_or_frame_prepare_never_queues_write` | `janus-services / modbus_read` | 软件确认票据夹具 |
+| Modbus RTU/TCP | `preview_expiry_exact_boundary_consumes_ticket_without_wire` | `janus-services / modbus_read` | 软件确认票据夹具 |
+| Modbus TCP simulator | `all_four_reads_local_edits_fragmented_mbap_and_read_only_default` | `janus-services / modbus_simulator` | 本机 TCP 模拟器 |
+| Modbus TCP simulator | `allowed_writes_exact_echo_and_atomic_validation` | `janus-services / modbus_simulator` | 本机 TCP 模拟器 |
+| Modbus TCP simulator | `malformed_mbap_wrong_unit_no_resync_and_client_cap_stop_restart` | `janus-services / modbus_simulator` | 本机 TCP 模拟器 |
+| Modbus RTU/TCP | `preview_no_wire_replacement_exact_confirm_only_once_and_ack` | `janus-services / modbus_write integration` | 本机 TCP |
+| Modbus RTU/TCP | `rtu_virtual_write_echo_and_control_mutation_expiry` | `janus-services / modbus_write integration` | Windows 虚拟串口（单独启用） |
+| Modbus RTU/TCP | `target_change_cancel_or_intervening_raw_or_read_cannot_submit_old_ticket` | `janus-services / modbus_write integration` | 本机 TCP |
+| Modbus RTU/TCP | `wrong_write_echo_blocks_release_and_future_raw_without_retry` | `janus-services / modbus_write integration` | 本机 TCP |
+| Modbus TCP simulator | `local_simulator_requires_explicit_start_stop_and_blocks_restart` | `janus-services / simulator API` | 本机 TCP 模拟器 |
+| Modbus RTU/TCP | `expired_default_stream_admission_never_marks_or_queues_write` | `janus-transports / session` | L0 夹具 |
+| Modbus RTU/TCP | `uncertain_write_and_rtu_echo_notices_do_not_claim_physical_success` | `janus-ui / protocols::modbus` | 界面夹具 |
+| Modbus RTU/TCP | `write_draft_is_strict_unsigned_and_bounded` | `janus-ui / protocols::modbus` | 界面夹具 |
+| Modbus RTU/TCP | `write_preview_exact_identity_draft_timeout_and_expiry_are_required` | `janus-ui / protocols::modbus` | 界面夹具 |
+| Modbus TCP simulator | `simulator_draft_is_loopback_only_and_readonly_by_default` | `janus-ui / protocols::modbus simulator` | 界面夹具 |

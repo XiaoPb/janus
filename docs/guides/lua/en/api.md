@@ -47,7 +47,7 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 
 UDP initially remains local UI only. It is not a TCP Lua device and cannot be opened, borrowed, read, written or automated through the current Lua APIs. Existing UART/BLE/TCP/MQTT scripts and permission scopes are unchanged.
 
-There is no dedicated Modbus Lua API yet. A Modbus session claimed by the local UI rejects competing script sends, controls and automation; other sessions and existing grants are unchanged.
+There is no dedicated Modbus Lua API yet. A Modbus session claimed by the local UI rejects competing script sends, controls and automation; other sessions and existing grants are unchanged. Typed Modbus writes require a one-time local UI preview and confirmation; simulator management is not exposed. Existing raw-byte grants outside a claimed session are unchanged and are not a new typed write grant.
 
 | API | Contract |
 |---|---|

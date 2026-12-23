@@ -84,7 +84,7 @@ In the existing Protocols page, select **Modbus RTU / TCP** beside Protocol bind
 
 1. Start with a **fresh connection** (no prior raw write admission; serial must have 8 data bits and no XON/XOFF software flow). Reconnect after a previous send or an online serial setting change. Ordinary serial uses RTU; ordinary outbound TCP uses Modbus TCP. RFC2217, incoming TCP, UDP, BLE, MQTT and RTT are not eligible.
 2. Select the device, then explicitly **Switch to Raw** if needed, which removes its parser binding. Enter the unit ID, function, **zero-based** start address, quantity and timeout (1–60000 ms), then click **Read** once. RTU permits units 1–247; TCP permits 1–247 or the conventional direct unit identifier 255. Broadcast unit 0 is not used. A manual's first holding-register number such as `40001` usually denotes address 0 in the PDU; check the device's own documentation.
-3. Only the four read functions below are available. There are no writes, server mode, automatic polling, discovery, or dedicated Lua/MCP endpoints. Status distinguishes queue admission, local TX, matched response, exception, timeout and failure. Local TX is not a device response. Results show address and bit 0/1, or exact unsigned 16-bit register values in decimal and HEX; signed, floating-point and word order are never guessed. Use pagination for larger replies.
+3. Read mode offers only the four functions below. Writes and the local simulator are separate modes; there is no automatic polling, discovery, or dedicated Lua/MCP endpoint. Status distinguishes queue admission, local TX, matched response, exception, timeout and failure. Local TX is not a device response. Results show address and bit 0/1, or exact unsigned 16-bit register values in decimal and HEX; signed, floating-point and word order are never guessed. Use pagination for larger replies.
 4. Modbus claims that exact live session; raw sends, controls, rebinding and other automation/agent operations on it are blocked. Other sessions remain independent. Changing page does not release the claim. Explicit Release after a healthy read restores ordinary use; reconnect to claim it again. Timeout, invalid framing or uncertain link state require explicit disconnect/reconnect, never an automatic retry. A standard exception response is matched as an exception, not invented register data. TCP transaction IDs are issued consecutively from 1 and never wrap on the same connection. Only structurally valid earlier nonzero IDs are discarded; zero or future IDs invalidate the transaction.
 5. Raw traffic remains available in the device log and JCAP; the Modbus result does not masquerade as ordinary waveform or CSV samples. RTU gates the next request on the host-observed minimum interval after the completed reply, from the confirmed serial framing (fixed 1.75 ms above 19200 baud), known response length, CRC and deadline. Within a reply, bounded chunks are checked by length, CRC and deadline; host inter-chunk delay is not taken as physical silence. OS batch reads do not expose each character time: strict t1.5 and physical RS485 timing are not certified, and reconnect cannot guarantee that external hardware never sends late bytes.
 
@@ -96,6 +96,31 @@ In the existing Protocols page, select **Modbus RTU / TCP** beside Protocol bind
 | 04 | Input registers | 1–125 words | `04 00 00 00 02` | `04 04 80 00 FF FF` |
 
 RTU adds unit address and CRC16 (low byte first); TCP adds the MBAP transaction identifier, protocol ID zero, length and unit. These examples are only PDUs; the tool constructs the complete wire request. Tested against independent TCP loopback, a software RTU fixture and the Windows virtual COM9/COM10 pair with a synthetic read reply, not a physical RS485 device.
+
+## Modbus RTU / TCP confirmed writes
+
+Select **Write** in the same Modbus page. Use a known device and its documented register map only. The connection and exact-session ownership rules above still apply.
+
+1. Select the active UART or outbound TCP session, switch explicitly to Raw, and choose the unit, function, zero-based start address, raw value(s), and timeout. Enter coil values as 0 or 1 and register values as unsigned decimal 0–65535 or hexadecimal 0x0000–0xFFFF; for multi-value fields use separated values in address order. Quantity is derived from the values. No signed, float or device-specific word order is assumed.
+2. Click **Preview**. No wire bytes are sent and no transaction is booked at this step. Review the exact connection, unit, function, address, count, raw values, and timeout. Confirm once within 30 seconds if everything is correct. Changing the draft, target, page, current binding/transaction, or expiration invalidates the preview. The service consumes the ticket once and rechecks the actual session and competing operations before queueing.
+3. A matched write ACK echoes the function/address and original single value or multiple-value count. It is not a read-back and does not prove the device's final state. Standard exception, TX failure, timeout, malformed echo or uncertain connection are shown separately. A device may have applied a write even if the ACK is lost or a queued request times out; already-admitted bytes cannot be recalled. Reconnect and check its documented state manually; do not blindly repeat. RTU FC05/06 requests and successful replies have identical bytes: use an echo-free adapter because a local electrical/software echo cannot be distinguished from the remote reply. There is no automatic retry, scan, polling, or new Lua/MCP write grant.
+
+| Function | Target | Quantity | Request PDU example | Matched ACK PDU |
+| --- | --- | --- | --- | --- |
+| 05 | Single coil | 1 bit | `05 00 05 FF 00` (on; off = 0000) | `05 00 05 FF 00` |
+| 06 | Single holding register | 1 word | `06 00 05 12 34` | `06 00 05 12 34` |
+| 0F | Multiple coils | 1–1968 bits | `0F 00 00 00 03 01 05` | `0F 00 00 00 03` |
+| 10 | Multiple holding registers | 1–123 words | `10 00 00 00 02 04 12 34 80 01` | `10 00 00 00 02` |
+
+These are PDU examples, not raw frames to send. The app builds the MBAP or RTU unit/CRC framing and verifies the corresponding echo/exception.
+
+## Local Modbus TCP simulator
+
+Choose **Simulator** in the same Modbus page. It is a separate local test server, not a connected physical device or a TCP-to-serial bridge.
+
+- Configure only numeric loopback `127.0.0.1` or `::1`, port 0 for an assigned ephemeral port, a unit 1–247 or 255, and 1–4096 entries in each of the four tables. Click **Start** and use its actual bound endpoint in a separate local TCP client. Up to four clients are handled; partial frames and idle sockets are bounded.
+- Default is read-only **for connected clients** (FC01/02/03/04). You may edit synthetic bit/register values in the local table view. Explicitly enable **Allow writes** before Start to allow FC05/06/0F/10 to modify only the simulator's in-memory coils and holding registers; invalid multiple writes are rejected atomically. Each page shows raw values, and status shows clients/requests/exceptions/writes. An unsupported function or out-of-range data receives a standard exception; malformed MBAP or wrong unit closes the peer.
+- Click **Stop** to close the listener and clients. Switching pages does not stop it; a running simulator blocks unattended update restart. Memory is discarded on Stop/restart and not persisted. No real device forwarding, public bind, RTU slave, device TAB capture, or dedicated Lua/MCP simulator API is provided. Use no real device addresses or production data for simulator tests.
 
 ## Plotting and CSV recording
 

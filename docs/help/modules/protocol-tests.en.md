@@ -374,3 +374,35 @@ The following 27 additional cases are active client transactions, not passive pa
 | Modbus RTU/TCP | `modbus_results_are_unsigned_exact_rows_and_paginate_without_loss` | `janus-ui / protocols::modbus` | UI fixture |
 | Modbus RTU/TCP | `known_modbus_error_details_are_localized_without_raw_diagnostics` | `janus-ui / protocols::modbus` | UI fixture |
 | Modbus RTU/TCP | `modbus_live_library_reads_and_releases_real_tcp_peer` | `janus-ui / protocols::modbus` | Offscreen GPUI + local TCP |
+
+## Modbus writes and local simulator cases
+
+The following 25 additional named cases cover write framing, one-time preview expiration at actual admission, mutating-control invalidation, and the independent loopback simulator. The earlier real GPUI TCP fixture is also extended to check the actual write preview/no-send, explicit confirm, exact echo and simulator start/stop. Virtual serial is separate opt-in; no physical device writes are exercised.
+
+| Protocol | Test case | Module or target | Run type |
+| --- | --- | --- | --- |
+| Modbus RTU/TCP | `exact_ack_rejects_mismatch_and_noise` | `janus-protocols / modbus_write` | Codec fixture |
+| Modbus RTU/TCP | `exact_requests_and_ack_all_functions` | `janus-protocols / modbus_write` | Codec fixture |
+| Modbus RTU/TCP | `limits_and_no_address_wrap` | `janus-protocols / modbus_write` | Codec fixture |
+| Modbus RTU/TCP | `stale_write_ack_shapes_checked` | `janus-protocols / modbus_write` | Codec fixture |
+| Modbus RTU/TCP | `multiple_write_ack_validates_quantity_not_payload` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `write_ack_requires_exact_session_ack_and_echo_in_both_modes` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `write_tid_exhaustion_does_not_wrap_after_successful_read` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `write_timeout_and_disconnect_never_admit_late_ack` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `write_wrong_echo_or_pre_ack_reply_is_uncertain_and_never_retries` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `admitted_control_invalidates_only_exact_mutating_preview` | `janus-services / modbus_read` | Software ticket fixture |
+| Modbus RTU/TCP | `expiry_crossing_admission_or_frame_prepare_never_queues_write` | `janus-services / modbus_read` | Software ticket fixture |
+| Modbus RTU/TCP | `preview_expiry_exact_boundary_consumes_ticket_without_wire` | `janus-services / modbus_read` | Software ticket fixture |
+| Modbus TCP simulator | `all_four_reads_local_edits_fragmented_mbap_and_read_only_default` | `janus-services / modbus_simulator` | Local TCP simulator |
+| Modbus TCP simulator | `allowed_writes_exact_echo_and_atomic_validation` | `janus-services / modbus_simulator` | Local TCP simulator |
+| Modbus TCP simulator | `malformed_mbap_wrong_unit_no_resync_and_client_cap_stop_restart` | `janus-services / modbus_simulator` | Local TCP simulator |
+| Modbus RTU/TCP | `preview_no_wire_replacement_exact_confirm_only_once_and_ack` | `janus-services / modbus_write integration` | Local TCP |
+| Modbus RTU/TCP | `rtu_virtual_write_echo_and_control_mutation_expiry` | `janus-services / modbus_write integration` | Opt-in Windows virtual serial |
+| Modbus RTU/TCP | `target_change_cancel_or_intervening_raw_or_read_cannot_submit_old_ticket` | `janus-services / modbus_write integration` | Local TCP |
+| Modbus RTU/TCP | `wrong_write_echo_blocks_release_and_future_raw_without_retry` | `janus-services / modbus_write integration` | Local TCP |
+| Modbus TCP simulator | `local_simulator_requires_explicit_start_stop_and_blocks_restart` | `janus-services / simulator API` | Local TCP simulator |
+| Modbus RTU/TCP | `expired_default_stream_admission_never_marks_or_queues_write` | `janus-transports / session` | L0 fixture |
+| Modbus RTU/TCP | `uncertain_write_and_rtu_echo_notices_do_not_claim_physical_success` | `janus-ui / protocols::modbus` | UI fixture |
+| Modbus RTU/TCP | `write_draft_is_strict_unsigned_and_bounded` | `janus-ui / protocols::modbus` | UI fixture |
+| Modbus RTU/TCP | `write_preview_exact_identity_draft_timeout_and_expiry_are_required` | `janus-ui / protocols::modbus` | UI fixture |
+| Modbus TCP simulator | `simulator_draft_is_loopback_only_and_readonly_by_default` | `janus-ui / protocols::modbus simulator` | UI fixture |

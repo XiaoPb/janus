@@ -445,6 +445,14 @@
               }
             },
             {
+              "id": "modbus-write",
+              "headings": {"zh-CN": "Modbus RTU / TCP 确认写主站", "en": "Modbus RTU / TCP confirmed writes"}
+            },
+            {
+              "id": "modbus-simulator",
+              "headings": {"zh-CN": "Modbus TCP 本机模拟从站", "en": "Local Modbus TCP simulator"}
+            },
+            {
               "id": "plotting-and-csv-recording",
               "headings": {
                 "zh-CN": "绘图与 CSV 录制",
@@ -526,6 +534,10 @@
                 "zh-CN": "Modbus 只读事务测试",
                 "en": "Modbus read-only transaction cases"
               }
+            },
+            {
+              "id": "modbus-write-tests",
+              "headings": {"zh-CN": "Modbus 写主站与模拟从站测试", "en": "Modbus writes and local simulator cases"}
             }
           ]
         },

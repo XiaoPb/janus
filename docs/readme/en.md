@@ -42,7 +42,7 @@ Windows Setup and MSI let you choose an installation folder on first install; up
 | Workflow | What you can do |
 | --- | --- |
 | Connect and debug | Send, receive, inspect, and record data over UART, BLE GATT, TCP client or server, unicast UDP, RFC 2217, RTT, or MQTT 3.1.1 / 5.0. |
-| Protocols and waveforms | Bind a decoder to a device, perform local read-only Modbus RTU / TCP queries, plot parsed data live, and record CSV files. Import local UTF-8 files containing CSV data for comparison. |
+| Protocols and waveforms | Bind a decoder to a device, perform local Modbus RTU / TCP reads and confirmed writes, or use the TCP simulator, plot parsed data live, and record CSV files. Import local UTF-8 files containing CSV data for comparison. |
 | Automation | Save commands and send sequences, schedule sends, set up automatic replies, or use the optional Lua script runner. |
 | Appearance and workspace | Choose full-window artwork and material, and adjust component opacity independently. Supports detached windows and light/dark appearance; hover over a collapsed sidebar icon to see its function name. |
 | Local AI access | Connect local MCP clients with explicit permission levels and capabilities. |

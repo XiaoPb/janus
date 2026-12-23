@@ -54,7 +54,7 @@
 
 UDP 初版仅本地 UI 支持，不属于 TCP Lua 设备类型，不能通过当前 Lua API 连接、借用、收发或进行协议自动化。现有脚本的 UART/BLE/TCP/MQTT 接口与授权不变。
 
-当前不提供 Modbus 专用 Lua API。本地 UI 占用的 Modbus 会话禁止脚本竞争发送、控制及自动化；其他会话和原有权限不变。
+当前不提供 Modbus 专用 Lua API。本地 UI 占用的 Modbus 会话禁止脚本竞争发送、控制及自动化；其他会话和原有权限不变。 Modbus 写主站只允许本机界面逐笔预览确认，模拟从站管理也不开放专用接口。既有非占用会话的原始字节权限不变，不可将其视为新增 Modbus 专用写权限。
 
 - 串口：`dev:configure_serial({baud_rate=115200, data_bits=8, parity="none", stop_bits=1})` 仅适用于本轮主动建立并授予写权限的串口，参数以驱动读回确认才算成功。校验支持 `none`、`odd`、`even`，不可更换串口或改写用户配置。 可选 `flow_control="none" | "xon_xoff" | "rts_cts"`；省略保持当前已应用流控（旧四字段调用与返回格式兼容），显式 `none` 才关闭流控。RTS/CTS 下不可手动 RTS。
 - BLE：`dev:services()` 返回当前会话已发现的服务、特征和通知/写入能力。发现列表不等同权限；`dev:write_char({service_uuid=...,characteristic_uuid=...}, bytes)` 只允许写入已授权 TX，读取服务需要读权限。默认或指定 `opts.mode="auto"` 使用会话已配置的响应模式，也可选 `with_response` 或 `without_response`。目标不支持指定模式时直接失败，不静默切换。`dev:next_notification({timeout_ms=...})` 读取授权 RX 的一条原始通知，返回 `bytes`、服务和特征 UUID、接收时间。
