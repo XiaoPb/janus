@@ -1,6 +1,8 @@
 use super::*;
 #[path = "lua_connect_ui.rs"]
 mod open_ui;
+#[path = "lua_typed_ui.rs"]
+mod typed_ui;
 use gpui_kit::{
     base::input::TextareaState,
     component::{checkbox::Checkbox, input::Textarea},
@@ -43,6 +45,9 @@ struct ExtraGrant {
 }
 
 fn device_transport(service: &AppService, key: SessionKey) -> Option<&'static str> {
+    if service.is_typed_lua_session(key) {
+        return None;
+    }
     let live = service.live_session(key)?;
     if live.capabilities.boundary == janus_services::Boundary::Datagram {
         return None;
@@ -112,6 +117,9 @@ pub(super) struct Editor {
     extra_rx: std::collections::HashMap<SessionKey, Wire>,
     mqtt_tx: Entity<InputState>,
     mqtt_rx: Entity<InputState>,
+    modbus_tcp: Entity<InputState>,
+    udp_bind: Entity<InputState>,
+    udp_peer: Entity<InputState>,
     cancel: Option<Arc<AtomicBool>>,
     output: Vec<String>,
     diagnostic: Option<janus_core::diagnostic::DiagnosticId>,
@@ -159,6 +167,26 @@ impl Editor {
             })
             .detach();
         }
+        let modbus_tcp = cx.new(|cx| InputState::new(w, cx));
+        let udp_bind = cx.new(|cx| InputState::new(w, cx));
+        let udp_peer = cx.new(|cx| InputState::new(w, cx));
+        udp_bind.update(cx, |input, cx| input.set_value("127.0.0.1:0", w, cx));
+        for input in [&modbus_tcp, &udp_bind, &udp_peer] {
+            cx.subscribe(input, move |app, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(ws) = app.toolbox.editor_for_mut(owner)
+                {
+                    ws.lua.grant.opening.retain(|g| {
+                        !matches!(
+                            g.candidate,
+                            open_ui::Candidate::Udp(_) | open_ui::Candidate::ModbusTcp(_)
+                        )
+                    });
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         Self {
             template: None,
             local_file: None,
@@ -174,6 +202,9 @@ impl Editor {
             extra_rx: Default::default(),
             mqtt_tx,
             mqtt_rx,
+            modbus_tcp,
+            udp_bind,
+            udp_peer,
             cancel: None,
             output: vec![],
             diagnostic: None,
@@ -573,6 +604,7 @@ struct Live {
     listeners: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 
     others: std::collections::BTreeMap<String, (ExtraGrant, ExternalHost)>,
+    typed: std::collections::BTreeMap<String, janus_automation_lua::TypedPurpose>,
 }
 
 impl Live {
@@ -582,6 +614,9 @@ impl Live {
         read: bool,
         write: bool,
     ) -> Result<&mut ExternalHost, String> {
+        if self.typed.contains_key(id) {
+            return Err("permission_denied".into());
+        }
         let (can_read, can_write, host) = if id == "current" {
             (self.primary_read, self.primary_write, &mut self.primary)
         } else {
@@ -633,6 +668,16 @@ impl Host for Live {
         op: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        if let Some(purpose) = self.typed.get(id).copied() {
+            let call = typed_ui::Call::parse(op, params)?;
+            if !call.allowed(purpose) {
+                return Err("permission_denied".into());
+            }
+            return self.control.as_ref().ok_or("disconnected")?.typed(id, call);
+        }
+        if matches!(op, "udp_read" | "udp_send" | "modbus_read") {
+            return Err("permission_denied".into());
+        }
         if matches!(op, "mqtt_subscribe" | "mqtt_unsubscribe") {
             use janus_services::mqtt::MqttQos;
             if !id.starts_with("provisioned-") {
@@ -925,21 +970,32 @@ impl Host for Live {
     }
 
     fn connect(&mut self, alias: &str, timeout_ms: u64) -> Result<Device, String> {
-        if self.others.len() >= MAX_LUA_DEVICES - 1 {
+        if self.others.len() + self.typed.len() >= MAX_LUA_DEVICES - 1 {
             return Err("device_limit".into());
         }
-        let (device, grant, host, characteristics) = self
+        let (device, grant, host, characteristics, purpose) = self
             .control
             .as_ref()
             .ok_or_else(|| "permission_denied".to_owned())?
             .connect(alias, timeout_ms)?;
-        if device.id == "current" || self.others.contains_key(&device.id) {
+        if device.id == "current"
+            || self.others.contains_key(&device.id)
+            || self.typed.contains_key(&device.id)
+        {
             return Err("device_conflict".into());
         }
         if let Some(characteristics) = characteristics {
             self.ble_services.insert(device.id.clone(), characteristics);
         }
-        self.others.insert(device.id.clone(), (grant, host));
+        match (purpose, host) {
+            (Some(purpose), None) => {
+                self.typed.insert(device.id.clone(), purpose);
+            }
+            (None, Some(host)) => {
+                self.others.insert(device.id.clone(), (grant, host));
+            }
+            _ => return Err("invalid_route".into()),
+        }
         Ok(device)
     }
 
@@ -955,7 +1011,7 @@ impl Host for Live {
     }
 
     fn accept(&mut self, listener: &str, timeout_ms: u64) -> Result<Device, String> {
-        if self.others.len() >= MAX_LUA_DEVICES - 1 {
+        if self.others.len() + self.typed.len() >= MAX_LUA_DEVICES - 1 {
             return Err("device_limit".into());
         }
         let ids = self
@@ -967,7 +1023,10 @@ impl Host for Live {
             .as_ref()
             .ok_or_else(|| "permission_denied".to_owned())?
             .accept(listener, timeout_ms)?;
-        if device.id == "current" || self.others.contains_key(&device.id) {
+        if device.id == "current"
+            || self.others.contains_key(&device.id)
+            || self.typed.contains_key(&device.id)
+        {
             return Err("device_conflict".into());
         }
         ids.insert(device.id.clone());
@@ -992,7 +1051,9 @@ impl Host for Live {
     }
 
     fn close_device(&mut self, id: &str) -> Result<(), String> {
-        if !id.starts_with("provisioned-") || !self.others.contains_key(id) {
+        if !id.starts_with("provisioned-")
+            || !(self.others.contains_key(id) || self.typed.contains_key(id))
+        {
             return Err("permission_denied".into());
         }
         let r = self
@@ -1002,6 +1063,7 @@ impl Host for Live {
             .close(id);
         if r.is_ok() {
             self.others.remove(id);
+            self.typed.remove(id);
             self.ble_services.remove(id);
             for peers in self.listeners.values_mut() {
                 peers.remove(id);
@@ -1011,6 +1073,14 @@ impl Host for Live {
     }
 
     fn device_status(&mut self, id: &str) -> Result<(), String> {
+        if self.typed.contains_key(id) {
+            return self
+                .control
+                .as_ref()
+                .ok_or("disconnected")?
+                .typed(id, typed_ui::Call::Status)
+                .map(|_| ());
+        }
         self.authorized_host(id, false, false).map(|_| ())
     }
     fn read_from(&mut self, id: &str, max: usize, ms: u64) -> Result<Vec<u8>, String> {
@@ -1361,7 +1431,12 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             return;
         }
         if rights.routes.as_ref() != Some(&(request.route.clone(), rx.clone()))
-            || (!options.read && !options.write)
+            || (!options.read
+                && !options.write
+                && !rights
+                    .opening
+                    .iter()
+                    .any(|g| g.candidate.purpose().is_some()))
         {
             return;
         }
@@ -1437,6 +1512,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                     primary_tx,
                     ble_services,
                     control: None,
+                    typed: Default::default(),
                     listeners: Default::default(),
                     others,
                 });
@@ -1466,8 +1542,27 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             .filter(|grant| !matches!(grant.candidate, open_ui::Candidate::Listen(_)))
             .map(|grant| grant.candidate.alias())
             .collect();
+        options.typed_aliases = opening
+            .iter()
+            .filter_map(|g| {
+                g.candidate
+                    .purpose()
+                    .map(|purpose| (g.candidate.alias(), purpose))
+            })
+            .collect();
         let candidates_valid = opening.iter().all(|grant| match &grant.candidate {
-            open_ui::Candidate::Uart(params) => {
+            open_ui::Candidate::Udp(config) => {
+                typed_ui::udp_profile(
+                    &ws.lua.udp_bind.read(cx).value(),
+                    &ws.lua.udp_peer.read(cx).value(),
+                )
+                .as_ref()
+                    == Some(config)
+            }
+            open_ui::Candidate::ModbusTcp(addr) => {
+                typed_ui::modbus_endpoint(&ws.lua.modbus_tcp.read(cx).value()) == Some(*addr)
+            }
+            open_ui::Candidate::Uart(params) | open_ui::Candidate::ModbusRtu(params) => {
                 let current = janus_services::ConnectParams {
                     port_name: params.port_name.clone(),
                     ..app.serial_params.clone()
@@ -1643,7 +1738,12 @@ pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
     let disabled = e.cancel.is_some()
         || source.trim().is_empty()
         || !e.grant.current(&source, ws.key)
-        || !(e.grant.read || e.grant.write);
+        || !(e.grant.read
+            || e.grant.write
+            || e.grant
+                .opening
+                .iter()
+                .any(|g| g.candidate.purpose().is_some()));
     regular_button(Button::new("lua-run"))
         .label(tr(en, "运行", "Run"))
         .primary()
@@ -1945,7 +2045,7 @@ fn additional_devices(
     let owner = ws.owner;
     let busy = editor.cancel.is_some();
     let mut targets = ctx.devices_ui.automation_targets(ctx.service);
-    targets.retain(|(key, _)| *key != primary);
+    targets.retain(|(key, _)| *key != primary && !ctx.service.is_typed_lua_session(*key));
     targets.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.session_id.cmp(&b.0.session_id)));
     if targets.is_empty() {
         return None;
@@ -2014,6 +2114,9 @@ fn additional_devices(
                     let Some((primary_req, primary_rx)) = active.routes(app, cx) else {
                         return;
                     };
+                    if app.service.is_typed_lua_session(key) {
+                        return;
+                    }
                     let Some((req, candidates)) = app.devices_ui.automation_routes(key, cx) else {
                         return;
                     };
@@ -2081,10 +2184,13 @@ fn opening_devices(
         editor.mqtt_tx.read(cx).value(),
         editor.mqtt_rx.read(cx).value(),
     );
-    let mut items = open_ui::candidates(ctx, cx, (&tx, &rx));
+    let modbus = editor.modbus_tcp.read(cx).value();
+    let bind = editor.udp_bind.read(cx).value();
+    let peer = editor.udp_peer.read(cx).value();
+    let mut items = open_ui::candidates(ctx, cx, (&tx, &rx), (&modbus, &bind, &peer));
     items.sort_by_key(open_ui::Candidate::alias);
     items.dedup_by(|a, b| a.alias() == b.alias());
-    if items.is_empty() && !has_mqtt {
+    if ctx.mock() {
         return None;
     }
     let mut panel = col().child(tr(en, "可主动连接", "Connectable devices"));
@@ -2109,6 +2215,37 @@ fn opening_devices(
                 )),
         );
     }
+    let typed_field = |state, label| {
+        col().flex_1().min_w(px(MS)).child(label).child(
+            regular_input(state)
+                .aria_label(label)
+                .disabled(busy)
+                .w_full(),
+        )
+    };
+    panel = panel.child(
+        col()
+            .child(tr(
+                en,
+                "专用连接（仅本地网段）",
+                "Typed connections (local networks only)",
+            ))
+            .child(typed_field(
+                &editor.modbus_tcp,
+                tr(en, "Modbus TCP 数字地址", "Modbus TCP numeric endpoint"),
+            ))
+            .child(
+                line()
+                    .child(typed_field(
+                        &editor.udp_bind,
+                        tr(en, "UDP 本地地址", "UDP local endpoint"),
+                    ))
+                    .child(typed_field(
+                        &editor.udp_peer,
+                        tr(en, "UDP 固定对端（可空）", "UDP fixed peer (optional)"),
+                    )),
+            ),
+    );
     for candidate in items {
         let label = candidate.label();
         let alias = candidate.alias();
@@ -2118,10 +2255,20 @@ fn opening_devices(
             .iter()
             .find(|g| g.candidate.same(&candidate));
         let mut row = line().child(div().min_w_0().flex_1().truncate().child(label));
-        for (write, label) in [
-            (false, tr(en, "读取", "Read")),
-            (true, tr(en, "写入", "Write")),
-        ] {
+        let choices: Vec<_> = match candidate.purpose() {
+            Some(janus_automation_lua::TypedPurpose::UdpFixedPeer) => {
+                vec![(false, tr(en, "固定对端收发", "Fixed-peer I/O"))]
+            }
+            Some(janus_automation_lua::TypedPurpose::UdpReceiveOnly) => {
+                vec![(false, tr(en, "仅接收", "Receive only"))]
+            }
+            Some(_) => vec![(false, tr(en, "只读查询", "Read-only queries"))],
+            None => vec![
+                (false, tr(en, "读取", "Read")),
+                (true, tr(en, "写入", "Write")),
+            ],
+        };
+        for (write, label) in choices {
             let candidate = candidate.clone();
             row = row.child(
                 Checkbox::new(format!("lua-open-{alias}-{write}"))
@@ -2335,6 +2482,7 @@ mod tests {
             primary_tx: Wire::Default,
             ble_services: Default::default(),
             control: None,
+            typed: Default::default(),
             listeners: Default::default(),
             others: [(
                 "1".into(),
@@ -2458,6 +2606,7 @@ janus.finish(true, "uart_pair")
             primary_tx: Wire::Default,
             ble_services: Default::default(),
             control: None,
+            typed: Default::default(),
             listeners: Default::default(),
             others: [(
                 "1".into(),

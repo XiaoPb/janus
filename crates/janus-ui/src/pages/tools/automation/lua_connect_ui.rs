@@ -12,6 +12,9 @@ pub(super) enum Candidate {
     Ble(janus_services::ScanDevice, String, String),
     Mqtt(Box<janus_services::MqttProfile>, String, String),
     Listen(std::net::SocketAddr),
+    Udp(janus_services::UdpConfig),
+    ModbusTcp(std::net::SocketAddr),
+    ModbusRtu(ConnectParams),
 }
 
 impl Candidate {
@@ -22,6 +25,9 @@ impl Candidate {
             Self::Tcp(host, port) => format!("tcp:{host}:{port}"),
             Self::Mqtt(profile, ..) => format!("mqtt:{}", profile.name),
             Self::Listen(addr) => format!("listen:{addr}"),
+            Self::Udp(_) => "udp:configured".into(),
+            Self::ModbusTcp(addr) => format!("modbus_tcp:{addr}"),
+            Self::ModbusRtu(params) => format!("modbus_rtu:{}", params.port_name),
             Self::Ble(peer, ..) => format!(
                 "ble:{}",
                 peer.mac
@@ -42,7 +48,25 @@ impl Candidate {
                 p.stop_bits,
                 p.flow_control.wire_name()
             ),
-            Self::Tcp(..) | Self::Listen(..) => self.alias(),
+            Self::Tcp(..) | Self::Listen(..) | Self::ModbusTcp(..) => self.alias(),
+            Self::Udp(config) => format!(
+                "{} / bind {} / peer {}",
+                self.alias(),
+                config.bind,
+                config
+                    .peer
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".into())
+            ),
+            Self::ModbusRtu(p) => format!(
+                "{} / {} / {}{:?}{} / {}",
+                self.alias(),
+                p.baud_rate,
+                p.data_bits,
+                p.parity,
+                p.stop_bits,
+                p.flow_control.wire_name()
+            ),
             Self::Mqtt(profile, tx, rx) => format!(
                 "{} · {}:{} · TX {} · RX {}",
                 self.alias(),
@@ -63,12 +87,28 @@ impl Candidate {
     pub(super) fn requires_read(&self) -> bool {
         matches!(self, Self::Ble(..) | Self::Mqtt(..))
     }
+    pub(super) fn purpose(&self) -> Option<janus_automation_lua::TypedPurpose> {
+        use janus_automation_lua::TypedPurpose::*;
+        match self {
+            Self::Udp(config) => Some(if config.peer.is_some() {
+                UdpFixedPeer
+            } else {
+                UdpReceiveOnly
+            }),
+            Self::ModbusTcp(_) => Some(ModbusTcpRead),
+            Self::ModbusRtu(_) => Some(ModbusRtuRead),
+            _ => None,
+        }
+    }
     fn transport(&self) -> &'static str {
         match self {
             Self::Uart(_) => "uart",
             Self::Tcp(..) | Self::Listen(..) => "tcp",
             Self::Ble(..) => "ble",
             Self::Mqtt(..) => "mqtt",
+            Self::Udp(..) => "udp",
+            Self::ModbusTcp(..) => "modbus_tcp",
+            Self::ModbusRtu(..) => "modbus_rtu",
         }
     }
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -82,6 +122,9 @@ impl Candidate {
     fn profile(&self) -> Result<LuaProfile, &'static str> {
         match self {
             Self::Uart(params) => LuaProfile::serial(params.clone()),
+            Self::Udp(config) => LuaProfile::udp(config.clone(), janus_services::DialScope::Local),
+            Self::ModbusTcp(addr) => LuaProfile::modbus_tcp(NetworkTarget::Tcp(*addr)),
+            Self::ModbusRtu(params) => LuaProfile::modbus_serial(params.clone()),
             Self::Listen(..) => Err("invalid device grant"),
             Self::Tcp(host, port) => LuaProfile::network(NetworkTarget::TcpHost {
                 host: host.clone(),
@@ -107,6 +150,7 @@ pub(super) fn candidates(
     ctx: &PageContext<'_>,
     cx: &gpui_kit::App,
     topics: (&str, &str),
+    typed: (&str, &str, &str),
 ) -> Vec<Candidate> {
     if ctx.mock() {
         return vec![];
@@ -158,6 +202,27 @@ pub(super) fn candidates(
             a.len() <= 64 && !a.ends_with(':') && !a.chars().any(char::is_control)
         })
         .collect();
+    let mut all = all;
+    for port in ctx
+        .available_ports
+        .iter()
+        .filter(|p| !ctx.connected_ports.contains(&p.port_name))
+    {
+        all.push(Candidate::ModbusRtu(ConnectParams {
+            port_name: port.port_name.clone(),
+            ..ctx.serial_params.clone()
+        }));
+    }
+    if let Some(addr) = typed_ui::modbus_endpoint(typed.0) {
+        all.push(Candidate::ModbusTcp(addr));
+    }
+    if let Some(config) = typed_ui::udp_profile(typed.1, typed.2) {
+        all.push(Candidate::Udp(config));
+    }
+    all.retain(|item| {
+        let a = item.alias();
+        a.len() <= 64 && !a.ends_with(':') && !a.chars().any(char::is_control)
+    });
     let mut counts = BTreeMap::new();
     for item in &all {
         *counts.entry(item.alias()).or_insert(0) += 1;
@@ -170,7 +235,8 @@ pub(super) fn candidates(
 struct Connection {
     device: Device,
     grant: ExtraGrant,
-    host: ExternalHost,
+    host: Option<ExternalHost>,
+    purpose: Option<janus_automation_lua::TypedPurpose>,
     characteristics: Option<serde_json::Value>,
 }
 
@@ -206,6 +272,12 @@ enum Request {
         deadline: Instant,
         handoff: Arc<AtomicU8>,
         reply: mpsc::SyncSender<Result<Connection, String>>,
+    },
+    Typed {
+        id: String,
+        call: typed_ui::Call,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Result<serde_json::Value, String>>,
     },
     Close {
         id: String,
@@ -247,7 +319,16 @@ impl HostLink {
         &self,
         alias: &str,
         timeout_ms: u64,
-    ) -> Result<(Device, ExtraGrant, ExternalHost, Option<serde_json::Value>), String> {
+    ) -> Result<
+        (
+            Device,
+            ExtraGrant,
+            Option<ExternalHost>,
+            Option<serde_json::Value>,
+            Option<janus_automation_lua::TypedPurpose>,
+        ),
+        String,
+    > {
         let host_deadline = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
         let now = Instant::now();
         let deadline = host_deadline.min(now + Duration::from_millis(timeout_ms.min(600_000)));
@@ -273,12 +354,15 @@ impl HostLink {
         handoff
             .compare_exchange(OFFERED, ACCEPTED, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "timeout")?;
-        opened.host.set_deadline(host_deadline);
+        if let Some(host) = &opened.host {
+            host.set_deadline(host_deadline);
+        }
         Ok((
             opened.device,
             opened.grant,
             opened.host,
             opened.characteristics,
+            opened.purpose,
         ))
     }
     fn absolute(&self, timeout_ms: u64) -> Result<Instant, String> {
@@ -335,10 +419,9 @@ impl HostLink {
             })
             .map_err(|_| "busy")?;
         let connected = self.await_offer(rx, deadline, &handoff)?;
-        connected
-            .host
-            .set_deadline(self.deadline.ok_or_else(|| "disconnected".to_owned())?);
-        Ok((connected.device, connected.grant, connected.host))
+        let host = connected.host.ok_or("invalid_route")?;
+        host.set_deadline(self.deadline.ok_or_else(|| "disconnected".to_owned())?);
+        Ok((connected.device, connected.grant, host))
     }
     pub(super) fn close_listener(&self, listener: &str) -> Result<(), String> {
         let deadline = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
@@ -350,6 +433,25 @@ impl HostLink {
             })
             .map_err(|_| "busy")?;
         self.wait(rx, deadline)
+    }
+    pub(super) fn typed(
+        &self,
+        id: &str,
+        call: typed_ui::Call,
+    ) -> Result<serde_json::Value, String> {
+        let host = self.deadline.ok_or("disconnected")?;
+        let deadline = host.min(Instant::now() + Duration::from_millis(call.timeout().max(50)));
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(Request::Typed {
+                id: id.to_owned(),
+                call,
+                deadline,
+                reply,
+            })
+            .map_err(|_| "busy")?;
+        // UI worker gets a small settlement window, not a longer wire deadline.
+        self.wait(rx, host.min(deadline + Duration::from_millis(50)))
     }
     pub(super) fn close(&self, id: &str) -> Result<(), String> {
         let deadline = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
@@ -397,6 +499,7 @@ pub(super) fn start(
     let stopped = cancel.clone();
     cx.spawn(async move |this, cx| {
         let mut opened = BTreeMap::<String, Owned>::new();
+        let mut typed = BTreeMap::<String,typed_ui::TypedConnection>::new();
         let mut open_listeners = BTreeMap::<String, String>::new();
         let mut next = 0_u64;
         while let Some(request) = rx.recv().await {
@@ -534,7 +637,8 @@ pub(super) fn start(
                                         read,
                                         write,
                                     },
-                                    host: peer.host,
+                                    host: Some(peer.host),
+                                    purpose: None,
                                     characteristics: None,
                                 };
                                 let sent = reply.try_send(Ok(connected)).is_ok();
@@ -589,6 +693,64 @@ pub(super) fn start(
                     }
                     let _ = reply.try_send(result.map_err(str::to_owned));
                 }
+                Request::Typed{id,call,deadline,reply}=>{
+                    let Some(Owned::Connection(alias,_))=opened.get(&id) else{let _=reply.try_send(Err("permission_denied".into()));continue;};
+                    let Some(connection)=typed.get_mut(&id) else{let _=reply.try_send(Err("permission_denied".into()));continue;};
+                    if !call.allowed(connection.purpose)||!connections.is_typed(alias){
+                        let _=reply.try_send(Err("permission_denied".into()));continue;
+                    }
+                    let mut request=None;
+                    let result=loop{
+                        let result=this.update(cx,|app,_|->Result<Option<serde_json::Value>,String>{
+                            if stopped.load(Ordering::Acquire){return Err("cancelled".into());}
+                            if !connection.live(&app.service){return Err("disconnected".into());}
+                            if connection.local.is_some(){if Some(connections.udp_local(&app.service,alias)?)!=connection.local{return Err("disconnected".into());}}
+                            else if matches!(&call,typed_ui::Call::Status){let _=connections.modbus_status(&mut app.service,alias)?;}
+                            let now=Instant::now();
+                            match &call {
+                                typed_ui::Call::Status=>Ok(Some(serde_json::json!({"local_addr":connection.local.map(|a|a.to_string())}))),
+                                typed_ui::Call::UdpRead(_)=>{
+                                    if let Some(packet)=connection.read()? {return Ok(Some(packet));}
+                                    if now>=deadline{return Ok(Some(serde_json::Value::Null));}
+                                    Ok(None)
+                                }
+                                typed_ui::Call::UdpSend(bytes)=>{
+                                    if let Some(rid)=request{
+                                        if let Some(n)=connection.drain(Some(rid))?{
+                                            if n!=bytes.len(){return Err("send_failed".into());}
+                                            return Ok(Some(serde_json::Value::from(n as u64)));
+                                        }
+                                        if now>=deadline{return Err("send_outcome_unknown".into());}
+                                    }else{
+                                        connection.drain(None)?;
+                                        if now>=deadline{return Err("timeout".into());}
+                                        request=Some(connections.udp_send_guarded(&mut app.service,alias,bytes.clone(),||Instant::now()<deadline&&!stopped.load(Ordering::Acquire))?);
+                                    }
+                                    Ok(None)
+                                }
+                                typed_ui::Call::Modbus(req,ms)=>{
+                                    if let Some(rid)=request{
+                                        if let Some(status)=connections.modbus_status(&mut app.service,alias)?{
+                                            if let Some(result)=typed_ui::modbus_reply(status,rid)?{return Ok(Some(result));}
+                                        }
+                                        if now>=deadline{return Err("timeout".into());}
+                                    }else{
+                                        let remaining=deadline.saturating_duration_since(now).as_millis().min(u64::MAX as u128) as u64;
+                                        if remaining==0{return Err("timeout".into());}
+                                        request=Some(connections.modbus_read_guarded(&mut app.service,alias,*req,(*ms).min(remaining),||Instant::now()<deadline&&!stopped.load(Ordering::Acquire))?);
+                                    }
+                                    Ok(None)
+                                }
+                            }
+                        }).map_err(|_|"disconnected".to_owned()).and_then(|r|r);
+                        match result{
+                            Ok(Some(result))=>break Ok(result),
+                            Err(err)=>break Err(err),
+                            Ok(None)=>cx.background_executor().timer(Duration::from_millis(3)).await,
+                        }
+                    };
+                    let _=reply.try_send(result);
+                }
                 Request::Close { id, reply } => {
                     let r = match opened.get(&id) {
                         Some(Owned::Accepted(alias, key)) => this
@@ -605,6 +767,7 @@ pub(super) fn start(
                     };
                     if r.is_ok() {
                         opened.remove(&id);
+                        typed.remove(&id);
                     }
                     let _ = reply.try_send(r.map_err(str::to_owned));
                 }
@@ -650,6 +813,7 @@ pub(super) fn start(
                     next += 1;
                     let mut subscription: Option<janus_services::LuaMqttRxSubscription> = None;
                     let mut sub_ready = false;
+                    let mut pending_typed=None;
                     loop {
                         let expired = Instant::now() >= deadline;
                         let result = this
@@ -668,6 +832,20 @@ pub(super) fn start(
                                 if stopped.load(Ordering::Acquire) || Instant::now() >= deadline {
                                     let _ = connections.close(&mut app.service, &alias);
                                     return Err("timeout".to_owned());
+                                }
+                                if let Some(purpose)=grant.candidate.purpose(){
+                                    let (local,peer)=if let Candidate::Udp(config)=&grant.candidate {
+                                        let local=match connections.udp_local(&app.service,&alias){Ok(v)=>v,Err(e)=>{let _=connections.close(&mut app.service,&alias);return Err(e.into());}};
+                                        (Some(local),config.peer)
+                                    }else{(None,None)};
+                                    pending_typed=Some(typed_ui::TypedConnection::new(&app.service,key,purpose,local,peer));
+                                    return Ok(Some(Connection{
+                                        host:None,
+                                        purpose:Some(purpose),
+                                        characteristics:None,
+                                        grant:ExtraGrant{key,route:(Wire::Default,Wire::Default),read:false,write:false},
+                                        device:Device{id:id.clone(),name:local.map_or_else(||alias.clone(),|addr|format!("{alias} / {addr}")),transport:grant.candidate.transport().into(),read:false,write:false},
+                                    }));
                                 }
                                 let routed = if let Candidate::Mqtt(_, tx, rx) = &grant.candidate {
                                     let rx = Wire::Topic(rx.clone());
@@ -787,7 +965,8 @@ pub(super) fn start(
                                     return Err(error.into());
                                 }
                                 Ok(Some(Connection {
-                                    host,
+                                    host:Some(host),
+                                    purpose:None,
                                     characteristics: (grant.candidate.transport() == "ble")
                                         .then(|| ble_catalog(&app.service, key)),
                                     grant: ExtraGrant {
@@ -833,6 +1012,7 @@ pub(super) fn start(
                                         Ordering::Acquire,
                                     ) == Err(ACCEPTED)
                                 {
+                                    if let Some(connection)=pending_typed.take(){typed.insert(id.clone(),connection);}
                                     opened.insert(
                                         id.clone(),
                                         Owned::Connection(alias.clone(), ble_hold.take()),
