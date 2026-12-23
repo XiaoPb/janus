@@ -464,6 +464,7 @@ impl AppService {
         if self.devices.key(key.session_id) != Some(key) {
             return Err(Error::Disconnected(key.session_id));
         }
+        self.cancel_modbus_write_for(key);
         if let Some(Connection::Hardware { stream, .. }) = self.connections.get_mut(&key.session_id)
         {
             stream
@@ -1031,6 +1032,8 @@ impl AppService {
             && self.csv_monitors.values().all(|m| m.finished())
             && self.tcp_listeners.listeners.is_empty()
             && self.rfc2217_servers.servers.is_empty()
+            && self.modbus_simulator.is_none()
+            && self.modbus_pending_write().is_none()
             && !self.automation.any_active()
     }
     pub(super) fn ensure_serial_not_bridged(&self, path: &str) -> Result<(), Error> {

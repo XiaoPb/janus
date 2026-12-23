@@ -57,8 +57,10 @@ pub use mcp_recording::{
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
 mod modbus_read;
+mod modbus_simulator;
 mod protocol;
-pub use modbus_read::ModbusTarget;
+pub use modbus_read::{ModbusTarget, ModbusWritePreview};
+pub use modbus_simulator::ModbusSimulatorStatus;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, MessageProtocol, ProtocolConfig,
     ProtocolRecord, ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus,
@@ -471,6 +473,9 @@ pub struct AppService {
     next_device_id: DeviceId,
     tcp_listeners: network::TcpListeners,
     rfc2217_servers: network::Rfc2217Servers,
+    modbus_write_tickets: modbus_read::ModbusWriteTickets,
+    modbus_simulator: Option<crate::modbus_simulator::Simulator>,
+    modbus_simulator_observed: Option<crate::modbus_simulator::SimulatorStats>,
 }
 
 impl Default for AppService {
@@ -513,6 +518,9 @@ impl AppService {
             next_device_id: 1,
             tcp_listeners: Default::default(),
             rfc2217_servers: Default::default(),
+            modbus_write_tickets: Default::default(),
+            modbus_simulator: None,
+            modbus_simulator_observed: None,
         }
     }
 
@@ -728,6 +736,9 @@ impl AppService {
     }
 
     fn disconnect_at(&mut self, device_id: DeviceId, requested_at: Instant) -> Result<(), Error> {
+        if let Some(key) = self.session_key(device_id) {
+            self.cancel_modbus_write_for(key);
+        }
         #[cfg(all(windows, feature = "mcp-local-dev"))]
         self.mcp_capture_transport_lost(device_id);
         if self.mode == ServiceMode::Hardware {
@@ -802,7 +813,13 @@ impl AppService {
                 {
                     return Err(Error::Operation("automation busy".into()));
                 }
-                self.devices.send(device_id, data)
+                let result = self.devices.send(device_id, data);
+                if result.is_ok()
+                    && let Some(key) = self.session_key(device_id)
+                {
+                    self.cancel_modbus_write_for(key);
+                }
+                result
             }
         }
     }
@@ -934,7 +951,11 @@ impl AppService {
         request: crate::SendRequest,
     ) -> Result<crate::RequestId, Error> {
         self.ensure_manual_send(key)?;
-        self.devices.send_request(key, request)
+        let result = self.devices.send_request(key, request);
+        if result.is_ok() {
+            self.cancel_modbus_write_for(key);
+        }
+        result
     }
 
     fn ensure_manual_send(&mut self, key: crate::SessionKey) -> Result<(), Error> {
@@ -1003,7 +1024,20 @@ impl AppService {
                     &control,
                     crate::Control::ConfigureSerial(_) | crate::Control::ConfigureSerialFraming(_)
                 );
+                let serial_control = matches!(
+                    &control,
+                    crate::Control::ConfigureSerial(_)
+                        | crate::Control::ConfigureSerialFraming(_)
+                        | crate::Control::SetSerialLine(_)
+                        | crate::Control::ReadSerialLines
+                )
+                .then(|| control.clone());
                 let result = self.devices.execute(key, control);
+                if result.is_ok()
+                    && let Some(control) = serial_control.as_ref()
+                {
+                    self.modbus_note_admitted_control(key, control);
+                }
                 if result.is_ok()
                     && framing
                     && let Some(Connection::Hardware { stream, .. }) =
@@ -1539,6 +1573,9 @@ impl AppService {
 
 impl Drop for AppService {
     fn drop(&mut self) {
+        if let Some(mut simulator) = self.modbus_simulator.take() {
+            let _ = simulator.stop();
+        }
         #[cfg(all(windows, feature = "mcp-local-dev"))]
         self.mcp_uart_open.cancel();
         self.drain_csv();

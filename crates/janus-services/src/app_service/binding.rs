@@ -126,6 +126,9 @@ impl AppService {
         stream.protocol = protocol;
         stream.key = None;
         self.reset_plot(expected.device_id)?;
+        if let Some(key) = self.session_key(expected.device_id) {
+            self.cancel_modbus_write_for(key);
+        }
         self.stream_binding(expected.device_id)
     }
 

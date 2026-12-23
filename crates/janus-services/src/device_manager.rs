@@ -193,6 +193,22 @@ impl SessionManager {
             .send(request)
             .map_err(|e| Error::Operation(e.to_string()))
     }
+    pub(crate) fn send_default_stream_before(
+        &mut self,
+        key: SessionKey,
+        request: SendRequest,
+        deadline: std::time::Instant,
+    ) -> Result<RequestId, Error> {
+        let handle = self
+            .devices
+            .get(&key.session_id)
+            .filter(|h| h.key == key)
+            .ok_or(Error::Disconnected(key.session_id))?;
+        handle
+            .session
+            .send_default_stream_before(request, deadline)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
     pub fn execute(&mut self, key: SessionKey, command: Control) -> Result<RequestId, Error> {
         let handle = self
             .devices

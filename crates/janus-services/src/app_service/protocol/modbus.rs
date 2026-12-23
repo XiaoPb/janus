@@ -1,7 +1,9 @@
 //! One local, typed Modbus conversation per actual byte-stream connection.
 //! No device ownership, transport calls, background retries or inferred TX.
 use crate::{Boundary, Direction, RequestId, Route, SessionKey, TransportEvent};
-use janus_protocols::modbus::{Mode, ReadRequest, Reply, ReplyDecoder};
+#[cfg(test)]
+use janus_protocols::modbus::ReadRequest;
+use janus_protocols::modbus::{Mode, Operation, Reply, ReplyDecoder};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +21,7 @@ pub enum ModbusPhase {
 #[derive(Clone, Debug)]
 pub struct ModbusStatus {
     pub mode: Mode,
-    pub request: ReadRequest,
+    pub request: Operation,
     pub request_id: Option<RequestId>,
     pub transaction_id: Option<u16>,
     pub phase: ModbusPhase,
@@ -125,11 +127,26 @@ impl ModbusRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::app_service) fn prepare(
         &mut self,
         key: SessionKey,
         mode: Mode,
         request: ReadRequest,
+        timeout: Duration,
+        gap: Duration,
+        now: Instant,
+    ) -> Result<Vec<u8>, &'static str> {
+        self.prepare_operation(key, mode, Operation::Read(request), timeout, gap, now)
+    }
+
+    /// The caller owns preview/confirm authorization for writes; this runtime
+    /// only validates the already-admitted typed operation and its receipt.
+    pub(in crate::app_service) fn prepare_operation(
+        &mut self,
+        key: SessionKey,
+        mode: Mode,
+        request: Operation,
         timeout: Duration,
         gap: Duration,
         now: Instant,
@@ -143,7 +160,7 @@ impl ModbusRuntime {
             return Err("Reconnect required");
         }
         if self.pending.as_ref().is_some_and(Pending::live) {
-            return Err("Modbus read is already pending");
+            return Err("Modbus request is already pending");
         }
         if self.claim.is_some_and(|claimed| claimed != mode) {
             return Err("Release the active Modbus mode or reconnect");
@@ -159,7 +176,7 @@ impl ModbusRuntime {
         }
         request
             .validate(mode)
-            .map_err(|_| "Invalid Modbus read request")?;
+            .map_err(|_| "Invalid Modbus request")?;
         let deadline = now.checked_add(timeout).ok_or("Invalid Modbus timeout")?;
         let tid = if mode == Mode::Tcp {
             self.next_tid
@@ -170,9 +187,9 @@ impl ModbusRuntime {
         };
         let frame = request
             .encode(mode, tid)
-            .map_err(|_| "Invalid Modbus read request")?;
-        let decoder =
-            ReplyDecoder::new(mode, request, tid).map_err(|_| "Invalid Modbus read request")?;
+            .map_err(|_| "Invalid Modbus request")?;
+        let decoder = ReplyDecoder::new_operation(mode, request.clone(), tid)
+            .map_err(|_| "Invalid Modbus request")?;
         if mode == Mode::Tcp {
             self.next_tid = tid;
         }
@@ -240,7 +257,7 @@ impl ModbusRuntime {
             status.elapsed_ms = p.elapsed(at.min(p.deadline));
             if expired {
                 status.phase = ModbusPhase::TimedOut;
-                status.error = Some("Modbus read timed out".into());
+                status.error = Some("Modbus request timed out".into());
                 status.reconnect_required = true;
             }
         }
@@ -267,7 +284,7 @@ impl ModbusRuntime {
         if let Some(p) = &self.pending {
             if p.live() && at >= p.deadline {
                 let deadline = p.deadline;
-                self.fail(ModbusPhase::TimedOut, deadline, "Modbus read timed out");
+                self.fail(ModbusPhase::TimedOut, deadline, "Modbus request timed out");
             }
         }
     }
@@ -408,6 +425,191 @@ mod tests {
     };
     const TIMEOUT: Duration = Duration::from_millis(100);
     const GAP: Duration = Duration::from_millis(5);
+
+    fn write() -> Operation {
+        use janus_protocols::modbus::{WriteRequest, WriteValues};
+        Operation::Write(WriteRequest {
+            unit: 1,
+            address: 0x1234,
+            values: WriteValues::SingleRegister(0x9876),
+        })
+    }
+
+    #[test]
+    fn write_ack_requires_exact_session_ack_and_echo_in_both_modes() {
+        use janus_protocols::modbus::WriteAck;
+        let now = Instant::now();
+        for mode in [Mode::Tcp, Mode::Rtu] {
+            let mut r = ModbusRuntime::default();
+            r.initialize(KEY, now);
+            let start = now + GAP;
+            let expected = write();
+            let frame = r
+                .prepare_operation(KEY, mode, expected.clone(), TIMEOUT, GAP, start)
+                .unwrap();
+            assert!(r.blocks_external());
+            assert!(!r.can_release());
+            assert!(r.accepted(11));
+            r.observe(STALE, &event(start, Direction::Tx, Some(11), &frame), start);
+            assert_eq!(r.status(start).unwrap().phase, ModbusPhase::Queued);
+            r.observe(KEY, &event(start, Direction::Tx, Some(11), &frame), start);
+            r.observe(STALE, &event(start, Direction::Rx, None, &frame), start);
+            assert_eq!(r.status(start).unwrap().phase, ModbusPhase::Transmitted);
+            r.observe(KEY, &event(start, Direction::Rx, None, &frame), start);
+            let status = r.status(start).unwrap();
+            assert_eq!(status.request, expected);
+            assert_eq!(status.phase, ModbusPhase::Matched);
+            assert_eq!(
+                status.reply,
+                Some(Reply::WriteAck(WriteAck {
+                    function: 6,
+                    address: 0x1234,
+                    echo: 0x9876
+                }))
+            );
+            assert!(r.can_release());
+        }
+    }
+
+    #[test]
+    fn write_wrong_echo_or_pre_ack_reply_is_uncertain_and_never_retries() {
+        let now = Instant::now();
+        for pre_ack in [false, true] {
+            let mut r = ModbusRuntime::default();
+            r.initialize(KEY, now);
+            let frame = r
+                .prepare_operation(KEY, Mode::Tcp, write(), TIMEOUT, GAP, now)
+                .unwrap();
+            assert!(r.accepted(11));
+            let mut reply = frame.clone();
+            if !pre_ack {
+                r.observe(KEY, &event(now, Direction::Tx, Some(11), &frame), now);
+                *reply.last_mut().unwrap() ^= 1;
+            }
+            r.observe(KEY, &event(now, Direction::Rx, None, &reply), now);
+            let status = r.status(now).unwrap();
+            assert_eq!(status.phase, ModbusPhase::Failed);
+            assert!(status.reconnect_required);
+            assert!(status.reply.is_none());
+            assert!(r.blocks_external());
+            assert!(!r.release());
+            assert!(
+                r.prepare_operation(KEY, Mode::Tcp, write(), TIMEOUT, GAP, now)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_write_ack_validates_quantity_not_payload() {
+        use janus_protocols::modbus::{WriteAck, WriteRequest, WriteValues};
+        let now = Instant::now();
+        for (function, values) in [
+            (15, WriteValues::MultipleCoils(vec![true, false, true])),
+            (
+                16,
+                WriteValues::MultipleRegisters(vec![0x1122, 0x3344, 0x5566]),
+            ),
+        ] {
+            for quantity in [3, 2] {
+                let mut r = ModbusRuntime::default();
+                r.initialize(KEY, now);
+                let request = Operation::Write(WriteRequest {
+                    unit: 1,
+                    address: 0x1234,
+                    values: values.clone(),
+                });
+                let tx = r
+                    .prepare_operation(KEY, Mode::Tcp, request, TIMEOUT, GAP, now)
+                    .unwrap();
+                assert!(r.accepted(11));
+                r.observe(KEY, &event(now, Direction::Tx, Some(11), &tx), now);
+                let rx = [0, 1, 0, 0, 0, 6, 1, function, 0x12, 0x34, 0, quantity];
+                r.observe(KEY, &event(now, Direction::Rx, None, &rx), now);
+                let status = r.status(now).unwrap();
+                if quantity == 3 {
+                    assert_eq!(status.phase, ModbusPhase::Matched);
+                    assert_eq!(
+                        status.reply,
+                        Some(Reply::WriteAck(WriteAck {
+                            function,
+                            address: 0x1234,
+                            echo: 3,
+                        }))
+                    );
+                    assert!(r.can_release());
+                } else {
+                    assert_eq!(status.phase, ModbusPhase::Failed);
+                    assert!(status.reconnect_required && status.reply.is_none());
+                    assert!(!r.release());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_timeout_and_disconnect_never_admit_late_ack() {
+        let now = Instant::now();
+        for close in [false, true] {
+            let mut r = ModbusRuntime::default();
+            r.initialize(KEY, now);
+            let frame = r
+                .prepare_operation(KEY, Mode::Tcp, write(), TIMEOUT, GAP, now)
+                .unwrap();
+            assert!(r.accepted(11));
+            r.observe(KEY, &event(now, Direction::Tx, Some(11), &frame), now);
+            if close {
+                r.begin_local_disconnect(now + GAP);
+                r.observe(KEY, &TransportEvent::Closing, now + GAP);
+            } else {
+                r.tick(now + TIMEOUT);
+            }
+            let late = now + TIMEOUT + GAP;
+            r.observe(KEY, &event(late, Direction::Rx, None, &frame), late);
+            let status = r.status(late).unwrap();
+            assert_eq!(
+                status.phase,
+                if close {
+                    ModbusPhase::Cancelled
+                } else {
+                    ModbusPhase::TimedOut
+                }
+            );
+            assert!(status.reconnect_required && status.reply.is_none());
+            assert!(r.blocks_external());
+            assert!(!r.release());
+            assert!(
+                r.prepare_operation(KEY, Mode::Tcp, write(), TIMEOUT, GAP, late)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn write_tid_exhaustion_does_not_wrap_after_successful_read() {
+        let now = Instant::now();
+        let mut r = ModbusRuntime::default();
+        r.initialize(KEY, now);
+        r.next_tid = u16::MAX - 1;
+        let frame = r
+            .prepare(KEY, Mode::Tcp, request(), TIMEOUT, GAP, now)
+            .unwrap();
+        assert_eq!(&frame[..2], &[255, 255]);
+        r.accepted(11);
+        r.observe(KEY, &event(now, Direction::Tx, Some(11), &frame), now);
+        r.observe(
+            KEY,
+            &event(now, Direction::Rx, None, &tcp_reply(u16::MAX)),
+            now,
+        );
+        assert!(r.release());
+        assert!(
+            r.prepare_operation(KEY, Mode::Tcp, write(), TIMEOUT, GAP, now)
+                .is_err()
+        );
+        assert!(!r.blocks_external());
+        assert!(r.status(now).is_none());
+    }
 
     fn request() -> ReadRequest {
         ReadRequest {

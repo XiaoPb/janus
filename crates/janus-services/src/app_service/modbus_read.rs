@@ -1,9 +1,9 @@
-//! Local operator-only Modbus reads on existing exact byte-stream sessions.
+//! Local operator-only Modbus transactions on existing exact byte-stream sessions.
 //! The runtime is embedded in the ordinary transaction guard, not a new transport.
 use super::*;
 use crate::automation_plans::DeviceIdentity;
-use crate::{SessionKey, TransportState};
-use janus_protocols::modbus::{Mode, ReadRequest};
+use crate::{Control, SessionKey, TransportState};
+use janus_protocols::modbus::{Mode, Operation, ReadRequest, WriteRequest};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModbusTarget {
@@ -12,6 +12,40 @@ pub struct ModbusTarget {
     pub label: String,
     pub raw: bool,
     pub claimed: bool,
+}
+
+const WRITE_PREVIEW_TTL: Duration = Duration::from_secs(30);
+
+/// A local operator's immutable preview, not a send authorization or grant.
+#[derive(Clone, Debug)]
+pub struct ModbusWritePreview {
+    pub id: u64,
+    pub key: SessionKey,
+    pub mode: Mode,
+    pub label: String,
+    pub request: WriteRequest,
+    pub timeout_ms: u64,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdmissionStamp {
+    binding: StreamBinding,
+    claimed: bool,
+    last: Option<(Option<crate::RequestId>, ModbusPhase)>,
+}
+struct PreparedWrite {
+    preview: ModbusWritePreview,
+    stamp: AdmissionStamp,
+}
+/// At most one local preview; IDs are never reused for an AppService lifetime.
+#[derive(Default)]
+pub(super) struct ModbusWriteTickets {
+    sequence: u64,
+    pending: Option<PreparedWrite>,
+}
+fn stale_preview() -> Error {
+    Error::Operation("Modbus write preview expired or changed; preview again".into())
 }
 
 /// Minimum host-observed RTU frame gap, using the framing actually passed to
@@ -123,21 +157,20 @@ impl AppService {
         self.unbind_protocol(self.stream_binding(key.session_id)?)?;
         Ok(())
     }
-    /// Queue exactly one function 1-4 read on the selected already-open session.
-    /// A fresh claim requires no earlier write admission, even a failed write.
-    /// Success is queue admission only; use modbus_status for the device reply.
-    pub fn modbus_read(
+    /// Check only the exact current session and bounded L0 waterline; do not
+    /// reserve a transaction ID, claim the stream or write a byte.
+    fn modbus_admission(
         &mut self,
         key: SessionKey,
-        request: ReadRequest,
+        operation: &Operation,
         timeout_ms: u64,
-    ) -> Result<crate::RequestId, Error> {
+    ) -> Result<(ModbusTarget, AdmissionStamp), Error> {
         if !(1..=60_000).contains(&timeout_ms) {
             return Err(Error::InvalidConfiguration("Invalid Modbus timeout".into()));
         }
         self.settle_modbus_events(key);
         let target = self.modbus_target(key).ok_or_else(unavailable)?;
-        request
+        operation
             .validate(target.mode)
             .map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
         if !target.raw {
@@ -151,11 +184,212 @@ impl AppService {
             return Err(busy());
         }
         let binding = self.stream_binding(key.session_id)?;
-        let now = Instant::now();
         let stream = self.checked_stream(binding)?;
         if !target.claimed && stream.history.transactions.busy() {
             return Err(busy());
         }
+        let status = self.modbus_status(key);
+        if status.as_ref().is_some_and(|s| s.reconnect_required) {
+            return Err(Error::Operation("Reconnect required".into()));
+        }
+        if status
+            .as_ref()
+            .is_some_and(|s| matches!(s.phase, ModbusPhase::Queued | ModbusPhase::Transmitted))
+        {
+            return Err(Error::Operation("Modbus read is already pending".into()));
+        }
+        let stamp = AdmissionStamp {
+            binding,
+            claimed: target.claimed,
+            last: status.as_ref().map(|s| (s.request_id, s.phase)),
+        };
+        Ok((target, stamp))
+    }
+    /// Queue exactly one function 1-4 read on the selected already-open session.
+    pub fn modbus_read(
+        &mut self,
+        key: SessionKey,
+        request: ReadRequest,
+        timeout_ms: u64,
+    ) -> Result<crate::RequestId, Error> {
+        self.cancel_modbus_write_for(key);
+        self.submit_modbus_operation(key, Operation::Read(request), timeout_ms)
+    }
+    /// Stage a write only. This is the local operator's explicit preview, not
+    /// an actual transport action and never an MCP/Lua authorization.
+    pub fn modbus_prepare_write(
+        &mut self,
+        key: SessionKey,
+        request: WriteRequest,
+        timeout_ms: u64,
+    ) -> Result<ModbusWritePreview, Error> {
+        self.modbus_prepare_write_at(key, request, timeout_ms, Instant::now())
+    }
+    fn modbus_prepare_write_at(
+        &mut self,
+        key: SessionKey,
+        request: WriteRequest,
+        timeout_ms: u64,
+        now: Instant,
+    ) -> Result<ModbusWritePreview, Error> {
+        // An invalid new draft invalidates any earlier user-visible preview.
+        self.modbus_write_tickets.pending = None;
+        let operation = Operation::Write(request.clone());
+        let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms)?;
+        let id = self
+            .modbus_write_tickets
+            .sequence
+            .checked_add(1)
+            .ok_or_else(stale_preview)?;
+        let expires_at = now
+            .checked_add(WRITE_PREVIEW_TTL)
+            .ok_or_else(stale_preview)?;
+        self.modbus_write_tickets.sequence = id;
+        let preview = ModbusWritePreview {
+            id,
+            key,
+            mode: target.mode,
+            label: target.label,
+            request,
+            timeout_ms,
+            expires_at,
+        };
+        self.modbus_write_tickets.pending = Some(PreparedWrite {
+            preview: preview.clone(),
+            stamp,
+        });
+        Ok(preview)
+    }
+    pub fn modbus_pending_write(&self) -> Option<ModbusWritePreview> {
+        self.modbus_write_tickets
+            .pending
+            .as_ref()
+            .filter(|p| Instant::now() < p.preview.expires_at)
+            .map(|p| p.preview.clone())
+    }
+    /// A stale callback cannot cancel a different newly-prepared preview.
+    pub fn modbus_cancel_write(&mut self, id: u64) -> bool {
+        if self
+            .modbus_write_tickets
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.preview.id == id)
+        {
+            self.modbus_write_tickets.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn cancel_modbus_write_for(&mut self, key: SessionKey) {
+        if self
+            .modbus_write_tickets
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.preview.key == key)
+        {
+            self.modbus_write_tickets.pending = None;
+        }
+    }
+    /// Consume the matching ID once, even on a failed current-state check.
+    /// Caller cannot supply, replace or extend the staged function/value bytes.
+    pub fn modbus_confirm_write(
+        &mut self,
+        key: SessionKey,
+        id: u64,
+    ) -> Result<crate::RequestId, Error> {
+        self.modbus_confirm_write_clock(key, id, Instant::now)
+    }
+    #[cfg(test)]
+    fn modbus_confirm_write_at(
+        &mut self,
+        key: SessionKey,
+        id: u64,
+        now: Instant,
+    ) -> Result<crate::RequestId, Error> {
+        self.modbus_confirm_write_clock(key, id, || now)
+    }
+    fn modbus_confirm_write_clock(
+        &mut self,
+        key: SessionKey,
+        id: u64,
+        mut clock: impl FnMut() -> Instant,
+    ) -> Result<crate::RequestId, Error> {
+        if !self
+            .modbus_write_tickets
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.preview.id == id)
+        {
+            return Err(stale_preview());
+        }
+        let prepared = self
+            .modbus_write_tickets
+            .pending
+            .take()
+            .ok_or_else(stale_preview)?;
+        let preview = prepared.preview;
+        if key != preview.key || clock() >= preview.expires_at {
+            return Err(stale_preview());
+        }
+        let operation = Operation::Write(preview.request);
+        let (target, stamp) = self.modbus_admission(key, &operation, preview.timeout_ms)?;
+        if stamp != prepared.stamp || target.mode != preview.mode || target.label != preview.label {
+            return Err(stale_preview());
+        }
+        // Use exactly this revalidated waterline. Do not settle unrelated work
+        // again between the final expiry check and actual L0 admission.
+        self.queue_modbus_operation(
+            key,
+            operation,
+            preview.timeout_ms,
+            target,
+            stamp,
+            Some(preview.expires_at),
+            &mut clock,
+        )
+    }
+    /// Called only after a successful serial-control admission. Read-only
+    /// modem status polls leave the same preview intact.
+    pub(super) fn modbus_note_admitted_control(&mut self, key: SessionKey, control: &Control) {
+        if matches!(
+            control,
+            Control::ConfigureSerial(_)
+                | Control::ConfigureSerialFraming(_)
+                | Control::SetSerialLine(_)
+        ) {
+            self.cancel_modbus_write_for(key);
+        }
+    }
+    fn submit_modbus_operation(
+        &mut self,
+        key: SessionKey,
+        operation: Operation,
+        timeout_ms: u64,
+    ) -> Result<crate::RequestId, Error> {
+        let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms)?;
+        let mut clock = Instant::now;
+        self.queue_modbus_operation(key, operation, timeout_ms, target, stamp, None, &mut clock)
+    }
+    /// The only engine admission path. Writes reach here only after the
+    /// single-use immutable preview has been consumed and revalidated.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_modbus_operation(
+        &mut self,
+        key: SessionKey,
+        operation: Operation,
+        timeout_ms: u64,
+        target: ModbusTarget,
+        stamp: AdmissionStamp,
+        expires_at: Option<Instant>,
+        clock: &mut impl FnMut() -> Instant,
+    ) -> Result<crate::RequestId, Error> {
+        let binding = stamp.binding;
+        let now = clock();
+        if expires_at.is_some_and(|deadline| now >= deadline) {
+            return Err(stale_preview());
+        }
+        let stream = self.checked_stream(binding)?;
         let gap = match target.mode {
             Mode::Rtu => stream.modbus_serial_gap.ok_or_else(unavailable)?,
             Mode::Tcp => Duration::ZERO,
@@ -163,25 +397,34 @@ impl AppService {
         let runtime = &mut stream.history.transactions.modbus;
         runtime.initialize(key, stream.started);
         let bytes = runtime
-            .prepare(
+            .prepare_operation(
                 key,
                 target.mode,
-                request,
+                operation,
                 Duration::from_millis(timeout_ms),
                 gap,
                 now,
             )
             .map_err(|e| Error::Operation(e.into()))?;
-        // This is the only deliberate bypass of ordinary raw-send admission:
-        // the strictly typed frame was registered in its exclusive runtime.
-        let queued = self
-            .devices
-            .send_request(key, crate::SendRequest::bytes(bytes));
+        let admit_at = clock();
+        if expires_at.is_some_and(|deadline| admit_at >= deadline) {
+            // No request ID was admitted and no byte has been queued.
+            runtime.enqueue_failed(admit_at);
+            return Err(stale_preview());
+        }
+        let request = crate::SendRequest::bytes(bytes);
+        let queued = match expires_at {
+            // Recheck the actual monotonic deadline inside the L0 admission
+            // lock, after any contention and immediately before try_send.
+            Some(deadline) => self
+                .devices
+                .send_default_stream_before(key, request, deadline),
+            None => self.devices.send_request(key, request),
+        };
         let runtime = &mut self.checked_stream(binding)?.history.transactions.modbus;
         match queued {
             Ok(id) if runtime.accepted(id) => Ok(id),
             Ok(_) => {
-                // Do not unlock a potentially admitted unknown request.
                 runtime.begin_local_disconnect(Instant::now());
                 let _ = self.request_disconnect(key);
                 Err(Error::Operation(
@@ -189,8 +432,13 @@ impl AppService {
                 ))
             }
             Err(e) => {
-                runtime.enqueue_failed(Instant::now());
-                Err(e)
+                let now = Instant::now();
+                runtime.enqueue_failed(now);
+                if expires_at.is_some_and(|deadline| now >= deadline) {
+                    Err(stale_preview())
+                } else {
+                    Err(e)
+                }
             }
         }
     }
@@ -204,6 +452,7 @@ impl AppService {
         stream.history.transactions.modbus.status(Instant::now())
     }
     pub fn modbus_release(&mut self, key: SessionKey) -> Result<(), Error> {
+        self.cancel_modbus_write_for(key);
         self.settle_modbus_events(key);
         let _ = self.modbus_target(key).ok_or_else(unavailable)?;
         let binding = self.stream_binding(key.session_id)?;
@@ -238,7 +487,17 @@ impl AppService {
                     .flatten()
             })
             .collect();
-        let mut changed = false;
+        let mut changed = self
+            .modbus_write_tickets
+            .pending
+            .as_ref()
+            .is_some_and(|p| now >= p.preview.expires_at);
+        if changed {
+            self.modbus_write_tickets.pending = None;
+        }
+        let simulator_stats = self.modbus_simulator_status().map(|s| s.stats);
+        changed |= simulator_stats != self.modbus_simulator_observed;
+        self.modbus_simulator_observed = simulator_stats;
         for key in due {
             self.settle_modbus_events(key);
             if self.session_key(key.session_id) != Some(key) {
@@ -261,6 +520,148 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_expiry_exact_boundary_consumes_ticket_without_wire() {
+        use std::{io::Read, net::TcpListener};
+        let mut app = AppService::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let key = app.session_key(id).unwrap();
+        app.dispatch_ready();
+        app.modbus_use_raw(key).unwrap();
+        let now = Instant::now();
+        let request = WriteRequest {
+            unit: 1,
+            address: 0,
+            values: janus_protocols::modbus::WriteValues::SingleCoil(true),
+        };
+        let ticket = app
+            .modbus_prepare_write_at(key, request, 1000, now)
+            .unwrap();
+        assert!(ticket.expires_at >= now + WRITE_PREVIEW_TTL);
+        assert!(
+            app.modbus_confirm_write_at(key, ticket.id, ticket.expires_at)
+                .is_err()
+        );
+        assert!(app.modbus_pending_write().is_none());
+        assert!(app.modbus_confirm_write_at(key, ticket.id, now).is_err());
+        assert!(app.modbus_status(key).is_none());
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0u8; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let second = app
+            .modbus_prepare_write_at(
+                key,
+                WriteRequest {
+                    unit: 1,
+                    address: 1,
+                    values: janus_protocols::modbus::WriteValues::SingleRegister(7),
+                },
+                1000,
+                now,
+            )
+            .unwrap();
+        assert!(app.modbus_tick(second.expires_at));
+        assert!(app.modbus_confirm_write_at(key, second.id, now).is_err());
+    }
+
+    #[test]
+    fn expiry_crossing_admission_or_frame_prepare_never_queues_write() {
+        use std::{collections::VecDeque, io::Read, net::TcpListener};
+        for cross_before_prepare in [true, false] {
+            let mut app = AppService::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let key = app.session_key(id).unwrap();
+            app.dispatch_ready();
+            app.modbus_use_raw(key).unwrap();
+            let now = Instant::now();
+            let preview = app
+                .modbus_prepare_write_at(
+                    key,
+                    WriteRequest {
+                        unit: 1,
+                        address: 5,
+                        values: janus_protocols::modbus::WriteValues::SingleRegister(0xcafe),
+                    },
+                    1000,
+                    now,
+                )
+                .unwrap();
+            // Before and at the final deadline, supplied by a deterministic clock.
+            let before = preview.expires_at - Duration::from_millis(1);
+            let mut times = if cross_before_prepare {
+                VecDeque::from([before, preview.expires_at])
+            } else {
+                VecDeque::from([before, before, preview.expires_at])
+            };
+            assert!(
+                app.modbus_confirm_write_clock(key, preview.id, || times
+                    .pop_front()
+                    .unwrap_or(preview.expires_at))
+                    .is_err()
+            );
+            assert!(times.is_empty());
+            assert!(app.modbus_pending_write().is_none());
+            assert!(!app.modbus_claimed(key));
+            assert!(
+                app.modbus_status(key)
+                    .is_none_or(|s| s.request_id.is_none())
+            );
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0u8; 1]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_control_invalidates_only_exact_mutating_preview() {
+        use std::net::TcpListener;
+        let mut app = AppService::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let key = app.session_key(id).unwrap();
+        app.dispatch_ready();
+        app.modbus_use_raw(key).unwrap();
+        let ticket = app
+            .modbus_prepare_write(
+                key,
+                WriteRequest {
+                    unit: 1,
+                    address: 5,
+                    values: janus_protocols::modbus::WriteValues::SingleCoil(true),
+                },
+                1000,
+            )
+            .unwrap();
+        // This hook is called strictly after successful L0 control admission;
+        // no actual UART signal/driver is required for the negative test.
+        app.modbus_note_admitted_control(key, &Control::ReadSerialLines);
+        assert_eq!(app.modbus_pending_write().unwrap().id, ticket.id);
+        let other = SessionKey {
+            session_id: key.session_id + 1,
+            ..key
+        };
+        app.modbus_note_admitted_control(
+            other,
+            &Control::SetSerialLine(crate::SerialLineControl::Dtr(true)),
+        );
+        assert_eq!(app.modbus_pending_write().unwrap().id, ticket.id);
+        app.modbus_note_admitted_control(
+            key,
+            &Control::SetSerialLine(crate::SerialLineControl::Rts(false)),
+        );
+        assert!(app.modbus_pending_write().is_none());
+        assert!(app.modbus_confirm_write(key, ticket.id).is_err());
+    }
+
     // An independent reliable software byte stream emulates the attached UART.
     // The serial identity is installed only by this private test fixture; no
     // real serialport, user preferences, or external endpoint is touched.

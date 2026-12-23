@@ -552,7 +552,38 @@ impl Session {
         }
     }
 
+    /// Admit an already-validated exact default byte-stream request only
+    /// before its monotonic operator deadline; never marks a failed admission
+    /// as an admitted write. Other routes keep their existing send API.
+    pub fn send_default_stream_before(
+        &self,
+        request: SendRequest,
+        deadline: Instant,
+    ) -> Result<RequestId> {
+        let caps = &self.capabilities;
+        if caps.boundary != Boundary::Stream
+            || caps.rx != Route::Default
+            || caps.tx != Route::Default
+            || caps.topics
+            || request.route != Route::Default
+            || request.retain
+        {
+            return Err(TransportError::Unsupported);
+        }
+        self.submit_before(Operation::Write, Some(deadline), |id| {
+            Command::Send(id, request)
+        })
+    }
+
     fn submit(&self, op: Operation, make: impl FnOnce(RequestId) -> Command) -> Result<RequestId> {
+        self.submit_before(op, None, make)
+    }
+    fn submit_before(
+        &self,
+        op: Operation,
+        deadline: Option<Instant>,
+        make: impl FnOnce(RequestId) -> Command,
+    ) -> Result<RequestId> {
         let mut p = self.output.progress.lock();
         if p.state != State::Open || p.mqtt_recovering {
             return Err(TransportError::NotOpen);
@@ -562,10 +593,16 @@ impl Session {
         }
         p.next += 1;
         let id = p.next;
+        let command = make(id);
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(TransportError::Operation(
+                "send admission deadline expired".into(),
+            ));
+        }
         self.commands
             .as_ref()
             .ok_or(TransportError::NotOpen)?
-            .try_send(make(id))
+            .try_send(command)
             .map_err(|e| {
                 if matches!(e, flume::TrySendError::Full(_)) {
                     TransportError::QueueFull
@@ -801,6 +838,31 @@ mod tests {
             tx: Route::Default,
             topics: false,
         }
+    }
+
+    #[test]
+    fn expired_default_stream_admission_never_marks_or_queues_write() {
+        let mut session = Session::new(stream_caps(), move |commands, out| {
+            out.opened();
+            // Only a Close may reach the worker, not an expired Send.
+            assert!(matches!(
+                commands.recv_timeout(WAIT).unwrap(),
+                Command::Close
+            ));
+            Ok(())
+        });
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+        assert!(
+            session
+                .send_default_stream_before(SendRequest::bytes([1, 2]), Instant::now())
+                .is_err()
+        );
+        assert!(session.protocol_admission_idle(true));
+        session.close().unwrap();
+        while !matches!(events.recv_timeout(WAIT).unwrap(), Event::Closed { .. }) {}
     }
 
     #[test]
