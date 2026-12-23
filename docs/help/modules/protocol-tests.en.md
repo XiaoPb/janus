@@ -340,3 +340,37 @@ The standalone peer checks changing output for all eight modes: `plain`, `delimi
 | `gh-uprotocol` | `test_gh3220_fragmented_registers_and_isolation` | `test_protocol_server.py` | Test peer |
 | `gh-rpc` | `test_ghrpc_fragmented_version_and_wrong_checksum` | `test_protocol_server.py` | Test peer |
 | Automation peer (not a decoder) | `test_serial_style_fragmented_reads` | `test_protocol_server.py` | Test peer |
+
+## Modbus read-only transaction cases
+
+The following 27 additional cases are active client transactions, not passive parsers. The actual source functions contain all parameter combinations. Virtual COM testing is opt-in; neither it nor the software UART fixture measures physical RS485 timing. Offscreen UI rendering uses a real local TCP peer, not native desktop interaction.
+
+| Protocol | Test case | Module or target | Run type |
+| --- | --- | --- | --- |
+| Modbus RTU/TCP | `request_wire_and_limits` | `janus-protocols / modbus_read` | Codec fixture |
+| Modbus RTU/TCP | `tcp_fragmented_stale_and_exact_words` | `janus-protocols / modbus_read` | Codec fixture |
+| Modbus RTU/TCP | `tcp_header_and_matching_validation` | `janus-protocols / modbus_read` | Codec fixture |
+| Modbus RTU/TCP | `rtu_fragmentation_errors_and_exception` | `janus-protocols / modbus_read` | Codec fixture |
+| Modbus RTU/TCP | `bit_padding_and_maximal_reply` | `janus-protocols / modbus_read` | Codec fixture |
+| Modbus RTU/TCP | `tcp_stale_validation_and_trailing_frames` | `janus-protocols / modbus_read` | Codec fixture |
+| Modbus RTU/TCP | `tcp_future_or_zero_tid_fails_closed_even_with_current_reply` | `janus-protocols / modbus_read` | Codec fixture |
+| Modbus RTU/TCP | `exact_epoch_ack_and_fragmented_reply_cannot_be_forged_by_stale_events` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `deadline_is_visible_without_tick_and_failure_keeps_claim` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `unsubmitted_enqueue_failure_releases_only_new_claim_and_consumes_tid` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `rtu_guard_uses_open_and_idle_rx_time_and_rejects_pre_ack_rx` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `delayed_pre_admission_rx_invalidates_rtu_silence` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `exception_is_healthy_but_malformed_or_unexpected_idle_bytes_taint` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `transaction_id_exhaustion_does_not_wrap_or_admit_stale_session` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `local_disconnect_accepts_only_prior_packet_timestamps` | `janus-services / protocol::modbus` | Typed event + fake clock |
+| Modbus RTU/TCP | `rtu_service_claim_and_crc_with_software_byte_stream` | `janus-services / modbus_read` | Software UART byte stream |
+| Modbus RTU/TCP | `rtu_frame_gap_uses_confirmed_framing_and_high_speed_floor` | `janus-services / modbus_read` | Software fixture |
+| Modbus RTU/TCP | `real_tcp_read_claim_matches_exact_tid_and_blocks_only_that_session` | `janus-services / modbus_read integration` | Local TCP |
+| Modbus RTU/TCP | `timeout_stale_epoch_and_previous_unconfirmed_raw_write_fail_closed` | `janus-services / modbus_read integration` | Local TCP |
+| Modbus RTU/TCP | `non_tcp_listener_peers_and_udp_are_not_modbus_targets` | `janus-services / modbus_read integration` | Local TCP |
+| Modbus RTU/TCP | `rtu_virtual_com9_com10_read_and_release` | `janus-services / modbus_read integration` | Opt-in Windows virtual serial |
+| Modbus RTU/TCP | `future_or_zero_tid_requires_reconnect_without_matched_reply` | `janus-services / modbus_read integration` | Local TCP |
+| Modbus RTU/TCP | `protocol_pristine_requires_no_write_admission_even_after_failure` | `janus-transports / session` | L0 fixture |
+| Modbus RTU/TCP | `modbus_draft_uses_decimal_zero_based_address_and_protocol_limits` | `janus-ui / protocols::modbus` | UI fixture |
+| Modbus RTU/TCP | `modbus_results_are_unsigned_exact_rows_and_paginate_without_loss` | `janus-ui / protocols::modbus` | UI fixture |
+| Modbus RTU/TCP | `known_modbus_error_details_are_localized_without_raw_diagnostics` | `janus-ui / protocols::modbus` | UI fixture |
+| Modbus RTU/TCP | `modbus_live_library_reads_and_releases_real_tcp_peer` | `janus-ui / protocols::modbus` | Offscreen GPUI + local TCP |

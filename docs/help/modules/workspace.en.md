@@ -16,7 +16,7 @@
 
 ## Things to know
 
-UDP and TCP use the same network module and tab navigation. A UDP bind is not a TCP connection; inspect the actual local endpoint, datagram count and peer in its tab. Use JCAP to preserve the raw UDP packet boundaries.
+UDP and TCP use the same network module and tab navigation. A UDP bind is not a TCP connection; inspect the actual local endpoint, datagram count and peer in its tab. Use JCAP to preserve the raw UDP packet boundaries. The read-only Modbus RTU/TCP tool in Device Protocols claims the exact selected existing session; navigation does not release it. Release a healthy claim explicitly or disconnect.
 
 Recently used device and CSV shortcuts are saved locally across restarts. A device shortcut focuses its open tab or takes you to the module if the connection has closed; it never reconnects. A CSV opens only when you select its shortcut. To free a port, stop a hardware action, or finish a recording, explicitly stop or disconnect it in the session instead of only changing pages.
 

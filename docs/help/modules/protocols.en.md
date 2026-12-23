@@ -78,6 +78,25 @@ Example: layout `<hhHf`, sync `AA 55`, bytes `AA 55 FF FF 02 00 03 00 00 00 28 4
 - The `G` sample payload must be a **single unsigned 8-bit array**. It carries varint/ZigZag fields and format-defined deltas; delta history starts over for each complete `G` payload. Each record has a Frame ID; optional fields include function ID, device timestamp, slot config, RAW, IPD, acceleration, algorithm, flags and AGC. Device timestamps are not host receive time. Built-in GH3036 function projection and recording require a usable function ID. Version and control responses are not plotted as samples.
 - The two GH modes use different wire checks and sample formats even though both start with `AA 11`. An RPC invocation byte is not authentication.
 
+## Read-only Modbus RTU / TCP client
+
+In the existing Protocols page, select **Modbus RTU / TCP** beside Protocol binding. Use an already-open serial port or ordinary outbound TCP client. Do not probe an unfamiliar device or guess register addresses; this tool never scans, connects or polls automatically.
+
+1. Start with a **fresh connection** (no prior raw write admission; serial must have 8 data bits and no XON/XOFF software flow). Reconnect after a previous send or an online serial setting change. Ordinary serial uses RTU; ordinary outbound TCP uses Modbus TCP. RFC2217, incoming TCP, UDP, BLE, MQTT and RTT are not eligible.
+2. Select the device, then explicitly **Switch to Raw** if needed, which removes its parser binding. Enter the unit ID, function, **zero-based** start address, quantity and timeout (1–60000 ms), then click **Read** once. RTU permits units 1–247; TCP permits 1–247 or the conventional direct unit identifier 255. Broadcast unit 0 is not used. A manual's first holding-register number such as `40001` usually denotes address 0 in the PDU; check the device's own documentation.
+3. Only the four read functions below are available. There are no writes, server mode, automatic polling, discovery, or dedicated Lua/MCP endpoints. Status distinguishes queue admission, local TX, matched response, exception, timeout and failure. Local TX is not a device response. Results show address and bit 0/1, or exact unsigned 16-bit register values in decimal and HEX; signed, floating-point and word order are never guessed. Use pagination for larger replies.
+4. Modbus claims that exact live session; raw sends, controls, rebinding and other automation/agent operations on it are blocked. Other sessions remain independent. Changing page does not release the claim. Explicit Release after a healthy read restores ordinary use; reconnect to claim it again. Timeout, invalid framing or uncertain link state require explicit disconnect/reconnect, never an automatic retry. A standard exception response is matched as an exception, not invented register data. TCP transaction IDs are issued consecutively from 1 and never wrap on the same connection. Only structurally valid earlier nonzero IDs are discarded; zero or future IDs invalidate the transaction.
+5. Raw traffic remains available in the device log and JCAP; the Modbus result does not masquerade as ordinary waveform or CSV samples. RTU gates the next request on the host-observed minimum interval after the completed reply, from the confirmed serial framing (fixed 1.75 ms above 19200 baud), known response length, CRC and deadline. Within a reply, bounded chunks are checked by length, CRC and deadline; host inter-chunk delay is not taken as physical silence. OS batch reads do not expose each character time: strict t1.5 and physical RS485 timing are not certified, and reconnect cannot guarantee that external hardware never sends late bytes.
+
+| Function | Data | Quantity | Example request PDU (HEX) | Example response PDU (HEX) |
+| --- | --- | --- | --- | --- |
+| 01 | Coils | 1–2000 bits | `01 00 00 00 08` | `01 01 A5` |
+| 02 | Discrete inputs | 1–2000 bits | `02 00 00 00 03` | `02 01 05` |
+| 03 | Holding registers | 1–125 words | `03 00 05 00 01` | `03 02 12 34` |
+| 04 | Input registers | 1–125 words | `04 00 00 00 02` | `04 04 80 00 FF FF` |
+
+RTU adds unit address and CRC16 (low byte first); TCP adds the MBAP transaction identifier, protocol ID zero, length and unit. These examples are only PDUs; the tool constructs the complete wire request. Tested against independent TCP loopback, a software RTU fixture and the Windows virtual COM9/COM10 pair with a synthetic read reply, not a physical RS485 device.
+
 ## Plotting and CSV recording
 
 - On a device protocol tab with a command list, the list comes first, followed by live plots where available and functions/CSV recording; command history remains last.

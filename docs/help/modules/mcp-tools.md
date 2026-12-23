@@ -139,6 +139,8 @@ JSON Lines 的规则填写 pointer（JSON Pointer）和 channel。分割符或�
 
 UDP 与 TCP 共用本地网络页面，但不是 TCP 代理权限的扩展。当前 UDP 仅在本地 UI 中绑定和收发；已授权的 TCP scopes、通用协议与自动化接口不能发现、借用或操作 UDP 数据报会话。后续独立授权前不新增 UDP MCP 工具。
 
+当前未增加 Modbus 专用 MCP 接口。现有设备权限不授予 Modbus 会话的操作权；本地 UI 已占用的 Modbus 会话拒绝其他原始发送、控制和自动化，其他会话权限不变。
+
 - **串口**：通过 `uart_discover` 和 `uart_open` 建立客户端自建数据流。DTR/RTS 可能影响硬件，只在需要时开启高级权限。
 - **TCP**：用 `tcp_open` 或 `rfc2217_open` 主动连接，再用 `tcp_*` 收发；不开放远端串口线路控制和监听器管理。当前 MCP 设置不支持附加界面已开启的 TCP 会话或服务端对端。
 - **BLE（原生扫描；查询及主动连接当前限 Windows）**：开启客户端的「扫描 BLE」和「连接 BLE」，调用 `ble_scan`、轮询 `ble_scan_results`，可选调用 `ble_inspect` / `ble_inspect_result` 查询 GATT，再用该客户端的扫描/设备编号调用 `ble_open`。填写精确 RX/TX 特征 UUID；省略一项时另一端必须能在同一服务内唯一确定。两项留空时须能明确解析默认通道对。连接时解析完整的服务与特征路径，支持有响应写入时优先采用，否则使用无响应写入。接收只返回所选 RX 路径最近的完整包。无需先在 Janus 界面扫描。

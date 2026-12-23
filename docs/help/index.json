@@ -438,6 +438,13 @@
               }
             },
             {
+              "id": "modbus-read",
+              "headings": {
+                "zh-CN": "Modbus RTU / TCP 只读主站",
+                "en": "Read-only Modbus RTU / TCP client"
+              }
+            },
+            {
               "id": "plotting-and-csv-recording",
               "headings": {
                 "zh-CN": "绘图与 CSV 录制",
@@ -511,6 +518,13 @@
               "headings": {
                 "zh-CN": "协议测试用例完整索引",
                 "en": "Complete protocol test case index"
+              }
+            },
+            {
+              "id": "modbus-tests",
+              "headings": {
+                "zh-CN": "Modbus 只读事务测试",
+                "en": "Modbus read-only transaction cases"
               }
             }
           ]
