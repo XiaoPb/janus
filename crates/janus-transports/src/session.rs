@@ -127,6 +127,8 @@ pub enum Control {
     MqttPublish(SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(String),
     ConfigureSerial(janus_core::ConnectParams),
+    /// Change only framing, preserving the active flow mode (legacy Lua).
+    ConfigureSerialFraming(janus_core::ConnectParams),
     SetSerialLine(crate::SerialLineControl),
     ReadSerialLines,
     /// Exact GATT path and mode. Success is normal TX completion; it is never
@@ -151,6 +153,7 @@ pub(crate) enum Command {
     MqttPublish(RequestId, SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(RequestId, crate::mqtt::MqttTopicFilter),
     ConfigureSerial(RequestId, janus_core::ConnectParams),
+    ConfigureSerialFraming(RequestId, janus_core::ConnectParams),
     SetSerialLine(RequestId, crate::SerialLineControl),
     ReadSerialLines(RequestId),
     #[cfg(feature = "ble-native")]
@@ -677,6 +680,10 @@ impl Transport for Session {
                     Command::ConfigureSerial(id, params)
                 })
             }
+            Control::ConfigureSerialFraming(params) if self.serial_lines => self
+                .submit(Operation::Control, |id| {
+                    Command::ConfigureSerialFraming(id, params)
+                }),
             Control::SetSerialLine(control) if self.serial_lines => {
                 self.submit(Operation::Control, |id| Command::SetSerialLine(id, control))
             }

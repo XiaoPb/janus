@@ -122,6 +122,7 @@ impl SessionManager {
             data_bits: params.data_bits,
             parity: params.parity,
             stop_bits: params.stop_bits,
+            flow_control: params.flow_control,
         });
         DeviceHandle::open(Session::from(transport)).map_err(|e| Error::Operation(e.to_string()))
     }

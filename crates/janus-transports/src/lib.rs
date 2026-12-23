@@ -140,6 +140,15 @@ pub trait Transport {
         Err(TransportError::Unsupported)
     }
 
+    /// Legacy framing-only request; the active hardware/software flow mode is
+    /// retained. Only a native serial transport may implement this operation.
+    fn configure_serial_framing(
+        &mut self,
+        _params: janus_core::ConnectParams,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported)
+    }
+
     fn set_serial_line(&mut self, _control: SerialLineControl) -> Result<(), TransportError> {
         Err(TransportError::Unsupported)
     }

@@ -63,6 +63,7 @@ pub struct ConnectParams {
     pub data_bits: u8,
     pub parity: Parity,
     pub stop_bits: u8,
+    pub flow_control: SerialFlowControl,
 }
 
 impl Default for ConnectParams {
@@ -73,7 +74,38 @@ impl Default for ConnectParams {
             data_bits: 8,
             parity: Parity::None,
             stop_bits: 1,
+            flow_control: SerialFlowControl::None,
         }
+    }
+}
+
+/// The three shared UART flow modes that all native backends can request.
+/// Directional or DTR/DSR flow is deliberately not mapped to these values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SerialFlowControl {
+    #[default]
+    None,
+    XonXoff,
+    RtsCts,
+}
+
+impl SerialFlowControl {
+    /// Stable optional API field values shared by MCP and Lua.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::XonXoff => "xon_xoff",
+            Self::RtsCts => "rts_cts",
+        }
+    }
+
+    pub fn from_wire_name(value: &str) -> Option<Self> {
+        Some(match value {
+            "none" => Self::None,
+            "xon_xoff" => Self::XonXoff,
+            "rts_cts" => Self::RtsCts,
+            _ => return None,
+        })
     }
 }
 
@@ -101,6 +133,24 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn serial_flow_wire_values_are_exact_and_legacy_defaults_to_none() {
+        use super::{ConnectParams, SerialFlowControl as F};
+        assert_eq!(ConnectParams::default().flow_control, F::None);
+        for flow in [F::None, F::XonXoff, F::RtsCts] {
+            assert_eq!(F::from_wire_name(flow.wire_name()), Some(flow));
+        }
+        for invalid in ["", "hardware", "XON_XOFF", " rts_cts", "rtscts", "dtr_dsr"] {
+            assert_eq!(F::from_wire_name(invalid), None);
+        }
+        assert_ne!(
+            ConnectParams::default(),
+            ConnectParams {
+                flow_control: F::RtsCts,
+                ..Default::default()
+            }
+        );
+    }
     use super::*;
 
     #[test]

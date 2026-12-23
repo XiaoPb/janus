@@ -109,6 +109,13 @@ pub(crate) fn run_with<T: Transport + Send>(
                     break Err(e);
                 }
             }
+            Selected::Command(Ok(Command::ConfigureSerialFraming(id, params))) => {
+                let result = transport.configure_serial_framing(params);
+                out.completed(id, result.clone());
+                if let Err(e @ TransportError::Operation(_)) = result {
+                    break Err(e);
+                }
+            }
             Selected::Command(Ok(
                 Command::Subscribe(id, _, _)
                 | Command::Mqtt5Subscribe(id, _, _)

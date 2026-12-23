@@ -167,6 +167,20 @@ mod tests {
     }
 
     #[test]
+    fn recent_connections_do_not_alias_distinct_flow_modes() {
+        use janus_core::SerialFlowControl;
+        let mut settings = SettingsStore::default();
+        let a = ConnectParams::default();
+        let b = ConnectParams {
+            flow_control: SerialFlowControl::RtsCts,
+            ..a.clone()
+        };
+        settings.remember_connection(a.clone());
+        settings.remember_connection(b.clone());
+        assert_eq!(settings.recent_connections(), &[b, a]);
+    }
+
+    #[test]
     fn remembering_connection_moves_it_to_front_without_duplicates() {
         let mut settings = SettingsStore::default();
         let first = ConnectParams::default();

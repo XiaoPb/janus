@@ -15,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-use janus_core::{Direction, Parity};
+use janus_core::{Direction, Parity, SerialFlowControl};
 use parking_lot::Mutex;
 use serialport::{SerialPort, SerialPortType};
 use thiserror::Error;
@@ -65,6 +65,7 @@ pub struct SerialPortInfo {
 /// baud, 8 data bits, no parity, one stop bit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SerialConfig {
+    pub flow_control: SerialFlowControl,
     pub port_name: String,
     pub baud_rate: u32,
     pub data_bits: u8,
@@ -75,6 +76,7 @@ pub struct SerialConfig {
 impl Default for SerialConfig {
     fn default() -> Self {
         Self {
+            flow_control: SerialFlowControl::None,
             port_name: "COM1".to_owned(),
             baud_rate: 115_200,
             data_bits: 8,
@@ -164,9 +166,25 @@ pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
     Ok(infos)
 }
 
+#[cfg(unix)]
+#[path = "serial_unix_flow.rs"]
+mod unix_flow;
 #[cfg(windows)]
 #[path = "serial_windows_io.rs"]
-mod windows_io;
+pub(crate) mod windows_io;
+#[cfg(unix)]
+pub(crate) use unix_flow::{set_unix_flow, unix_flow_mode};
+
+#[cfg(windows)]
+pub(crate) fn configure_com_port_with_lines(
+    port: &serialport::COMPort,
+    cfg: &SerialConfig,
+    manual_rts: Option<bool>,
+    manual_dtr: Option<bool>,
+) -> Result<(), TransportError> {
+    use std::os::windows::io::AsRawHandle;
+    windows_io::configure_raw_with_lines(port.as_raw_handle() as usize, cfg, manual_rts, manual_dtr)
+}
 use crate::Subscribers;
 
 impl SerialHandle {
@@ -190,6 +208,12 @@ impl SerialHandle {
 // Declare the handle first so its OS close precedes signal release.
 struct SerialHandle {
     port: Box<dyn SerialPort>,
+    // Non-owning identity for the exact COMPort above; never reopen by name.
+    #[cfg(windows)]
+    native_handle: Option<usize>,
+    // The exact same owned TTYPort above; only borrowed for tcgetattr.
+    #[cfg(unix)]
+    native_fd: std::os::fd::RawFd,
     #[cfg(windows)]
     overlapped: Option<windows_io::Operation>,
     #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
@@ -307,6 +331,10 @@ pub struct SerialTransport {
     event_receiver: Mutex<Option<mpsc::Receiver<TransportEvent>>>,
     write_port: Arc<Mutex<Option<SerialHandle>>>,
     break_asserted: bool,
+    #[cfg(windows)]
+    manual_rts: Option<bool>,
+    #[cfg(windows)]
+    manual_dtr: Option<bool>,
     #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
     open_source: OpenSource,
     stop: Arc<AtomicBool>,
@@ -339,6 +367,10 @@ impl SerialTransport {
             event_receiver: Mutex::new(Some(event_receiver)),
             write_port: Arc::new(Mutex::new(None)),
             break_asserted: false,
+            #[cfg(windows)]
+            manual_rts: None,
+            #[cfg(windows)]
+            manual_dtr: None,
             #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
             open_source: OpenSource::Ordinary,
             stop: Arc::new(AtomicBool::new(false)),
@@ -358,7 +390,12 @@ impl SerialTransport {
         reader: serialport::COMPort,
         deadline: Instant,
     ) -> (Self, Arc<WindowsSerialLease>, WindowsSerialCleanupWitness) {
-        Self::verified_port(config, Box::new(writer), Box::new(reader), deadline)
+        use std::os::windows::io::AsRawHandle;
+        let native = Some((
+            writer.as_raw_handle() as usize,
+            reader.as_raw_handle() as usize,
+        ));
+        Self::verified_port(config, Box::new(writer), Box::new(reader), native, deadline)
     }
 
     #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
@@ -366,6 +403,7 @@ impl SerialTransport {
         config: SerialConfig,
         writer: Box<dyn SerialPort>,
         reader: Box<dyn SerialPort>,
+        native: Option<(usize, usize)>,
         deadline: Instant,
     ) -> (Self, Arc<WindowsSerialLease>, WindowsSerialCleanupWitness) {
         let mut transport = Self::new(config);
@@ -376,11 +414,13 @@ impl SerialTransport {
             Some((
                 SerialHandle {
                     port: writer,
+                    native_handle: native.map(|p| p.0),
                     overlapped: None,
                     _marker: Some(marker.clone()),
                 },
                 SerialHandle {
                     port: reader,
+                    native_handle: native.map(|p| p.1),
                     overlapped: None,
                     _marker: Some(marker),
                 },
@@ -424,8 +464,8 @@ impl SerialTransport {
         }
     }
 
-    #[cfg(not(windows))]
-    fn open_port(&self) -> Result<Box<dyn SerialPort>, SerialError> {
+    #[cfg(unix)]
+    fn open_port(&self) -> Result<serialport::TTYPort, SerialError> {
         serialport::new(&self.config.port_name, self.config.baud_rate)
             .data_bits(match self.config.data_bits {
                 5 => serialport::DataBits::Five,
@@ -443,8 +483,21 @@ impl SerialTransport {
             } else {
                 serialport::StopBits::One
             })
+            .flow_control(port_flow(self.config.flow_control))
             .timeout(READ_TIMEOUT)
-            .open()
+            .open_native()
+            .and_then(|port| {
+                let got = unix_flow_mode(&port).map_err(|e| {
+                    serialport::Error::new(serialport::ErrorKind::InvalidInput, e.to_string())
+                })?;
+                if got != self.config.flow_control {
+                    return Err(serialport::Error::new(
+                        serialport::ErrorKind::InvalidInput,
+                        "serial flow control readback mismatch",
+                    ));
+                }
+                Ok(port)
+            })
             .map_err(|error| SerialError::Open {
                 port: self.config.port_name.clone(),
                 message: error.to_string(),
@@ -452,7 +505,19 @@ impl SerialTransport {
     }
 }
 
-fn apply_settings(port: &mut dyn SerialPort, cfg: &SerialConfig) -> serialport::Result<()> {
+pub(crate) fn port_flow(mode: SerialFlowControl) -> serialport::FlowControl {
+    match mode {
+        SerialFlowControl::None => serialport::FlowControl::None,
+        SerialFlowControl::XonXoff => serialport::FlowControl::Software,
+        SerialFlowControl::RtsCts => serialport::FlowControl::Hardware,
+    }
+}
+
+fn apply_settings(
+    port: &mut dyn SerialPort,
+    cfg: &SerialConfig,
+    #[cfg(unix)] fd: std::os::fd::RawFd,
+) -> serialport::Result<()> {
     use serialport::{DataBits, StopBits};
     let bits = match cfg.data_bits {
         5 => DataBits::Five,
@@ -485,6 +550,35 @@ fn apply_settings(port: &mut dyn SerialPort, cfg: &SerialConfig) -> serialport::
     if port.baud_rate()? != cfg.baud_rate {
         port.set_baud_rate(cfg.baud_rate)?;
     }
+    #[cfg(unix)]
+    {
+        // An inconsistent readback can be the result of a rejected change;
+        // explicitly restore the requested flow flags during rollback.
+        if !matches!(unix_flow::raw_flow_mode(fd), Ok(mode) if mode == cfg.flow_control) {
+            port.set_flow_control(port_flow(cfg.flow_control))?;
+        }
+        if unix_flow::raw_flow_mode(fd).map_err(|e| {
+            serialport::Error::new(serialport::ErrorKind::InvalidInput, e.to_string())
+        })? != cfg.flow_control
+        {
+            return Err(serialport::Error::new(
+                serialport::ErrorKind::InvalidInput,
+                "serial flow control readback mismatch",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if port.flow_control()? != port_flow(cfg.flow_control) {
+            port.set_flow_control(port_flow(cfg.flow_control))?;
+        }
+        if port.flow_control()? != port_flow(cfg.flow_control) {
+            return Err(serialport::Error::new(
+                serialport::ErrorKind::InvalidInput,
+                "serial flow control readback mismatch",
+            ));
+        }
+    }
     if port.baud_rate()? != cfg.baud_rate
         || port.data_bits()? != bits
         || port.parity()? != parity
@@ -499,8 +593,17 @@ fn apply_settings(port: &mut dyn SerialPort, cfg: &SerialConfig) -> serialport::
 }
 
 impl Transport for SerialTransport {
+    fn configure_serial_framing(
+        &mut self,
+        mut p: janus_core::ConnectParams,
+    ) -> Result<(), TransportError> {
+        p.flow_control = self.config.flow_control;
+        self.configure_serial(p)
+    }
+
     fn configure_serial(&mut self, p: janus_core::ConnectParams) -> Result<(), TransportError> {
         let next = SerialConfig {
+            flow_control: p.flow_control,
             port_name: p.port_name,
             baud_rate: p.baud_rate,
             data_bits: p.data_bits,
@@ -515,9 +618,41 @@ impl Transport for SerialTransport {
         }
         self.require_adopted()?;
         let mut guard = self.write_port.lock();
-        let port = guard.as_mut().ok_or(TransportError::NotOpen)?.port.as_mut();
-        if let Err(e) = apply_settings(port, &next) {
-            apply_settings(port, &self.config).map_err(|rollback| {
+        let handle = guard.as_mut().ok_or(TransportError::NotOpen)?;
+        #[cfg(windows)]
+        if let Some(raw) = handle.native_handle {
+            windows_io::configure_raw_with_lines(raw, &next, self.manual_rts, self.manual_dtr)?;
+            if next.flow_control == SerialFlowControl::RtsCts
+                || self.config.flow_control == SerialFlowControl::RtsCts
+            {
+                self.manual_rts = None;
+            }
+            self.config = next;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let fd = handle.native_fd;
+        #[cfg(unix)]
+        if !matches!(unix_flow::raw_flow_mode(fd), Ok(mode) if mode == self.config.flow_control) {
+            return Err(TransportError::Operation(
+                "serial flow control changed outside this session; cannot guarantee rollback"
+                    .into(),
+            ));
+        }
+        let port = handle.port.as_mut();
+        if let Err(e) = apply_settings(
+            port,
+            &next,
+            #[cfg(unix)]
+            fd,
+        ) {
+            apply_settings(
+                port,
+                &self.config,
+                #[cfg(unix)]
+                fd,
+            )
+            .map_err(|rollback| {
                 TransportError::Operation(format!(
                     "serial configuration failed: {e}; rollback failed: {rollback}"
                 ))
@@ -531,12 +666,34 @@ impl Transport for SerialTransport {
     fn set_serial_line(&mut self, control: SerialLineControl) -> Result<(), TransportError> {
         self.require_adopted()?;
         let mut guard = self.write_port.lock();
-        let port = guard.as_mut().ok_or(TransportError::NotOpen)?.port.as_mut();
+        let handle = guard.as_mut().ok_or(TransportError::NotOpen)?;
+        #[cfg(windows)]
+        let raw = handle.native_handle;
+        #[cfg(unix)]
+        let fd = handle.native_fd;
+        let port = handle.port.as_mut();
         let io = |e: serialport::Error| SerialError::Io(e.to_string());
         match control {
             SerialLineControl::Dtr(level) => port.write_data_terminal_ready(level),
             SerialLineControl::Rts(level) => {
-                if port.flow_control().map_err(io)? == serialport::FlowControl::Hardware {
+                if self.config.flow_control == SerialFlowControl::RtsCts {
+                    return Err(TransportError::InvalidConfiguration(
+                        "RTS is managed by hardware flow control".into(),
+                    ));
+                }
+                #[cfg(windows)]
+                let actual = match raw {
+                    Some(raw) => port_flow(
+                        windows_io::raw_flow_mode(raw)
+                            .map_err(|e| SerialError::Io(e.to_string()))?,
+                    ),
+                    None => port.flow_control().map_err(io)?,
+                };
+                #[cfg(unix)]
+                let actual = port_flow(
+                    unix_flow::raw_flow_mode(fd).map_err(|e| SerialError::Io(e.to_string()))?,
+                );
+                if actual == serialport::FlowControl::Hardware {
                     return Err(TransportError::InvalidConfiguration(
                         "RTS is managed by hardware flow control".into(),
                     ));
@@ -547,6 +704,14 @@ impl Transport for SerialTransport {
             SerialLineControl::Break(false) => port.clear_break(),
         }
         .map_err(io)?;
+        #[cfg(windows)]
+        if let SerialLineControl::Rts(level) = control {
+            self.manual_rts = Some(level);
+        }
+        #[cfg(windows)]
+        if let SerialLineControl::Dtr(level) = control {
+            self.manual_dtr = Some(level);
+        }
         if let SerialLineControl::Break(level) = control {
             self.break_asserted = level;
         }
@@ -573,6 +738,11 @@ impl Transport for SerialTransport {
         }
 
         self.stop.store(false, Ordering::Release);
+        #[cfg(windows)]
+        {
+            self.manual_rts = None;
+            self.manual_dtr = None;
+        }
         #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
         let lease = self.open_source.lease();
         #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
@@ -592,7 +762,9 @@ impl Transport for SerialTransport {
                             message: error.to_string(),
                         })?;
                     self.native_stop = Some(pair.stop);
+                    use std::os::windows::io::AsRawHandle;
                     let wrap = |(port, io): (serialport::COMPort, _)| SerialHandle {
+                        native_handle: Some(port.as_raw_handle() as usize),
                         port: Box::new(port),
                         overlapped: Some(io),
                         #[cfg(feature = "mcp-serial-configured-handoff")]
@@ -600,14 +772,21 @@ impl Transport for SerialTransport {
                     };
                     (wrap(pair.write), wrap(pair.read))
                 }
-                #[cfg(not(windows))]
+                #[cfg(unix)]
                 {
+                    use std::os::fd::AsRawFd;
                     let writer = self.open_port()?;
-                    let reader = writer.try_clone().map_err(|error| SerialError::Open {
-                        port: self.config.port_name.clone(),
-                        message: error.to_string(),
-                    })?;
-                    (SerialHandle { port: writer }, SerialHandle { port: reader })
+                    let reader = writer
+                        .try_clone_native()
+                        .map_err(|error| SerialError::Open {
+                            port: self.config.port_name.clone(),
+                            message: error.to_string(),
+                        })?;
+                    let wrap = |port: serialport::TTYPort| SerialHandle {
+                        native_fd: port.as_raw_fd(),
+                        port: Box::new(port),
+                    };
+                    (wrap(writer), wrap(reader))
                 }
             }
         };
@@ -930,6 +1109,7 @@ mod tests {
                 Box::new(Port {
                     counters: counters.clone(),
                 }),
+                None,
                 deadline,
             );
             (transport, lease, cleanup, counters)

@@ -182,7 +182,209 @@ pub(super) struct Pair {
     pub(super) stop: Arc<Stop>,
 }
 
-fn default_framing(dcb: &mut DCB, cfg: &SerialConfig) {
+// DCB bitfields: CTS output gate, DSR output/input gates, XON/XOFF,
+// and the two-bit RTS mode. DTR, fTXContinueOnXoff and unrelated fields
+// are deliberately preserved except by the existing ordinary-open defaults.
+use janus_core::SerialFlowControl;
+const FLOW_MASK: u32 = 0x334c;
+const RTS_MASK: u32 = 0x3000;
+const RTS_ENABLE: u32 = 0x1000;
+const RTS_HANDSHAKE: u32 = 0x2000;
+
+/// Transform only the explicitly managed flow fields. Preserve manual RTS
+/// in a live reconfiguration between non-hardware modes; leaving hardware
+/// hands the line back in its deasserted manual state.
+pub(crate) fn apply_flow(dcb: &mut DCB, mode: SerialFlowControl, preserve_manual_rts: bool) {
+    let previous = dcb._bitfield & FLOW_MASK;
+    let manual = if preserve_manual_rts
+        && matches!(previous & RTS_MASK, 0 | RTS_ENABLE)
+        && previous & 0x4 == 0
+    {
+        previous & RTS_MASK
+    } else {
+        0
+    };
+    dcb._bitfield = (dcb._bitfield & !FLOW_MASK)
+        | match mode {
+            SerialFlowControl::None => manual,
+            SerialFlowControl::XonXoff => manual | 0x300,
+            SerialFlowControl::RtsCts => RTS_HANDSHAKE | 0x4,
+        };
+    dcb.XonChar = 17;
+    dcb.XoffChar = 19;
+}
+
+fn decode_flow(dcb: &DCB) -> io::Result<SerialFlowControl> {
+    match dcb._bitfield & FLOW_MASK {
+        0 | RTS_ENABLE => Ok(SerialFlowControl::None),
+        0x300 | 0x1300 if (dcb.XonChar, dcb.XoffChar) == (17, 19) => Ok(SerialFlowControl::XonXoff),
+        0x2004 => Ok(SerialFlowControl::RtsCts),
+        _ => Err(io::Error::other(
+            "unsupported or inconsistent serial flow control readback",
+        )),
+    }
+}
+
+fn same_dcb(a: &DCB, b: &DCB) -> bool {
+    (
+        a.BaudRate,
+        a.ByteSize,
+        a.Parity,
+        a.StopBits,
+        a._bitfield & 0x7fff,
+    ) == (
+        b.BaudRate,
+        b.ByteSize,
+        b.Parity,
+        b.StopBits,
+        b._bitfield & 0x7fff,
+    ) && (
+        a.XonChar,
+        a.XoffChar,
+        a.ErrorChar,
+        a.EofChar,
+        a.EvtChar,
+        a.XonLim,
+        a.XoffLim,
+    ) == (
+        b.XonChar,
+        b.XoffChar,
+        b.ErrorChar,
+        b.EofChar,
+        b.EvtChar,
+        b.XonLim,
+        b.XoffLim,
+    )
+}
+
+fn read_dcb(handle: HANDLE) -> io::Result<DCB> {
+    let mut dcb = DCB {
+        DCBlength: std::mem::size_of::<DCB>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCommState(handle, &mut dcb) }.map_err(native_error)?;
+    Ok(dcb)
+}
+
+fn transact(
+    old: DCB,
+    desired: DCB,
+    mut read: impl FnMut() -> io::Result<DCB>,
+    mut write: impl FnMut(&DCB) -> io::Result<()>,
+) -> Result<(), crate::TransportError> {
+    if same_dcb(&old, &desired) {
+        return Ok(());
+    }
+    let check = |actual: DCB, expected: &DCB| {
+        if same_dcb(&actual, expected) {
+            Ok(())
+        } else {
+            Err(io::Error::other("serial settings readback mismatch"))
+        }
+    };
+    if let Err(error) = write(&desired)
+        .and_then(|_| read())
+        .and_then(|got| check(got, &desired))
+    {
+        if let Err(rollback) = write(&old)
+            .and_then(|_| read())
+            .and_then(|got| check(got, &old))
+        {
+            return Err(crate::TransportError::Operation(format!(
+                "serial configuration failed: {error}; rollback failed: {rollback}"
+            )));
+        }
+        return Err(crate::TransportError::InvalidConfiguration(
+            error.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn remember_manual_lines(dcb: &mut DCB, rts: Option<bool>, dtr: Option<bool>) {
+    // EscapeCommFunction doesn't guarantee that a subsequent GetCommState
+    // describes the last requested output level. Keep known manual levels
+    // across SetCommState and rollback; never override automatic modes.
+    if matches!(dcb._bitfield & RTS_MASK, 0 | RTS_ENABLE)
+        && dcb._bitfield & 4 == 0
+        && let Some(level) = rts
+    {
+        dcb._bitfield = (dcb._bitfield & !RTS_MASK) | if level { RTS_ENABLE } else { 0 };
+    }
+    if matches!(dcb._bitfield & 0x30, 0 | 0x10)
+        && let Some(level) = dtr
+    {
+        dcb._bitfield = (dcb._bitfield & !0x30) | if level { 0x10 } else { 0 };
+    }
+}
+
+fn change_dcb(
+    handle: HANDLE,
+    manual_rts: Option<bool>,
+    manual_dtr: Option<bool>,
+    change: impl FnOnce(&mut DCB),
+) -> Result<(), crate::TransportError> {
+    let mut old = read_dcb(handle)
+        .map_err(|err| crate::TransportError::InvalidConfiguration(err.to_string()))?;
+    remember_manual_lines(&mut old, manual_rts, manual_dtr);
+    let mut desired = old;
+    change(&mut desired);
+    transact(
+        old,
+        desired,
+        || read_dcb(handle),
+        |dcb| unsafe { SetCommState(handle, dcb) }.map_err(native_error),
+    )
+}
+
+pub(crate) fn flow_mode(port: &serialport::COMPort) -> io::Result<SerialFlowControl> {
+    decode_flow(&read_dcb(HANDLE(port.as_raw_handle()))?)
+}
+
+pub(crate) fn set_com_flow_with_lines(
+    port: &serialport::COMPort,
+    flow: SerialFlowControl,
+    manual_rts: Option<bool>,
+    manual_dtr: Option<bool>,
+) -> Result<(), crate::TransportError> {
+    change_dcb(
+        HANDLE(port.as_raw_handle()),
+        manual_rts,
+        manual_dtr,
+        |dcb| apply_flow(dcb, flow, true),
+    )
+}
+
+/// The provenance is the same live, exclusively owned COMPort, whose owner
+/// holds the writer lock for this entire call; never a reconstructed COM name.
+pub(super) fn configure_raw_with_lines(
+    raw: usize,
+    cfg: &SerialConfig,
+    manual_rts: Option<bool>,
+    manual_dtr: Option<bool>,
+) -> Result<(), crate::TransportError> {
+    change_dcb(HANDLE(raw as *mut _), manual_rts, manual_dtr, |dcb| {
+        apply_framing(dcb, cfg);
+        dcb._bitfield = (dcb._bitfield | 1) & !2;
+        if dcb.Parity != NOPARITY {
+            dcb._bitfield |= 2;
+        }
+        apply_flow(dcb, cfg.flow_control, true);
+    })
+}
+
+pub(crate) fn configure_com_port(
+    port: &serialport::COMPort,
+    cfg: &SerialConfig,
+) -> Result<(), crate::TransportError> {
+    configure_raw_with_lines(port.as_raw_handle() as usize, cfg, None, None)
+}
+
+pub(super) fn raw_flow_mode(raw: usize) -> io::Result<SerialFlowControl> {
+    decode_flow(&read_dcb(HANDLE(raw as *mut _))?)
+}
+
+pub(crate) fn apply_framing(dcb: &mut DCB, cfg: &SerialConfig) {
     dcb.BaudRate = cfg.baud_rate;
     dcb.ByteSize = cfg.data_bits;
     dcb.Parity = match cfg.parity {
@@ -195,11 +397,14 @@ fn default_framing(dcb: &mut DCB, cfg: &SerialConfig) {
     } else {
         ONESTOPBIT
     };
+}
+
+fn default_framing(dcb: &mut DCB, cfg: &SerialConfig) {
+    apply_framing(dcb, cfg);
     // Match serialport defaults: binary, no hardware/software flow, DTR/RTS
     // disabled (no extra modem line pulse), no strip-NUL/abort-on-error.
     dcb._bitfield = (dcb._bitfield & !0x7f7f) | 1 | (u32::from(dcb.Parity != NOPARITY) << 1);
-    dcb.XonChar = 17;
-    dcb.XoffChar = 19;
+    apply_flow(dcb, cfg.flow_control, false);
     dcb.ErrorChar = 0;
     dcb.EofChar = 26;
 }
@@ -243,13 +448,7 @@ pub(super) fn open(cfg: &SerialConfig) -> io::Result<Pair> {
         ..Default::default()
     };
     unsafe { GetCommState(raw(&writer), &mut applied) }.map_err(native_error)?;
-    if (
-        applied.BaudRate,
-        applied.ByteSize,
-        applied.Parity,
-        applied.StopBits,
-    ) != (dcb.BaudRate, dcb.ByteSize, dcb.Parity, dcb.StopBits)
-    {
+    if !same_dcb(&applied, &dcb) || decode_flow(&applied)? != cfg.flow_control {
         return Err(io::Error::other("serial settings readback mismatch"));
     }
     let timeouts = COMMTIMEOUTS {
@@ -327,6 +526,94 @@ mod tests {
             (4800, 7, EVENPARITY, TWOSTOPBITS)
         );
         assert_eq!(dcb._bitfield, 0x83); // Preserve fTXContinueOnXoff as serialport does.
+    }
+
+    #[test]
+    fn flow_masks_are_exact_and_manual_rts_is_not_hardware() {
+        use janus_core::SerialFlowControl::*;
+        for (mode, expected) in [(None, 0), (XonXoff, 0x300), (RtsCts, 0x2004)] {
+            let mut dcb = DCB {
+                _bitfield: 0x7fff,
+                ..Default::default()
+            };
+            apply_flow(&mut dcb, mode, false);
+            assert_eq!(dcb._bitfield & FLOW_MASK, expected);
+            assert_eq!(dcb._bitfield & !FLOW_MASK, 0x7fff & !FLOW_MASK);
+            assert_eq!(decode_flow(&dcb).unwrap(), mode);
+            assert_eq!((dcb.XonChar, dcb.XoffChar), (17, 19));
+        }
+        // serialport's Hardware mapping uses RTS_ENABLE, not RTS_HANDSHAKE.
+        let mut dcb = DCB {
+            _bitfield: 0x1004,
+            ..Default::default()
+        };
+        assert!(decode_flow(&dcb).is_err());
+        dcb._bitfield = 0x1000;
+        assert_eq!(decode_flow(&dcb).unwrap(), None);
+        apply_flow(&mut dcb, XonXoff, true);
+        assert_eq!(dcb._bitfield & FLOW_MASK, 0x1300);
+        dcb.XonChar = 0;
+        assert!(decode_flow(&dcb).is_err());
+        dcb._bitfield = 0x2004;
+        apply_flow(&mut dcb, None, true);
+        assert_eq!(dcb._bitfield & FLOW_MASK, 0);
+    }
+
+    #[test]
+    fn remembered_manual_lines_survive_configuration_and_leave_automatic_lines_alone() {
+        let mut old = DCB {
+            _bitfield: 1,
+            ..Default::default()
+        };
+        remember_manual_lines(&mut old, Some(true), Some(true));
+        assert_eq!(old._bitfield, 0x1011);
+        let mut desired = old;
+        apply_flow(&mut desired, SerialFlowControl::RtsCts, true);
+        assert_eq!(desired._bitfield, 0x2015);
+        remember_manual_lines(&mut desired, Some(false), None);
+        assert_eq!(desired._bitfield, 0x2015);
+    }
+
+    #[test]
+    fn transaction_rejects_mismatch_and_verifies_rollback() {
+        use std::cell::{Cell, RefCell};
+        let old = DCB {
+            _bitfield: 0x1001,
+            BaudRate: 9600,
+            ..Default::default()
+        };
+        let desired = DCB {
+            _bitfield: 0x2005,
+            BaudRate: 115200,
+            ..old
+        };
+        for bad_rollback in [false, true] {
+            let live = Cell::new(old);
+            let writes = RefCell::new(Vec::new());
+            let result = transact(
+                old,
+                desired,
+                || Ok(live.get()),
+                |state| {
+                    writes.borrow_mut().push(state._bitfield);
+                    let mut applied = *state;
+                    if writes.borrow().len() == 1 || bad_rollback {
+                        applied._bitfield ^= 0x04;
+                    }
+                    live.set(applied);
+                    Ok(())
+                },
+            );
+            assert_eq!(*writes.borrow(), vec![desired._bitfield, old._bitfield]);
+            assert!(matches!(
+                (bad_rollback, result),
+                (true, Err(crate::TransportError::Operation(_)))
+                    | (false, Err(crate::TransportError::InvalidConfiguration(_)))
+            ));
+            if !bad_rollback {
+                assert!(same_dcb(&old, &live.get()));
+            }
+        }
     }
 
     #[test]

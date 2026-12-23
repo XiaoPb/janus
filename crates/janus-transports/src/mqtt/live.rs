@@ -514,6 +514,7 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
             | Command::Mqtt5Subscribe(id, ..)
             | Command::Unsubscribe(id, ..)
             | Command::ConfigureSerial(id, _)
+            | Command::ConfigureSerialFraming(id, _)
             | Command::SetSerialLine(id, _)
             | Command::ReadSerialLines(id) => out.completed(id, Err(failure)),
             Command::Close => return Ok(()),
@@ -1178,6 +1179,7 @@ async fn exchange(
                 }
                 Ok(
                     Command::ConfigureSerial(id, _)
+                    | Command::ConfigureSerialFraming(id, _)
                     | Command::SetSerialLine(id, _)
                     | Command::ReadSerialLines(id),
                 ) => out.completed(id, Err(TransportError::Unsupported)),

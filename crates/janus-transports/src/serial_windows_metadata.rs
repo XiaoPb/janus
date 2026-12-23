@@ -686,11 +686,13 @@ pub(super) mod mcp_serial_identity {
             TWOSTOPBITS
         };
         // fBinary must be set; fParity tracks our explicit parity selection.
-        // Preserve inherited flow control, RTS/DTR modes and all other fields.
+        // The frozen approved flow mode controls CTS/RTS and XON/XOFF;
+        // preserve unrelated fields and DTR, and an inherited manual RTS mode.
         desired._bitfield = (desired._bitfield | 1) & !2;
         if desired.Parity != NOPARITY {
             desired._bitfield |= 2;
         }
+        crate::serial::windows_io::apply_flow(&mut desired, config.flow_control, true);
         guard()?;
         backend.write_dcb(&handle, &desired)?;
         guard()?;
@@ -701,12 +703,16 @@ pub(super) mod mcp_serial_identity {
             got.Parity,
             got.StopBits,
             got._bitfield & 0x7fff,
+            got.XonChar,
+            got.XoffChar,
         ) != (
             desired.BaudRate,
             desired.ByteSize,
             desired.Parity,
             desired.StopBits,
             desired._bitfield & 0x7fff,
+            desired.XonChar,
+            desired.XoffChar,
         ) {
             return Err(ConfigurationFailed);
         }
@@ -811,6 +817,9 @@ pub(super) mod mcp_serial_identity {
                 if self.fail == Some("mismatch") && self.calls.borrow().len() > 1 {
                     dcb.BaudRate = 1;
                 }
+                if self.fail == Some("flow mismatch") && self.calls.borrow().len() > 1 {
+                    dcb._bitfield ^= 4;
+                }
                 Ok(dcb)
             }
             fn write_dcb(&self, h: &FakeHandle, dcb: &DCB) -> Result<()> {
@@ -902,7 +911,7 @@ pub(super) mod mcp_serial_identity {
                     dcb.StopBits,
                     dcb._bitfield
                 ),
-                (9600, 7, ODDPARITY, TWOSTOPBITS, 0x1237)
+                (9600, 7, ODDPARITY, TWOSTOPBITS, 0x33)
             );
             drop(h);
             assert_eq!(drops.get(), 1);
@@ -927,6 +936,11 @@ pub(super) mod mcp_serial_identity {
                 ),
                 (Some("write"), usize::MAX, &["read", "write"][..]),
                 (Some("mismatch"), usize::MAX, &["read", "write", "read"][..]),
+                (
+                    Some("flow mismatch"),
+                    usize::MAX,
+                    &["read", "write", "read"][..],
+                ),
                 (
                     Some("timeout"),
                     usize::MAX,
@@ -959,7 +973,14 @@ pub(super) mod mcp_serial_identity {
                 if fail.is_none() && stale_after == usize::MAX {
                     assert!(out.is_ok());
                     assert_eq!(drops.get(), 0);
-                    assert_eq!(backend.dcb.get()._bitfield, 0x1235);
+                    let applied = backend.dcb.get()._bitfield;
+                    assert_eq!(applied, 0x31);
+                    // Seed 0x1234 mixes CTS gating, manual RTS enable and
+                    // input software flow. Explicit None clears all managed
+                    // flow bits, but does not touch unrelated/DTR bits.
+                    assert_eq!(applied & 0x334c, 0);
+                    assert_eq!(applied & !0x334f, 0x1234 & !0x334f);
+                    assert_eq!(applied & 0x30, 0x1234 & 0x30);
                     assert_eq!(backend.timeouts.get().ReadTotalTimeoutConstant, 50);
                 } else {
                     assert_eq!(

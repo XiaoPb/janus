@@ -1111,6 +1111,7 @@ impl AppService {
                 parity: serial.parity,
                 data_bits: serial.data_bits,
                 stop_bits: serial.stop_bits,
+                flow_control: serial.flow_control,
             },
         )
         .map_err(|e| StartFailure::new(StartFailure::socket_kind(e.kind()), rfc_server_io(e)))?;

@@ -1191,6 +1191,7 @@ fn pump_inner(
                 | Command::Mqtt5Subscribe(id, _, _)
                 | Command::Unsubscribe(id, _)
                 | Command::ConfigureSerial(id, _)
+                | Command::ConfigureSerialFraming(id, _)
                 | Command::SetSerialLine(id, _)
                 | Command::ReadSerialLines(id),
             )) => {

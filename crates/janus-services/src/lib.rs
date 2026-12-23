@@ -46,7 +46,7 @@ pub use event_bus::{
 pub use facade::{AppFacade, MockFacade, decode_hex};
 pub use janus_core::{
     ConnectParams, DeviceId, DeviceStatus, Direction, Error, LiveSource, Parity, PlotSource,
-    SerialPortInfo, SessionKey, TransportType,
+    SerialFlowControl, SerialPortInfo, SessionKey, TransportType,
 };
 pub use janus_protocols::capabilities::{Gh3220Command, GhRpcCommand};
 pub use janus_protocols::line_rules;

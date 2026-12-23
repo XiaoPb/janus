@@ -382,3 +382,145 @@ fn uart_session_line_control() {
     assert!(app.execute(a, Control::ReadSerialLines).is_err());
     app.disconnect(b.session_id).unwrap();
 }
+
+/// Actual Windows virtual pair; confirms driver acceptance/readback and exact
+/// session command results, not electrical handshake/backpressure timing.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires JANUS_TEST_PAIR=COM9:COM10 and exclusive access"]
+fn uart_flow_modes_configure_and_legacy_framing_preserves_mode() {
+    use janus_services::{Control, SerialFlowControl as Flow, SerialLineControl, TransportEvent};
+    assert_eq!(
+        std::env::var("JANUS_TEST_PAIR").as_deref(),
+        Ok("COM9:COM10")
+    );
+    let mut app = AppService::with_mode(ServiceMode::Hardware);
+    let rx = app.subscribe(EventFilter::all());
+    let config = |port: &str, flow| ConnectParams {
+        port_name: port.into(),
+        flow_control: flow,
+        ..Default::default()
+    };
+    let b = app.connect(config("COM10", Flow::None)).unwrap();
+    let b = app.session_key(b).unwrap();
+    let command = |app: &mut AppService, key, cmd| {
+        let request = app.execute(key, cmd).expect("exact live command accepted");
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.pump();
+            for message in rx.try_iter() {
+                if let AppEvent::Transport {
+                    session,
+                    event: TransportEvent::CommandCompleted { request_id, result },
+                    ..
+                } = message
+                    && session == key
+                    && request_id == request
+                {
+                    return result;
+                }
+            }
+            assert!(Instant::now() < until, "missing exact command completion");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    command(
+        &mut app,
+        b,
+        Control::SetSerialLine(SerialLineControl::Rts(true)),
+    )
+    .unwrap();
+    for mode in [Flow::None, Flow::XonXoff, Flow::RtsCts] {
+        let a = app
+            .connect(config("COM9", mode))
+            .expect("driver must accept exact requested opening mode");
+        let a = app.session_key(a).unwrap();
+        let hw = mode == Flow::RtsCts;
+        let try_rts = |app: &mut AppService, level| {
+            command(
+                app,
+                a,
+                Control::SetSerialLine(SerialLineControl::Rts(level)),
+            )
+        };
+        assert_eq!(
+            try_rts(&mut app, false).is_err(),
+            hw,
+            "manual RTS exclusivity after open {mode:?}"
+        );
+        if !hw {
+            try_rts(&mut app, true).unwrap();
+            try_rts(&mut app, false).unwrap();
+        }
+        // Legacy four-field API must preserve hardware flow even though its
+        // internal placeholder has default flow None. Explicit None below is
+        // a different command and restores manual RTS.
+        let mut framing = config("COM9", Flow::None);
+        framing.baud_rate = 57_600;
+        command(
+            &mut app,
+            a,
+            Control::ConfigureSerialFraming(framing.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            try_rts(&mut app, true).is_err(),
+            hw,
+            "legacy framing changed flow mode"
+        );
+        command(
+            &mut app,
+            a,
+            Control::ConfigureSerial(config("COM9", Flow::None)),
+        )
+        .unwrap();
+        try_rts(&mut app, true).unwrap();
+        try_rts(&mut app, false).unwrap();
+        command(&mut app, a, Control::ConfigureSerial(config("COM9", mode))).unwrap();
+        assert_eq!(
+            try_rts(&mut app, true).is_err(),
+            hw,
+            "manual RTS exclusivity after live configure"
+        );
+        let payload = format!("FLOW-{mode:?}\n");
+        app.send(a.session_id, payload.as_bytes()).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            app.pump();
+            for msg in rx.try_iter() {
+                if let AppEvent::FrameReceived { device_id, frame } = msg
+                    && device_id == b.session_id
+                    && frame.direction == Direction::Rx
+                {
+                    got.extend(frame.raw);
+                }
+            }
+            assert!(
+                Instant::now() < until,
+                "virtual pair did not deliver configured payload {mode:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(got, payload.as_bytes());
+        command(
+            &mut app,
+            a,
+            Control::ConfigureSerial(config("COM9", Flow::None)),
+        )
+        .unwrap();
+        app.disconnect(a.session_id).unwrap();
+        assert!(app.session_key(a.session_id).is_none());
+        println!(
+            "virtual flow mode {mode:?}: exact open/reconfigure/legacy-preservation/RTS arbitration and peer payload PASS"
+        );
+    }
+    command(
+        &mut app,
+        b,
+        Control::SetSerialLine(SerialLineControl::Rts(false)),
+    )
+    .unwrap();
+    app.disconnect(b.session_id).unwrap();
+    assert!(app.session_key(b.session_id).is_none());
+}
