@@ -68,7 +68,7 @@ fn terminal_stamp(at: jiff::Zoned) -> String {
 }
 
 fn terminal_dir(kind: &str, folder: &str) -> Option<PathBuf> {
-    if !matches!(kind, "uart" | "ble" | "tcp" | "rtt" | "mqtt") {
+    if !matches!(kind, "uart" | "ble" | "tcp" | "rtt" | "mqtt" | "udp") {
         return None;
     }
     Some(
@@ -142,7 +142,7 @@ impl Capture {
             port: port.to_owned(),
             directory: terminal_dir(kind, folder),
             selected: [raw, text],
-            v2: false,
+            v2: kind == "udp",
             segment: None,
             status: None,
             request_error: None,
@@ -155,7 +155,7 @@ impl Capture {
         )
     }
     pub(super) fn belongs_to(&self, kind: &str) -> bool {
-        self.kind == kind
+        self.kind == kind || self.kind == "udp" && kind == "tcp"
     }
     pub(super) fn has_attempt(&self) -> bool {
         self.status.is_some() || self.request_error.is_some()
@@ -174,7 +174,7 @@ impl Capture {
         ]
     }
     fn choose_format(&mut self, i: usize) {
-        if self.locked() {
+        if self.locked() || self.kind == "udp" {
             return;
         }
         match i {
@@ -229,6 +229,7 @@ impl Capture {
                                 .map_or((None, None), |link| link.advertised_ble_identity());
                             ble_label(name, mac)
                         }
+                        "udp" => safe_label(&session.name(), 64),
                         "tcp" | "rtt" | "mqtt" => {
                             endpoint_label(&session.profile.host, &session.profile.port, self.kind)
                         }
@@ -408,13 +409,16 @@ impl Capture {
         .into_iter()
         .enumerate()
         {
+            if self.kind == "udp" && i != 2 {
+                continue;
+            }
             let inline_peer = s.hidden_tcp_peer;
             let stamp = s.network.as_ref().and_then(|link| link.inline_selection);
             content = content.child(
                 Checkbox::new(format!("capture-{id}-{i}"))
                     .h(px(control::FORM))
                     .checked(self.checked_formats()[i])
-                    .disabled(self.locked())
+                    .disabled(self.locked() || self.kind == "udp")
                     .label(label)
                     .on_change(crate::JanusApp::window_listener(
                         cx,

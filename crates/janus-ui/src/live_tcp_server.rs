@@ -165,7 +165,8 @@ pub(super) struct ServerUi {
     error: Option<ListenerStartReason>,
     rows: BTreeMap<u64, ListenerRow>,
     list: Option<Entity<ListState<ServerList>>>,
-    mode_focus: Option<[FocusHandle; 4]>,
+    mode_focus: Option<[FocusHandle; 5]>,
+    udp: bool,
 }
 
 impl ServerUi {
@@ -173,6 +174,7 @@ impl ServerUi {
         self.server = mode == 1;
         self.rfc_client = mode == 2;
         self.rfc_server = mode == 3;
+        self.udp = mode == 4;
         self.error = None;
     }
 
@@ -264,6 +266,9 @@ impl ServerUi {
         true
     }
 
+    pub(super) fn udp_selected(&self) -> bool {
+        self.udp
+    }
     pub(super) fn rfc_client_selected(&self) -> bool {
         self.rfc_client
     }
@@ -763,6 +768,9 @@ impl JanusApp {
             return;
         };
         let already_rfc_server = net.tcp_server.rfc_server;
+        if net.tcp_server.udp_selected() != (mode == 4) {
+            net.errors.remove(&Route::Tcp);
+        }
         net.tcp_server.select_mode(mode);
         if mode == 3 && !already_rfc_server {
             net.rfc_server.refresh(&self.service);
@@ -787,7 +795,9 @@ impl JanusApp {
             return client(cx);
         };
         let busy = net.busy.contains(&Route::Tcp);
-        let selected = if net.tcp_server.rfc_server {
+        let selected = if net.tcp_server.udp_selected() {
+            4
+        } else if net.tcp_server.rfc_server {
             3
         } else if net.tcp_server.rfc_client {
             2
@@ -814,6 +824,7 @@ impl JanusApp {
             ("RFC 2217 服务端", "RFC 2217 server", IconId::Uart),
         ]
         .into_iter()
+        .chain([("UDP", "UDP", IconId::Tcp)])
         .enumerate()
         {
             let label = if en { eng } else { zh };
@@ -843,9 +854,9 @@ impl JanusApp {
                         }
                         let to = match ev.keystroke.key.as_str() {
                             "up" => mode.saturating_sub(1),
-                            "down" => (mode + 1).min(3),
+                            "down" => (mode + 1).min(4),
                             "home" => 0,
-                            "end" => 3,
+                            "end" => 4,
                             "enter" | "space" => mode,
                             _ => return,
                         };
@@ -892,7 +903,9 @@ impl JanusApp {
         if net.history_error && !net.tcp_server.rfc_server && !net.tcp_server.rfc_client {
             body = body.child(text(history::unavailable(en), t.danger));
         }
-        if net.tcp_server.rfc_server || net.tcp_server.rfc_client {
+        if net.tcp_server.udp_selected() {
+            body = body.child(super::udp::form(self, t, cx));
+        } else if net.tcp_server.rfc_server || net.tcp_server.rfc_client {
             body = body.child(super::rfc2217::form(self, t, net.tcp_server.rfc_server, cx));
         } else if !net.tcp_server.server {
             if !busy
@@ -1666,7 +1679,7 @@ fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
         ui.mock.sessions[&peer.session_id].effective_encoding(),
         TerminalEncoding::Gbk
     );
-    for mode in [0, 2, 3, 1] {
+    for mode in [0, 2, 3, 4, 1] {
         servers.select_mode(mode);
         assert_eq!(servers.rows[&id].endpoint, addr);
         assert_eq!(servers.rows[&id].peers.len(), 1);
@@ -2005,4 +2018,189 @@ fn inline_tcp_selection_routes_real_loopback_both_ways_and_rejects_stale_targets
     assert!(!ui.mcp_tcp_sessions().iter().any(|(key, _)| *key == a_key));
     assert!(ui.mcp_tcp_sessions().iter().any(|(key, _)| *key == b_key));
     service.stop_tcp_listener(id).unwrap();
+}
+
+/// Actual UDP sockets and production connect/send/receive UI, rendered in an
+/// isolated GPUI window. The test never uses the installed app's history.
+#[cfg(all(test, feature = "fixture-driver"))]
+#[gpui_kit::test]
+fn udp_same_tcp_workspace_binds_renders_and_sends_real_datagrams(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{Entity, IntoElement, ParentElement, Render, Styled, VisualTestContext};
+    use std::{
+        net::UdpSocket,
+        time::{Duration, Instant},
+    };
+
+    struct Probe {
+        owner: Entity<JanusApp>,
+    }
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            let view = self.owner.update(cx, |app, cx| {
+                app.with_page_context(|context| app.render_device_workspace(context.tokens, cx))
+            });
+            div().size_full().child(view)
+        }
+    }
+    let peer_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer_a
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let a = peer_a.local_addr().unwrap();
+    let b = peer_b.local_addr().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, visual) = cx.add_window_view(|w, cx| {
+        let owner = cx.new(|cx| {
+            JanusApp::new(
+                w,
+                cx,
+                janus_services::AppService::with_mode(janus_services::ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        });
+        Probe { owner }
+    });
+    let owner = visual.update(|_, cx| probe.read(cx).owner.clone());
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(!window.painted_quads().is_empty());
+        });
+    };
+    visual.update(|w, cx| {
+        owner.update(cx, |app, cx| {
+            // Replace only this fixture's initially isolated mock service.
+            app.service = janus_services::AppService::new();
+            app.events = app.service.subscribe(janus_services::EventFilter::all());
+            let (writer, _results) = history::Writer::new(scratch.path().to_owned()).unwrap();
+            app.devices_ui.network = Some(Network {
+                history: Some(history::History::default()),
+                history_writer: Some(writer),
+                ..Default::default()
+            });
+            app.goto(Route::Tcp);
+            app.sync_network(w, cx);
+            app.select_tcp_entry_mode(4, w, cx);
+            let net = app.devices_ui.network.as_mut().unwrap();
+            assert!(net.tcp_server.udp_selected());
+            net.udp.as_mut().unwrap().select(
+                history::Udp {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    peer: Some(a),
+                    fixed: false,
+                },
+                w,
+                cx,
+            );
+        });
+    });
+    draw(visual); // The form is on the existing TCP page.
+    visual.update(|_, cx| {
+        owner.update(cx, |app, cx| app.connect_network(Route::Tcp, false, cx));
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    let (key, bind) = loop {
+        visual.run_until_parked();
+        let opened = visual.update(|_, cx| {
+            let app = owner.read(cx);
+            let id = app.devices_ui.active_tab("tcp")?;
+            let s = app.devices_ui.mock.sessions.get(&id)?;
+            let link = s.network.as_ref()?;
+            Some((link.key, link.udp?.bind))
+        });
+        if let Some(v) = opened {
+            break v;
+        }
+        assert!(
+            Instant::now() < until,
+            "production UDP bind did not open a TCP workspace tab"
+        );
+        std::thread::yield_now();
+    };
+    assert_ne!(bind.port(), 0);
+    // An actual binary packet and an actual zero-length packet arrive from
+    // different sources. The explicit TX destination remains the first peer.
+    peer_a.send_to(&[0, 255], bind).unwrap();
+    peer_b.send_to(&[], bind).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let complete = visual.update(|_, cx| {
+            owner.update(cx, |app, _cx| {
+                app.service.dispatch_ready();
+                app.drain_event_slice(Instant::now(), Instant::now());
+                let s = &app.devices_ui.mock.sessions[&key.session_id];
+                s.rx_messages == 2
+            })
+        });
+        if complete {
+            break;
+        }
+        assert!(Instant::now() < until, "real datagrams not displayed");
+        std::thread::yield_now();
+    }
+    visual.update(|w, cx| {
+        owner.update(cx, |app, _cx| {
+            let s = &app.devices_ui.mock.sessions[&key.session_id];
+            assert_eq!(s.kind, "udp");
+            assert_eq!((s.rx_messages, s.rx), (2, 2));
+            assert!(
+                s.lines
+                    .iter()
+                    .any(|l| l.route == a.to_string() && l.data == vec![0, 255])
+            );
+            assert!(
+                s.lines
+                    .iter()
+                    .any(|l| l.route == b.to_string() && l.data.is_empty())
+            );
+            assert_eq!(s.network.as_ref().unwrap().udp_peer(), Some(a));
+            app.send_empty_udp(key.session_id, key.epoch, w);
+        });
+    });
+    let mut one = [0u8; 1];
+    assert_eq!(peer_a.recv_from(&mut one).unwrap(), (0, bind));
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let complete = visual.update(|_, cx| {
+            owner.update(cx, |app, _| {
+                app.service.dispatch_ready();
+                app.drain_event_slice(Instant::now(), Instant::now());
+                app.devices_ui.mock.sessions[&key.session_id].tx_packets == 1
+            })
+        });
+        if complete {
+            break;
+        }
+        assert!(Instant::now() < until, "empty TX completion not displayed");
+        std::thread::yield_now();
+    }
+    for language in [Language::English, Language::SimplifiedChinese] {
+        visual.update(|w, cx| {
+            owner.update(cx, |app, cx| {
+                app.language = language;
+                app.sync_network(w, cx);
+                assert_eq!(app.devices_ui.active_tab("tcp"), Some(key.session_id));
+            });
+        });
+        draw(visual);
+    }
+    visual.update(|_, cx| {
+        owner.update(cx, |app, _| {
+            app.service.request_disconnect(key).unwrap();
+            // Joining just this scratch history writer proves nothing wrote into
+            // the real profile path, and lets the temporary directory clean up.
+            app.devices_ui
+                .network
+                .as_mut()
+                .unwrap()
+                .history_writer
+                .take();
+        });
+    });
+    assert_eq!(history::History::load(scratch.path()).unwrap().udp.len(), 1);
 }

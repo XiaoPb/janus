@@ -379,6 +379,33 @@ pub(super) fn rows(
                 Profile::flow_label(p.flow_control, en).to_owned(),
             ),
         ],
+        ("udp", _) => s
+            .network
+            .as_ref()
+            .and_then(|l| l.udp)
+            .map_or_else(Vec::new, |u| {
+                vec![
+                    (
+                        l("\u{672c}\u{5730}\u{5730}\u{5740}", "Local bind"),
+                        u.bind.to_string(),
+                    ),
+                    (
+                        l("\u{53d1}\u{9001}\u{76ee}\u{6807}", "Send target"),
+                        u.peer
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| l("\u{672a}\u{8bbe}\u{7f6e}", "Not set").into()),
+                    ),
+                    (
+                        l("\u{6a21}\u{5f0f}", "Mode"),
+                        if u.fixed {
+                            l("\u{56fa}\u{5b9a}\u{5bf9}\u{7aef}", "Fixed peer")
+                        } else {
+                            l("\u{591a}\u{6e90}\u{76d1}\u{542c}", "Multi-source listener")
+                        }
+                        .into(),
+                    ),
+                ]
+            }),
         ("tcp", _) => {
             let mut fields = vec![
                 (l("主机", "Host"), s.profile.host.clone()),

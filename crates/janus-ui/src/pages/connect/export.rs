@@ -132,12 +132,9 @@ fn save(
     if app.searching
         || app.is_mock()
         || app.devices_ui.active_terminal_id(kind) != Some(id)
-        || !app
-            .devices_ui
-            .mock
-            .sessions
-            .get(&id)
-            .is_some_and(|s| s.hardware && s.kind == kind && s.epoch == epoch && s.panel.is_none())
+        || !app.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+            s.hardware && s.workspace_kind() == kind && s.epoch == epoch && s.panel.is_none()
+        })
     {
         return;
     }
@@ -196,7 +193,7 @@ fn save(
                 .mock
                 .sessions
                 .get(&id)
-                .is_some_and(|s| s.kind == kind && s.epoch == epoch)
+                .is_some_and(|s| s.workspace_kind() == kind && s.epoch == epoch)
                 && let Some(f) = app.devices_ui.fields.get_mut(&id)
                 && f.tools.export == State::Saving
             {

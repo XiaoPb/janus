@@ -157,7 +157,7 @@ title_bar_close: 关闭
 module_home: 主页
 module_uart: 串口
 module_ble: BLE
-module_tcp: TCP
+module_tcp: TCP / UDP
 module_rtt: RTT
 module_mqtt: MQTT
 module_protocols: 设备协议

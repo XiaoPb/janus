@@ -244,7 +244,7 @@ impl Owner {
         Self {
             id: s.id,
             epoch: s.epoch,
-            kind: s.kind,
+            kind: s.workspace_kind(),
             inline: s.hidden_tcp_peer,
             stamp: s.network.as_ref().and_then(|link| link.inline_selection),
         }

@@ -9,7 +9,7 @@ const COLLAPSE_SLOP: f32 = space::XL;
 const DIVIDER: f32 = space::SM;
 
 pub(super) fn supported(kind: &str) -> bool {
-    matches!(kind, "uart" | "ble" | "tcp" | "rtt")
+    matches!(kind, "uart" | "ble" | "tcp" | "rtt" | "udp")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -304,7 +304,11 @@ pub(super) fn layout(
     spec: PanelSpec<'_>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let (kind, id, epoch) = (spec.session.kind, spec.session.id, spec.session.epoch);
+    let (kind, id, epoch) = (
+        spec.session.workspace_kind(),
+        spec.session.id,
+        spec.session.epoch,
+    );
     let t = spec.tokens;
     let expanded = sections.is_some();
     let sidebar = sections.map(|sections| render_panel(sections, &spec, cx));

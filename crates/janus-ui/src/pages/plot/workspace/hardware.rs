@@ -74,7 +74,9 @@ impl DeviceWave {
         if self.projection_pending
             && s.dropped > 0
             && !s.records.iter().any(|row| {
-                row.route == self.feed.route && row.seq > self.feed.cursor && !row.fields.is_empty()
+                self.feed.accepts_route(&row.route)
+                    && row.seq > self.feed.cursor
+                    && !row.fields.is_empty()
             })
         {
             self.flush_deferred_projection(doc);
@@ -218,6 +220,18 @@ impl Feed {
             snapshot(name, &self.series)
         }
     }
+    fn accepts_route(&self, route: &str) -> bool {
+        if self.binding.transport != janus_services::TransportType::Udp {
+            return route == self.route;
+        }
+        // This snapshot already carries the exact StreamBinding/epoch.
+        // UDP records additionally retain the actual peer for each row.
+        self.route == "udp/rx"
+            && route
+                .strip_prefix("udp/")
+                .and_then(|s| s.strip_suffix("/rx"))
+                .is_some_and(|peer| peer.parse::<std::net::SocketAddr>().is_ok())
+    }
     fn consume_wave(&mut self, s: ProtocolSnapshot) {
         if s.binding != self.binding || s.cursor < self.cursor {
             return;
@@ -226,7 +240,7 @@ impl Feed {
             self.wave.rows.clear();
         }
         for row in s.records {
-            if row.route == self.route && row.seq > self.cursor && !row.fields.is_empty() {
+            if self.accepts_route(&row.route) && row.seq > self.cursor && !row.fields.is_empty() {
                 if self.wave.rows.len() >= 8192 {
                     self.wave.rows.pop_front();
                 }
@@ -244,7 +258,7 @@ impl Feed {
             self.wave.rows.clear();
         }
         for r in s.records {
-            if r.route != self.route || r.seq <= self.cursor {
+            if !self.accepts_route(&r.route) || r.seq <= self.cursor {
                 continue;
             }
             if janus_services::is_waveform(self.binding.protocol.id) {
@@ -1014,6 +1028,62 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> Option<AnyElem
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn udp_snapshot_routes_preserve_separate_peer_fields() {
+        let binding = StreamBinding {
+            transport: janus_services::TransportType::Udp,
+            device_id: 42,
+            generation: 1,
+            protocol: ProtocolDescriptor {
+                id: "wave-text",
+                version: 1,
+                name: "Wave Text",
+                max_frame_bytes: 4096,
+            },
+        };
+        let mut feed = Feed {
+            binding,
+            route: "udp/rx".into(),
+            cursor: 0,
+            series: ChannelSeries::new(8),
+            wave: Default::default(),
+            stale: false,
+        };
+        let row = |seq, peer: &str, route: String| janus_services::ProtocolRecord {
+            gh: None,
+            metadata: vec![],
+            seq,
+            time_ms: seq,
+            route,
+            fields: vec![(format!("{peer}/ch0"), seq as f64)],
+            text: vec![],
+        };
+        let a = "127.0.0.1:3210";
+        let b = "[::1]:3211";
+        feed.consume_wave(ProtocolSnapshot {
+            binding,
+            cursor: 3,
+            dropped: 0,
+            records: vec![
+                row(1, a, format!("udp/{a}/rx")),
+                row(2, b, format!("udp/{b}/rx")),
+                row(3, a, "tcp/rx".into()),
+            ],
+            fields: vec![],
+            errors: 0,
+            replies: 0,
+            unknown: 0,
+            unmatched: 0,
+        });
+        assert_eq!(feed.wave.rows.len(), 2);
+        assert_eq!(feed.wave.names, [format!("{a}/ch0"), format!("{b}/ch0")]);
+        let data = wave_data(&feed.wave);
+        assert_eq!(data.values[0], vec![Some(1.), None]);
+        assert_eq!(data.values[1], vec![None, Some(2.)]);
+        assert!(!feed.accepts_route("udp/not-a-peer/rx"));
+        assert!(!feed.accepts_route("udp/127.0.0.1:3210/tx"));
+    }
+
     #[test]
     fn paused_device_wave_does_not_materialize_pending_data() {
         let binding = StreamBinding {

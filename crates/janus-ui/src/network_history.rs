@@ -11,6 +11,9 @@ use std::{
 
 const FILE: &str = "network-history-v1.json";
 const LOCK: &str = "network-history-v1.lock";
+const UDP_FILE: &str = "network-udp-history-v1.json";
+const UDP_MAX_RECORDS: usize = 128;
+const UDP_BYTES: u64 = 64 * 1024;
 const BYTES: u64 = 8 * 1024 * 1024;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -39,6 +42,7 @@ pub(super) struct Broker {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Completed {
+    Udp(Udp),
     Client(Client),
     Listener(SocketAddr),
     Broker(Broker),
@@ -96,6 +100,12 @@ impl Drop for Writer {
 #[derive(Default, Debug, Eq, PartialEq, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct History {
+    // The legacy disk schema remains byte-for-byte compatible. UDP has a
+    // separate strict versioned file so downgrades can still load history.
+    #[serde(skip)]
+    pub udp: Vec<Udp>,
+    #[serde(skip)]
+    pub udp_error: bool,
     pub clients: Vec<Client>,
     pub listeners: Vec<SocketAddr>,
     pub brokers: Vec<Broker>,
@@ -106,6 +116,13 @@ pub(super) struct History {
 struct FileData {
     version: u16,
     history: History,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct UdpFileData {
+    version: u16,
+    records: Vec<Udp>,
 }
 
 pub(super) fn unavailable(en: bool) -> &'static str {
@@ -221,6 +238,33 @@ impl Broker {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Udp {
+    pub bind: SocketAddr,
+    pub peer: Option<SocketAddr>,
+    pub fixed: bool,
+}
+impl Udp {
+    fn valid(&self) -> bool {
+        super::udp::config(
+            &self.bind.to_string(),
+            &self.peer.map(|v| v.to_string()).unwrap_or_default(),
+            self.fixed,
+        )
+        .is_some()
+    }
+    pub(super) fn caption(&self) -> String {
+        format!(
+            "{} {}{}",
+            self.bind,
+            if self.fixed { "↔" } else { "→" },
+            self.peer
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into())
+        )
+    }
+}
 impl History {
     fn valid(&self) -> bool {
         self.clients.iter().all(Client::valid)
@@ -232,23 +276,52 @@ impl History {
     }
 
     pub fn load(root: &Path) -> io::Result<Self> {
-        let path = root.join(FILE);
-        match fs::symlink_metadata(&path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+        let mut history = Self::load_base(root)?;
+        match Self::load_udp(root) {
+            Ok(records) => history.udp = records,
+            Err(_) => history.udp_error = true,
+        }
+        Ok(history)
+    }
+
+    fn read_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
-            Ok(m) if !m.is_file() || m.len() > BYTES => return Err(invalid()),
+            Ok(m) if !m.is_file() || m.len() > limit => return Err(invalid()),
             _ => {}
         }
         let mut bytes = Vec::new();
-        File::open(path)?.take(BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > BYTES {
+        File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
             return Err(invalid());
         }
+        Ok(Some(bytes))
+    }
+
+    fn load_base(root: &Path) -> io::Result<Self> {
+        let Some(bytes) = Self::read_bounded(&root.join(FILE), BYTES)? else {
+            return Ok(Self::default());
+        };
         let file: FileData = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         if file.version != 1 || !file.history.valid() {
             return Err(invalid());
         }
         Ok(file.history)
+    }
+
+    fn load_udp(root: &Path) -> io::Result<Vec<Udp>> {
+        let Some(bytes) = Self::read_bounded(&root.join(UDP_FILE), UDP_BYTES)? else {
+            return Ok(Vec::new());
+        };
+        let file: UdpFileData = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if file.version != 1
+            || file.records.len() > UDP_MAX_RECORDS
+            || !file.records.iter().all(Udp::valid)
+        {
+            return Err(invalid());
+        }
+        Ok(file.records)
     }
 
     pub fn local() -> io::Result<Self> {
@@ -285,6 +358,22 @@ impl History {
         // Re-read after acquiring the lock rather than overwrite newer entries.
         let mut updated = Self::load(root)?;
         match completed {
+            Completed::Udp(v) => {
+                // Never overwrite a corrupt UDP file or touch the old TCP/MQTT file.
+                if updated.udp_error || !v.valid() {
+                    return Err(invalid());
+                }
+                prepend(&mut updated.udp, v);
+                updated.udp.truncate(UDP_MAX_RECORDS);
+                let data = UdpFileData {
+                    version: 1,
+                    records: updated.udp.clone(),
+                };
+                let bytes = serde_json::to_vec_pretty(&data).map_err(io::Error::other)?;
+                Self::write_atomic(root, UDP_FILE, UDP_BYTES, &bytes)?;
+                *self = updated;
+                return Ok(());
+            }
             Completed::Client(mut v) => {
                 v.normalize();
                 prepend(&mut updated.clients, v);
@@ -303,22 +392,27 @@ impl History {
             history: updated,
         };
         let bytes = serde_json::to_vec_pretty(&data).map_err(io::Error::other)?;
-        if bytes.len() as u64 > BYTES {
+        Self::write_atomic(root, FILE, BYTES, &bytes)?;
+        *self = data.history;
+        Ok(())
+    }
+
+    fn write_atomic(root: &Path, filename: &str, limit: u64, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() as u64 > limit {
             return Err(invalid());
         }
         let temporary = root.join(format!(
-            ".{FILE}.{}.{}.tmp",
+            ".{filename}.{}.{}.tmp",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         let mut file = File::create_new(&temporary)?;
-        let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+        let result = file.write_all(bytes).and_then(|_| file.sync_all());
         drop(file);
-        if let Err(err) = result.and_then(|_| fs::rename(&temporary, root.join(FILE))) {
+        if let Err(err) = result.and_then(|_| fs::rename(&temporary, root.join(filename))) {
             let _ = fs::remove_file(&temporary);
             return Err(err);
         }
-        *self = data.history;
         Ok(())
     }
 }
@@ -350,6 +444,56 @@ mod tests {
             keep_alive: 60,
             mqtt5_session_expiry: 0,
         }
+    }
+
+    #[test]
+    fn udp_history_is_separate_and_round_trips_ephemeral_bind() {
+        let root = scratch();
+        let mut h = History::default();
+        let udp = Udp {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            peer: Some("127.0.0.1:55".parse().unwrap()),
+            fixed: true,
+        };
+        let client = Client {
+            host: "example.invalid".into(),
+            port: 5000,
+        };
+        h.remember(&root, Completed::Client(client.clone()))
+            .unwrap();
+        let original = fs::read(root.join(FILE)).unwrap();
+        h.remember(&root, Completed::Udp(udp.clone())).unwrap();
+        h.remember(&root, Completed::Udp(udp.clone())).unwrap();
+        assert_eq!(History::load(&root).unwrap().udp, vec![udp.clone()]);
+        assert_eq!(h.clients, vec![client.clone()]);
+        assert_eq!(fs::read(root.join(FILE)).unwrap(), original);
+        assert!(root.join(UDP_FILE).is_file());
+        // A bad new file cannot erase old valid history or be silently replaced.
+        let bad = br#"{"version":1,"records":[],"unknown":true}"#;
+        fs::write(root.join(UDP_FILE), bad).unwrap();
+        let reopened = History::load(&root).unwrap();
+        assert_eq!(reopened.clients, vec![client]);
+        assert!(reopened.udp.is_empty() && reopened.udp_error);
+        assert!(h.remember(&root, Completed::Udp(udp)).is_err());
+        assert_eq!(fs::read(root.join(FILE)).unwrap(), original);
+        h.remember(
+            &root,
+            Completed::Listener("127.0.0.1:9000".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join(UDP_FILE)).unwrap(), bad);
+        assert!(h.udp_error);
+        fs::remove_file(root.join(FILE)).unwrap();
+        fs::remove_file(root.join(UDP_FILE)).unwrap();
+        fs::remove_file(root.join(LOCK)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn base_history_schema_does_not_import_combined_udp_field() {
+        let combined =
+            br#"{"version":1,"history":{"clients":[],"listeners":[],"brokers":[],"udp":[]}}"#;
+        assert!(serde_json::from_slice::<FileData>(combined).is_err());
     }
 
     #[test]

@@ -66,7 +66,7 @@ impl<'a> LogDecoder<'a> {
                 .codec()
                 .new_decoder_without_bom_handling()
         });
-        let final_chunk = s.kind == "mqtt" || row.data.len() > VIEW_BYTES;
+        let final_chunk = matches!(s.kind, "mqtt" | "udp") || row.data.len() > VIEW_BYTES;
         let input = &row.data[..row.data.len().min(VIEW_BYTES)];
         self.text
             .reserve(decoder.max_utf8_buffer_length(input.len()).unwrap());
@@ -144,6 +144,9 @@ pub(super) fn filtered_rows(
                         let key = (row.tx, row.gatt, row.route.as_str());
                         visible.clear();
                         colors.clear();
+                        if s.kind == "udp" {
+                            ansi.remove(&key);
+                        }
                         ansi.entry(key).or_default().append(
                             &normalized,
                             false,
@@ -191,7 +194,9 @@ fn project(
         if !s.rx_only {
             line.push_str(if row.tx { "TX  " } else { "RX  " });
         }
-        if matches!(s.kind, "ble" | "mqtt") || s.kind == "rtt" && row.route.starts_with("Up ") {
+        if matches!(s.kind, "ble" | "mqtt" | "udp")
+            || s.kind == "rtt" && row.route.starts_with("Up ")
+        {
             // Translate only the synthetic RX suffix, never topic names, TX or payload bytes.
             let suffix = (english && s.kind == "mqtt" && !row.tx)
                 .then(|| row.route.rsplit_once(" · "))
@@ -209,7 +214,13 @@ fn project(
             }
         }
         let header = line.len();
-        if s.display_hex {
+        if s.kind == "udp" && row.data.is_empty() {
+            line.push_str(if english {
+                "<empty datagram>"
+            } else {
+                "<\u{7a7a}\u{6570}\u{636e}\u{62a5}>"
+            });
+        } else if s.display_hex {
             for (j, b) in row.data.iter().take(VIEW_BYTES / 3 + 1).enumerate() {
                 if j != 0 {
                     line.push(' ');
@@ -261,6 +272,9 @@ fn project(
                         let key = (hidden.tx, hidden.gatt, hidden.route.as_str());
                         scratch.clear();
                         scratch_colors.clear();
+                        if s.kind == "udp" {
+                            streams.remove(&key);
+                        }
                         streams
                             .entry(key)
                             .or_insert_with(terminal_ansi::Stream::default)
@@ -273,7 +287,7 @@ fn project(
         if i != 0 {
             result.text.push('\n');
         }
-        if s.display_hex || header > line.len() {
+        if s.display_hex || header > line.len() || s.kind == "udp" && row.data.is_empty() {
             result.text.push_str(&line);
             continue;
         }
@@ -281,6 +295,9 @@ fn project(
         let key = (row.tx, row.gatt, row.route.as_str());
         let content = logical_text(decoder.decode(s, row));
         if s.ansi {
+            if s.kind == "udp" {
+                streams.remove(&key);
+            }
             streams
                 .entry(key)
                 .or_insert_with(terminal_ansi::Stream::default)

@@ -49,7 +49,7 @@ impl Source {
         let kind = match self.binding.transport {
             TransportType::Serial => return app.live_configs.get(&id).map(|c| c.port_name.clone()),
             TransportType::BleNative | TransportType::BleAt => "ble",
-            TransportType::Tcp => "tcp",
+            TransportType::Tcp | TransportType::Udp => "tcp",
             TransportType::Rtt => "rtt",
             TransportType::Mqtt => "mqtt",
             TransportType::CsvReplay => return None,
@@ -79,6 +79,7 @@ fn transport(kind: TransportType) -> &'static str {
         TransportType::BleNative => "BLE",
         TransportType::BleAt => "BLE AT",
         TransportType::Tcp => "TCP",
+        TransportType::Udp => "UDP",
         TransportType::Mqtt => "MQTT",
         TransportType::Rtt => "RTT",
         TransportType::CsvReplay => "CSV",

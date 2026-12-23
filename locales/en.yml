@@ -157,7 +157,7 @@ title_bar_close: Close
 module_home: Home
 module_uart: Serial
 module_ble: BLE
-module_tcp: TCP
+module_tcp: TCP / UDP
 module_rtt: RTT
 module_mqtt: MQTT
 module_protocols: Protocols

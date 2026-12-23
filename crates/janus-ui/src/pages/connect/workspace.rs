@@ -422,7 +422,7 @@ impl DeviceWorkspace {
     // A delayed backdrop click must never close another panel or confirm a discard.
     fn can_dismiss_backdrop(&self, id: u64, epoch: u64, panel: Panel) -> bool {
         self.mock.sessions.get(&id).is_some_and(|s| {
-            self.active_terminal_id(s.kind) == Some(id)
+            self.active_terminal_id(s.workspace_kind()) == Some(id)
                 && s.epoch == epoch
                 && s.panel == Some(panel)
                 && !(panel == Panel::Config && s.discard)
@@ -511,7 +511,7 @@ impl DeviceWorkspace {
         self.mock
             .sessions
             .values()
-            .filter(|s| s.hardware && s.online && !s.hidden_tcp_peer)
+            .filter(|s| s.hardware && s.online && !s.hidden_tcp_peer && s.kind != "udp")
             .filter_map(|s| {
                 let key = service
                     .session_key(s.id)
@@ -540,7 +540,9 @@ impl DeviceWorkspace {
         self.mock
             .sessions
             .values()
-            .filter(|s| s.kind == kind && !s.hidden_tcp_peer && (!online_only || s.online))
+            .filter(|s| {
+                s.workspace_kind() == kind && !s.hidden_tcp_peer && (!online_only || s.online)
+            })
             .map(|s| (s.id, tcp_tab_label(s, language)))
             .collect()
     }
@@ -662,7 +664,12 @@ impl DeviceWorkspace {
     }
 
     pub fn select_tab(&mut self, kind: &str, id: Option<u64>) {
-        if id.is_none_or(|id| self.mock.sessions.get(&id).is_some_and(|s| s.kind == kind)) {
+        if id.is_none_or(|id| {
+            self.mock
+                .sessions
+                .get(&id)
+                .is_some_and(|s| s.workspace_kind() == kind)
+        }) {
             self.mock.land.entry(kind.into()).or_default().active = id
         }
     }
@@ -763,7 +770,12 @@ impl DeviceWorkspace {
     }
     /// A menu can outlive its session. Never open another active tab by fallback.
     pub(crate) fn open_record_target(&mut self, kind: &str, id: u64) -> bool {
-        if self.mock.sessions.get(&id).is_none_or(|s| s.kind != kind) {
+        if self
+            .mock
+            .sessions
+            .get(&id)
+            .is_none_or(|s| s.workspace_kind() != kind)
+        {
             return false;
         }
         self.select_tab(kind, Some(id));
@@ -784,7 +796,7 @@ impl DeviceWorkspace {
         self.mock
             .sessions
             .values()
-            .filter(|s| s.online && s.kind == kind)
+            .filter(|s| s.online && s.workspace_kind() == kind)
             .count()
     }
     pub(crate) fn collapsed_uart_modem_indicators(
@@ -813,7 +825,7 @@ impl DeviceWorkspace {
         self.mock
             .sessions
             .get(&id)
-            .filter(|s| s.kind == kind)
+            .filter(|s| s.workspace_kind() == kind)
             .map_or_else(String::new, |s| status_config::rx_summary(s, total, en))
     }
     pub fn status(&self, kind: &str, language: Language) -> String {
@@ -910,7 +922,7 @@ impl DeviceWorkspace {
         );
     }
     fn create_fields(&mut self, fixture: &Session, w: &mut Window, cx: &mut Cx<'_>) {
-        let (id, k, idx) = (fixture.id, fixture.kind, fixture.target);
+        let (id, k, idx) = (fixture.id, fixture.workspace_kind(), fixture.target);
         let draft = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .auto_grow(1, COMPOSER_MAX_ROWS)
@@ -1037,7 +1049,7 @@ impl DeviceWorkspace {
             id,
             Fields {
                 tcp_next: (fixture.hardware
-                    && k == "tcp"
+                    && fixture.kind == "tcp"
                     && !fixture.hidden_tcp_peer
                     && !fixture.network.as_ref().is_some_and(|link| link.rtt_bridge))
                 .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
@@ -1209,7 +1221,12 @@ impl DeviceWorkspace {
             Action::StartRepeat => {
                 if f.repeat_open
                     && f.repeat.is_none()
-                    && self.mock.land.get(s.kind).and_then(|l| l.active) == Some(id)
+                    && self
+                        .mock
+                        .land
+                        .get(s.workspace_kind())
+                        .and_then(|l| l.active)
+                        == Some(id)
                 {
                     f.repeat = repeat::Run::start(
                         s,
@@ -1580,6 +1597,9 @@ enum Action {
     SaveFail,
 }
 fn tcp_tab_label(s: &Session, language: Language) -> String {
+    if s.kind == "udp" {
+        return s.name().to_owned();
+    }
     if s.kind == "tcp" {
         if let Some(endpoint) = &s.listener_name {
             return format!("Server {endpoint}");
@@ -1686,6 +1706,26 @@ fn rtt_and_tcp_keep_separate_tab_routes() {
             .collect::<Vec<_>>(),
         vec![1]
     );
+}
+
+#[test]
+fn udp_display_keeps_empty_datagrams_and_distinct_sources() {
+    let mut s = Session::new(71, "udp", 0);
+    s.stamp = false;
+    s.ingest(1, false, vec![], 1, "127.0.0.1:11".into());
+    s.ingest(1, false, vec![0xff], 2, "127.0.0.1:12".into());
+    s.ingest(1, true, vec![], 3, "127.0.0.1:13".into());
+    for hex in [false, true] {
+        s.display_hex = hex;
+        let text = log_text(&s, "", true, |_| String::new()).text;
+        assert!(text.contains("127.0.0.1:11  <empty datagram>"), "{text}");
+        assert!(text.contains("127.0.0.1:12"));
+        assert!(text.contains("127.0.0.1:13  <empty datagram>"));
+    }
+    assert_eq!(s.rx_messages, 2);
+    assert_eq!(s.tx_packets, 1);
+    assert_eq!(s.rx, 1);
+    assert_eq!(s.tx, 0);
 }
 
 #[test]
@@ -4665,7 +4705,7 @@ fn terminal(
         after_draft.push(tx);
     }
     let l = |zh, english| if en { english } else { zh };
-    if s.hardware {
+    if s.hardware && s.kind != "udp" {
         after_draft.push(automation_button(s, expanded, en, cx));
     }
     let repeat_label = if f.repeat.is_some() {
@@ -4676,7 +4716,12 @@ fn terminal(
     let history_label = l("发送历史", "History");
     let forward_label = l("下条", "Next");
     for (act, label, glyph, off) in [
-        (Action::Repeat, repeat_label, IconId::Loopback, false),
+        (
+            Action::Repeat,
+            repeat_label,
+            IconId::Loopback,
+            s.kind == "udp",
+        ),
         (
             Action::HistoryList,
             history_label,
@@ -4788,6 +4833,20 @@ fn terminal(
                             )),
                     )
                     .children(inline_after)
+                    .children((s.kind == "udp").then(|| {
+                        let (id, epoch) = (s.id, s.epoch);
+                        crate::ui::regular_button(Button::new(("udp-send-empty", id)))
+                            .label(if en {
+                                "Send empty datagram"
+                            } else {
+                                "\u{53d1}\u{9001}\u{7a7a}\u{6570}\u{636e}\u{62a5}"
+                            })
+                            .disabled(!s.can_send())
+                            .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                                app.send_empty_udp(id, epoch, w);
+                                cx.notify();
+                            }))
+                    }))
                     .child(
                         compose_button(
                             Action::Send,
@@ -4882,7 +4941,7 @@ fn session_with_panel(
             .occlude()
             .bg(t.modal_scrim())
             .child(viewport);
-        let (id, epoch, kind) = (s.id, s.epoch, s.kind);
+        let (id, epoch, kind) = (s.id, s.epoch, s.workspace_kind());
         let inline_peer = s.hidden_tcp_peer;
         let stamp = s.network.as_ref().and_then(|link| link.inline_selection);
         root = root.child(scrim.id(("device-backdrop", id)).on_click(

@@ -117,6 +117,7 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "会话或发送目标未就绪" => "Session or target not ready.",
         "发布主题不能为空或包含通配符" => "Enter a publish topic without wildcards.",
         "单次发送最多 4096 字节" => "Send up to 4096 bytes per message.",
+        "单个 UDP 数据报最多 65507 字节" => "Send up to 65507 bytes per UDP datagram.",
         "超出当前 MTU 的单次写入上限，未发送" => {
             "Write exceeds the current MTU limit. Nothing sent."
         }

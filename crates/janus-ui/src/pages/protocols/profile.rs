@@ -120,6 +120,7 @@ impl JanusApp {
         let route = match b.transport {
             TransportType::BleNative => "ble",
             TransportType::Tcp => "tcp",
+            TransportType::Udp => "udp",
             TransportType::Serial => "uart",
             _ => return,
         };
@@ -136,6 +137,27 @@ impl JanusApp {
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
+                    // Keep the UDP rule file separate: a downgrade must not
+                    // make older versions reject otherwise valid TCP profiles.
+                    if route == "udp" {
+                        let path = path.with_file_name("protocol-profiles-udp-v1.json");
+                        if save {
+                            janus_services::save_protocol_profile(&path, route, route, &draft?)
+                                .map_err(|e| e.to_string())?;
+                            return Ok(None);
+                        }
+                        let (saved, cfg) = janus_services::load_protocol_profile(&path, route)
+                            .map_err(|e| e.to_string())?;
+                        if saved != route || !janus_services::MessageProtocol::supports(&cfg.id) {
+                            return Err(wf(
+                                lang,
+                                "UDP 协议草稿不兼容",
+                                "Incompatible UDP protocol draft",
+                            )
+                            .to_owned());
+                        }
+                        return Ok(Some(cfg));
+                    }
                     if save {
                         janus_services::save_protocol_profile_with_legacy(
                             &path, &legacy, route, route, &draft?,

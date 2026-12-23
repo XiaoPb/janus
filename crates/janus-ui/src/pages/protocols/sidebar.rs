@@ -340,6 +340,10 @@ pub(crate) fn protocol_sidebar(
         protocol_choices(app)
             .into_iter()
             .filter(|(id, _)| !popup || waveform_supported(id))
+            .filter(|(id, _)| {
+                b.transport != janus_services::TransportType::Udp
+                    || janus_services::MessageProtocol::supports(id)
+            })
             .map(|(id, name)| (id, name.to_owned()))
             .collect(),
         move |app, id, w, cx| choose(app, b, id, w, cx),

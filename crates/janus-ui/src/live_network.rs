@@ -14,6 +14,8 @@ mod rtt;
 mod rtt_defmt;
 #[path = "live_tcp_server.rs"]
 mod tcp_server;
+#[path = "live_udp.rs"]
+mod udp;
 use super::*;
 use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
@@ -260,6 +262,7 @@ const BLE_RESULT_HEIGHT: f32 = 52.;
 pub(crate) struct Link {
     key: SessionKey,
     pub(super) rfc2217: bool,
+    pub(super) udp: Option<udp::Applied>,
     pub(super) rtt_bridge: bool,
     pub(crate) rtt_read_only: bool,
     pub(super) rtt_channels: Option<janus_services::rtt::Catalog>,
@@ -421,6 +424,7 @@ pub(super) struct Network {
     rtt_port: Option<Entity<InputState>>,
     pub(super) rtt_usb: Option<rtt::Draft>,
     rfc_client: Option<rfc2217::Draft>,
+    udp: Option<udp::Draft>,
     rfc_server: rfc2217::ServerUi,
 }
 impl Network {
@@ -659,6 +663,10 @@ fn ble_footer(s: &Session, en: bool) -> String {
 }
 
 impl Link {
+    pub(crate) fn udp_peer(&self) -> Option<std::net::SocketAddr> {
+        self.udp.and_then(|applied| applied.peer)
+    }
+
     pub(super) fn session_key(&self) -> SessionKey {
         self.key
     }
@@ -673,6 +681,7 @@ impl Link {
         Self {
             key,
             rfc2217: false,
+            udp: None,
             rtt_bridge: false,
             rtt_read_only: false,
             rtt_channels: None,
@@ -1043,6 +1052,7 @@ impl DeviceWorkspace {
                             format!("Write {label}")
                         }
                     }
+                    janus_services::Route::UdpPeer(addr) => addr.to_string(),
                     _ => "stream".into(),
                 };
                 s.ingest_routed(
@@ -1070,7 +1080,7 @@ impl DeviceWorkspace {
             TransportEvent::Closed { reason } => {
                 emit(AppLog::TransportClosed(transport));
                 if link.close_tab {
-                    let k = s.kind;
+                    let k = s.workspace_kind();
                     self.close_tab(k, key.session_id);
                 } else {
                     link.pending.clear();
@@ -1106,6 +1116,7 @@ fn network_status_label(session: &Session) -> &str {
         (_, false) | ("ble", _) => session.name(),
         ("mqtt", _) => &session.profile.client,
         ("rtt", _) => "RTT",
+        ("udp", _) => "UDP",
         _ => "TCP",
     }
 }
@@ -1152,7 +1163,7 @@ impl JanusApp {
             .devices_ui
             .active_tab(k)
             .and_then(|id| self.devices_ui.mock.sessions.get(&id))
-            .filter(|s| s.kind == k)
+            .filter(|s| s.workspace_kind() == k)
         else {
             let label = self.route.pinned(self.language);
             let n = self.devices_ui.online_count(k);
@@ -1192,6 +1203,29 @@ impl JanusApp {
             }
             return summary;
         };
+        if s.kind == "udp" {
+            return format!(
+                "{} · {}    {}    TX {} {} / {} B",
+                s.name(),
+                if s.online {
+                    if en {
+                        "Bound"
+                    } else {
+                        "\u{5df2}\u{7ed1}\u{5b9a}"
+                    }
+                } else {
+                    if en {
+                        "Closed"
+                    } else {
+                        "\u{5df2}\u{5173}\u{95ed}"
+                    }
+                },
+                status_config::rx_summary(s, s.rx, en),
+                s.tx_packets,
+                if en { "packets" } else { "\u{5305}" },
+                s.tx
+            );
+        }
         let rfc = s.network.as_ref().is_some_and(|l| l.rfc2217);
         let mqtt_present = if k == "mqtt" {
             s.network
@@ -1360,6 +1394,7 @@ impl JanusApp {
             net.rfc_client
                 .get_or_insert_with(|| rfc2217::Draft::new(w, cx));
             net.rfc_server.ensure(w, cx);
+            net.udp.get_or_insert_with(|| udp::Draft::new(w, cx));
         }
         if k == "ble" && !detached {
             let default = self.preferences.applied().ble.clamp(1, 60);
@@ -1539,7 +1574,7 @@ impl JanusApp {
             .mock
             .sessions
             .get_mut(&id)
-            .filter(|s| s.kind == k)
+            .filter(|s| s.workspace_kind() == k)
         else {
             return;
         };
@@ -1705,7 +1740,111 @@ impl JanusApp {
     }
 
     pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
-        self.connect_network_source(route, echo, None, None, cx)
+        if route == Route::Tcp
+            && !echo
+            && self
+                .devices_ui
+                .network
+                .as_ref()
+                .is_some_and(|net| net.tcp_server.udp_selected())
+        {
+            self.connect_udp(cx);
+        } else {
+            self.connect_network_source(route, echo, None, None, cx);
+        }
+    }
+    fn connect_udp(&mut self, cx: &mut Cx<'_>) {
+        if self.is_mock()
+            || self.route != Route::Tcp
+            || self.searching
+            || self.devices_ui.active_tab("tcp").is_some()
+        {
+            return;
+        }
+        let Some(net) = self
+            .devices_ui
+            .network
+            .as_mut()
+            .filter(|n| n.tcp_server.udp_selected() && !n.busy.contains(&Route::Tcp))
+        else {
+            return;
+        };
+        let Some(config) = net.udp.as_ref().and_then(|d| d.config(cx)) else {
+            net.errors.insert(
+                Route::Tcp,
+                UiNotice::Raw(if self.language == Language::English {
+                    "Invalid UDP endpoints".into()
+                } else {
+                    "\u{65e0}\u{6548} UDP \u{5730}\u{5740}".into()
+                }),
+            );
+            cx.notify();
+            return;
+        };
+        let history_entry = history::Udp {
+            bind: config.bind,
+            peer: config.peer,
+            fixed: config.receive_from_peer_only,
+        };
+        net.errors.remove(&Route::Tcp);
+        net.busy.insert(Route::Tcp);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ready = cx
+                .background_executor()
+                .spawn(async move { NetworkTarget::Udp(config).open() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let ui = &mut app.devices_ui;
+                let Some(net) = &mut ui.network else {
+                    return;
+                };
+                net.busy.remove(&Route::Tcp);
+                match ready.map_err(|e| e.to_string()).and_then(|prepared| {
+                    let bind: std::net::SocketAddr = prepared
+                        .endpoint
+                        .parse()
+                        .map_err(|_| "Invalid bound UDP endpoint".to_owned())?;
+                    let key = app
+                        .service
+                        .attach_network(prepared)
+                        .map_err(|e| e.to_string())?;
+                    Ok((key, bind))
+                }) {
+                    Ok((key, bind)) => {
+                        let id = key.session_id;
+                        let mut s = Session::new(id, "udp", 0);
+                        s.hardware = true;
+                        s.epoch = key.epoch;
+                        let mut link = Link::new(key, format!("UDP {bind}"));
+                        link.udp = Some(udp::Applied {
+                            bind,
+                            peer: history_entry.peer,
+                            fixed: history_entry.fixed,
+                        });
+                        s.network = Some(link);
+                        s.eol = 0;
+                        TerminalStartup::from(app.preferences.applied()).apply(&mut s);
+                        remember_history(net, history::Completed::Udp(history_entry), cx);
+                        ui.mock.sessions.insert(id, s);
+                        if ui.active_tab("tcp").is_none() {
+                            ui.select_tab("tcp", Some(id));
+                        }
+                        crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
+                            crate::runtime_log::Transport::network("udp"),
+                        ));
+                    }
+                    Err(e) => {
+                        net.errors.insert(Route::Tcp, UiNotice::Raw(e));
+                        crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
+                            crate::runtime_log::Transport::network("udp"),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn connect_tcp_sidebar(&mut self, id: u64, epoch: u64, cx: &mut Cx<'_>) {
         self.connect_network_source(Route::Tcp, false, Some((id, epoch)), None, cx);
@@ -2217,6 +2356,43 @@ impl JanusApp {
         })
         .detach();
     }
+    pub(super) fn send_empty_udp(&mut self, id: u64, epoch: u64, w: &Window) {
+        if self.searching
+            || self.route != Route::Tcp
+            || self.devices_ui.active_terminal_id("tcp") != Some(id)
+            || self.session_action_window(Route::Tcp, id) != w.window_handle()
+        {
+            return;
+        }
+        let Some(s) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get_mut(&id)
+            .filter(|s| s.kind == "udp" && s.hardware && s.epoch == epoch && s.can_send())
+        else {
+            return;
+        };
+        let Some(link) = s.network.as_mut() else {
+            return;
+        };
+        let Some(peer) = link.udp.and_then(|u| u.peer) else {
+            return;
+        };
+        let key = link.key;
+        if !self.service.live_session(key).is_some_and(|l| {
+            l.state == janus_services::TransportState::Open
+                && l.capabilities.boundary == janus_services::Boundary::Datagram
+        }) {
+            return;
+        }
+        let mut req = SendRequest::bytes(Vec::new());
+        req.route = janus_services::Route::UdpPeer(peer);
+        match self.service.send_request(key, req) {
+            Ok(_) => link.error = None,
+            Err(e) => link.error = Some(e.to_string()),
+        }
+    }
     pub(super) fn network_action(
         &mut self,
         id: u64,
@@ -2233,7 +2409,7 @@ impl JanusApp {
         let (Some(s), Some(f)) = (ui.mock.sessions.get_mut(&id), ui.fields.get_mut(&id)) else {
             return;
         };
-        if s.kind != k || s.epoch != epoch || !s.hardware || s.network.is_none() {
+        if s.workspace_kind() != k || s.epoch != epoch || !s.hardware || s.network.is_none() {
             return;
         }
         let key = s.network.as_ref().unwrap().key;
@@ -2249,7 +2425,7 @@ impl JanusApp {
             }
             _ if s.panel == Some(Panel::Recorder) => {}
             Action::Config | Action::Dismiss
-                if k == "tcp"
+                if s.kind == "tcp"
                     || (k == "ble" && s.network.as_ref().is_some_and(|l| l.gatt.is_some())) =>
             {
                 ui.action(id, epoch, a, w, cx)
@@ -2342,6 +2518,13 @@ impl JanusApp {
                 let mut req = if k == "mqtt" {
                     let mut req = SendRequest::topic(topic, bytes);
                     req.retain = retain;
+                    req
+                } else if let Some(udp) = s.network.as_ref().and_then(|link| link.udp) {
+                    let Some(peer) = udp.peer else {
+                        return;
+                    };
+                    let mut req = SendRequest::bytes(bytes);
+                    req.route = janus_services::Route::UdpPeer(peer);
                     req
                 } else {
                     SendRequest::bytes(bytes)
@@ -2745,11 +2928,10 @@ impl Network {
                 details = details.child(text(hint, t.ink_muted));
             }
         } else {
-            let profiles = ui
-                .mock
-                .sessions
-                .values()
-                .filter(|s| s.kind == k && s.network.is_some() && !s.hidden_tcp_peer);
+            let profiles =
+                ui.mock.sessions.values().filter(|s| {
+                    s.workspace_kind() == k && s.network.is_some() && !s.hidden_tcp_peer
+                });
             count = profiles.clone().count();
             for s in profiles {
                 let id = s.id;
@@ -2945,6 +3127,48 @@ mod tests {
         s.epoch += 1;
         assert!(mqtt_footer(s, true).is_empty());
     }
+    #[test]
+    fn udp_observe_keeps_sources_empty_packets_and_exact_session() {
+        let mut ui = DeviceWorkspace::default();
+        let key = fixture(&mut ui, 17, "udp");
+        let packet = |direction, source: &str, bytes: Vec<u8>| TransportEvent::Data {
+            packet: Packet {
+                timestamp: Instant::now(),
+                direction,
+                route: janus_services::Route::UdpPeer(source.parse().unwrap()),
+                boundary: Boundary::Datagram,
+                payload: bytes.into(),
+                mqtt_qos: None,
+                retain: false,
+            },
+            request_id: None,
+        };
+        assert!(ui.observe_network(key, packet(Direction::Rx, "127.0.0.1:11", vec![])));
+        assert!(ui.observe_network(key, packet(Direction::Rx, "127.0.0.1:12", vec![0, 255])));
+        assert!(ui.observe_network(key, packet(Direction::Tx, "127.0.0.1:13", vec![])));
+        assert!(!ui.observe_network(
+            SessionKey {
+                epoch: key.epoch + 1,
+                ..key
+            },
+            packet(Direction::Rx, "127.0.0.1:14", vec![1])
+        ));
+        let s = &ui.mock.sessions[&17];
+        assert_eq!((s.rx_messages, s.rx, s.tx_packets, s.tx), (2, 2, 1, 0));
+        assert_eq!(s.lines.len(), 3);
+        assert_eq!(s.lines[0].route, "127.0.0.1:11");
+        assert_eq!(s.lines[1].data, vec![0, 255]);
+        assert_eq!(s.lines[2].route, "127.0.0.1:13");
+        assert!(s.lines[2].data.is_empty());
+        assert!(!s.can_send());
+        assert!(ui.mcp_tcp_sessions().is_empty());
+        ui.select_tab("tcp", Some(17));
+        assert_eq!(ui.active_terminal_id("tcp"), Some(17));
+        assert_eq!(ui.tabs("tcp", Language::English).len(), 1);
+        ui.close_tab("tcp", 17);
+        assert!(!ui.mock.sessions.contains_key(&17));
+    }
+
     fn packet(dir: Direction) -> TransportEvent {
         TransportEvent::Data {
             packet: Packet {

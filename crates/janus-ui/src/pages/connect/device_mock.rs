@@ -114,6 +114,7 @@ pub(super) struct Session {
     pub history: VecDeque<String>,
     pub rx: u64,
     pub rx_messages: u64,
+    pub tx_packets: u64,
     retained_rx: usize,
     pub tx: u64,
     pub seq: u64,
@@ -207,6 +208,7 @@ impl Session {
             history: VecDeque::new(),
             rx: 0,
             rx_messages: 0,
+            tx_packets: 0,
             retained_rx: 0,
             tx: 0,
             seq: 0,
@@ -270,6 +272,10 @@ impl Session {
         self.staged = profile.clone();
         self.profile = profile;
     }
+    /// Navigation grouping only. Transport identity remains `udp`, not TCP.
+    pub(crate) fn workspace_kind(&self) -> &'static str {
+        if self.kind == "udp" { "tcp" } else { self.kind }
+    }
     pub fn name(&self) -> &str {
         if let Some(name) = &self.listener_name {
             return name;
@@ -279,6 +285,9 @@ impl Session {
         }
         if self.kind == "mqtt" && targets(self.kind)[self.target].failure.is_some() {
             return "TLS · 校验失败";
+        }
+        if self.kind == "udp" {
+            return "UDP";
         }
         targets(self.kind)[self.target].name
     }
@@ -312,6 +321,14 @@ impl Session {
                 .as_ref()
                 .and_then(|l| l.ble_route.clone())
                 .unwrap_or_else(|| "GATT".into());
+        }
+        if self.kind == "udp" {
+            return self
+                .network
+                .as_ref()
+                .and_then(|l| l.udp_peer())
+                .map(|p| p.to_string())
+                .unwrap_or_default();
         }
         self.route_option(self.route)
     }
@@ -347,6 +364,7 @@ impl Session {
         self.online
             && !self.disconnect_after_flush
             && !self.network.as_ref().is_some_and(|link| link.rtt_read_only)
+            && (self.kind != "udp" || self.network.as_ref().and_then(|l| l.udp_peer()).is_some())
             && self.panel.is_none()
             && !(self.native_ble() && self.route == 3)
             && (!self.native_ble() || self.route > 0)
@@ -401,7 +419,8 @@ impl Session {
         }
         self.seq += 1;
         if tx {
-            self.tx += data.len() as u64
+            self.tx += data.len() as u64;
+            self.tx_packets = self.tx_packets.saturating_add(1);
         } else {
             self.ingest_screen(epoch, &data);
             self.rx_messages = self.rx_messages.saturating_add(1);
@@ -561,8 +580,26 @@ impl Session {
     }
 
     fn payload(&self, text: &str) -> Result<Vec<u8>, &'static str> {
-        if text.len() > if self.send_hex { 4096 } else { 4096 * 4 } {
-            return Err("单次发送最多 4096 字节");
+        let udp = self.kind == "udp";
+        let limit = if udp {
+            janus_services::MAX_UDP_PAYLOAD
+        } else {
+            4096
+        };
+        let too_large = if udp {
+            "单个 UDP 数据报最多 65507 字节"
+        } else {
+            "单次发送最多 4096 字节"
+        };
+        let input_limit = if udp {
+            limit * if self.send_hex { 3 } else { 4 }
+        } else if self.send_hex {
+            4096
+        } else {
+            4096 * 4
+        };
+        if text.len() > input_limit {
+            return Err(too_large);
         }
         let bytes = if self.send_hex {
             crate::pages::terminal::terminal_hex_bytes(text)
@@ -573,8 +610,8 @@ impl Session {
             bytes.extend_from_slice([&b""[..], b"\n", b"\r", b"\r\n"][self.eol]);
             bytes
         };
-        if bytes.len() > 4096 {
-            return Err("单次发送最多 4096 字节");
+        if bytes.len() > limit {
+            return Err(too_large);
         }
         if bytes.is_empty() {
             return Err("内容为空");
@@ -858,7 +895,11 @@ impl Mock {
         land.active = Some(id)
     }
     pub fn close(&mut self, k: &str, id: u64) -> bool {
-        let Some(s) = self.sessions.get_mut(&id).filter(|s| s.kind == k) else {
+        let Some(s) = self
+            .sessions
+            .get_mut(&id)
+            .filter(|s| s.workspace_kind() == k)
+        else {
             return false;
         };
         let land = self.land.entry(k.into()).or_default();
@@ -873,7 +914,7 @@ impl Mock {
             land.active = self
                 .sessions
                 .values()
-                .filter(|s| s.kind == k && !s.hidden_tcp_peer)
+                .filter(|s| s.workspace_kind() == k && !s.hidden_tcp_peer)
                 .min_by_key(|s| s.id.abs_diff(id))
                 .map(|s| s.id)
         }
@@ -1213,4 +1254,22 @@ mod framing_tests {
         s.receive_chunk(2, b"new\n", 1);
         assert_eq!(s.lines.back().unwrap().data, b"new\n");
     }
+}
+
+#[test]
+fn udp_payload_limit_matches_backend_and_keeps_empty_explicit() {
+    let limit = janus_services::MAX_UDP_PAYLOAD;
+    let mut udp = Session::new(1, "udp", 0);
+    udp.eol = 0;
+    assert_eq!(udp.payload(&"a".repeat(limit)).unwrap().len(), limit);
+    assert!(udp.payload(&"a".repeat(limit + 1)).is_err());
+    assert!(udp.payload("").is_err());
+    udp.eol = 1;
+    assert!(udp.payload(&"a".repeat(limit)).is_err());
+    udp.eol = 0;
+    udp.send_hex = true;
+    assert_eq!(udp.payload(&"ab ".repeat(limit)).unwrap().len(), limit);
+    assert!(udp.payload(&"ab".repeat(limit + 1)).is_err());
+    let tcp = Session::new(2, "tcp", 0);
+    assert!(tcp.payload(&"a".repeat(4097)).is_err());
 }

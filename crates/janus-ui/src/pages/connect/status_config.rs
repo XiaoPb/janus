@@ -2,6 +2,13 @@
 use super::Session;
 
 pub(super) fn rx_summary(s: &Session, total: u64, en: bool) -> String {
+    if s.kind == "udp" {
+        return format!(
+            "RX {} {} / {total} B",
+            s.rx_messages,
+            if en { "packets" } else { "\u{5305}" }
+        );
+    }
     if s.kind == "mqtt" {
         return message_summary(s.cached_rx(), s.rx_messages, en);
     }
@@ -83,6 +90,22 @@ pub(super) fn summary(s: &Session, en: bool) -> String {
             };
             format!("{} · {} · {flow}", p.baud, p.frame_shorthand())
         }
+        "udp" => s
+            .network
+            .as_ref()
+            .and_then(|l| l.udp)
+            .map_or_else(String::new, |u| {
+                format!(
+                    "{} {}{}",
+                    if en {
+                        "Bound"
+                    } else {
+                        "\u{5df2}\u{7ed1}\u{5b9a}"
+                    },
+                    u.bind,
+                    u.peer.map(|p| format!(" → {p}")).unwrap_or_default()
+                )
+            }),
         "tcp" => {
             let role = match (s.listener(), en) {
                 (true, true) => "Server",

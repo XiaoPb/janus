@@ -343,7 +343,21 @@ impl Editor {
         if input.is_empty() || input.len() > MAX_PREVIEW_TEXT {
             return Err(Notice::SampleSize);
         }
-        let snap = if binary(self.id) {
+        let snap = if self
+            .target
+            .is_some_and(|b| b.transport == janus_services::TransportType::Udp)
+        {
+            let data = if binary(self.id) {
+                decode_hex(&input).map_err(|_| Notice::HexBytes)?
+            } else {
+                input.as_bytes().to_vec()
+            };
+            janus_services::preview_udp_protocol(
+                self.draft(cx).map_err(|_| Notice::InvalidRule)?,
+                &data,
+            )
+            .map_err(|_| Notice::Decode)?
+        } else if binary(self.id) {
             let data = decode_hex(&input).map_err(|_| Notice::HexBytes)?;
             let draft = self.draft(cx).map_err(|_| Notice::InvalidRule)?;
             janus_services::preview_protocol(draft, &data).map_err(|_| Notice::Decode)?
@@ -580,19 +594,41 @@ impl BindingRequest<'_> {
 pub(crate) struct TargetCaption {
     route: Route,
     name: String,
+    udp: bool,
 }
 
 impl TargetCaption {
     pub(crate) fn new(route: Route, name: String) -> Self {
-        Self { route, name }
+        Self {
+            route,
+            name,
+            udp: false,
+        }
     }
 
+    fn udp(name: String) -> Self {
+        Self {
+            route: Route::Tcp,
+            name,
+            udp: true,
+        }
+    }
     pub(crate) fn endpoint(&self) -> &str {
         &self.name
     }
 
     pub(crate) fn render(&self, language: Language) -> String {
-        format!("{} · {}", self.route.title(language), self.endpoint())
+        format!(
+            "{} · {}",
+            if self.udp {
+                "UDP".into()
+            } else if self.route == Route::Tcp {
+                "TCP".into()
+            } else {
+                self.route.title(language)
+            },
+            self.endpoint()
+        )
     }
 }
 
@@ -611,7 +647,12 @@ pub(crate) fn target_captions(app: &JanusApp) -> Vec<(StreamBinding, TargetCapti
             if let Ok(b) = app.service.stream_binding(id)
                 && app.binding_open(b)
             {
-                out.push((b, TargetCaption::new(route, label)));
+                let caption = if b.transport == janus_services::TransportType::Udp {
+                    TargetCaption::udp(label)
+                } else {
+                    TargetCaption::new(route, label)
+                };
+                out.push((b, caption));
             }
         }
     }
@@ -731,6 +772,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         Some(e.id),
         protocol_choices(app)
             .into_iter()
+            .filter(|(id, _)| {
+                !active.is_some_and(|b| b.transport == janus_services::TransportType::Udp)
+                    || janus_services::MessageProtocol::supports(id)
+            })
             .map(|(id, label)| (id, label.to_owned()))
             .collect(),
         |app, id, w, cx| app.protocol_panel.live.choose(id, w, cx),
