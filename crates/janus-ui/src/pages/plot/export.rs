@@ -132,44 +132,79 @@ pub(super) fn y_axes(
     range: (i64, i64),
     order: impl Iterator<Item = usize>,
 ) -> Vec<(u32, Option<YProjection>, bool)> {
+    y_axes_from_bounds(
+        c,
+        t,
+        order.filter_map(|col| {
+            let line = c.lines.iter().find(|l| l.visible && l.col == col)?;
+            Some((col, data.y_bounds(col, range, line.delta)))
+        }),
+    )
+}
+
+/// The caller supplies exact bounds for each visible trace in display order.
+/// They can come from memory or completed indexed range queries; absent bounds
+/// mean a genuine empty range, not a pending worker result.
+pub(super) fn y_axes_from_bounds(
+    c: &Chart,
+    t: Tokens,
+    bounds: impl Iterator<Item = (usize, Option<(f64, f64)>)>,
+) -> Vec<(u32, Option<YProjection>, bool)> {
     let reading = c.read_y_col.and_then(|col| {
         c.lines
             .iter()
             .find(|line| line.col == col && line.visible)
             .map(|line| key(c, line, c.fixed))
     });
-    lane_bounds(
-        c,
-        c.fixed,
-        order.filter_map(|col| {
-            let l = c.lines.iter().find(|l| l.visible && l.col == col)?;
-            Some((col, data.y_bounds(col, range, l.delta)))
-        }),
-    )
-    .into_iter()
-    .map(|(axis, color, bounds)| {
-        let color = if axis == AxisKey::Combined {
-            t.ink_muted
-        } else {
-            channel_color(&t, color)
-        };
-        let y = c
-            .fixed
-            .or(bounds)
-            .map(|range| YProjection::new(range, c.scale, c.fixed.is_some()));
-        (color, y, Some(axis) == reading)
-    })
-    .collect()
+    lane_bounds(c, c.fixed, bounds)
+        .into_iter()
+        .map(|(axis, color, bounds)| {
+            let color = if axis == AxisKey::Combined {
+                t.ink_muted
+            } else {
+                channel_color(&t, color)
+            };
+            let y = c
+                .fixed
+                .or(bounds)
+                .map(|range| YProjection::new(range, c.scale, c.fixed.is_some()));
+            (color, y, Some(axis) == reading)
+        })
+        .collect()
 }
 
 pub(super) fn project(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> Vec<Trace> {
-    let (a, b) = if overview { data.extent() } else { c.range };
+    let range = if overview { data.extent() } else { c.range };
     let windows: Vec<_> = c
         .lines
         .iter()
         .filter(|l| l.visible)
-        .map(|l| (l, data.window(l.col, (a, b), l.delta)))
+        .map(|l| (l, data.window(l.col, range, l.delta)))
         .collect();
+    project_windows(
+        c,
+        t,
+        overview,
+        range,
+        windows.iter().map(|(line, window)| (*line, window)),
+    )
+}
+
+/// Shared pure projection for the canvas and PNG. Indexed callers provide
+/// already-shifted display points carrying gap flags, and exact original-row
+/// statistics for each trace over this same half-open range. Bounds must not
+/// be inferred from a decimated display series. No file/worker access here.
+pub(super) fn project_windows<'a>(
+    c: &Chart,
+    t: Tokens,
+    overview: bool,
+    (a, b): (i64, i64),
+    windows: impl Iterator<Item = (&'a Line, &'a WindowData)>,
+) -> Vec<Trace> {
+    if a >= b {
+        return Vec::new();
+    }
+    let windows: Vec<_> = windows.collect();
     let fixed = if overview { None } else { c.fixed };
     let scale = if overview { 1. } else { c.scale };
     let lanes = lane_bounds(
@@ -192,10 +227,13 @@ pub(super) fn project(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> V
             let points = bounds.map_or_else(Vec::new, |bounds| {
                 let y = YProjection::new(bounds, scale, fixed.is_some());
                 v.points
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .map(|(x, value, gap)| {
                         (
-                            ((x - a) as f64 / (b - a) as f64) as f32,
+                            ((i128::from(x) - i128::from(a)) as f64
+                                / (i128::from(b) - i128::from(a)) as f64)
+                                as f32,
                             y.project(value),
                             gap,
                         )
@@ -236,7 +274,12 @@ pub(super) struct Snapshot {
 }
 impl Snapshot {
     pub fn capture(data: &Dataset, c: &Chart, t: Tokens) -> Result<Self, String> {
-        let traces = project(data, c, t, false);
+        Self::capture_projected(c, t, project(data, c, t, false))
+    }
+    /// Take ownership of a completed viewport projection. The caller must
+    /// check request identity/range before invoking this; stale asynchronous
+    /// results must never export the wrong chart.
+    pub fn capture_projected(c: &Chart, t: Tokens, traces: Vec<Trace>) -> Result<Self, String> {
         if traces.iter().all(|l| l.points.is_empty()) {
             return Err("当前视窗没有可见样本".into());
         }
@@ -306,6 +349,82 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projected_snapshot_equals_memory_projection() {
+        let data = Import::picked("A,B,C\n0,1000,-100\n10,1100,100\n,1200,10".into())
+            .parse()
+            .unwrap();
+        let mut chart = Chart::new(&data, 0..3);
+        chart.set_y_group(0, Some(0));
+        chart.set_y_group(1, Some(0));
+        chart.read_y_col = Some(1);
+        chart.lines[0].set_delta(1);
+        chart.selection = Some((0, 2));
+        let windows: Vec<_> = chart
+            .lines
+            .iter()
+            .map(|line| (line, data.window(line.col, chart.range, line.delta)))
+            .collect();
+        let expected = project(&data, &chart, Tokens::LIGHT, false);
+        let actual = project_windows(
+            &chart,
+            Tokens::LIGHT,
+            false,
+            chart.range,
+            windows.iter().map(|(line, window)| (*line, window)),
+        );
+        assert_eq!(expected.len(), actual.len());
+        for (expected, actual) in expected.iter().zip(&actual) {
+            assert_eq!(expected.color, actual.color);
+            assert_eq!(expected.points, actual.points);
+        }
+        let expected_axes = y_axes(&data, &chart, Tokens::LIGHT, chart.range, 0..3);
+        let actual_axes = y_axes_from_bounds(
+            &chart,
+            Tokens::LIGHT,
+            windows.iter().map(|(line, window)| {
+                (
+                    line.col,
+                    (window.stats.n != 0).then_some((window.stats.min, window.stats.max)),
+                )
+            }),
+        );
+        for ((color, y, reading), (other_color, other_y, other_reading)) in
+            expected_axes.into_iter().zip(actual_axes)
+        {
+            assert_eq!((color, reading), (other_color, other_reading));
+            assert_eq!(y.map(YProjection::ticks), other_y.map(YProjection::ticks));
+        }
+        let expected_png = Snapshot::capture(&data, &chart, Tokens::LIGHT)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let actual_png = Snapshot::capture_projected(&chart, Tokens::LIGHT, actual)
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert_eq!(expected_png, actual_png);
+    }
+
+    #[test]
+    fn projection_uses_exact_statistics_not_display_sample_extrema() {
+        let data = Import::picked("A\n0\n100\n10".into()).parse().unwrap();
+        let chart = Chart::new(&data, 0..1);
+        let display = WindowData {
+            points: vec![(0, 0., true), (2, 10., true)],
+            stats: data.window(0, chart.range, 0).stats,
+        };
+        let trace = project_windows(
+            &chart,
+            Tokens::LIGHT,
+            false,
+            chart.range,
+            std::iter::once((&chart.lines[0], &display)),
+        );
+        assert!(trace[0].points[1].1 > 0.5);
+        assert!(trace[0].points[1].2);
+    }
+
     #[test]
     fn explicitly_grouped_traces_share_projection_but_others_stay_independent() {
         let data = Import::picked("A,B,C\n0,1000,-100\n10,1100,100".into())

@@ -11,7 +11,7 @@ pub(super) fn append_empty(doc: &mut Document) -> bool {
         return false;
     }
     let number = doc.charts.last().map_or(1, |c| c.number + 1);
-    let mut chart = Chart::new(&doc.data, std::iter::empty()).numbered(number);
+    let mut chart = Chart::new(doc.metadata(), std::iter::empty()).numbered(number);
     chart.height = 200.;
     if let Some(first) = doc
         .charts
@@ -141,7 +141,7 @@ pub(super) fn assignments(
     en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let total = doc.data.names.len();
+    let total = doc.names().len();
     let candidate = first_unused(doc, draft);
     let heading = row()
         .text_sm()
@@ -178,7 +178,7 @@ pub(super) fn assignments(
     // Visual order does not change axis assignment or the stored first trace.
     for (i, line) in slots {
         let col = line.col;
-        let name = &doc.data.names[col];
+        let name = &doc.names()[col];
         let axis = axis_label(draft, Some(i), draft.shared, en);
         let units = units(doc, name);
         let mut item = row()
@@ -189,7 +189,7 @@ pub(super) fn assignments(
                 div()
                     .w(px(CHANNEL_WIDTH))
                     .truncate()
-                    .child(functions::column_label(&doc.data, col)),
+                    .child(document_column_label(doc, col)),
             )
             .child(div().w(px(UNIT_WIDTH)).child(units.to_owned()))
             .child(div().w(px(OPTION_WIDTH)).child(axis));
@@ -265,7 +265,7 @@ fn axis_label(draft: &Chart, slot: Option<usize>, shared: bool, en: bool) -> Str
     }
 }
 fn units<'a>(doc: &Document, name: &'a str) -> &'a str {
-    if matches!(doc.data.axis, Axis::Frames { .. }) {
+    if matches!(doc.axis(), Axis::Frames { .. }) {
         return "—";
     }
     if doc.is_example && matches!(name, "Green" | "IR" | "Red" | "Blue") {
@@ -283,13 +283,13 @@ pub(super) fn preview(doc: &Document, chart: &Chart, old: usize, new: usize, en:
     let slot = chart.lines.iter().position(|l| l.col == old).unwrap();
     let i = chart.lines[..slot].iter().filter(|l| l.visible).count();
     let axis = side(i, en);
-    let name = &doc.data.names[new];
+    let name = &doc.names()[new];
     format!(
         "{} {} [{}]  →  {} [{}] · {}",
         if en { "Replace" } else { "替换" },
-        functions::column_label(&doc.data, old),
-        units(doc, &doc.data.names[old]),
-        functions::column_label(&doc.data, new),
+        document_column_label(doc, old),
+        units(doc, &doc.names()[old]),
+        document_column_label(doc, new),
         units(doc, name),
         axis
     )

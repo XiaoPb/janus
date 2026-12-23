@@ -1,5 +1,7 @@
 //! GPUI adapter for bounded CSV previews and deterministic decoded mock samples.
-use super::export::{Snapshot, Y_TICK_COUNT, YProjection, project, y_axes};
+use super::export::{
+    Snapshot, Y_TICK_COUNT, YProjection, project, project_windows, y_axes, y_axes_from_bounds,
+};
 use super::{channel_color, memory::*};
 use crate::pages::PageContext;
 use crate::ui::{
@@ -33,7 +35,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -57,6 +59,10 @@ mod functions;
 #[cfg(test)]
 mod grid;
 mod hardware;
+mod indexed;
+#[cfg(all(test, feature = "fixture-driver"))]
+mod indexed_integration;
+mod indexed_messages;
 mod pane;
 mod parity;
 mod protocol_source;
@@ -387,6 +393,7 @@ pub(crate) mod mcp_view {
 use std::path::PathBuf;
 enum Export {
     Csv(String),
+    IndexedCsv(janus_services::indexed_csv_export::PlotCsvExport),
     Png(Snapshot),
 }
 type Field = Entity<InputState>;
@@ -423,8 +430,8 @@ impl ChartDrag {
         if preview && !moved {
             return None;
         }
-        let quantum = match doc.data.axis {
-            Axis::Time { quantum, .. } => quantum,
+        let quantum = match doc.axis() {
+            Axis::Time { quantum, .. } => *quantum,
             _ => 1,
         };
         zoom::target(
@@ -433,7 +440,7 @@ impl ChartDrag {
             self.origin,
             end,
             moved,
-            doc.data.extent(),
+            doc.extent(),
             quantum,
         )
     }
@@ -532,12 +539,15 @@ impl CsvTabs {
     }
 
     fn insert(&mut self, label: String, data: Dataset) -> Result<usize, &'static str> {
+        self.insert_document(label, Document::build(data))
+    }
+    fn insert_document(&mut self, label: String, doc: Document) -> Result<usize, &'static str> {
         if self.file_count() >= MAX_CSV_TABS {
             return Err("已达 8 个 CSV 标签上限，请先关闭一个标签");
         }
         let key = self.next;
         self.next = self.next.checked_add(1).ok_or("CSV 标签编号已耗尽")?;
-        self.documents.insert(key, (label, Document::build(data)));
+        self.documents.insert(key, (label, doc));
         Ok(key)
     }
 
@@ -576,6 +586,7 @@ enum SourcePage {
 pub struct PlotWorkspace {
     dock: detached::Dock,
     csv: CsvTabs,
+    indexed_queries: indexed::QueryBook,
     live: Option<Document>,
     uart: Option<hardware::Binding>,
     functions: BTreeMap<usize, functions::FunctionTab>,
@@ -593,6 +604,27 @@ pub struct PlotWorkspace {
     pane: Pane,
 }
 
+#[derive(Default)]
+struct IndexProgress {
+    read: AtomicU64,
+    total: AtomicU64,
+}
+impl IndexProgress {
+    fn set(&self, read: u64, total: u64) {
+        self.total.store(total, Ordering::Release);
+        self.read.store(read, Ordering::Release);
+    }
+    fn percent(&self) -> Option<u64> {
+        let total = self.total.load(Ordering::Acquire);
+        (total > 0).then(|| {
+            self.read
+                .load(Ordering::Acquire)
+                .saturating_mul(100)
+                .min(total.saturating_mul(100))
+                / total
+        })
+    }
+}
 struct Pane {
     detached: bool,
     navigate: Option<usize>,
@@ -606,6 +638,9 @@ struct Pane {
     pending: bool,
     segment: Option<CsvSegmentSelection>,
     segment_required: bool,
+    indexed_required: bool,
+    indexed_preview: Option<Arc<janus_services::indexed_csv::IndexedCsv>>,
+    index_progress: Option<Arc<IndexProgress>>,
     csv_cancel: Option<Arc<AtomicBool>>,
     skip: Field,
     rate: Field,
@@ -774,6 +809,9 @@ impl PlotWorkspace {
             pending: false,
             segment: None,
             segment_required: false,
+            indexed_required: false,
+            indexed_preview: None,
+            index_progress: None,
             csv_cancel: None,
             skip,
             rate,
@@ -802,6 +840,7 @@ impl PlotWorkspace {
         Self {
             dock: detached::Dock::new(window),
             csv: CsvTabs::default(),
+            indexed_queries: indexed::QueryBook::default(),
             live: None,
             uart: None,
             functions: BTreeMap::new(),
@@ -890,6 +929,24 @@ impl PlotWorkspace {
 
     pub(crate) fn tab_status(&self, en: bool) -> String {
         let Some(doc) = self.current() else {
+            if let Some(indexed) = self.pane.indexed_preview.as_ref() {
+                let m = indexed.metadata();
+                return if en {
+                    format!(
+                        "{} / {} rows / {} channels",
+                        self.pane.title,
+                        m.rows,
+                        m.names.len()
+                    )
+                } else {
+                    format!(
+                        "{} / {} \u{884C} / {} \u{901A}\u{9053}",
+                        self.pane.title,
+                        m.rows,
+                        m.names.len()
+                    )
+                };
+            }
             if self.pane.entry == SourcePage::Csv
                 && let Some((_, data)) = &self.pane.preview.ready
             {
@@ -1113,6 +1170,7 @@ impl PlotWorkspace {
             self.live = None;
             self.csv.documents.keys().next_back().copied()
         } else if self.csv.documents.contains_key(&index) {
+            self.indexed_queries.cleanup(index);
             self.origins.remove(&index);
             self.device_waves.remove(&index);
             self.csv.close(index)
@@ -1201,7 +1259,7 @@ impl PlotWorkspace {
     pub(crate) fn smoke_zoom_state(&self, tab: usize) -> ((i64, i64), (i64, i64), usize) {
         let doc = self.document(tab).expect("smoke document");
         (
-            doc.data.extent(),
+            doc.extent(),
             doc.charts[0].range,
             doc.charts[0].history.len(),
         )
@@ -1243,6 +1301,8 @@ impl PlotWorkspace {
             cancel.store(true, Ordering::Release);
         }
         self.pane.preview.invalidate();
+        self.pane.indexed_preview = None;
+        self.pane.index_progress = None;
         self.pane.suggested_skip = None;
         self.pane.pending = false;
     }
@@ -1300,6 +1360,7 @@ impl PlotWorkspace {
         self.pane.title = title.clone();
         self.pane.segment = doc.segment.clone();
         self.pane.segment_required = doc.segment.is_some();
+        self.pane.indexed_required = doc.is_indexed();
         self.pane.draft_path = self.origins.get(&self.pane.active).cloned();
         self.pane.file = file;
         self.invalidate();
@@ -1328,12 +1389,18 @@ impl PlotWorkspace {
     }
     pub fn reopen(&mut self, path: PathBuf, window: &Window, cx: &mut Cx<'_>) {
         self.dismiss_import();
+        if let Some(id) = self.open_csv_tab(&path) {
+            self.pane.entry = SourcePage::Choose;
+            self.navigate_to(id);
+            return;
+        }
         self.pane.confirming_csv = true;
         self.pane.file = csv_open::picked_for_workspace();
         self.pane.title.clear();
         self.pane.draft_path = None;
         self.pane.segment = None;
         self.pane.segment_required = false;
+        self.pane.indexed_required = false;
         self.pane.entry = SourcePage::Csv;
         self.load(Some(path), true, window, cx)
     }
@@ -1432,6 +1499,58 @@ impl PlotWorkspace {
             (present == path && self.csv.documents.contains_key(&id)).then_some(id)
         })
     }
+    fn confirm_csv_preview(&mut self, window: &Window, cx: &mut Cx<'_>) {
+        let Some(source) = self.pane.indexed_preview.clone() else {
+            if let Err(error) = self.commit_csv_preview() {
+                self.pane.preview.error = Some(error)
+            };
+            return;
+        };
+        if self.pane.pending {
+            return;
+        }
+        let token = self.pane.preview.revision;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pane.csv_cancel = Some(cancel.clone());
+        self.pane.pending = true;
+        let check = cancel.clone();
+        let verify = source.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { verify.verify_current(&check) })
+                .await;
+            let _ = this.update_in(cx, move |app, window, cx| {
+                pane::apply(app, window, cx, |app, _, cx| {
+                    let w = &mut app.plot_workspace;
+                    if cancel.load(Ordering::Acquire)
+                        || w.pane.preview.revision != token
+                        || !w
+                            .pane
+                            .indexed_preview
+                            .as_ref()
+                            .is_some_and(|a| Arc::ptr_eq(a, &source))
+                    {
+                        return;
+                    }
+                    w.pane.pending = false;
+                    w.pane.csv_cancel = None;
+                    match result {
+                        Ok(()) => {
+                            if let Err(e) = w.commit_csv_preview() {
+                                w.pane.preview.error = Some(e)
+                            }
+                        }
+                        Err(error) => {
+                            w.pane.indexed_preview = None;
+                            w.pane.preview.error = Some(CsvIssue::Message(error));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
     fn commit_csv_preview(&mut self) -> Result<usize, CsvIssue> {
         if self.pane.segment_required && self.pane.segment.is_none() {
             return Err("选择有效分段后才能打开 CSV".into());
@@ -1455,14 +1574,20 @@ impl PlotWorkspace {
             .and_then(|id| self.csv.documents.get(&id))
             .map(|(_, doc)| doc.linked)
             .unwrap_or(self.defaults.linked);
-        let data = self.pane.preview.take().ok_or("请先预览 CSV")?;
-        let preserved_charts = existing
+        let indexed = self.pane.indexed_preview.take();
+        let data = if indexed.is_none() {
+            Some(self.pane.preview.take().ok_or("请先预览 CSV")?)
+        } else {
+            None
+        };
+        let preserve_data = data.as_ref();
+        let preserved_charts = preserve_data.and_then(|data| existing
             .and_then(|id| self.csv.documents.get(&id))
             .filter(|(_, doc)| {
                 self.pane.segment.is_some()
                     && doc.segment.is_some()
-                    && doc.data.names == data.names
-                    && (doc.data.axis == data.axis || matches!((&doc.data.axis, &data.axis), (Axis::Time { unix: a, .. }, Axis::Time { unix: b, .. }) if a == b))
+                    && doc.names() == data.names
+                    && (doc.axis() == &data.axis || matches!((doc.axis(), &data.axis), (Axis::Time { unix: a, .. }, Axis::Time { unix: b, .. }) if a == b))
                     && !doc.charts.is_empty()
             })
             .map(|(_, doc)| {
@@ -1485,21 +1610,29 @@ impl PlotWorkspace {
                         chart
                     })
                     .collect::<Vec<_>>()
-            });
+            }));
+        let prepared = match (indexed, data) {
+            (Some(source), None) => Document::build_indexed(source),
+            (None, Some(data)) => Document::build(data),
+            _ => return Err("CSV preview is unavailable".into()),
+        };
         let id = match existing {
             Some(id) => {
+                self.indexed_queries.cleanup(id);
                 self.csv
                     .documents
-                    .insert(id, (self.pane.title.clone(), Document::build(data)));
+                    .insert(id, (self.pane.title.clone(), prepared));
                 id
             }
-            None => self.csv.insert(self.pane.title.clone(), data)?,
+            None => self
+                .csv
+                .insert_document(self.pane.title.clone(), prepared)?,
         };
         if let Some((_, doc)) = self.csv.documents.get_mut(&id) {
             self.defaults.apply(doc);
             doc.linked = linked;
             if self.pane.draft_path.is_some() {
-                doc.charts = preserved_charts.unwrap_or_else(|| csv_open::charts(&doc.data));
+                doc.charts = preserved_charts.unwrap_or_else(|| csv_open::charts(doc.metadata()));
             }
             doc.is_example = self.pane.draft_path.is_none()
                 && self.pane.file.header
@@ -1517,7 +1650,7 @@ impl PlotWorkspace {
             self.recent.retain(|p| p != &path);
             self.recent.insert(0, path.clone());
             self.recent.truncate(MAX_CSV_TABS);
-            if self.pane.segment.is_some() {
+            if self.pane.segment.is_some() || self.pane.indexed_required {
                 self.accepted_csv.remove(&path);
             } else if let Some(path) = self.origins.get(&id) {
                 self.accepted_csv
@@ -1538,7 +1671,9 @@ impl PlotWorkspace {
         if let Some(issue) = &self.pane.preview.error {
             return Err(csv_status(issue, true));
         }
-        if self.pane.confirming_csv && self.pane.preview.ready.is_some() {
+        if self.pane.confirming_csv
+            && (self.pane.preview.ready.is_some() || self.pane.indexed_preview.is_some())
+        {
             self.commit_csv_preview()
                 .map_err(|issue| csv_status(&issue, true))?;
         }
@@ -1557,7 +1692,7 @@ impl PlotWorkspace {
                     chart
                         .lines
                         .iter()
-                        .map(|line| doc.data.names[line.col].as_str())
+                        .map(|line| doc.names()[line.col].as_str())
                         .collect::<Vec<_>>()
                         .join(",")
                 })
@@ -1570,8 +1705,8 @@ impl PlotWorkspace {
         Ok(Some([
             self.pane.active,
             self.csv.documents.len(),
-            doc.data.x.len(),
-            doc.data.names.len(),
+            doc.sample_count(),
+            doc.names().len(),
         ]))
     }
     fn preview(&mut self, window: &Window, cx: &mut Cx<'_>) {
@@ -1597,7 +1732,10 @@ impl PlotWorkspace {
         };
         let previous = self.pane.segment.clone();
         let segment_required = self.pane.segment_required;
-        let reload_path = if (apply || segment_required || previous.is_some()) && recent.is_none() {
+        let indexed_required = self.pane.indexed_required;
+        let reload_path = if (apply || segment_required || indexed_required || previous.is_some())
+            && recent.is_none()
+        {
             self.pane.draft_path.clone()
         } else {
             None
@@ -1605,10 +1743,47 @@ impl PlotWorkspace {
         self.pane.pending = true;
         let cancel = Arc::new(AtomicBool::new(false));
         self.pane.csv_cancel = Some(cancel.clone());
+        let progress = Arc::new(IndexProgress::default());
+        self.pane.index_progress = Some(progress.clone());
+        let progress_updates = progress.clone();
+        let progress_cancel = cancel.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if progress_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let result = this.update_in(cx, |app, window, cx| {
+                    pane::apply(app, window, cx, |app, _, cx| {
+                        let p = &app.plot_workspace.pane;
+                        if p.pending && p.preview.revision == token {
+                            if progress_updates.percent().is_some() {
+                                cx.notify();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false)
+                });
+                if !matches!(result, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
         let accepted_files = recent.as_ref().map(|_| self.accepted_csv.clone());
         cx.spawn_in(window, async move |this, cx| {
             let task = cx.background_spawn(async move {
-                let (loaded, result, accepted, segment, required) = if let Some(path) = recent {
+                use csv_open::PlotInput;
+                let report = |read, total| progress.set(read, total);
+                let (loaded, result, accepted, segment, segmented, indexed) = if let Some(path) =
+                    recent
+                {
+                    janus_services::indexed_csv::IndexedCsv::validate_local_path(&path)?;
                     let loaded = janus_services::read_plot_csv_content(&path);
                     let (path, loaded) = csv_open::resolve_initial_path(path, loaded, |path| {
                         std::fs::canonicalize(path).ok()
@@ -1620,60 +1795,97 @@ impl PlotWorkspace {
                                 .as_ref()
                                 .and_then(|files| files.get(&path))
                                 .is_some_and(|entry| entry.restore(&mut request));
-                            let (result, segment) =
-                                csv_open::parse_or_segment(&mut request, &path, !accepted, &cancel);
+                            let result = csv_open::parse_small_or_index(
+                                &mut request,
+                                &path,
+                                !accepted,
+                                &cancel,
+                                report,
+                            );
+                            let large = result
+                                .as_ref()
+                                .is_ok_and(|input| matches!(input, PlotInput::Indexed(_)))
+                                || progress.percent().is_some();
                             (
                                 Some(path),
                                 (result, None),
-                                accepted && segment.is_none(),
-                                segment,
+                                accepted && !large,
+                                None,
                                 false,
+                                large,
                             )
                         }
                         Err(error) if csv_open::is_large_read_error(&error) => {
-                            let (result, segment) =
-                                match csv_open::initial_large_options(&mut request, &path) {
-                                    Ok(()) => {
-                                        csv_open::load_segment(&mut request, &path, None, &cancel)
-                                    }
-                                    Err(error) => (Err(error), None),
-                                };
-                            (Some(path), (result, None), false, segment, true)
+                            let result =
+                                csv_open::load_indexed(&mut request, &path, true, &cancel, report)
+                                    .map(PlotInput::Indexed);
+                            (Some(path), (result, None), false, None, false, true)
                         }
                         Err(error) => return Err(error),
                     }
                 } else if let Some(path) = reload_path {
-                    let (result, segment, required) = if previous.is_some() {
+                    janus_services::indexed_csv::IndexedCsv::validate_local_path(&path)?;
+                    if segment_required || previous.is_some() {
                         let (result, segment) =
                             csv_open::load_segment(&mut request, &path, previous, &cancel);
-                        (result, segment, true)
+                        (
+                            None,
+                            (result.map(PlotInput::Memory), None),
+                            false,
+                            segment,
+                            true,
+                            false,
+                        )
+                    } else if indexed_required {
+                        let result =
+                            csv_open::load_indexed(&mut request, &path, false, &cancel, report)
+                                .map(PlotInput::Indexed);
+                        (None, (result, None), false, None, false, true)
                     } else {
                         match janus_services::read_plot_csv_content(&path) {
                             Ok(raw) => {
                                 request.raw = raw;
-                                let (result, segment) =
-                                    csv_open::parse_or_segment(&mut request, &path, false, &cancel);
-                                (result, segment, segment_required)
+                                let result = csv_open::parse_small_or_index(
+                                    &mut request,
+                                    &path,
+                                    false,
+                                    &cancel,
+                                    report,
+                                );
+                                let large = result
+                                    .as_ref()
+                                    .is_ok_and(|input| matches!(input, PlotInput::Indexed(_)))
+                                    || progress.percent().is_some();
+                                (None, (result, None), false, None, false, large)
                             }
                             Err(error) if csv_open::is_large_read_error(&error) => {
-                                let (result, segment) =
-                                    csv_open::load_segment(&mut request, &path, None, &cancel);
-                                (result, segment, true)
+                                let result = csv_open::load_indexed(
+                                    &mut request,
+                                    &path,
+                                    false,
+                                    &cancel,
+                                    report,
+                                )
+                                .map(PlotInput::Indexed);
+                                (None, (result, None), false, None, false, true)
                             }
                             Err(error) => return Err(error),
                         }
-                    };
-                    (None, (result, None), false, segment, required)
+                    }
                 } else {
+                    let (parsed, suggested) = parse_preview(&request);
                     (
                         None,
-                        parse_preview(&request),
+                        (parsed.map(PlotInput::Memory), suggested),
                         false,
                         previous,
                         segment_required,
+                        false,
                     )
                 };
-                Ok::<_, String>((request, loaded, result, accepted, segment, required))
+                Ok::<_, String>((
+                    request, loaded, result, accepted, segment, segmented, indexed,
+                ))
             });
             let result = task.await;
             let _ = this.update_in(cx, move |app, window, cx| {
@@ -1704,7 +1916,8 @@ impl PlotWorkspace {
                             (parsed, suggested_skip),
                             accepted,
                             segment,
-                            required,
+                            segmented,
+                            indexed,
                         )) => {
                             let initial_read = title.is_some();
                             if let Some(id) = title.as_deref().and_then(|path| w.open_csv_tab(path))
@@ -1717,7 +1930,9 @@ impl PlotWorkspace {
                             }
                             w.pane.suggested_skip = suggested_skip;
                             w.pane.file = file;
-                            w.pane.segment_required = required || segment.is_some();
+                            w.pane.segment_required = segmented || segment.is_some();
+                            w.pane.indexed_required = indexed;
+                            w.pane.index_progress = None;
                             w.pane.segment = segment;
                             if let Some(title) = title {
                                 // Replace the draft fields together without emitting Change events that
@@ -1731,10 +1946,20 @@ impl PlotWorkspace {
                                     .into_owned();
                                 w.pane.draft_path = Some(title);
                             }
-                            w.pane.preview.resolve(token, parsed);
+                            match parsed {
+                                Ok(csv_open::PlotInput::Indexed(source)) => {
+                                    w.pane.preview.error = None;
+                                    w.pane.indexed_preview = Some(source);
+                                }
+                                Ok(csv_open::PlotInput::Memory(data)) => {
+                                    w.pane.preview.resolve(token, Ok(data))
+                                }
+                                Err(error) => w.pane.preview.resolve(token, Err(error)),
+                            }
                             if apply
                                 && (!w.pane.confirming_csv || accepted)
-                                && w.pane.preview.ready.is_some()
+                                && (w.pane.preview.ready.is_some()
+                                    || w.pane.indexed_preview.is_some())
                                 && let Err(error) = w.commit_csv_preview()
                             {
                                 w.pane.preview.error = Some(error);
@@ -1757,7 +1982,7 @@ impl PlotWorkspace {
         };
         let tab = self.pane.active;
         let (name, ext) = match &task {
-            Export::Csv(_) => ("selection.csv", "csv"),
+            Export::Csv(_) | Export::IndexedCsv(_) => ("selection.csv", "csv"),
             Export::Png(_) => ("plot.png", "png"),
         };
         let Some(doc) = self.current_mut() else {
@@ -1767,21 +1992,38 @@ impl PlotWorkspace {
             return;
         }
         doc.saving = true;
+        let source = doc.indexed_source().cloned();
+        let worker_source = source.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        doc.indexed_save_cancel = matches!(&task, Export::IndexedCsv(_)).then(|| cancel.clone());
         doc.notice = Some("等待选择保存位置…".into());
         let picker = cx.prompt_for_new_path(&dir, Some(name));
         cx.spawn(async move |this, cx| {
             let outcome = match picker.await {
                 Ok(Ok(Some(path))) => {
                     cx.background_spawn(async move {
-                        let bytes = match task {
-                            Export::Csv(text) => text.into_bytes(),
-                            Export::Png(frame) => frame.encode()?,
+                        let len = match task {
+                            Export::IndexedCsv(request) => request.write(&path, &cancel)?.bytes,
+                            task => {
+                                let bytes = match task {
+                                    Export::Csv(text) => text.into_bytes(),
+                                    Export::Png(frame) => {
+                                        let bytes = frame.encode()?;
+                                        if let Some(source) = &worker_source {
+                                            source.verify_current(&cancel)?;
+                                        }
+                                        bytes
+                                    }
+                                    Export::IndexedCsv(_) => unreachable!(),
+                                };
+                                janus_services::write_plot_export(&path, &bytes, ext)?;
+                                bytes.len() as u64
+                            }
                         };
-                        janus_services::write_plot_export(&path, &bytes, ext)?;
                         Ok::<_, String>(format!(
                             "已保存 {} · {} 字节",
                             path.file_name().unwrap_or_default().to_string_lossy(),
-                            bytes.len()
+                            len
                         ))
                     })
                     .await
@@ -1798,8 +2040,16 @@ impl PlotWorkspace {
                 } else {
                     w.csv.documents.get_mut(&tab).map(|(_, doc)| doc)
                 };
-                if let Some(doc) = doc.filter(|d| d.saving) {
+                if let Some(doc) = doc.filter(|d| {
+                    d.saving
+                        && match (&source, d.indexed_source()) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                }) {
                     doc.saving = false;
+                    doc.indexed_save_cancel = None;
                     doc.notice = Some(outcome.unwrap_or_else(|e| e));
                     cx.notify();
                 }
@@ -1820,7 +2070,7 @@ impl PlotWorkspace {
             return;
         }
         let Some(rate) = doc.time_base() else { return };
-        let (a, b) = doc.data.extent();
+        let (a, b) = doc.extent();
         if doc.elapsed >= (b - a) as f64 / rate {
             doc.elapsed = 0.;
         }
@@ -1938,18 +2188,19 @@ impl PlotWorkspace {
         col: usize,
         text: &str,
     ) -> Result<(), String> {
-        let delta = doc.data.axis.offset(text)?;
-        let span = match (doc.data.x.first(), doc.data.x.last()) {
-            (Some(a), Some(b)) => i128::from(*b) - i128::from(*a),
+        let delta = doc.axis().offset(text)?;
+        let span = match doc.coordinate_bounds() {
+            Some((a, b)) => i128::from(b) - i128::from(a),
             _ => 0,
         };
         if i128::from(delta).abs() > span {
             return Err("偏移量超出范围".into());
         }
+        let axis = doc.axis().clone();
         doc.charts
             .get_mut(chart)
             .ok_or("分图已移除")?
-            .edit(&doc.data.axis, col, text)?;
+            .edit(&axis, col, text)?;
         doc.output = None;
         Ok(())
     }
@@ -1959,7 +2210,7 @@ impl PlotWorkspace {
             return;
         };
         let original = line.delta;
-        let s = doc.data.axis.amount(original);
+        let s = doc.axis().amount(original);
         self.pane.editor = Some(Editor {
             chart,
             col,
@@ -1976,6 +2227,14 @@ impl PlotWorkspace {
         let Some(doc) = self.current_mut() else {
             return;
         };
+        let span = doc
+            .coordinate_bounds()
+            .map_or(0, |(a, b)| i128::from(b) - i128::from(a));
+        let quantum = match doc.axis() {
+            Axis::Time { quantum, .. } => *quantum,
+            _ => 1,
+        };
+        let axis = doc.axis().clone();
         let Some(line) = doc
             .charts
             .get_mut(id)
@@ -1983,23 +2242,13 @@ impl PlotWorkspace {
         else {
             return;
         };
-        let span = doc
-            .data
-            .x
-            .first()
-            .zip(doc.data.x.last())
-            .map_or(0, |(&a, &b)| i128::from(b) - i128::from(a));
-        let quantum = match doc.data.axis {
-            Axis::Time { quantum, .. } => quantum,
-            _ => 1,
-        };
-        let delta = stepped_offset(line.delta, doc.data.axis.step(), quantum, span, n);
+        let delta = stepped_offset(line.delta, axis.step(), quantum, span, n);
         if delta == line.delta {
             return;
         }
         line.set_delta(delta);
         doc.output = None;
-        let value = doc.data.axis.amount(delta);
+        let value = axis.amount(delta);
         self.pane.error = None;
         if self
             .pane
@@ -2338,7 +2587,26 @@ fn status(message: &str, en: bool) -> String {
         return "CSV file changed. Reindex the source.".into();
     }
     if !en {
+        if let Some(text) = indexed_messages::zh(message) {
+            return text;
+        }
         let localized = match message {
+            "CSV operation canceled." => {
+                Some("\u{5DF2}\u{53D6}\u{6D88} CSV \u{64CD}\u{4F5C}\u{3002}")
+            }
+            "CSV exceeds the indexed source byte limit." => {
+                Some("CSV \u{8D85}\u{8FC7} 1 GiB \u{7D22}\u{5F15}\u{9650}\u{5236}\u{3002}")
+            }
+            "CSV exceeds the indexed row limit." => {
+                Some("CSV \u{8D85}\u{8FC7} 1000 \u{4E07}\u{884C}\u{9650}\u{5236}\u{3002}")
+            }
+            "CSV exceeds the indexed cell limit." => Some(
+                "CSV \u{8D85}\u{8FC7} 1 \u{4EBF}\u{5355}\u{5143}\u{683C}\u{9650}\u{5236}\u{3002}",
+            ),
+            "CSV sparse index exceeds its memory budget." => {
+                Some("CSV \u{7D22}\u{5F15}\u{8D85}\u{8FC7} 32 MiB \u{9884}\u{7B97}\u{3002}")
+            }
+            "CSV view is still loading" => Some("CSV \u{6B63}\u{5728}\u{52A0}\u{8F7D}\u{3002}"),
             "CSV segment loading canceled." => Some("已取消 CSV 分段加载。"),
             "CSV segment indexing supports files up to 64 MiB." => {
                 Some("当前分段索引支持最大 64 MiB 文件。")
@@ -2366,6 +2634,9 @@ fn status(message: &str, en: bool) -> String {
         return message.to_owned();
     }
     match message {
+        "\u{6B63}\u{5728}\u{751F}\u{6210} CSV \u{9884}\u{89C8}\u{2026}" => {
+            "Preparing CSV preview..."
+        }
         "最多六张分图" => "Maximum six charts",
         "已取消导出" => "Export canceled",
         "等待选择保存位置…" => "Choose a destination…",
@@ -2440,7 +2711,7 @@ fn status(message: &str, en: bool) -> String {
     .to_owned()
 }
 fn document_status(title: &str, doc: &Document, en: bool) -> String {
-    let n = doc.data.x.len();
+    let n = doc.sample_count();
     let charts = doc.charts.len();
     let state = match (doc.stale, doc.paused, doc.running, en) {
         (true, _, _, true) => " · Frozen",
@@ -2449,17 +2720,15 @@ fn document_status(title: &str, doc: &Document, en: bool) -> String {
         (_, true, _, false) => " · 已暂停",
         (_, _, true, true) => " · Running",
         (_, _, true, false) => " · 运行中",
-        (_, _, _, true) if doc.source.is_some() || matches!(doc.data.axis, Axis::Frames { .. }) => {
+        (_, _, _, true) if doc.source.is_some() || matches!(doc.axis(), Axis::Frames { .. }) => {
             " · Live"
         }
-        (_, _, _, false)
-            if doc.source.is_some() || matches!(doc.data.axis, Axis::Frames { .. }) =>
-        {
+        (_, _, _, false) if doc.source.is_some() || matches!(doc.axis(), Axis::Frames { .. }) => {
             " · 实时"
         }
         _ => "",
     };
-    let samples = if doc.uart || matches!(doc.data.axis, Axis::Frames { .. }) {
+    let samples = if doc.uart || matches!(doc.axis(), Axis::Frames { .. }) {
         String::new()
     } else if en {
         format!(" · {n} samples")
@@ -2903,6 +3172,7 @@ fn csv_options(
                             w.pane.draft_path = None;
                             w.pane.segment = None;
                             w.pane.segment_required = false;
+                            w.pane.indexed_required = false;
                             w.pane.title = "Demo · Optical.csv".into();
                             for (field, value) in [
                                 (&w.pane.skip, "2"),
@@ -2931,7 +3201,8 @@ fn csv_options(
                 // This explicitly accepts the file's new version only for
                 // preview; a failed read still leaves the document untouched.
                 w.pane.segment = None;
-                w.pane.segment_required = false;
+                w.pane.segment_required = true;
+                w.pane.indexed_required = false;
                 w.load(None, true, win, cx);
             },
         )));
@@ -3172,7 +3443,7 @@ fn csv_options(
                 })),
         );
     }
-    if !editing_tab && let Some((_, data)) = &w.pane.preview.ready {
+    if !editing_tab && (w.pane.preview.ready.is_some() || w.pane.indexed_preview.is_some()) {
         let editing = w
             .pane
             .draft_path
@@ -3181,7 +3452,29 @@ fn csv_options(
             .is_some();
         panel = panel.child(
             row()
-                .child(label(format!("X: {}", preview_axis(&data.axis, en))))
+                .child(label(if let Some((_, data)) = &w.pane.preview.ready {
+                    format!("X: {}", preview_axis(&data.axis, en))
+                } else {
+                    let meta = w
+                        .pane
+                        .indexed_preview
+                        .as_ref()
+                        .expect("validated index")
+                        .metadata();
+                    if en {
+                        format!(
+                            "Indexed CSV: {} rows, {} channels",
+                            meta.rows,
+                            meta.names.len()
+                        )
+                    } else {
+                        format!(
+                            "\u{7D22}\u{5F15} CSV: {} \u{884C}\u{3001}{} \u{901A}\u{9053}",
+                            meta.rows,
+                            meta.names.len()
+                        )
+                    }
+                }))
                 .child(button(
                     "commit",
                     match (editing, en) {
@@ -3191,11 +3484,7 @@ fn csv_options(
                         (false, false) => "打开为新 CSV 标签",
                     },
                     cx,
-                    |w, _, _| {
-                        if let Err(error) = w.commit_csv_preview() {
-                            w.pane.preview.error = Some(error);
-                        }
-                    },
+                    |w, window, cx| w.confirm_csv_preview(window, cx),
                 ))
                 .child(button(
                     "discard",
@@ -3208,6 +3497,60 @@ fn csv_options(
                     |w, _, _| w.invalidate(),
                 )),
         );
+    }
+    if w.pane.pending
+        && let Some(progress) = &w.pane.index_progress
+    {
+        panel = panel.child(label(progress.percent().map_or_else(
+            || {
+                if en {
+                    "Indexing or validating CSV...".to_owned()
+                } else {
+                    "\u{6B63}\u{5728}\u{6821}\u{9A8C} CSV...".to_owned()
+                }
+            },
+            |percent| {
+                if en {
+                    format!("Indexing CSV: {percent}%")
+                } else {
+                    format!("CSV \u{7D22}\u{5F15}: {percent}%")
+                }
+            },
+        )));
+    }
+    if !w.pane.pending && w.pane.segment_required && w.pane.draft_path.is_some() {
+        panel = panel.child(button(
+            "csv-use-indexed",
+            if en {
+                "Use indexed full file"
+            } else {
+                "\u{7D22}\u{5F15}\u{5B8C}\u{6574}\u{6587}\u{4EF6}"
+            },
+            cx,
+            |w, win, cx| {
+                w.pane.segment = None;
+                w.pane.segment_required = false;
+                w.pane.indexed_required = true;
+                w.load(None, false, win, cx);
+            },
+        ));
+    }
+    if !w.pane.pending && w.pane.indexed_required && w.pane.draft_path.is_some() {
+        panel = panel.child(button(
+            "csv-use-segments",
+            if en {
+                "Use legacy segmented mode"
+            } else {
+                "\u{4F7F}\u{7528}\u{517C}\u{5BB9}\u{5206}\u{6BB5}\u{6A21}\u{5F0F}"
+            },
+            cx,
+            |w, win, cx| {
+                w.pane.indexed_required = false;
+                w.pane.segment_required = true;
+                w.pane.segment = None;
+                w.load(None, false, win, cx);
+            },
+        ));
     }
     if !w.pane.pending && !w.pane.file.raw.is_empty() {
         panel = panel.child(raw_table(&w.pane.file, t, en, location, fields.len()));
@@ -3263,12 +3606,28 @@ fn chart_art(
     c: &Chart,
     t: Tokens,
     overview: bool,
+    w: &PlotWorkspace,
     prepaint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl gpui_kit::Element {
-    let data = &doc.data;
-    let (a, b) = if overview { data.extent() } else { c.range };
-    let traces = project(data, c, t, overview);
-    let ticks = x_ticks(&data.axis, (a, b));
+    let (a, b) = if overview { doc.extent() } else { c.range };
+    let traces = if doc.is_indexed() {
+        match indexed::window(w, doc, c, (a, b), overview) {
+            indexed::QueryState::Ready(windows) => project_windows(
+                c,
+                t,
+                overview,
+                (a, b),
+                c.lines
+                    .iter()
+                    .filter(|line| line.visible)
+                    .zip(windows.iter()),
+            ),
+            _ => Vec::new(),
+        }
+    } else {
+        project(&doc.data, c, t, overview)
+    };
+    let ticks = x_ticks(doc.axis(), (a, b));
     let range = c.range;
     let selected = c.selection;
     canvas(prepaint, move |bounds, _, win, _| {
@@ -3498,14 +3857,14 @@ fn chart_canvas(
     overview: bool,
     w: &PlotWorkspace,
     reading_axis: Option<YProjection>,
+    en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let c = &doc.charts[id];
     let handle = &w.pane.handles[id];
     let t = style.tokens;
-    let data = &doc.data;
     let view = zoom_preview_range(doc, c, id, w);
-    let (a, b) = if overview { data.extent() } else { view };
+    let (a, b) = if overview { doc.extent() } else { view };
     let tab = w.pane.active;
     let number = c.number;
     let anchor = c.range;
@@ -3540,6 +3899,7 @@ fn chart_canvas(
         preview.as_ref().unwrap_or(c),
         t,
         overview,
+        w,
         move |bounds, _, _| {
             prepaint_bounds.set(Some(bounds));
             crate::plot_smoke::zoom_probe(id, overview, bounds);
@@ -3598,8 +3958,8 @@ fn chart_canvas(
                         range.0
                     };
                     let step = (range.1.saturating_sub(range.0) / 20).max(1);
-                    let quantum = match doc.data.axis {
-                        Axis::Time { quantum, .. } => quantum,
+                    let quantum = match doc.axis() {
+                        Axis::Time { quantum, .. } => *quantum,
                         _ => 1,
                     };
                     if let Some((lo, hi)) = zoom::target(
@@ -3608,7 +3968,7 @@ fn chart_canvas(
                         x,
                         x.saturating_add(step * direction),
                         true,
-                        doc.data.extent(),
+                        doc.extent(),
                         quantum,
                     ) {
                         doc.running = false;
@@ -3782,7 +4142,7 @@ fn chart_canvas(
                 if e.click_count >= 2 && !overview {
                     w.pane.drag = None;
                     if let Some(doc) = w.current_mut() {
-                        let (lo, hi) = doc.data.extent();
+                        let (lo, hi) = doc.extent();
                         doc.running = false;
                         doc.navigate(id, lo, hi);
                     }
@@ -3794,7 +4154,7 @@ fn chart_canvas(
                     return;
                 };
                 let view = chart.range;
-                let coordinates = if overview { doc.data.extent() } else { view };
+                let coordinates = if overview { doc.extent() } else { view };
                 let Some(origin) = chart_x(bounds, e.position.x, coordinates) else {
                     return;
                 };
@@ -3887,8 +4247,35 @@ fn chart_canvas(
             cursor,
             t,
         )));
+    let pane = if doc.is_indexed() {
+        match indexed::window(w, doc, c, (a, b), overview) {
+            indexed::QueryState::Pending => pane.child(
+                div()
+                    .absolute()
+                    .top_1()
+                    .left_1()
+                    .text_color(rgb(t.ink_muted))
+                    .child(if en {
+                        "Loading CSV range..."
+                    } else {
+                        "\u{6B63}\u{5728}\u{52A0}\u{8F7D} CSV \u{8303}\u{56F4}..."
+                    }),
+            ),
+            indexed::QueryState::Error(error) => pane.child(
+                div()
+                    .absolute()
+                    .top_1()
+                    .left_1()
+                    .text_color(rgb(t.danger))
+                    .child(status(error, en)),
+            ),
+            indexed::QueryState::Ready(_) => pane,
+        }
+    } else {
+        pane
+    };
     if let Some((x, y)) = cursor {
-        let time = data.axis.display_at(x, style.zone);
+        let time = doc.axis().display_at(x, style.zone);
         let readout = reading_axis
             .zip(y)
             .map(|(axis, y)| format!("{time}   Y {}", y_tick_label(axis.value_at(f64::from(y)))))
@@ -3913,7 +4300,24 @@ fn chart_canvas(
             tip.left_1()
         };
         for l in doc.ordered_lines(c).into_iter().filter(|l| l.visible) {
-            let sample = hover_sample(data, l, x, style.zone);
+            let sample = if doc.is_indexed() {
+                match indexed::hover(w, doc, c, x, l.col) {
+                    indexed::QueryState::Ready(Some(sample)) => format!(
+                        "{}   \u{00b7}   {}",
+                        sample
+                            .value
+                            .filter(|v| v.is_finite())
+                            .map(|v| format!("{v:?}"))
+                            .unwrap_or_else(|| "\u{2014}".into()),
+                        doc.axis().display_at(sample.x, style.zone)
+                    ),
+                    indexed::QueryState::Ready(None) => "\u{2014}".into(),
+                    indexed::QueryState::Pending => "...".into(),
+                    indexed::QueryState::Error(_) => "!".into(),
+                }
+            } else {
+                hover_sample(&doc.data, l, x, style.zone)
+            };
             let name = trace_label(doc, l.col, usize::MAX);
             let (value, stamp) = sample.split_once("   ·   ").unwrap_or((&sample, ""));
             let stamp = if stamp == time { "" } else { stamp };
@@ -3978,10 +4382,13 @@ fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64)) -> Strin
     let dy = cursor_delta(&d.data, line, range)
         .map(concise)
         .unwrap_or_else(|| "—".into());
-    if matches!(d.data.axis, Axis::Frames { .. }) {
+    measurement_label(d, c, line, dy)
+}
+fn measurement_label(d: &Document, c: &Chart, line: &Line, dy: String) -> String {
+    if matches!(d.axis(), Axis::Frames { .. }) {
         return format!("ΔY {dy}");
     }
-    let name = &d.data.names[line.col];
+    let name = &d.names()[line.col];
     let (_, unit) = name
         .strip_suffix(']')
         .and_then(|n| n.rsplit_once('['))
@@ -4118,14 +4525,31 @@ fn tick_label(axis: &Axis, x: i64) -> String {
 // spelling.
 fn live_unit(d: &Document, col: usize) -> Option<&'static str> {
     let source = d.source.as_ref()?;
-    if d.data.names.get(col)? != *source.projection()?.columns().get(col)? {
+    if d.names().get(col)? != *source.projection()?.columns().get(col)? {
         return None;
     }
     protocol_source::field_unit(source)
 }
 
+fn document_column_label(d: &Document, col: usize) -> String {
+    if d.is_indexed() {
+        d.names()
+            .get(col)
+            .map(|n| compact_trace_name(n, 512))
+            .unwrap_or_default()
+    } else {
+        functions::column_label(&d.data, col)
+    }
+}
+fn document_column_hint(d: &Document, col: usize, en: bool) -> String {
+    if d.is_indexed() {
+        document_column_label(d, col)
+    } else {
+        functions::column_hint(&d.data, col, en)
+    }
+}
 fn trace_label(d: &Document, col: usize, limit: usize) -> String {
-    let name = compact_trace_name(&functions::column_label(&d.data, col), limit);
+    let name = compact_trace_name(&document_column_label(d, col), limit);
     match live_unit(d, col) {
         Some(unit) => format!("{name} [{unit}]"),
         None => name,
@@ -4133,7 +4557,7 @@ fn trace_label(d: &Document, col: usize, limit: usize) -> String {
 }
 
 fn compact_trace_name(name: &str, limit: usize) -> String {
-    if name.chars().count() <= limit {
+    if name.chars().take(limit.saturating_add(1)).count() <= limit {
         return name.to_owned();
     }
     if limit == 0 {
@@ -4149,7 +4573,7 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
     let labels: Vec<_> = d
         .ordered_lines(&d.charts[id])
         .into_iter()
-        .map(|l| d.data.names[l.col].as_str())
+        .map(|l| d.names()[l.col].as_str())
         .collect();
     if d.source.is_some()
         && let [line] = d.charts[id].lines.as_slice()
@@ -4161,19 +4585,19 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
             trace_label(d, line.col, usize::MAX),
         );
     }
-    let gh_group = match d.data.axis {
+    let gh_group = match d.axis() {
         Axis::Frames { function_id, .. } => ["raw", "gs", "algo"].into_iter().find(|kind| {
             let prefix = format!("f{function_id}.{kind}[");
             !labels.is_empty() && labels.iter().all(|v| v.starts_with(&prefix))
         }),
         _ => None,
     };
-    let hrv_rri = matches!(d.data.axis, Axis::Frames { function_id: 2, .. })
+    let hrv_rri = matches!(d.axis(), Axis::Frames { function_id: 2, .. })
         && !labels.is_empty()
         && labels
             .iter()
             .all(|name| ["f2.algo[0]", "f2.algo[1]", "f2.algo[2]", "f2.algo[3]"].contains(name));
-    let hrv_quality = matches!(d.data.axis, Axis::Frames { function_id: 2, .. })
+    let hrv_quality = matches!(d.axis(), Axis::Frames { function_id: 2, .. })
         && !labels.is_empty()
         && labels
             .iter()
@@ -4223,7 +4647,11 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
         "{} {}  {}",
         if en { "Chart" } else { "图" },
         d.charts[id].number,
-        tag
+        if d.is_indexed() {
+            compact_trace_name(tag, 512)
+        } else {
+            tag.to_owned()
+        }
     )
 }
 fn y_tick_label(value: f64) -> String {
@@ -4502,17 +4930,46 @@ fn plot_frame(
 ) -> gpui_kit::Div {
     let t = style.tokens;
     let c = &d.charts[id];
-    let data = &d.data;
     let (lo, hi) = zoom_preview_range(d, c, id, w);
     let mut left = div().flex();
     let mut right = div().flex();
-    let scales = y_axes(
-        data,
-        c,
-        t,
-        (lo, hi),
-        d.ordered_lines(c).into_iter().map(|line| line.col),
-    );
+    let scales = if d.is_indexed() {
+        match indexed::window(w, d, c, (lo, hi), false) {
+            indexed::QueryState::Ready(windows) => y_axes_from_bounds(
+                c,
+                t,
+                d.ordered_lines(c)
+                    .into_iter()
+                    .filter(|line| line.visible)
+                    .map(|line| {
+                        let stats = c
+                            .lines
+                            .iter()
+                            .filter(|l| l.visible)
+                            .zip(windows.iter())
+                            .find(|(l, _)| l.col == line.col)
+                            .map(|(_, v)| v.stats);
+                        (line.col, stats.filter(|s| s.n > 0).map(|s| (s.min, s.max)))
+                    }),
+            ),
+            _ => y_axes_from_bounds(
+                c,
+                t,
+                d.ordered_lines(c)
+                    .into_iter()
+                    .filter(|l| l.visible)
+                    .map(|l| (l.col, None)),
+            ),
+        }
+    } else {
+        y_axes(
+            &d.data,
+            c,
+            t,
+            (lo, hi),
+            d.ordered_lines(c).into_iter().map(|line| line.col),
+        )
+    };
     let slots = d
         .charts
         .iter()
@@ -4546,7 +5003,7 @@ fn plot_frame(
         .text_size(px(AXIS_TEXT_SIZE))
         .line_height(px(AXIS_LINE_HEIGHT))
         .text_color(rgb(t.ink_muted));
-    let positions = x_ticks(&data.axis, (lo, hi));
+    let positions = x_ticks(d.axis(), (lo, hi));
     for (k, &(x, _)) in positions.iter().enumerate() {
         let (left, width) = tick_slot(&positions, k);
         let label = div()
@@ -4554,7 +5011,7 @@ fn plot_frame(
             .left(gpui_kit::relative(left))
             .w(gpui_kit::relative(width))
             .truncate()
-            .child(zoned_tick_label(&data.axis, x, style.zone));
+            .child(zoned_tick_label(d.axis(), x, style.zone));
         ticks = ticks.child(if k == 0 {
             label
         } else if k + 1 == positions.len() {
@@ -4568,7 +5025,7 @@ fn plot_frame(
         .min_w_0()
         .flex()
         .flex_col()
-        .child(chart_canvas(d, id, style, false, w, reading_axis, cx))
+        .child(chart_canvas(d, id, style, false, w, reading_axis, en, cx))
         .child(ticks);
     let overview = div()
         .flex()
@@ -4587,7 +5044,7 @@ fn plot_frame(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(chart_canvas(d, id, style, true, w, None, cx)),
+                        .child(chart_canvas(d, id, style, true, w, None, en, cx)),
                 ),
         )
         .child(
@@ -4608,7 +5065,7 @@ fn plot_frame(
                         .min_w_0()
                         .truncate()
                         .text_right()
-                        .child(zoned_tick_label(&data.axis, data.extent().1, style.zone)),
+                        .child(zoned_tick_label(d.axis(), d.extent().1, style.zone)),
                 ),
         );
     div()
@@ -4636,8 +5093,8 @@ fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
             .all(|line| live_unit(d, line.col) == Some(unit))
             .then_some(unit);
     }
-    if c.compatible(&d.data) {
-        return d.data.names[c.lines[0].col]
+    if c.compatible(d.metadata()) {
+        return d.names()[c.lines[0].col]
             .strip_suffix(']')?
             .rsplit_once('[')
             .map(|(_, v)| v.trim());
@@ -4645,7 +5102,7 @@ fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
     if d.is_example && !c.lines.is_empty() {
         if c.lines.iter().all(|line| {
             matches!(
-                d.data.names[line.col].as_str(),
+                d.names()[line.col].as_str(),
                 "IR" | "Red" | "Green" | "Blue"
             )
         }) {
@@ -4653,7 +5110,7 @@ fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
         }
         if c.lines
             .iter()
-            .all(|line| matches!(d.data.names[line.col].as_str(), "AccX" | "AccY" | "AccZ"))
+            .all(|line| matches!(d.names()[line.col].as_str(), "AccX" | "AccY" | "AccZ"))
         {
             return Some("g");
         }
@@ -4725,13 +5182,13 @@ fn render_chart(
     let t = style.tokens;
     let c = &d.charts[id];
     let prefix = format!("chart-{id}");
-    let axis = &d.data.axis;
-    let algo_waiting = if let Axis::Frames { function_id, .. } = d.data.axis {
+    let axis = d.axis();
+    let algo_waiting = if let Axis::Frames { function_id, .. } = d.axis() {
         let key_prefix = format!("f{function_id}.algo[");
         let mut visible = c.lines.iter().filter(|line| line.visible).peekable();
         visible.peek().is_some()
             && visible.all(|line| {
-                d.data.names[line.col].starts_with(&key_prefix)
+                d.names()[line.col].starts_with(&key_prefix)
                     && d.data.values[line.col].iter().all(Option::is_none)
             })
     } else {
@@ -4820,8 +5277,7 @@ fn render_chart(
                         w.pane.drag = None;
                         w.pane.fixed_editor = None;
                         if let Some(doc) = w.current_mut()
-                            && (doc.charts.len() > 1
-                                || matches!(doc.data.axis, Axis::Frames { .. }))
+                            && (doc.charts.len() > 1 || matches!(doc.axis(), Axis::Frames { .. }))
                             && id < doc.charts.len()
                         {
                             doc.charts.remove(id);
@@ -4869,11 +5325,12 @@ fn render_chart(
                             move |w, _, _| {
                                 w.pane.editor = None;
                                 w.pane.error = None;
-                                if let Some(doc) = w.current_mut()
-                                    && doc.charts[id].apply_replacement(doc.data.names.len())
-                                {
-                                    doc.charts[id].configure = false;
-                                    doc.output = None;
+                                if let Some(doc) = w.current_mut() {
+                                    let count = doc.names().len();
+                                    if doc.charts[id].apply_replacement(count) {
+                                        doc.charts[id].configure = false;
+                                        doc.output = None;
+                                    }
                                 }
                             },
                         )
@@ -4909,10 +5366,37 @@ fn render_chart(
         if en { "Save PNG" } else { "保存 PNG" },
         cx,
         move |w, _, cx| {
-            let Some(d) = w.current_mut() else { return };
-            match Snapshot::capture(&d.data, &d.charts[id], t) {
+            let Some(d) = w.current() else { return };
+            let frame = if d.is_indexed() {
+                let c = &d.charts[id];
+                match indexed::window(w, d, c, c.range, false) {
+                    indexed::QueryState::Ready(windows) => Snapshot::capture_projected(
+                        c,
+                        t,
+                        project_windows(
+                            c,
+                            t,
+                            false,
+                            c.range,
+                            c.lines
+                                .iter()
+                                .filter(|line| line.visible)
+                                .zip(windows.iter()),
+                        ),
+                    ),
+                    indexed::QueryState::Pending => Err("CSV view is still loading".into()),
+                    indexed::QueryState::Error(error) => Err(error.to_owned()),
+                }
+            } else {
+                Snapshot::capture(&d.data, &d.charts[id], t)
+            };
+            match frame {
                 Ok(snapshot) => w.save(Export::Png(snapshot), cx),
-                Err(e) => d.notice = Some(e),
+                Err(e) => {
+                    if let Some(doc) = w.current_mut() {
+                        doc.notice = Some(e)
+                    }
+                }
             }
         },
     ));
@@ -5028,7 +5512,7 @@ fn render_chart(
         let tag = format!("{prefix}-{col}");
         let key = group_key(col);
         let group_index = axes.iter().position(|&(g, _)| g == key).unwrap_or(0);
-        let name = functions::column_label(&d.data, col);
+        let name = document_column_label(d, col);
         let color = channel_color(&t, line.color);
         let display_name = if analysis {
             name.clone()
@@ -5039,7 +5523,7 @@ fn render_chart(
             .with_size(Size::XSmall)
             .ghost()
             .accessibility_label(name.clone())
-            .tooltip(functions::column_hint(&d.data, col, en))
+            .tooltip(document_column_hint(d, col, en))
             .text_color(rgb(if line.visible { color } else { t.ink_muted }))
             .on_click(pane::listen(cx, move |app, _, _, cx| {
                 if let Some(doc) = app.plot_workspace.current_mut()
@@ -5210,15 +5694,42 @@ fn render_chart(
                     .id(format!("{tag}-offset-wheel"))
                     .on_scroll(offset_wheel(id, col, cx)),
             );
-            let stats = if line.visible {
-                d.data
-                    .window(line.col, c.selection.unwrap_or(c.range), line.delta)
-                    .stats
+            let (stats, placeholder) = if !line.visible {
+                (Some(Stats::default()), "")
+            } else if d.is_indexed() {
+                match indexed::stats(w, d, c) {
+                    indexed::QueryState::Ready(windows) => (
+                        c.lines
+                            .iter()
+                            .filter(|l| l.visible)
+                            .zip(windows.iter())
+                            .find(|(l, _)| l.col == line.col)
+                            .map(|(_, v)| v.stats),
+                        "",
+                    ),
+                    indexed::QueryState::Pending => (None, "..."),
+                    indexed::QueryState::Error(_) => (None, "!"),
+                }
             } else {
-                Stats::default()
+                (
+                    Some(
+                        d.data
+                            .window(line.col, c.selection.unwrap_or(c.range), line.delta)
+                            .stats,
+                    ),
+                    "",
+                )
             };
-            for (_, value) in analysis_stats_cells(stats, en) {
-                metric = metric.child(analysis_cell(ANALYSIS_STAT_WIDTH, true, value));
+            for (_, value) in analysis_stats_cells(stats.unwrap_or_default(), en) {
+                metric = metric.child(analysis_cell(
+                    ANALYSIS_STAT_WIDTH,
+                    true,
+                    if stats.is_some() {
+                        value
+                    } else {
+                        placeholder.to_owned()
+                    },
+                ));
             }
         }
         if analysis {
@@ -5259,11 +5770,20 @@ fn render_chart(
         }
         table = table.child(metric);
         if let Some(range) = c.selection.filter(|_| line.visible) {
-            table = table.child(
-                div()
-                    .text_color(rgb(t.accent))
-                    .child(measurement(d, c, line, range)),
-            );
+            table = table.child(div().text_color(rgb(t.accent)).child(if d.is_indexed() {
+                match indexed::measurement(w, d, c, line.col) {
+                    indexed::QueryState::Ready(value) => measurement_label(
+                        d,
+                        c,
+                        line,
+                        value.map(concise).unwrap_or_else(|| "\u{2014}".into()),
+                    ),
+                    indexed::QueryState::Pending => "...".into(),
+                    indexed::QueryState::Error(_) => "!".into(),
+                }
+            } else {
+                measurement(d, c, line, range)
+            }));
         }
     }
     if analysis {
@@ -5344,11 +5864,14 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             .child(source_page(w, t, en, context.mock(), cx))
             .into_any_element();
     };
-    if d.data.x.is_empty() {
+    if d.sample_count() == 0 {
         return root.into_any_element();
     }
+    if d.is_indexed() {
+        indexed::ensure_visible(w, cx);
+    }
     let utc = context.preferences.applied().utc;
-    let zone = if utc || !matches!(d.data.axis, Axis::Time { unix: true, .. }) {
+    let zone = if utc || !matches!(d.axis(), Axis::Time { unix: true, .. }) {
         jiff::tz::TimeZone::UTC
     } else {
         janus_core::time::system_zone()
@@ -5697,7 +6220,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                         return;
                     };
                     if let Some(doc) = w.current_mut() {
-                        let (a, b) = doc.data.extent();
+                        let (a, b) = doc.extent();
                         doc.navigate(chart, a, b);
                     }
                 },
@@ -5799,13 +6322,67 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             .child(functions::available(f, t, en, cx))
             .into_any_element();
     }
+    if let Some(error) = indexed::source_error(w, d) {
+        root = root.child(
+            row()
+                .child(div().text_color(rgb(t.danger)).child(status(error, en)))
+                .child(button(
+                    "reload-indexed-source",
+                    if en {
+                        "Reload CSV"
+                    } else {
+                        "\u{91CD}\u{65B0}\u{8BFB}\u{53D6} CSV"
+                    },
+                    cx,
+                    |w, win, cx| w.edit_draft(2, win, cx),
+                )),
+        );
+    }
+    if d.indexed_preview_pending.is_some() {
+        root = root.child(row().child(button(
+            "cancel-indexed-preview",
+            if en {
+                "Cancel CSV preview"
+            } else {
+                "\u{53D6}\u{6D88} CSV \u{9884}\u{89C8}"
+            },
+            cx,
+            |w, _, _| {
+                if let Some(doc) = w.current_mut() {
+                    doc.cancel_pending_preview();
+                }
+            },
+        )));
+    }
+    if d.indexed_save_cancel.is_some() {
+        root = root.child(row().child(button(
+            "cancel-indexed-export",
+            if en {
+                "Cancel CSV export"
+            } else {
+                "\u{53D6}\u{6D88} CSV \u{5BFC}\u{51FA}"
+            },
+            cx,
+            |w, _, _| {
+                if let Some(cancel) = w
+                    .current_mut()
+                    .and_then(|doc| doc.indexed_save_cancel.as_ref())
+                {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        )));
+    }
     // Reveal a new chart once, after the ordinary optional toolbar rows.
     root = root.track_scroll(&d.chart_scroll);
     if let Some(index) = d.reveal_chart.take() {
         let prior = 2
             + usize::from(d.playback_tools || d.running)
             + usize::from(d.notice.is_some())
-            + usize::from(w.pane.error.is_some());
+            + usize::from(w.pane.error.is_some())
+            + usize::from(indexed::source_error(w, d).is_some())
+            + usize::from(d.indexed_preview_pending.is_some())
+            + usize::from(d.indexed_save_cancel.is_some());
         d.chart_scroll.scroll_to_item(prior + index);
     }
     for id in 0..d.charts.len() {

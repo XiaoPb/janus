@@ -16,6 +16,7 @@ impl PlotWorkspace {
             }
             self.pane.segment = None;
             self.pane.segment_required = false;
+            self.pane.indexed_required = false;
             self.invalidate();
         }
     }

@@ -323,13 +323,37 @@ pub(super) fn height(
     .into_any_element()
 }
 
-pub(super) fn frequency(d: &Document, w: &PlotWorkspace, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    let tab = w.pane.active;
-    let (value, enabled) = match d.data.axis {
-        Axis::Regular { hz } | Axis::Frames { fps: hz, .. } => (hz, true),
+fn frequency_value(doc: &Document) -> (f64, bool) {
+    match doc.axis() {
+        Axis::Regular { hz } | Axis::Frames { fps: hz, .. } => (*hz, true),
         Axis::Index => (25., true),
         _ => (25., false),
-    };
+    }
+}
+
+fn set_document_rate(doc: &mut Document, rate: f64) {
+    if doc.is_indexed() {
+        doc.set_indexed_rate(rate);
+        return;
+    }
+    for data in std::iter::once(&mut doc.data).chain(doc.queued.iter_mut()) {
+        match &mut data.axis {
+            Axis::Regular { hz } => *hz = rate,
+            Axis::Index => data.axis = Axis::Regular { hz: rate },
+            Axis::Frames { fps, .. } => *fps = rate,
+            _ => return,
+        }
+    }
+    if let Some(file) = doc.original_file.as_mut() {
+        file.rate = rate.to_string();
+    }
+    doc.running = false;
+    doc.output = None;
+}
+
+pub(super) fn frequency(d: &Document, w: &PlotWorkspace, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let tab = w.pane.active;
+    let (value, enabled) = frequency_value(d);
     NumericAuto {
         key: format!("plot-{tab}-frequency"),
         name: if en { "Sample rate" } else { "频率" }.into(),
@@ -342,23 +366,59 @@ pub(super) fn frequency(d: &Document, w: &PlotWorkspace, en: bool, cx: &mut Cx<'
             if let Some(function) = w.functions.get_mut(&tab) {
                 function.set_fps(&rate.to_string());
             } else if let Some(doc) = w.current_mut() {
-                for data in std::iter::once(&mut doc.data).chain(doc.queued.iter_mut()) {
-                    match &mut data.axis {
-                        Axis::Regular { hz } => *hz = rate,
-                        Axis::Index => data.axis = Axis::Regular { hz: rate },
-                        Axis::Frames { fps, .. } => *fps = rate,
-                        _ => return,
-                    }
-                }
-                if let Some(file) = doc.original_file.as_mut() {
-                    file.rate = rate.to_string();
-                }
-                doc.running = false;
-                doc.output = None;
+                set_document_rate(doc, rate);
             }
         }),
     }
     .into_any_element()
+}
+
+#[test]
+fn indexed_frequency_changes_display_rate_not_raw_coordinate_or_memory_data() {
+    use janus_services::indexed_csv::{CsvOptions, IndexedCsv};
+    use std::{
+        io::Write,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+    };
+    static ID: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "janus-indexed-choices-{}-{}.csv",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"A,B\n1,2\n3,4\n").unwrap();
+    drop(file);
+    let source = Arc::new(
+        IndexedCsv::open(
+            &path,
+            &CsvOptions::default(),
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap(),
+    );
+    let mut doc = Document::build_indexed(source.clone());
+    assert_eq!(frequency_value(&doc), (25., true));
+    let range = doc.extent();
+    set_document_rate(&mut doc, 37.5);
+    assert_eq!(frequency_value(&doc), (37.5, true));
+    assert_eq!(doc.extent(), range);
+    assert!(doc.data.x.is_empty());
+    assert_eq!(
+        source.metadata().axis,
+        janus_services::indexed_csv::CsvAxis::Regular { hz: 25. }
+    );
+    drop(doc);
+    drop(source);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -498,7 +558,7 @@ pub(super) fn replacement(
     en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let total = d.data.names.len();
+    let total = d.names().len();
     let cols: Vec<_> = d
         .ordered_cols()
         .into_iter()
@@ -511,7 +571,7 @@ pub(super) fn replacement(
             if en { "Replace with" } else { "替换为" },
         ),
         cols.iter()
-            .map(|&col| (functions::column_label(&d.data, col), col == new, false))
+            .map(|&col| (document_column_label(d, col), col == new, false))
             .collect(),
         cx,
         move |w, i| {
@@ -570,7 +630,7 @@ pub(super) fn channels(
     let summary = d
         .ordered_lines(c)
         .into_iter()
-        .map(|l| functions::column_label(&d.data, l.col))
+        .map(|l| document_column_label(d, l.col))
         .collect::<Vec<_>>()
         .join(", ");
     let channels_trigger = if id.is_some() {
@@ -604,7 +664,7 @@ pub(super) fn channels(
     if let Some(cols) = &c.channel_draft {
         let limit = c.trace_limit;
         let full = cols.len() >= limit;
-        let total = d.data.names.len();
+        let total = d.names().len();
         let mut list = div()
             .id(format!("{key}-list"))
             .flex()
@@ -613,13 +673,17 @@ pub(super) fn channels(
             .max_h(px(CHANNEL_LIST_MAX_HEIGHT))
             .overflow_y_scroll();
         for (rank, col) in d.ordered_cols().into_iter().enumerate() {
-            let name = &d.data.names[col];
+            let name = if d.is_indexed() {
+                compact_trace_name(&d.names()[col], 512)
+            } else {
+                d.names()[col].clone()
+            };
             let checked = cols.contains(&col);
             list = list.child(
                 div().flex_none().child(
                     Checkbox::new(format!("{key}-{col}"))
                         .label(format!("{} · {}", rank + 1, trace_label(d, col, 32)))
-                        .tooltip(functions::column_hint(&d.data, col, en))
+                        .tooltip(document_column_hint(d, col, en))
                         .accessibility_label(format!("{} · {name}", rank + 1))
                         .checked(checked)
                         .disabled(full && !checked)

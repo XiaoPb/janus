@@ -1,7 +1,11 @@
-use super::{CsvIssue, CsvSegmentSelection, Dataset, Import, records};
+use super::{CsvIssue, CsvSegmentSelection, Dataset, Import, PlotMetadata, records};
+use janus_services::indexed_csv::{CsvOptions, IndexedCsv};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const PRESETS: [(&[&str], &str); 3] = [
@@ -191,10 +195,142 @@ pub(super) fn resolve_initial_path(
     let path = resolve(&path).unwrap_or(path);
     Ok((path, loaded))
 }
-pub(super) fn initial_large_options(file: &mut Import, path: &Path) -> Result<(), CsvIssue> {
+/// A plot input is either the legacy bounded in-memory data or a validated
+/// read-only indexed source. Explicit segment compatibility stays separate.
+#[derive(Debug)]
+pub(super) enum PlotInput {
+    Memory(Dataset),
+    Indexed(Arc<IndexedCsv>),
+}
+
+fn indexed_options(file: &Import) -> Result<CsvOptions, CsvIssue> {
+    let skip = file
+        .skip
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| CsvIssue::from("跳过行数必须是非负整数"))?;
+    if file.numeric_x && file.time_column.is_none() {
+        return Err("请选择数字 X 列".into());
+    }
+    if file
+        .time_column
+        .is_some_and(|i| i >= janus_services::MAX_PLOT_COLUMNS)
+    {
+        return Err(if file.numeric_x {
+            "数字 X 列超出范围"
+        } else {
+            "时间列超出范围"
+        }
+        .into());
+    }
+    // Explicit and auto-detected time take precedence over the rate, exactly as
+    // in Import::parse. Only the indexed schema can know whether an automatic
+    // time column exists beyond the five physical preview lines. Preserve an
+    // invalid nonblank rate as NaN for that schema to reject if rate is used.
+    let rate = if file.time_column.is_some() || file.rate.trim().is_empty() {
+        None
+    } else {
+        let hz = file.rate.trim().parse::<f64>().unwrap_or(f64::NAN);
+        if hz.is_finite() && hz > 0. && (10_000.0 / hz).is_finite() {
+            Some(hz)
+        } else if file.auto_time {
+            Some(f64::NAN)
+        } else {
+            return Err("采样率必须为正数；未知请留空".into());
+        }
+    };
+    let mut columns = Vec::new();
+    if !file.columns.trim().is_empty() {
+        for token in file.columns.split(',') {
+            let i = token
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .filter(|&i| i < janus_services::MAX_PLOT_COLUMNS)
+                .ok_or("数据列请填从 1 开始的列号，用逗号分隔")?;
+            if columns.contains(&i) || file.time_column == Some(i) {
+                return Err(if file.numeric_x {
+                    CsvIssue::NumericReusedColumn(i + 1)
+                } else {
+                    CsvIssue::ReusedColumn(i + 1)
+                });
+            }
+            columns.push(i);
+        }
+    }
+    Ok(CsvOptions {
+        skip,
+        header: file.header,
+        rate,
+        allow_na: file.allow_na,
+        auto_time: file.auto_time,
+        time_column: file.time_column,
+        numeric_x: file.numeric_x,
+        columns,
+    })
+}
+
+/// Build the large-file index on a worker. Only a bounded head is retained in
+/// Import; full file contents stay in the read-only service source.
+pub(super) fn load_indexed(
+    file: &mut Import,
+    path: &Path,
+    initial: bool,
+    cancel: &AtomicBool,
+    progress: impl FnMut(u64, u64),
+) -> Result<Arc<IndexedCsv>, CsvIssue> {
+    // Do not retain an earlier full in-memory attempt on this path.
+    file.raw = String::new();
+    if cancel.load(Ordering::Acquire) {
+        return Err("CSV operation canceled.".into());
+    }
+    IndexedCsv::validate_local_path(path).map_err(CsvIssue::Message)?;
     file.raw = janus_services::read_plot_csv_head(path).map_err(CsvIssue::Message)?;
-    detect_options(file);
-    Ok(())
+    if initial {
+        detect_options(file);
+    }
+    let options = indexed_options(file)?;
+    let source = IndexedCsv::open(path, &options, cancel, progress).map_err(CsvIssue::Message)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("CSV operation canceled.".into());
+    }
+    // Preview and source are opened separately. Never show the earlier header
+    // beside a newly indexed source if the file changed between those opens.
+    if janus_services::read_plot_csv_head(path).map_err(CsvIssue::Message)? != file.raw {
+        file.raw.clear();
+        return Err("CSV file changed while indexing; select it again.".into());
+    }
+    source.verify_current(cancel).map_err(CsvIssue::Message)?;
+    Ok(Arc::new(source))
+}
+
+/// Preserve the ordinary parser (including its established options inference)
+/// unless its explicit memory budget is exhausted. An indexed parse never
+/// retries invalid values/decreasing X under different options.
+pub(super) fn parse_small_or_index(
+    file: &mut Import,
+    path: &Path,
+    initial: bool,
+    cancel: &AtomicBool,
+    progress: impl FnMut(u64, u64),
+) -> Result<PlotInput, CsvIssue> {
+    let parsed = if initial {
+        prepare(file)
+    } else {
+        parse_selected(file)
+    };
+    match parsed {
+        Ok(data) => Ok(PlotInput::Memory(data)),
+        Err(error)
+            if budget_issue(&error)
+                || matches!(&error, CsvIssue::Message(message)
+            if message == "预览仅接受 8 MiB 以内的 CSV 文本") =>
+        {
+            load_indexed(file, path, initial, cancel, progress).map(PlotInput::Indexed)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Load a selected logical part. An option change rebuilds the index and
@@ -286,13 +422,9 @@ pub(super) fn parse_selected(file: &mut Import) -> Result<Dataset, CsvIssue> {
     result
 }
 
-pub(super) fn charts(data: &Dataset) -> Vec<super::Chart> {
-    let names: Vec<_> = data.names.iter().map(|name| normalized(name)).collect();
-    let nonzero: Vec<_> = data
-        .values
-        .iter()
-        .map(|v| v.iter().flatten().any(|n| n.is_finite() && *n != 0.))
-        .collect();
+pub(super) fn charts(data: &(impl PlotMetadata + ?Sized)) -> Vec<super::Chart> {
+    let names: Vec<_> = data.names().iter().map(|name| normalized(name)).collect();
+    let nonzero: Vec<_> = (0..names.len()).map(|i| data.column_nonzero(i)).collect();
     let mut known = false;
     let mut charts = vec![];
     for (slot, (prefixes, suffixes)) in PRESETS.into_iter().enumerate() {
@@ -451,6 +583,185 @@ mod tests {
         assert_eq!(data.x, [1_000_000_000, 2_000_000_000]);
         assert_eq!(data.names, ["a", "b"]);
         assert!(file.auto_time);
+    }
+}
+
+#[cfg(test)]
+mod indexed_import_tests {
+    use super::*;
+    use std::io::Write;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(write: impl FnOnce(&mut std::fs::File)) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "janus-indexed-import-{}-{}.csv",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            let mut out = std::fs::File::create_new(&path).unwrap();
+            write(&mut out);
+            Self(path)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn indexed_options_match_explicit_selection_and_rate_precedence() {
+        let mut file = picked_for_workspace();
+        file.skip = " 2 ".into();
+        file.header = false;
+        file.allow_na = true;
+        file.auto_time = false;
+        file.columns = " 3, 1 ".into();
+        let opts = indexed_options(&file).unwrap();
+        assert_eq!(opts.skip, 2);
+        assert!(!opts.header && opts.allow_na && !opts.auto_time);
+        assert_eq!(opts.columns, [2, 0]);
+        assert_eq!(opts.rate, Some(25.));
+        file.rate = " ".into();
+        assert_eq!(indexed_options(&file).unwrap().rate, None);
+        for value in ["0", "-1", "NaN", "inf", "bad", "1e-310"] {
+            file.rate = value.into();
+            assert!(indexed_options(&file).is_err(), "{value}");
+        }
+        file.auto_time = true;
+        assert!(indexed_options(&file).unwrap().rate.unwrap().is_nan());
+        file.numeric_x = true;
+        assert!(indexed_options(&file).is_err());
+        file.time_column = Some(1);
+        let opts = indexed_options(&file).unwrap();
+        assert_eq!(opts.time_column, Some(1));
+        assert_eq!(opts.rate, None, "explicit X ignores even an invalid rate");
+        file.columns = "1,2".into();
+        assert_eq!(
+            indexed_options(&file).unwrap_err(),
+            CsvIssue::NumericReusedColumn(2)
+        );
+        file.columns = "1,1".into();
+        assert_eq!(
+            indexed_options(&file).unwrap_err(),
+            CsvIssue::NumericReusedColumn(1)
+        );
+        for value in ["0", "513", "1,", "non-number"] {
+            file.columns = value.into();
+            assert!(indexed_options(&file).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn small_errors_never_enter_the_indexed_reader() {
+        let missing = Path::new("not-an-existing-source.csv");
+        let cancel = AtomicBool::new(false);
+        for (raw, explicit) in [
+            ("a,b\n1,\"2", false),
+            ("a,b\n1,invalid", false),
+            ("seq,a\n2,3\n1,4", true),
+        ] {
+            let mut file = Import::picked(raw.into());
+            file.numeric_x = explicit;
+            file.time_column = explicit.then_some(0);
+            let expected = parse_selected(&mut file.clone()).unwrap_err();
+            let actual = parse_small_or_index(&mut file, missing, false, &cancel, |_, _| {
+                panic!("syntax/value/order errors must never start indexing")
+            });
+            assert_eq!(actual.unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_rate_is_rejected_only_when_the_schema_needs_it() {
+        let timed = Fixture::new(|out| write!(out, "time,signal\n0,3\n1,4\n").unwrap());
+        let ordinary = Fixture::new(|out| write!(out, "sample,signal\n0,3\n1,4\n").unwrap());
+        let mut file = picked_for_workspace();
+        file.rate = "invalid".into();
+        let stop = AtomicBool::new(false);
+        let source = load_indexed(&mut file, &timed.0, true, &stop, |_, _| {}).unwrap();
+        assert!(matches!(
+            source.metadata().axis,
+            janus_services::indexed_csv::CsvAxis::Time { .. }
+        ));
+        let issue = load_indexed(&mut file, &ordinary.0, true, &stop, |_, _| {}).unwrap_err();
+        assert_eq!(issue, CsvIssue::Message("Invalid CSV sample rate.".into()));
+    }
+
+    #[test]
+    fn indexed_reverse_x_does_not_retry_with_auto_time_disabled() {
+        let fixture = Fixture::new(|out| write!(out, "time,signal\n2,3\n1,4\n").unwrap());
+        let mut file = picked_for_workspace();
+        let err = load_indexed(
+            &mut file,
+            &fixture.0,
+            true,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, CsvIssue::Message(message) if message.contains("nondecreasing")),
+            "{err:?}"
+        );
+        assert!(file.auto_time);
+        // The user may choose row-index plotting deliberately, never silently.
+        file.auto_time = false;
+        let source = load_indexed(
+            &mut file,
+            &fixture.0,
+            false,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(source.metadata().names, ["time", "signal"]);
+    }
+
+    #[test]
+    fn row_budget_selects_indexed_source_and_retains_only_bounded_head() {
+        let fixture = Fixture::new(|out| {
+            writeln!(out, "seq,CH0").unwrap();
+            for n in 0..=janus_services::MAX_PLOT_ROWS {
+                writeln!(out, "{n},{}", n + 1).unwrap();
+            }
+        });
+        let mut file = picked_for_workspace();
+        file.raw = janus_services::read_plot_csv_content(&fixture.0).unwrap();
+        file.numeric_x = true;
+        file.time_column = Some(0);
+        let cancel = AtomicBool::new(false);
+        let mut last_progress = 0;
+        let result = parse_small_or_index(&mut file, &fixture.0, true, &cancel, |bytes, total| {
+            assert!(bytes >= last_progress && bytes <= total);
+            last_progress = bytes;
+        })
+        .unwrap();
+        let PlotInput::Indexed(source) = result else {
+            panic!("explicit row budget must use one indexed source")
+        };
+        assert_eq!(
+            source.metadata().rows,
+            janus_services::MAX_PLOT_ROWS as u64 + 1
+        );
+        assert_eq!(source.metadata().names, ["CH0"]);
+        assert_eq!(source.metadata().nonzero, [true]);
+        let last = source
+            .row(janus_services::MAX_PLOT_ROWS as u64, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.raw_x, Some(janus_services::MAX_PLOT_ROWS.to_string()));
+        assert_eq!(
+            last.values,
+            [Some((janus_services::MAX_PLOT_ROWS + 1) as f64)]
+        );
+        assert_eq!(file.raw.lines().count(), 5);
+        assert!(file.raw.len() < 128);
+        assert_eq!(last_progress, std::fs::metadata(&fixture.0).unwrap().len());
     }
 }
 

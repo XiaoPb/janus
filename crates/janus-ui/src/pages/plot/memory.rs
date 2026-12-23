@@ -194,6 +194,172 @@ pub(super) struct Dataset {
     pub names: Vec<String>,
     pub values: Vec<Vec<Option<f64>>>,
 }
+/// Metadata is always available once a document is accepted. It requires no
+/// row storage and must never trigger I/O, even for an indexed CSV source.
+pub(super) trait PlotMetadata {
+    fn axis(&self) -> &Axis;
+    fn names(&self) -> &[String];
+    fn sample_count(&self) -> usize;
+    /// First and last original coordinates, inclusive (possibly equal).
+    fn coordinate_bounds(&self) -> Option<(i64, i64)>;
+    /// Half-open chart domain, including the last coordinate's quantum.
+    fn extent(&self) -> (i64, i64);
+    fn missing_counts(&self) -> (usize, usize);
+    fn raw_x_name(&self) -> Option<&str>;
+    fn column_nonzero(&self, column: usize) -> bool;
+}
+
+/// Read-only projection contract for data already resident in memory.
+///
+/// A future indexed source prepares exact rows and viewport summaries off
+/// the UI thread; pending/error results belong to its request state, not to
+/// an empty WindowData or a missing sample. No method may perform file I/O.
+/// Live capture remains a mutably owned Dataset, rather than going through
+/// this read-only boundary.
+pub(super) trait PlotSource: PlotMetadata {
+    /// A zero-based original row, not a sampled/decimated display index.
+    fn row(&self, row: usize, column: usize) -> Option<PlotRow<'_>>;
+    fn nearest_row(&self, column: usize, x: i64, delta: i64) -> Option<PlotRow<'_>>;
+    fn window(&self, column: usize, range: (i64, i64), delta: i64) -> WindowData;
+    fn y_bounds(&self, column: usize, range: (i64, i64), delta: i64) -> Option<(f64, f64)>;
+}
+
+/// A row exists even when the selected Y cell is missing. The coordinate is
+/// unshifted and the raw X spelling is borrowed when explicitly selected.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PlotRow<'a> {
+    pub row: usize,
+    pub x: i64,
+    pub raw_x: Option<&'a str>,
+    pub y: Option<f64>,
+}
+
+impl PlotMetadata for Dataset {
+    fn axis(&self) -> &Axis {
+        &self.axis
+    }
+    fn names(&self) -> &[String] {
+        &self.names
+    }
+    fn sample_count(&self) -> usize {
+        self.x.len()
+    }
+    fn coordinate_bounds(&self) -> Option<(i64, i64)> {
+        Some((*self.x.first()?, *self.x.last()?))
+    }
+    fn extent(&self) -> (i64, i64) {
+        Dataset::extent(self)
+    }
+    fn missing_counts(&self) -> (usize, usize) {
+        (self.blank_cells, self.na_cells)
+    }
+    fn raw_x_name(&self) -> Option<&str> {
+        self.source_x.as_ref().map(|(name, _)| name.as_str())
+    }
+    fn column_nonzero(&self, column: usize) -> bool {
+        self.values
+            .get(column)
+            .is_some_and(|values| values.iter().flatten().any(|v| v.is_finite() && *v != 0.))
+    }
+}
+
+impl PlotSource for Dataset {
+    fn row(&self, row: usize, column: usize) -> Option<PlotRow<'_>> {
+        Some(PlotRow {
+            row,
+            x: *self.x.get(row)?,
+            raw_x: self
+                .source_x
+                .as_ref()
+                .and_then(|(_, cells)| cells.get(row))
+                .map(String::as_str),
+            y: *self.values.get(column)?.get(row)?,
+        })
+    }
+    fn nearest_row(&self, column: usize, x: i64, delta: i64) -> Option<PlotRow<'_>> {
+        self.row(self.nearest(x, delta)?, column)
+    }
+    fn window(&self, column: usize, range: (i64, i64), delta: i64) -> WindowData {
+        Dataset::window(self, column, range, delta)
+    }
+    fn y_bounds(&self, column: usize, range: (i64, i64), delta: i64) -> Option<(f64, f64)> {
+        Dataset::y_bounds(self, column, range, delta)
+    }
+}
+
+/// The disk source owns the immutable index and shared read handle. This
+/// wrapper exposes only its accepted metadata and a display-only axis edit;
+/// all row/range reads must be explicitly scheduled on a background worker.
+struct IndexedData {
+    source: std::sync::Arc<janus_services::indexed_csv::IndexedCsv>,
+    axis: Axis,
+}
+
+impl std::fmt::Debug for IndexedData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexedData")
+            .field("axis", &self.axis)
+            .field("rows", &self.sample_count())
+            .field("columns", &self.names().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IndexedData {
+    fn new(source: std::sync::Arc<janus_services::indexed_csv::IndexedCsv>) -> Self {
+        use janus_services::indexed_csv::CsvAxis;
+        let axis = match &source.metadata().axis {
+            CsvAxis::Index => Axis::Index,
+            CsvAxis::Regular { hz } => Axis::Regular { hz: *hz },
+            CsvAxis::Numeric { name } => Axis::Numeric { name: name.clone() },
+            CsvAxis::Time { unix, quantum } => Axis::Time {
+                unix: *unix,
+                quantum: *quantum,
+            },
+        };
+        Self { source, axis }
+    }
+}
+
+impl PlotMetadata for IndexedData {
+    fn axis(&self) -> &Axis {
+        &self.axis
+    }
+    fn names(&self) -> &[String] {
+        &self.source.metadata().names
+    }
+    fn sample_count(&self) -> usize {
+        // The index row limit is below usize::MAX on every supported platform.
+        self.source.metadata().rows as usize
+    }
+    fn coordinate_bounds(&self) -> Option<(i64, i64)> {
+        let (first, end) = self.extent();
+        let step = match self.axis {
+            Axis::Time { quantum, .. } => quantum,
+            _ => 1,
+        };
+        Some((first, end.checked_sub(step)?))
+    }
+    fn extent(&self) -> (i64, i64) {
+        self.source.metadata().extent
+    }
+    fn missing_counts(&self) -> (usize, usize) {
+        let meta = self.source.metadata();
+        (meta.blank_cells as usize, meta.na_cells as usize)
+    }
+    fn raw_x_name(&self) -> Option<&str> {
+        self.source.metadata().source_x.as_deref()
+    }
+    fn column_nonzero(&self, column: usize) -> bool {
+        self.source
+            .metadata()
+            .nonzero
+            .get(column)
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
 impl Dataset {
     pub fn extent(&self) -> (i64, i64) {
         let last = *self.x.last().expect("checked dataset");
@@ -727,6 +893,11 @@ pub(super) struct CsvSnapshot {
     pub text: String,
     pub header: Vec<String>,
     pub rows: std::sync::Arc<[Vec<String>]>,
+    /// Indexed previews display a bounded prefix, never a complete export.
+    /// Saving must stream this frozen selection, not the preview text.
+    pub indexed_request: Option<janus_services::indexed_csv_export::PlotCsvExport>,
+    pub preview_shown: u64,
+    pub preview_truncated: bool,
 }
 
 impl CsvSnapshot {
@@ -742,7 +913,43 @@ impl CsvSnapshot {
             text,
             header,
             rows: records.collect(),
+            indexed_request: None,
+            preview_shown: 0,
+            preview_truncated: false,
         }
+    }
+
+    pub fn from_indexed(
+        request: janus_services::indexed_csv_export::PlotCsvExport,
+        preview: janus_services::indexed_csv_export::PlotCsvPreview,
+    ) -> Result<Self, String> {
+        use janus_services::indexed_csv_export::{
+            MAX_PLOT_CSV_PREVIEW_BYTES, MAX_PLOT_CSV_PREVIEW_ROWS,
+        };
+        if preview.text.len() > MAX_PLOT_CSV_PREVIEW_BYTES
+            || preview.shown > MAX_PLOT_CSV_PREVIEW_ROWS
+        {
+            return Err("CSV preview exceeds the display limit.".into());
+        }
+        let mut records =
+            records_with_row_limit(&preview.text, 1, MAX_PLOT_CSV_PREVIEW_ROWS as usize + 6)
+                .map_err(|_| "CSV preview contains an invalid record.")?
+                .into_iter()
+                .map(|(_, cells)| cells);
+        let header = records.next().ok_or("CSV preview has no header.")?;
+        let rows: std::sync::Arc<[Vec<String>]> = records.collect();
+        let shown = preview.shown as usize;
+        if rows.len() != shown && rows.len() != shown + 5 {
+            return Err("CSV preview row count does not match the selection.".into());
+        }
+        Ok(Self {
+            text: preview.text,
+            header,
+            rows,
+            indexed_request: Some(request),
+            preview_shown: preview.shown,
+            preview_truncated: preview.truncated,
+        })
     }
 }
 
@@ -1005,7 +1212,7 @@ impl Chart {
             line.y_group = None;
         }
     }
-    pub fn new(data: &Dataset, cols: impl Iterator<Item = usize>) -> Self {
+    pub fn new(data: &(impl PlotMetadata + ?Sized), cols: impl Iterator<Item = usize>) -> Self {
         Self {
             number: 1,
             trace_limit: MAX_TRACES,
@@ -1033,13 +1240,13 @@ impl Chart {
         self.number = number;
         self
     }
-    pub fn compatible(&self, data: &Dataset) -> bool {
-        if matches!(data.axis, Axis::Frames { .. }) {
+    pub fn compatible(&self, data: &(impl PlotMetadata + ?Sized)) -> bool {
+        if matches!(data.axis(), Axis::Frames { .. }) {
             return false;
         }
         let mut unit = None;
         for l in &self.lines {
-            let Some((_, u)) = data.names[l.col]
+            let Some((_, u)) = data.names()[l.col]
                 .strip_suffix(']')
                 .and_then(|n| n.rsplit_once('['))
             else {
@@ -1191,12 +1398,27 @@ pub(super) struct CsvSegmentSelection {
     pub part: usize,
 }
 
+/// Dropping a document or replacing its pending preview cancels the worker.
+/// The worker holds only a cloned token, not the document or its chart state.
+#[derive(Debug)]
+pub(super) struct PendingIndexedPreview(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for PendingIndexedPreview {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+const INDEXED_PREVIEW_NOTICE: &str = "正在生成 CSV 预览…";
+
 #[derive(Debug)]
 pub(super) struct Document {
     pub source_order: Vec<String>,
     pub chart_scroll: gpui_kit::ScrollHandle,
     pub reveal_chart: std::cell::Cell<Option<usize>>,
+    /// Used only for in-memory CSV/example and live sources. Indexed files
+    /// deliberately have no placeholder rows or replicated values here.
     pub data: Dataset,
+    indexed: Option<IndexedData>,
     pub charts: Vec<Chart>,
     pub draft: Option<Chart>,
     pub linked: bool,
@@ -1216,6 +1438,8 @@ pub(super) struct Document {
     pub uart: bool,
     pub(super) queued: Option<Dataset>,
     pub output: Option<CsvSnapshot>,
+    pub indexed_preview_pending: Option<PendingIndexedPreview>,
+    pub(super) indexed_save_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub saving: bool,
     pub notice: Option<String>,
     pub include_stats: bool,
@@ -1228,17 +1452,40 @@ pub(super) struct Document {
 }
 impl Document {
     pub fn build(data: Dataset) -> Self {
-        let len = data.names.len();
-        let mut charts = if matches!(data.axis, Axis::Frames { .. }) {
+        Self::build_with(data, None)
+    }
+
+    pub fn build_indexed(source: std::sync::Arc<janus_services::indexed_csv::IndexedCsv>) -> Self {
+        Self::build_with(
+            Dataset {
+                axis: Axis::Index,
+                source_x: None,
+                blank_cells: 0,
+                na_cells: 0,
+                x: Vec::new(),
+                names: Vec::new(),
+                values: Vec::new(),
+            },
+            Some(IndexedData::new(source)),
+        )
+    }
+
+    fn build_with(data: Dataset, indexed: Option<IndexedData>) -> Self {
+        let metadata: &dyn PlotMetadata = indexed
+            .as_ref()
+            .map_or(&data as &dyn PlotMetadata, |d| d as &dyn PlotMetadata);
+        let len = metadata.names().len();
+        let mut charts = if matches!(metadata.axis(), Axis::Frames { .. }) {
             vec![]
         } else {
-            vec![Chart::new(&data, 0..len)]
+            vec![Chart::new(metadata, 0..len)]
         };
         if len > 4 && !charts.is_empty() {
-            charts.push(Chart::new(&data, 4..len).numbered(2));
+            charts.push(Chart::new(metadata, 4..len).numbered(2));
         }
         Self {
             data,
+            indexed,
             charts,
             source_order: vec![],
             chart_scroll: Default::default(),
@@ -1261,6 +1508,8 @@ impl Document {
             uart: false,
             queued: None,
             output: None,
+            indexed_preview_pending: None,
+            indexed_save_cancel: None,
             saving: false,
             notice: None,
             include_stats: false,
@@ -1272,15 +1521,98 @@ impl Document {
             follow: false,
         }
     }
+    pub fn begin_indexed_preview(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancel_pending_preview();
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.indexed_preview_pending = Some(PendingIndexedPreview(token.clone()));
+        self.notice = Some(INDEXED_PREVIEW_NOTICE.into());
+        token
+    }
+
+    pub fn indexed_preview_matches(
+        &self,
+        token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        self.indexed_preview_pending
+            .as_ref()
+            .is_some_and(|pending| {
+                std::sync::Arc::ptr_eq(&pending.0, token)
+                    && !token.load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
+
+    pub fn cancel_pending_preview(&mut self) -> bool {
+        let canceled = self.indexed_preview_pending.take().is_some();
+        if canceled && self.notice.as_deref() == Some(INDEXED_PREVIEW_NOTICE) {
+            self.notice = None;
+        }
+        canceled
+    }
+
+    pub fn metadata(&self) -> &dyn PlotMetadata {
+        self.indexed
+            .as_ref()
+            .map_or(&self.data as &dyn PlotMetadata, |d| d as &dyn PlotMetadata)
+    }
+    pub fn axis(&self) -> &Axis {
+        self.metadata().axis()
+    }
+    pub fn names(&self) -> &[String] {
+        self.metadata().names()
+    }
+    pub fn sample_count(&self) -> usize {
+        self.metadata().sample_count()
+    }
+    pub fn coordinate_bounds(&self) -> Option<(i64, i64)> {
+        self.metadata().coordinate_bounds()
+    }
+    pub fn extent(&self) -> (i64, i64) {
+        self.metadata().extent()
+    }
+    pub fn missing_counts(&self) -> (usize, usize) {
+        self.metadata().missing_counts()
+    }
+    pub fn raw_x_name(&self) -> Option<&str> {
+        self.metadata().raw_x_name()
+    }
+    pub fn column_nonzero(&self, column: usize) -> bool {
+        self.metadata().column_nonzero(column)
+    }
+    pub fn is_indexed(&self) -> bool {
+        self.indexed.is_some()
+    }
+    pub fn indexed_source(
+        &self,
+    ) -> Option<&std::sync::Arc<janus_services::indexed_csv::IndexedCsv>> {
+        self.indexed.as_ref().map(|d| &d.source)
+    }
+    /// Only the displayed rate changes; source row indices are not rewritten.
+    pub fn set_indexed_rate(&mut self, rate: f64) -> bool {
+        if !rate.is_finite() || rate <= 0. || !(10_000. / rate).is_finite() {
+            return false;
+        }
+        let Some(indexed) = self.indexed.as_mut() else {
+            return false;
+        };
+        if !matches!(indexed.axis, Axis::Index | Axis::Regular { .. }) {
+            return false;
+        }
+        indexed.axis = Axis::Regular { hz: rate };
+        self.running = false;
+        self.output = None;
+        if let Some(file) = self.original_file.as_mut() {
+            file.rate = rate.to_string();
+        }
+        true
+    }
     pub fn ordered_cols(&self) -> Vec<usize> {
-        let mut cols: Vec<_> = (0..self.data.names.len()).collect();
+        let mut cols: Vec<_> = (0..self.names().len()).collect();
         cols.sort_by_key(|&col| self.display_rank(col));
         cols
     }
     pub fn display_rank(&self, col: usize) -> (usize, usize) {
         (
-            self.data
-                .names
+            self.names()
                 .get(col)
                 .and_then(|name| self.source_order.iter().position(|key| key == name))
                 .unwrap_or(usize::MAX),
@@ -1301,7 +1633,7 @@ impl Document {
             // Charts are appended in order. Don't recycle a removed slot
             // while a later chart still displays its original number.
             let number = self.charts.last().map_or(1, |c| c.number + 1);
-            let mut draft = Chart::new(&self.data, std::iter::empty()).numbered(number);
+            let mut draft = Chart::new(self.metadata(), std::iter::empty()).numbered(number);
             draft.height = 200.;
             self.draft = Some(draft);
         }
@@ -1309,6 +1641,7 @@ impl Document {
         true
     }
     pub fn commit_chart(&mut self) -> bool {
+        let columns = self.names().len();
         let Some(draft) = self.draft.as_mut() else {
             return false;
         };
@@ -1318,7 +1651,7 @@ impl Document {
         }
         if self.charts.len() >= 6
             || draft.lines.len() > draft.trace_limit
-            || draft.lines.iter().any(|l| l.col >= self.data.names.len())
+            || draft.lines.iter().any(|l| l.col >= columns)
         {
             return false;
         }
@@ -1334,11 +1667,11 @@ impl Document {
         {
             first.range
         } else {
-            self.data.extent()
+            self.extent()
         };
         self.reveal_chart.set(Some(self.charts.len()));
         self.charts.push(chart);
-        if self.follow && !self.paused && matches!(self.data.axis, Axis::Frames { .. }) {
+        if self.follow && !self.paused && matches!(self.axis(), Axis::Frames { .. }) {
             self.latest();
         }
         true
@@ -1347,15 +1680,15 @@ impl Document {
         if self.source.is_some() {
             return None;
         }
-        match self.data.axis {
+        match self.axis() {
             Axis::Index | Axis::Frames { .. } | Axis::Numeric { .. } => None,
             Axis::Time { .. } => Some(NS as f64),
-            Axis::Regular { hz } => Some(hz),
+            Axis::Regular { hz } => Some(*hz),
         }
     }
     pub fn seek(&mut self, seconds: f64) {
         let Some(rate) = self.time_base() else { return };
-        let (a, b) = self.data.extent();
+        let (a, b) = self.extent();
         let playing = self.running;
         let repeat = self.repeat;
         self.elapsed = seconds.clamp(0., (b - a) as f64 / rate);
@@ -1399,14 +1732,14 @@ impl Document {
         }
     }
     pub fn wheel(&mut self, id: usize, anchor: i64, up: bool, y: bool) {
-        let chart = &mut self.charts[id];
         if y {
+            let chart = &mut self.charts[id];
             chart.scale = (chart.scale * if up { 1.25 } else { 0.8 }).clamp(0.125, 32.);
             return;
         }
-        let (a, b) = chart.range;
+        let (a, b) = self.charts[id].range;
         let width = b - a;
-        let (left, right) = self.data.extent();
+        let (left, right) = self.extent();
         let new_width = if up {
             width.saturating_sub((width / 5).max(1)).max(1)
         } else {
@@ -1422,13 +1755,16 @@ impl Document {
     pub fn reset_viewports(&mut self) {
         self.running = false;
         self.output = None;
-        for chart in &mut self.charts {
-            chart.navigate(self.data.extent());
-            chart.box_zoom = false;
-            chart.selection = None;
-            chart.fixed = None;
-            chart.scale = 1.;
-            chart.cursor = None;
+        if !self.charts.is_empty() {
+            let extent = self.extent();
+            for chart in &mut self.charts {
+                chart.navigate(extent);
+                chart.box_zoom = false;
+                chart.selection = None;
+                chart.fixed = None;
+                chart.scale = 1.;
+                chart.cursor = None;
+            }
         }
         if (self.source.is_some() || self.uart) && !self.paused {
             self.latest();
@@ -1438,9 +1774,12 @@ impl Document {
         self.running = false;
         self.elapsed = 0.;
         self.output = None;
-        for chart in &mut self.charts {
-            chart.range = self.data.extent();
-            chart.selection = None;
+        if !self.charts.is_empty() {
+            let extent = self.extent();
+            for chart in &mut self.charts {
+                chart.range = extent;
+                chart.selection = None;
+            }
         }
     }
     // All panels share one playhead. Time is relative to the first original
@@ -1453,7 +1792,7 @@ impl Document {
         if !self.running {
             return;
         }
-        let (start, end) = self.data.extent();
+        let (start, end) = self.extent();
         let duration = (end - start) as f64 / rate;
         self.elapsed += seconds * self.speed;
         if self.elapsed >= duration {
@@ -1502,7 +1841,8 @@ impl Document {
     }
 
     pub fn receive_frame(&mut self, src: &Source, epoch: u64, values: &[f64]) {
-        if self.stale
+        if self.is_indexed()
+            || self.stale
             || self.source.as_ref() != Some(src)
             || epoch != self.generation
             || values.len() != self.data.values.len()
@@ -1549,7 +1889,7 @@ impl Document {
         true
     }
     pub fn toggle_live_pause(&mut self) {
-        if (self.source.is_none() && !self.uart) || self.stale {
+        if self.is_indexed() || (self.source.is_none() && !self.uart) || self.stale {
             return;
         }
         if self.paused {
@@ -1563,7 +1903,7 @@ impl Document {
         }
     }
     pub fn latest(&mut self) {
-        if self.stale {
+        if self.is_indexed() || self.stale {
             return;
         }
         #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
@@ -1575,7 +1915,7 @@ impl Document {
             self.data = data;
         }
         self.follow = true;
-        let (base, end) = self.data.extent();
+        let (base, end) = self.extent();
         for chart in &mut self.charts {
             let span = match self.data.axis {
                 Axis::Time { .. } => i64::from(self.seconds) * 1_000_000_000,
@@ -1587,7 +1927,7 @@ impl Document {
     }
     pub fn navigate(&mut self, index: usize, start: i64, end: i64) {
         self.follow = false;
-        let bounds = self.data.extent();
+        let bounds = self.extent();
         let new = (start.max(bounds.0), end.min(bounds.1));
         for (i, c) in self.charts.iter_mut().enumerate() {
             if self.linked || index == i {
@@ -1790,6 +2130,149 @@ mod tests {
             3
         );
     }
+    #[test]
+    fn indexed_document_uses_metadata_without_placeholder_samples() {
+        use janus_services::indexed_csv::{CsvOptions, IndexedCsv};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        static ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "janus-plot-indexed-{}-{}.csv",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let raw = b"A,B,C,D,E\n0,1,2,3,4\n5,,6,7,8\n9,10,11,12,13\n";
+        std::fs::write(&path, raw).unwrap();
+        let source = Arc::new(
+            IndexedCsv::open(
+                &path,
+                &CsvOptions::default(),
+                &AtomicBool::new(false),
+                |_, _| {},
+            )
+            .unwrap(),
+        );
+        let mut doc = Document::build_indexed(source.clone());
+        assert!(doc.is_indexed());
+        assert!(Arc::ptr_eq(doc.indexed_source().unwrap(), &source));
+        assert_eq!(doc.sample_count(), 3);
+        assert_eq!(doc.names(), ["A", "B", "C", "D", "E"]);
+        assert_eq!(doc.coordinate_bounds(), Some((0, 2)));
+        assert_eq!(doc.extent(), (0, 3));
+        assert_eq!(doc.missing_counts(), (1, 0));
+        assert_eq!(doc.raw_x_name(), None);
+        assert!(doc.column_nonzero(0));
+        assert!(!doc.column_nonzero(5));
+        assert!(doc.data.x.is_empty() && doc.data.names.is_empty() && doc.data.values.is_empty());
+        assert_eq!(doc.charts.len(), 2);
+        assert_eq!(doc.charts[0].lines.len(), MAX_TRACES);
+        assert_eq!(doc.charts[1].lines[0].col, 4);
+        assert_eq!(doc.charts[1].range, (0, 3));
+        assert!(doc.set_indexed_rate(100.));
+        assert_eq!(doc.time_base(), Some(100.));
+        assert_eq!(doc.extent(), (0, 3));
+        doc.navigate(0, 1, 3);
+        assert_eq!(doc.charts[0].range, (1, 3));
+        doc.stop();
+        assert_eq!(doc.charts[0].range, (0, 3));
+        assert!(doc.begin_chart());
+        doc.draft.as_mut().unwrap().lines.push(Line::new(4));
+        assert!(doc.commit_chart());
+        assert_eq!(doc.charts[2].range, (0, 3));
+        // A protocol sample must never become a fabricated indexed row.
+        doc.receive_frame(&Source::demo(), doc.generation, &[123.]);
+        doc.latest();
+        assert!(doc.data.x.is_empty());
+        assert_eq!(doc.sample_count(), 3);
+        drop(doc);
+        drop(source);
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn plot_source_keeps_duplicate_x_zero_missing_and_raw_rows() {
+        let mut import =
+            Import::picked("time,signal\n -0.125 ,7\n .25 ,0\n2.5e-1,\n3e+2,10\n".into());
+        import.time_column = Some(0);
+        import.numeric_x = true;
+        let data = import.parse().unwrap();
+        let source: &dyn PlotSource = &data;
+        assert_eq!(
+            source.axis(),
+            &Axis::Numeric {
+                name: "time".into()
+            }
+        );
+        assert_eq!(source.names(), ["signal"]);
+        assert_eq!(source.sample_count(), 4);
+        assert_eq!(source.coordinate_bounds(), Some((-125_000, 300_000_000)));
+        assert_eq!(source.extent(), (-125_000, 300_000_001));
+        assert_eq!(source.raw_x_name(), Some("time"));
+        assert_eq!(source.missing_counts(), (1, 0));
+
+        // Exact duplicate coordinates choose the first original row. A point
+        // after the duplicate chooses the last predecessor, including missing.
+        let row = source.nearest_row(0, 250_008, 8).unwrap();
+        assert_eq!(
+            row,
+            PlotRow {
+                row: 1,
+                x: 250_000,
+                raw_x: Some(" .25 "),
+                y: Some(0.)
+            }
+        );
+        let row = source.nearest_row(0, 250_009, 8).unwrap();
+        assert_eq!(
+            row,
+            PlotRow {
+                row: 2,
+                x: 250_000,
+                raw_x: Some("2.5e-1"),
+                y: None
+            }
+        );
+        assert_eq!(source.row(0, 0).unwrap().raw_x, Some(" -0.125 "));
+        assert!(source.row(4, 0).is_none());
+        assert!(source.row(1, 1).is_none());
+        assert!(source.nearest_row(0, i64::MAX, i64::MIN).is_none());
+
+        let range = (250_008, 300_000_009);
+        let window = source.window(0, range, 8);
+        assert_eq!(
+            window.points,
+            [(250_008, 0., true), (300_000_008, 10., true)]
+        );
+        assert_eq!(
+            (
+                window.stats.n,
+                window.stats.min,
+                window.stats.max,
+                window.stats.mean
+            ),
+            (2, 0., 10., 5.)
+        );
+        assert_eq!(source.y_bounds(0, range, 8), Some((0., 10.)));
+        assert_eq!(source.y_bounds(0, (250_009, 250_010), 8), None);
+    }
+
+    #[test]
+    fn plot_source_time_extent_uses_quantum_not_last_coordinate() {
+        let mut import = Import::picked("time,signal\n1.25,1\n1.25,2\n".into());
+        import.time_column = Some(0);
+        let data = import.parse().unwrap();
+        let source: &dyn PlotSource = &data;
+        assert_eq!(
+            source.coordinate_bounds(),
+            Some((1_250_000_000, 1_250_000_000))
+        );
+        assert_eq!(source.extent(), (1_250_000_000, 1_260_000_000));
+        assert_eq!(source.nearest_row(0, 1_250_000_000, 0).unwrap().row, 0);
+    }
+
     #[test]
     fn shifted_hover_keeps_missing_points_and_original_coordinate() {
         let data = fixture().parse().unwrap();
