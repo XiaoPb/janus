@@ -10,8 +10,8 @@ use gpui_kit::{
     relative,
 };
 use janus_services::rtt::{
-    Backend, Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_SPEED_KHZ, MIN_SPEED_KHZ,
-    ProbeChoice, ProbeId, RateInfo,
+    Backend, Catalog, Config, DEFAULT_SPEED_KHZ, Location, MAX_CATALOG_CHANNELS, MAX_SELECTED_UP,
+    MAX_SPEED_KHZ, MIN_SPEED_KHZ, ProbeChoice, ProbeId, RateInfo,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -267,6 +267,9 @@ impl Draft {
         target.down = optional_channel(self.down.read(cx).value().trim())?;
         let extra = self.extra_up.read(cx).value();
         target.additional_up = distinct_extra_up(parse_extra_up(extra.trim())?, target.up);
+        if !selected_up_within_budget(target.up, &target.additional_up) {
+            return None;
+        }
         (target.up.is_some() || target.down.is_some() || !target.additional_up.is_empty())
             .then_some(target)
     }
@@ -292,7 +295,9 @@ impl Draft {
         let skip = if en { "Disabled" } else { "禁用" };
         let options = std::iter::once((None, skip.to_owned()))
             .chain(channels.iter().filter_map(|channel| {
-                let n = u8::try_from(channel.number).ok()?;
+                let n = u8::try_from(channel.number)
+                    .ok()
+                    .filter(|n| usize::from(*n) < MAX_CATALOG_CHANNELS)?;
                 Some((Some(n), channel_label(channel)))
             }))
             .collect::<Vec<_>>();
@@ -507,8 +512,14 @@ impl Draft {
             _ => None,
         });
         let extra_label = w("额外 Up 通道", "Additional Up channels");
-        let primary = optional_channel(self.up.read(cx).value().trim()).flatten();
+        let up_input = optional_channel(self.up.read(cx).value().trim());
+        let primary = up_input.flatten();
         let selected = parse_extra_up(self.extra_up.read(cx).value().trim());
+        let invalid_channels = up_input.is_none()
+            || optional_channel(self.down.read(cx).value().trim()).is_none()
+            || !selected
+                .as_ref()
+                .is_some_and(|extra| selected_up_within_budget(primary, extra));
         let catalog = self.channel_catalog(cx);
         let extra_trigger = completion_trigger(
             "rtt-extra-up-menu",
@@ -539,6 +550,9 @@ impl Draft {
                 let Ok(number) = u8::try_from(ch.number) else {
                     continue;
                 };
+                if usize::from(number) >= MAX_CATALOG_CHANNELS {
+                    continue;
+                }
                 let mut label = channel_label(ch);
                 if primary == Some(number) {
                     label.push_str(w(" · 主通道", " · Primary"));
@@ -547,7 +561,11 @@ impl Draft {
                     Checkbox::new(format!("rtt-extra-up-{number}"))
                         .label(label)
                         .checked(primary == Some(number) || selected.contains(&number))
-                        .disabled(primary == Some(number))
+                        .disabled(
+                            primary == Some(number)
+                                || (!selected.contains(&number)
+                                    && selected_up_count(primary, &selected) >= MAX_SELECTED_UP),
+                        )
                         .on_change(JanusApp::window_listener(cx, move |app, _, window, cx| {
                             let Some(net) = app.devices_ui.network.as_ref() else {
                                 return;
@@ -595,7 +613,15 @@ impl Draft {
                 .aria_label(extra_label)
                 .disabled(busy)
                 .suffix(extra_popup),
-        );
+        ).children(invalid_channels.then(|| {
+            let maximum_index = MAX_CATALOG_CHANNELS - 1;
+            let message = if en {
+                format!("Check channel indices (0–{maximum_index}); at most {MAX_SELECTED_UP} selected Up channels including the primary.")
+            } else {
+                format!("检查通道编号（0–{maximum_index}）；Up 通道最多启用 {MAX_SELECTED_UP} 个（含主通道）。")
+            };
+            text(message,t.danger)
+        }));
         let probe_label = w("USB 探针", "USB probe");
         let select = crate::pages::choice::select(
             "rtt-probe",
@@ -701,10 +727,8 @@ impl Draft {
                             .child(speed)
                             .children(invalid_speed.then(|| {
                                 text(
-                                    w(
-                                        "调试速率：Auto 或 100–50000 kHz",
-                                        "Debug speed: Auto or 100–50000 kHz",
-                                    ),
+                                    if en { format!("Debug speed: Auto or {MIN_SPEED_KHZ}–{MAX_SPEED_KHZ} kHz") }
+                                    else { format!("调试速率：Auto 或 {MIN_SPEED_KHZ}–{MAX_SPEED_KHZ} kHz") },
                                     t.danger,
                                 )
                             })),
@@ -734,7 +758,8 @@ impl Draft {
                                 busy || self.scanning
                                     || self.probe.is_none()
                                     || invalid_speed
-                                    || invalid_location,
+                                    || invalid_location
+                                    || invalid_channels,
                             )
                             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                                 app.connect_network(Route::Rtt, false, cx)
@@ -745,8 +770,11 @@ impl Draft {
     }
 }
 
-const SPEED_PRESETS: [(u32, &str); 6] = [
+const SPEED_PRESETS: [(u32, &str); 9] = [
     (0, "Auto"),
+    (1, "1"),
+    (10, "10"),
+    (50, "50"),
     (100, "100"),
     (400, "400"),
     (1000, "1000"),
@@ -777,14 +805,25 @@ fn distinct_extra_up(mut channels: Vec<u8>, primary: Option<u8>) -> Vec<u8> {
     channels
 }
 
+fn selected_up_count(primary: Option<u8>, extra: &[u8]) -> usize {
+    usize::from(primary.is_some()) + distinct_extra_up(extra.to_vec(), primary).len()
+}
+
+fn selected_up_within_budget(primary: Option<u8>, extra: &[u8]) -> bool {
+    selected_up_count(primary, extra) <= MAX_SELECTED_UP
+}
+
 fn toggle_extra_up(channels: Vec<u8>, primary: Option<u8>, n: u8) -> Option<Vec<u8>> {
-    if primary == Some(n) {
+    if primary == Some(n) || usize::from(n) >= MAX_CATALOG_CHANNELS {
         return None;
     }
     let mut channels = distinct_extra_up(channels, primary);
     if channels.contains(&n) {
         channels.retain(|&ch| ch != n);
     } else {
+        if selected_up_count(primary, &channels) >= MAX_SELECTED_UP {
+            return None;
+        }
         channels.push(n);
     }
     Some(channels)
@@ -855,6 +894,21 @@ struct ChannelIndicator {
 
 /// Data for the single shared footer, including the full untruncated
 /// selection for assistive technology and the hover detail.
+// The compact footer is a preview; the accessible/hover summary still
+// contains the whole catalog. Prioritize active sparse indices when the
+// directory is larger than the active-reader budget.
+fn footer_preview(channels: &[ChannelIndicator]) -> Vec<&ChannelIndicator> {
+    if channels.len() <= MAX_SELECTED_UP {
+        return channels.iter().collect();
+    }
+    channels
+        .iter()
+        .filter(|ch| ch.active)
+        .chain(channels.iter().filter(|ch| !ch.active))
+        .take(MAX_SELECTED_UP)
+        .collect()
+}
+
 pub(crate) struct FooterChannels {
     pub(crate) detail: Option<String>,
     up: Vec<ChannelIndicator>,
@@ -921,7 +975,7 @@ impl FooterChannels {
                         .is_empty()
                         .then(|| div().flex_shrink_0().child("—")),
                 )
-                .children(channels.iter().map(|ch| {
+                .children(footer_preview(channels).into_iter().map(|ch| {
                     let state = if ch.active {
                         if en { "Enabled" } else { "启用" }
                     } else if en {
@@ -952,6 +1006,12 @@ impl FooterChannels {
                         .role(gpui_kit::Role::Group)
                         .aria_label(format!("{name} {}: {state}", ch.number))
                         .child(ch.number.to_string())
+                }))
+                .children((channels.len() > MAX_SELECTED_UP).then(|| {
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(t.ink_muted))
+                        .child(format!("+{}", channels.len() - MAX_SELECTED_UP))
                 }))
         };
         let summary = self.summary(en);
@@ -1003,17 +1063,27 @@ fn parse_extra_up(value: &str) -> Option<Vec<u8>> {
     if value.is_empty() {
         return Some(Vec::new());
     }
-    value
-        .split(',')
-        .map(|number| number.trim().parse().ok())
-        .collect()
+    let mut seen = [false; MAX_CATALOG_CHANNELS];
+    let mut channels = Vec::new();
+    for number in value.split(',') {
+        let number: u8 = number.trim().parse().ok()?;
+        let slot = seen.get_mut(usize::from(number))?;
+        if !std::mem::replace(slot, true) {
+            channels.push(number);
+        }
+    }
+    Some(channels)
 }
 
 fn optional_channel(value: &str) -> Option<Option<u8>> {
     if value.is_empty() {
         Some(None)
     } else {
-        value.parse().ok().map(Some)
+        value
+            .parse::<u8>()
+            .ok()
+            .filter(|n| usize::from(*n) < MAX_CATALOG_CHANNELS)
+            .map(Some)
     }
 }
 
@@ -1562,6 +1632,32 @@ mod tests {
     }
 
     #[test]
+    fn wide_catalog_preserves_sparse_selections_and_bounds_active_preview() {
+        assert_eq!(optional_channel("254"), Some(Some(254)));
+        assert_eq!(optional_channel("255"), None);
+        assert_eq!(parse_extra_up("254,17,254"), Some(vec![254, 17]));
+        assert_eq!(parse_extra_up("1,255"), None);
+        let full = (0..MAX_SELECTED_UP).map(|n| n as u8).collect::<Vec<_>>();
+        assert!(selected_up_within_budget(None, &full));
+        assert!(!selected_up_within_budget(Some(254), &full));
+        assert_eq!(toggle_extra_up(full.clone(), None, 254), None);
+        assert_eq!(
+            toggle_extra_up(full, None, 1).unwrap().len(),
+            MAX_SELECTED_UP - 1
+        );
+        let channels = (0..MAX_CATALOG_CHANNELS)
+            .map(|number| ChannelIndicator {
+                number,
+                active: matches!(number, 17 | 254),
+            })
+            .collect::<Vec<_>>();
+        let preview = footer_preview(&channels);
+        assert_eq!(preview.len(), MAX_SELECTED_UP);
+        assert_eq!((preview[0].number, preview[1].number), (17, 254));
+        assert!(preview[0].active && preview[1].active);
+    }
+
+    #[test]
     fn rate_summary_shows_actual_and_max_only_when_known() {
         let mut rate = RateInfo {
             requested_khz: 0,
@@ -1716,6 +1812,8 @@ mod tests {
     fn rtt_speed_input_defaults_to_auto_and_distinguishes_manual_rate() {
         assert_eq!(parse_speed("Auto"), Some(0));
         assert_eq!(parse_speed("自动"), Some(0));
+        assert_eq!(parse_speed("1"), Some(1));
+        assert_eq!(parse_speed("99"), Some(99));
         assert_eq!(parse_speed("1000"), Some(1000));
         assert_eq!(parse_speed("0"), None);
         assert_eq!(DEFAULT_SPEED_KHZ, 0);

@@ -82,10 +82,14 @@ use std::{
 type Result<T> = std::result::Result<T, TransportError>;
 const IDLE: Duration = Duration::from_millis(10);
 const MAX_ACTIVE_POLLS: usize = 16;
+// Descriptor directory is separate from the set of explicitly polled Up
+// channels. 255 is reserved by the private wire format for absent selection.
+pub const MAX_CATALOG_CHANNELS: usize = 255;
+pub const MAX_SELECTED_UP: usize = 16;
 pub const DEFAULT_SPEED_KHZ: u32 = 0; // Auto; manual input must be nonzero.
 const OTHER_AUTO_SPEED_KHZ: u32 = 1_000;
 const AUTO_STABLE_CAP_KHZ: u32 = 4_000;
-pub const MIN_SPEED_KHZ: u32 = 100;
+pub const MIN_SPEED_KHZ: u32 = 1;
 pub const MAX_SPEED_KHZ: u32 = 50_000;
 const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_FIRMWARE: u64 = 128 * 1024 * 1024;
@@ -223,7 +227,7 @@ impl std::fmt::Display for VendorReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "id={} backend={} stage={} result={} elapsed_ms={} dll_version={}",
+            "id={} backend={} stage={} result={} elapsed_ms={} dll_version=",
             self.id,
             if cfg!(target_os = "linux") {
                 "segger_so"
@@ -235,8 +239,12 @@ impl std::fmt::Display for VendorReport {
             self.stage.label(),
             if self.success { "ok" } else { "failed" },
             self.elapsed_ms,
-            self.version
         )?;
+        if self.version == 0 {
+            f.write_str("unknown")?;
+        } else {
+            write!(f, "{}", self.version)?;
+        }
         match self.stage {
             VendorStage::Address => write!(f, " rtt_address=0x{:08X}", self.detail)?,
             VendorStage::Discover if !self.success => write!(
@@ -732,21 +740,34 @@ fn channel_index(channels: &[ChannelInfo], requested: Option<u8>) -> Result<Opti
         .transpose()
 }
 
+fn validate_selection(primary: Option<u8>, extra: &[u8], down: Option<u8>) -> Result<()> {
+    if extra.len().saturating_add(usize::from(primary.is_some())) > MAX_SELECTED_UP {
+        return Err(invalid("too many selected RTT Up channels (maximum 16)"));
+    }
+    let mut used = HashSet::new();
+    if primary
+        .into_iter()
+        .chain(extra.iter().copied())
+        .any(|n| usize::from(n) >= MAX_CATALOG_CHANNELS || !used.insert(n))
+        || down.is_some_and(|n| usize::from(n) >= MAX_CATALOG_CHANNELS)
+    {
+        return Err(invalid("invalid or duplicate RTT channel"));
+    }
+    Ok(())
+}
+
 fn selected_ups(
     channels: &[ChannelInfo],
     primary: Option<u8>,
     extra: &[u8],
 ) -> Result<Vec<(usize, Route)>> {
-    let mut used = HashSet::new();
+    validate_selection(primary, extra, None)?;
     let mut result = Vec::new();
     for (n, route) in primary
         .into_iter()
         .map(|n| (n, Route::Default))
         .chain(extra.iter().copied().map(|n| (n, Route::RttUp(n))))
     {
-        if !used.insert(n) {
-            return Err(invalid("duplicate RTT Up channel"));
-        }
         let index =
             channel_index(channels, Some(n))?.ok_or_else(|| invalid("missing Up channel"))?;
         result.push((index, route));
@@ -763,6 +784,7 @@ fn run(
     if config.up.is_none() && config.additional_up.is_empty() && config.down.is_none() {
         return Err(invalid("at least one RTT channel is required"));
     }
+    validate_selection(config.up, &config.additional_up, config.down)?;
     if config.backend == Backend::SeggerNative {
         if !config.backend.explicit_native(config.allow_vendor_fallback)
             || !vendor_backend_available()
@@ -884,7 +906,7 @@ fn detect_jlink_max(
             Err(error) => return Err(error.into_error()),
         }
     }
-    best.ok_or_else(|| invalid("no J-Link debug rate supported within 100..50000 kHz"))
+    best.ok_or_else(|| invalid("no J-Link debug rate supported within 1..50000 kHz"))
 }
 
 fn preferred_auto_rate(maximum: u32) -> u32 {
@@ -896,7 +918,18 @@ fn preferred_auto_rate(maximum: u32) -> u32 {
 fn other_auto_rate(
     mut set: impl FnMut(u32) -> std::result::Result<u32, SpeedTrial>,
 ) -> Result<u32> {
-    for rate in [OTHER_AUTO_SPEED_KHZ, 400, 200, MIN_SPEED_KHZ] {
+    for rate in [
+        OTHER_AUTO_SPEED_KHZ,
+        400,
+        200,
+        100,
+        50,
+        25,
+        10,
+        5,
+        2,
+        MIN_SPEED_KHZ,
+    ] {
         match set(rate) {
             Ok(actual) if (MIN_SPEED_KHZ..=rate).contains(&actual) => return Ok(actual),
             Ok(actual) => {
@@ -933,7 +966,16 @@ fn stable_auto_rate<T>(
         match attempt(rate) {
             Ok(value) => return Ok((rate, value)),
             Err(MetadataFailure::Retry(_)) if rate > MIN_SPEED_KHZ => {
-                rate = (rate / 2).max(MIN_SPEED_KHZ)
+                rate = if rate > 100 {
+                    (rate / 2).max(100)
+                } else {
+                    // Retain the former high-rate path, then step down only
+                    // for explicitly recoverable communication failures.
+                    [50, 25, 10, 5, 2, MIN_SPEED_KHZ]
+                        .into_iter()
+                        .find(|&candidate| candidate < rate)
+                        .unwrap_or(MIN_SPEED_KHZ)
+                }
             }
             Err(error) => return Err(error.into_error()),
         }
@@ -1068,7 +1110,9 @@ fn validate_rtt_extent(
     core.read_32(addr + 16, &mut counts)
         .map_err(|e| metadata_error(addr, e.into()))?;
     let descriptor_size = if core.is_64_bit() { 32 } else { 24 };
-    if counts.into_iter().any(|n| n > 255)
+    if counts
+        .into_iter()
+        .any(|n| n as usize > MAX_CATALOG_CHANNELS)
         || limit - addr < 24 + descriptor_size * (u64::from(counts[0]) + u64::from(counts[1]))
     {
         return Err(MetadataFailure::Fatal(invalid(
@@ -1532,7 +1576,7 @@ fn with_rtt<T>(
         return Err(invalid("target chip is required"));
     }
     if config.speed_khz != 0 && !(MIN_SPEED_KHZ..=MAX_SPEED_KHZ).contains(&config.speed_khz) {
-        return Err(invalid("RTT debug speed must be Auto or 100..50000 kHz"));
+        return Err(invalid("RTT debug speed must be Auto or 1..50000 kHz"));
     }
     let addr = match config.location {
         Location::Auto | Location::Quick => None,
@@ -1797,6 +1841,25 @@ fn pump_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_vendor_version_is_not_a_measured_zero() {
+        let report = super::VendorReport {
+            id: janus_core::diagnostic::DiagnosticId::from_parts(1, 2).unwrap(),
+            stage: super::VendorStage::Discover,
+            success: true,
+            elapsed_ms: 0,
+            version: 0,
+            detail: 5,
+            source: None,
+        };
+        assert!(report.to_string().contains("dll_version=unknown"));
+        let report = super::VendorReport {
+            version: 79409,
+            ..report
+        };
+        assert!(report.to_string().contains("dll_version=79409"));
+    }
+
     #[test]
     fn backend_selection_never_broadens_automatic_driver_fallback() {
         assert!(Backend::Auto.auto_fallback(true, true));
@@ -2333,6 +2396,35 @@ mod tests {
             [(1, Route::Default), (0, Route::RttUp(2))]
         );
         assert!(selected_ups(&channels, Some(4), &[4]).is_err());
+    }
+
+    #[test]
+    fn wide_sparse_directory_keeps_only_bounded_selected_channels() {
+        let channels: Vec<_> = (0..MAX_CATALOG_CHANNELS)
+            .filter(|n| *n != 1)
+            .map(|number| ChannelInfo {
+                number,
+                name: None,
+                capacity: 16,
+            })
+            .collect();
+        let selected = selected_ups(&channels, Some(254), &[17, 200]).unwrap();
+        assert_eq!(
+            selected,
+            [
+                (253, Route::Default),
+                (16, Route::RttUp(17)),
+                (199, Route::RttUp(200))
+            ]
+        );
+        assert!(selected_ups(&channels, Some(1), &[]).is_err());
+        assert!(selected_ups(&channels, Some(255), &[]).is_err());
+        let sixteen: Vec<_> = (2..18).collect();
+        assert!(selected_ups(&channels, None, &sixteen).is_ok());
+        assert!(selected_ups(&channels, Some(0), &sixteen).is_err());
+        assert!(validate_selection(None, &[], Some(254)).is_ok());
+        assert!(validate_selection(None, &[], Some(255)).is_err());
+        assert!(validate_selection(Some(1), &[1], None).is_err());
     }
 
     #[derive(Debug)]
@@ -3047,7 +3139,8 @@ bad"
         assert_eq!(maximum, MAX_SPEED_KHZ);
         assert!(attempts <= 16);
         assert_eq!(preferred_auto_rate(maximum), 4000);
-        assert_eq!(preferred_auto_rate(100), 100);
+        assert_eq!(preferred_auto_rate(100), 50);
+        assert_eq!(preferred_auto_rate(1), 1);
         assert!(detect_jlink_max(|rate| Err(SpeedTrial::Unsupported(rate))).is_err());
     }
 
@@ -3104,7 +3197,7 @@ bad"
             })
             .is_err()
         );
-        assert_eq!(attempted, [1000, 500, 250, 125, 100]);
+        assert_eq!(attempted, [1000, 500, 250, 125, 100, 50, 25, 10, 5, 2, 1]);
         assert!(matches!(
             metadata_error(0x20000000, probe_rs::rtt::Error::ControlBlockNotFound),
             MetadataFailure::Fatal(_)
@@ -3170,6 +3263,7 @@ bad"
         assert_eq!(rates, [4000]);
         assert!(manual_rate(4000, |_| Ok(2000)).is_err());
         assert_eq!(manual_rate(1000, Ok).unwrap(), 1000);
+        assert_eq!(manual_rate(1, Ok).unwrap(), 1);
         let mut rates = Vec::new();
         assert_eq!(
             other_auto_rate(|rate| {
@@ -3194,6 +3288,33 @@ bad"
             .is_err()
         );
         assert_eq!(rates, [1000]);
+    }
+
+    #[test]
+    fn auto_reaches_one_khz_only_on_explicitly_unsupported_or_recoverable() {
+        let mut rates = Vec::new();
+        assert_eq!(
+            other_auto_rate(|rate| {
+                rates.push(rate);
+                if rate == 1 {
+                    Ok(rate)
+                } else {
+                    Err(SpeedTrial::Unsupported(rate))
+                }
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(rates, [1000, 400, 200, 100, 50, 25, 10, 5, 2, 1]);
+        assert_eq!(
+            detect_jlink_max(|rate| if rate == 1 {
+                Ok(rate)
+            } else {
+                Err(SpeedTrial::Unsupported(rate))
+            })
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

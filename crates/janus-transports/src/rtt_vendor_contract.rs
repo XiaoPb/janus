@@ -3,9 +3,13 @@
 use std::io;
 
 pub const MAX_IO: usize = 16 * 1024;
-pub const MAX_CHANNELS: usize = 16;
-pub const MAX_FRAME: usize = MAX_IO + 8;
-pub const VERSION: u8 = 4;
+pub const MAX_CATALOG_CHANNELS: usize = 255; // u8::MAX is absent-selection sentinel
+pub const MAX_SELECTED_UP: usize = 16;
+const MAX_NAME: usize = 128;
+pub const MAX_CATALOG_FRAME: usize = 3 + 2 * MAX_CATALOG_CHANNELS * (6 + MAX_NAME);
+// Frame ceiling is a catalog reply only; all other kinds have exact lower limits.
+pub const MAX_FRAME: usize = MAX_CATALOG_FRAME;
+pub const VERSION: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -103,7 +107,7 @@ impl Config {
             .up
             .into_iter()
             .chain(self.additional_up.iter().copied());
-        let mut seen = [false; MAX_CHANNELS];
+        let mut seen = [false; MAX_CATALOG_CHANNELS];
         let valid_up = channels.all(|channel| {
             let Some(slot) = seen.get_mut(usize::from(channel)) else {
                 return false;
@@ -119,12 +123,19 @@ impl Config {
                 .device
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            && (100..=50_000).contains(&self.speed_khz)
+            && (1..=50_000).contains(&self.speed_khz)
+            && self
+                .additional_up
+                .len()
+                .saturating_add(usize::from(self.up.is_some()))
+                <= MAX_SELECTED_UP
             && self.address != 0
             && self.address % 4 == 0
             && self.address.checked_add(24).is_some()
             && valid_up
-            && self.down.is_none_or(|n| usize::from(n) < MAX_CHANNELS)
+            && self
+                .down
+                .is_none_or(|n| usize::from(n) < MAX_CATALOG_CHANNELS)
             && if self.inspect_only {
                 self.up.is_none() && self.additional_up.is_empty() && self.down.is_none()
             } else {
@@ -146,11 +157,12 @@ pub struct Catalog {
 impl Catalog {
     fn allows(&self, config: &Config) -> bool {
         fn valid(list: &[Channel]) -> bool {
-            list.len() <= MAX_CHANNELS
+            list.len() <= MAX_CATALOG_CHANNELS
                 && list.iter().enumerate().all(|(i, channel)| {
                     channel.capacity > 0
-                        && channel.name.len() <= 128
-                        && usize::from(channel.number) < MAX_CHANNELS
+                        && channel.name.len() <= MAX_NAME
+                        && !channel.name.chars().any(char::is_control)
+                        && usize::from(channel.number) < MAX_CATALOG_CHANNELS
                         && list[..i].iter().all(|old| old.number != channel.number)
                 })
         }
@@ -167,6 +179,9 @@ impl Catalog {
     }
 }
 pub trait Vendor {
+    /// Positive actual runtime version from the verified installed library;
+    /// unavailable is not authorization to enter the opening sequence.
+    fn runtime_version(&self) -> u32;
     fn action(&mut self, stage: Stage, config: &Config) -> Result<(), ()>;
     fn catalog(&mut self) -> Result<Catalog, i32>;
     fn read(&mut self, channel: u8, buf: &mut [u8]) -> i32;
@@ -281,8 +296,9 @@ impl<V: Vendor> Session<'_, V> {
             }
         }
     }
-    pub fn stage_trace(&self) -> Vec<u8> {
+    pub fn open_receipt(&self, actual_version: u32) -> Vec<u8> {
         let mut out = vec![0];
+        out.extend(actual_version.to_le_bytes());
         for (stage, ms) in &self.trace {
             out.push(*stage as u8);
             out.extend(ms.to_le_bytes())
@@ -386,10 +402,11 @@ impl<V: Vendor> Drop for Session<'_, V> {
 /// path, command string, permissions or safety/evidence assertions cross the pipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRequest {
-    /// Windows: expected version derived from the protected DLL's fixed
-    /// version resource. Unix: existing approved platform profile ID.
-    /// Neither is permission; the worker independently re-verifies identity.
-    pub profile_id: u32,
+    /// Windows: exact expected version from protected DLL metadata.
+    /// POSIX: exact version when available, or absent only for a protected
+    /// versionless explicit native candidate. This is not a permission;
+    /// the worker independently verifies identity and runtime version.
+    pub expected_version: Option<u32>,
     pub expected_digest: [u8; 32],
     /// Exact host-pinned platform file identity. Never logged.
     pub expected_file: [u8; 24],
@@ -402,7 +419,10 @@ pub struct OpenRequest {
 }
 impl OpenRequest {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        if self.profile_id == 0
+        if self
+            .expected_version
+            .is_some_and(|v| v == 0 || v > i32::MAX as u32)
+            || self.expected_version.is_none() && !(cfg!(unix) && self.explicit)
             || self.expected_digest == [0; 32]
             || self.expected_file == [0; 24]
             || self.vendor != 0x1366
@@ -418,7 +438,7 @@ impl OpenRequest {
         let c = &self.config;
         let mut out =
             Vec::with_capacity(85 + c.additional_up.len() + c.device.len() + self.usb_serial.len());
-        out.extend(self.profile_id.to_le_bytes());
+        out.extend(self.expected_version.unwrap_or(0).to_le_bytes());
         out.extend(self.vendor.to_le_bytes());
         out.extend(self.product.to_le_bytes());
         out.push(u8::from(self.interface.is_some()));
@@ -452,7 +472,7 @@ impl OpenRequest {
         let more = usize::from(bytes[25]);
         let name = usize::from(bytes[26]);
         let id_len = usize::from(bytes[27]);
-        if more > MAX_CHANNELS
+        if more > MAX_SELECTED_UP
             || name > 128
             || id_len > 16
             || bytes.len() != 85 + more + name + id_len
@@ -460,7 +480,10 @@ impl OpenRequest {
             return Err(invalid());
         }
         let request = Self {
-            profile_id: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            expected_version: match u32::from_le_bytes(bytes[0..4].try_into().unwrap()) {
+                0 => None,
+                value => Some(value),
+            },
             expected_digest: bytes[28..60].try_into().unwrap(),
             expected_file: bytes[60..84].try_into().unwrap(),
             explicit: bytes[84] == 1,
@@ -522,9 +545,21 @@ pub struct Frame {
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid RTT worker frame")
 }
+fn payload_limit(reply: bool, opcode: Opcode) -> usize {
+    match (reply, opcode) {
+        (false, Opcode::Open) => 85 + MAX_SELECTED_UP + MAX_NAME + 16,
+        (false, Opcode::Catalog | Opcode::Close) => 0,
+        (false, Opcode::Read) => 5,
+        (false, Opcode::Write) => MAX_IO,
+        (true, Opcode::Open) => 1 + 4 + (OPEN_ORDER.len() + 1) * 5,
+        (true, Opcode::Catalog) => MAX_FRAME,
+        (true, Opcode::Read) => MAX_IO + 1,
+        (true, Opcode::Close | Opcode::Write) => 5,
+    }
+}
 impl Frame {
     fn valid(&self) -> bool {
-        if self.seq == 0 || self.payload.len() > MAX_FRAME {
+        if self.seq == 0 || self.payload.len() > payload_limit(self.reply, self.opcode) {
             return false;
         }
         if self.reply {
@@ -535,7 +570,7 @@ impl Frame {
             Opcode::Open => OpenRequest::decode(&self.payload).is_ok(),
             Opcode::Read => {
                 self.payload.len() == 5
-                    && usize::from(self.payload[0]) < MAX_CHANNELS
+                    && usize::from(self.payload[0]) < MAX_CATALOG_CHANNELS
                     && u32::from_le_bytes(self.payload[1..5].try_into().unwrap()) > 0
                     && u32::from_le_bytes(self.payload[1..5].try_into().unwrap()) as usize <= MAX_IO
             }
@@ -547,6 +582,9 @@ impl Frame {
             return false;
         };
         if status == 1 {
+            if self.opcode == Opcode::Open {
+                return decode_open_failure(body).is_some();
+            }
             return body
                 .try_into()
                 .ok()
@@ -565,7 +603,7 @@ impl Frame {
                 .map(u32::from_le_bytes)
                 .is_some_and(|n| n as usize <= MAX_IO),
             Opcode::Close => body.is_empty(),
-            Opcode::Open => body.is_empty() || decode_stage_trace(body).is_some(),
+            Opcode::Open => decode_open_receipt(body).is_some(),
         }
     }
     fn count(&self) -> Option<usize> {
@@ -606,7 +644,7 @@ impl Frame {
         let opcode = Opcode::try_from(h[6])?;
         let seq = u32::from_le_bytes(h[8..12].try_into().unwrap());
         let len = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
-        if seq == 0 || len > MAX_FRAME {
+        if seq == 0 || len > payload_limit(h[5] == 1, opcode) {
             return Err(invalid());
         }
         let mut payload = vec![0u8; len];
@@ -622,6 +660,48 @@ impl Frame {
         }
         Ok(frame)
     }
+}
+/// V5 Open failures preserve the verified runtime version when available.
+/// Factory/pre-verification failures use the reserved zero sentinel; other
+/// opcode failures retain the original code-only body.
+pub fn decode_open_failure(body: &[u8]) -> Option<(bool, i32, Option<u32>)> {
+    if body.len() != 9 || body[0] > 1 {
+        return None;
+    }
+    let is_vendor = body[0] == 1;
+    let code = i32::from_le_bytes(body[1..5].try_into().ok()?);
+    let version = u32::from_le_bytes(body[5..].try_into().ok()?);
+    if code >= 0 || version > i32::MAX as u32 {
+        return None;
+    }
+    let version = (version != 0).then_some(version);
+    if is_vendor {
+        // A raw native Catalog failure is only possible after runtime validation.
+        version?;
+    } else {
+        // Typed codes are intentionally separate from arbitrary SDK integers.
+        let admissible = if version.is_none() {
+            matches!(code, -3005..=-3001 | -1003 | -1006)
+        } else {
+            matches!(code, -2 | -1001 | -1005 | -1006)
+                || OPEN_ORDER
+                    .iter()
+                    .any(|stage| code == -2000 - i32::from(*stage as u8))
+        };
+        if !admissible {
+            return None;
+        }
+    }
+    Some((is_vendor, code, version))
+}
+/// V5 requires an actual positively identified library version in every
+/// successful Open reply, followed by the exact ordered opening stages.
+pub fn decode_open_receipt(body: &[u8]) -> Option<(u32, Vec<(u8, u32)>)> {
+    let version = u32::from_le_bytes(body.get(..4)?.try_into().ok()?);
+    if version == 0 || version > i32::MAX as u32 {
+        return None;
+    }
+    Some((version, decode_stage_trace(body.get(4..)?)?))
 }
 /// Strict known ordered opening stages plus one successful catalog. No arbitrary
 /// strings or vendor payloads may enter the application diagnostic log.
@@ -648,10 +728,10 @@ fn valid_catalog_payload(body: &[u8]) -> bool {
     let counts = [body[0], body[1]];
     let mut rest = &body[2..];
     for count in counts {
-        if usize::from(count) > MAX_CHANNELS {
+        if usize::from(count) > MAX_CATALOG_CHANNELS {
             return false;
         }
-        let mut seen = [false; MAX_CHANNELS];
+        let mut seen = [false; MAX_CATALOG_CHANNELS];
         for _ in 0..count {
             if rest.len() < 6 {
                 return false;
@@ -659,12 +739,13 @@ fn valid_catalog_payload(body: &[u8]) -> bool {
             let channel = usize::from(rest[0]);
             let cap = u32::from_le_bytes(rest[1..5].try_into().unwrap());
             let len = usize::from(rest[5]);
-            if channel >= MAX_CHANNELS
+            if channel >= MAX_CATALOG_CHANNELS
                 || seen[channel]
                 || cap == 0
-                || len > 128
+                || len > MAX_NAME
                 || rest.len() < 6 + len
-                || std::str::from_utf8(&rest[6..6 + len]).is_err()
+                || !std::str::from_utf8(&rest[6..6 + len])
+                    .is_ok_and(|name| !name.chars().any(char::is_control))
             {
                 return false;
             }

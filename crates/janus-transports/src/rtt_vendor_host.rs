@@ -322,7 +322,11 @@ fn open(
                         discovery::DiscoverySource::RegistryUninstall => 3,
                         discovery::DiscoverySource::RegistryUser => 4,
                     };
-                    (Some((version, hash, guard, source)), 0, Reason::Unavailable)
+                    (
+                        Some((Some(version), hash, guard, source)),
+                        0,
+                        Reason::Unavailable,
+                    )
                 }
                 Err(error) => {
                     use discovery::RejectCause as C;
@@ -360,37 +364,34 @@ fn open(
         };
         #[cfg(unix)]
         let (candidate, failure_detail, failure_reason) = {
-            let mut candidate = None;
-            let mut failure = (0, Reason::Unavailable);
-            // Unix never uses the Windows fallback or driver diagnosis. Only
-            // explicit local native selection and an independent installed profile.
-            for profile in unix::profiles() {
-                match unix::prepare(*profile, None) {
-                    Ok(guard) => {
-                        let Some(hash) = digest(guard.sha256()) else {
-                            failure = (11, Reason::Integrity);
-                            continue;
-                        };
-                        if candidate.is_some() {
-                            return Err(err(VendorStage::Discover, Reason::Conflict));
+            // Unix never uses the Windows fallback or driver diagnosis. The
+            // protected official installed candidate is independently selected
+            // by parent and worker; version metadata may be absent only for
+            // a physical JLink installation.
+            match unix::prepare(None) {
+                Ok(guard) => {
+                    let hash = digest(guard.sha256())
+                        .ok_or_else(|| err(VendorStage::Discover, Reason::Integrity))?;
+                    (
+                        Some((guard.runtime_version(), hash, guard, 5)),
+                        0,
+                        Reason::Unavailable,
+                    )
+                }
+                Err(e) => {
+                    let (detail, reason) = match e.kind() {
+                        io::ErrorKind::NotFound => (10, Reason::Unavailable),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData => {
+                            (11, Reason::Integrity)
                         }
-                        candidate = Some((profile.id, hash, guard, 5));
-                    }
-                    Err(e) => {
-                        failure = match e.kind() {
-                            io::ErrorKind::NotFound => (10, Reason::Unavailable),
-                            io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData => {
-                                (11, Reason::Integrity)
-                            }
-                            io::ErrorKind::TimedOut => (12, Reason::Timeout),
-                            _ => (13, Reason::Io),
-                        };
-                    }
+                        io::ErrorKind::TimedOut => (12, Reason::Timeout),
+                        _ => (13, Reason::Io),
+                    };
+                    (None, detail, reason)
                 }
             }
-            (candidate, failure.0, failure.1)
         };
-        let Some((profile_id, hash, guard, source_detail)) = candidate else {
+        let Some((expected_version, hash, guard, source_detail)) = candidate else {
             vendor_report(VendorReport {
                 id: incident.id,
                 stage: VendorStage::Discover,
@@ -415,12 +416,12 @@ fn open(
             stage: VendorStage::Discover,
             success: true,
             elapsed_ms: start.elapsed().as_millis() as u32,
-            version: profile_id,
+            version: expected_version.unwrap_or(0),
             detail: source_detail,
             source: None,
         });
         let request = wire::OpenRequest {
-            profile_id,
+            expected_version,
             expected_digest: hash,
             expected_file: guard.identity_key(),
             explicit,
@@ -483,7 +484,7 @@ fn open(
             next: 0,
             down: !inspect_only && config.down.is_some(),
             id: incident.id,
-            version: profile_id,
+            version: expected_version.unwrap_or(0),
             closed: false,
         };
         io.report(VendorStage::Launch, start, true);
@@ -498,12 +499,35 @@ fn open(
             .process
             .call(wire::Opcode::Open, payload, NATIVE_OPEN_TIMEOUT)
             .map_err(|e| call_error(VendorStage::Open, e))?;
-        if reply.payload.first() == Some(&0) {
-            io.report(VendorStage::Open, start, true);
-        } else {
-            let code = i32::from_le_bytes(reply.payload[1..].try_into().unwrap());
-            io.report_detail(VendorStage::Open, start, false, code as u32);
-            if (-2016..=-2000).contains(&code) {
+        if reply.payload.first() != Some(&0) {
+            let (mut raw_vendor, mut code, reported_version) =
+                wire::decode_open_failure(&reply.payload[1..])
+                    .ok_or_else(|| err(VendorStage::Open, Reason::InvalidResponse))?;
+            let verified_version = reported_version.filter(|actual| {
+                let same = expected_version.is_none_or(|expected| expected == *actual);
+                #[cfg(unix)]
+                let same = same && unix::valid_runtime_version(*actual);
+                same
+            });
+            let receipt_mismatch = reported_version.is_some() && verified_version.is_none();
+            if receipt_mismatch {
+                raw_vendor = false;
+                code = -3005;
+            }
+            // Only actual verified versions travel in V5 failure receipts.
+            // No metadata hint or unknown sentinel is presented as a measured version.
+            io.version = verified_version.unwrap_or(0);
+            io.report_detail(
+                if raw_vendor {
+                    VendorStage::Catalog
+                } else {
+                    VendorStage::Open
+                },
+                start,
+                false,
+                code as u32,
+            );
+            if !raw_vendor && (-2016..=-2000).contains(&code) {
                 io.report_detail(
                     VendorStage::Phase((-2000 - code) as u8),
                     start,
@@ -513,56 +537,70 @@ fn open(
             }
             let terminal = io.process.finish(CLOSE_TIMEOUT);
             io.closed = true;
-            if code != -1005
+            if !receipt_mismatch
+                && (raw_vendor || code != -1005)
                 && terminal.is_ok_and(|e| e.status.success() && !e.forced && e.clean_pipe)
             {
                 io.claim.take();
             } else if let Some(claim) = io.claim.take() {
                 claim.quarantine();
             }
-            let (stage, reason, label) = match code {
-                -3001 => (
-                    VendorStage::Discover,
-                    Reason::Integrity,
-                    "installed_dll_changed",
-                ),
-                -3002 => (VendorStage::Open, Reason::Unavailable, "dll_load_failed"),
-                -3003 => (
-                    VendorStage::Open,
-                    Reason::Unsupported,
-                    "required_api_missing",
-                ),
-                -3004 => (VendorStage::Open, Reason::Integrity, "api_mapping_mismatch"),
-                -3005 => (
-                    VendorStage::Open,
-                    Reason::Mismatch,
-                    "dll_runtime_version_mismatch",
-                ),
-                n if (-2016..=-2000).contains(&n) => {
-                    let stage = VendorStage::Phase((-2000 - n) as u8);
-                    (stage, Reason::Failed, stage.label())
+            let (stage, reason, label) = if raw_vendor {
+                (VendorStage::Catalog, Reason::Failed, "catalog_failed")
+            } else {
+                match code {
+                    -3001 => (
+                        VendorStage::Discover,
+                        Reason::Integrity,
+                        "installed_dll_changed",
+                    ),
+                    -3002 => (VendorStage::Open, Reason::Unavailable, "dll_load_failed"),
+                    -3003 => (
+                        VendorStage::Open,
+                        Reason::Unsupported,
+                        "required_api_missing",
+                    ),
+                    -3004 => (VendorStage::Open, Reason::Integrity, "api_mapping_mismatch"),
+                    -3005 => (
+                        VendorStage::Open,
+                        Reason::Mismatch,
+                        "dll_runtime_version_mismatch",
+                    ),
+                    n if (-2016..=-2000).contains(&n) => {
+                        let stage = VendorStage::Phase((-2000 - n) as u8);
+                        (stage, Reason::Failed, stage.label())
+                    }
+                    _ => (VendorStage::Open, Reason::Failed, "open_failed"),
                 }
-                _ => (VendorStage::Open, Reason::Failed, "open_failed"),
             };
             let mut error = err(stage, reason);
             if let TransportError::Diagnosed { message, .. } = &mut error {
-                *message = format!("SEGGER RTT: {label} ({})", reason.label());
+                *message = format!("SEGGER RTT: {label} ({}, code {code})", reason.label());
             }
             return Err(error);
         }
+        let (actual_version, trace) = wire::decode_open_receipt(&reply.payload[1..])
+            .ok_or_else(|| err(VendorStage::Open, Reason::InvalidResponse))?;
+        if expected_version.is_some_and(|expected| expected != actual_version) {
+            return Err(err(VendorStage::Open, Reason::Mismatch));
+        }
+        #[cfg(unix)]
+        if !unix::valid_runtime_version(actual_version) {
+            return Err(err(VendorStage::Open, Reason::InvalidResponse));
+        }
+        io.version = actual_version;
+        io.report(VendorStage::Open, start, true);
         if cancelled() {
             io.close()?;
             return Err(err(VendorStage::Open, Reason::Cancelled));
         }
-        let trace = wire::decode_stage_trace(&reply.payload[1..])
-            .ok_or_else(|| err(VendorStage::Open, Reason::InvalidResponse))?;
         for (stage, elapsed_ms) in trace {
             vendor_report(VendorReport {
                 id: incident.id,
                 stage: VendorStage::Phase(stage),
                 success: true,
                 elapsed_ms,
-                version: profile_id,
+                version: actual_version,
                 detail: 0,
                 source: None,
             });
@@ -572,7 +610,7 @@ fn open(
             stage: VendorStage::Address,
             success: true,
             elapsed_ms: 0,
-            version: profile_id,
+            version: actual_version,
             detail: addr,
             source: None,
         });
@@ -595,7 +633,7 @@ fn open(
             stage: VendorStage::Channels,
             success: true,
             elapsed_ms: 0,
-            version: profile_id,
+            version: actual_version,
             detail: (catalog.up.len() as u32) << 16 | catalog.down.len() as u32,
             source: None,
         });

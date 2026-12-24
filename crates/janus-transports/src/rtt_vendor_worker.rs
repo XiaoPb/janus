@@ -4,7 +4,7 @@
 use super::rtt_vendor_contract as wire;
 use std::io::{self, Read, Write};
 use wire::{Catalog, Config, Error, Frame, Opcode, OpenRequest, Session, Vendor};
-pub const HELLO: [u8; 16] = *b"JANUS-RTT-V4-001";
+pub const HELLO: [u8; 16] = *b"JANUS-RTT-V5-001";
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid RTT worker request")
 }
@@ -30,6 +30,12 @@ fn failure(code: i32) -> Vec<u8> {
     v.extend(code.to_le_bytes());
     v
 }
+fn open_failure(is_vendor: bool, code: i32, verified_version: Option<u32>) -> Vec<u8> {
+    let mut v = vec![1, u8::from(is_vendor)];
+    v.extend(code.to_le_bytes());
+    v.extend(verified_version.unwrap_or(0).to_le_bytes());
+    v
+}
 fn reply(out: &mut impl Write, request: &Frame, payload: Vec<u8>) -> io::Result<()> {
     Frame {
         seq: request.seq,
@@ -41,7 +47,7 @@ fn reply(out: &mut impl Write, request: &Frame, payload: Vec<u8>) -> io::Result<
     out.flush()
 }
 fn catalog_payload(c: &Catalog) -> io::Result<Vec<u8>> {
-    if c.up.len() > wire::MAX_CHANNELS || c.down.len() > wire::MAX_CHANNELS {
+    if c.up.len() > wire::MAX_CATALOG_CHANNELS || c.down.len() > wire::MAX_CATALOG_CHANNELS {
         return Err(bad());
     }
     let mut out = vec![0, c.up.len() as u8, c.down.len() as u8];
@@ -79,14 +85,32 @@ pub fn serve<V: Vendor>(
     let mut vendor = match factory(&request) {
         Ok(vendor) => vendor,
         Err(error) => {
-            reply(&mut output, &first, failure(code(error)))?;
+            reply(&mut output, &first, open_failure(false, code(error), None))?;
             return Ok(());
         }
     };
+    let actual_version = vendor.runtime_version();
+    if actual_version == 0
+        || actual_version > i32::MAX as u32
+        || request
+            .expected_version
+            .is_some_and(|expected| expected != actual_version)
+    {
+        reply(
+            &mut output,
+            &first,
+            open_failure(false, code(Error::RuntimeVersionMismatch), None),
+        )?;
+        return Ok(());
+    }
     let mut session = match wire::open_admitted(&mut vendor, &request.config) {
         Ok(session) => session,
         Err(error) => {
-            reply(&mut output, &first, failure(code(error)))?;
+            reply(
+                &mut output,
+                &first,
+                open_failure(false, code(error), Some(actual_version)),
+            )?;
             return if matches!(error, Error::CleanupFailed { .. }) {
                 Err(bad())
             } else {
@@ -98,16 +122,27 @@ pub fn serve<V: Vendor>(
     let catalog = match session.catalog() {
         Ok(catalog) => catalog,
         Err(error) => {
-            let code = if session.close().is_err() {
-                -1005
+            let cleanup_failed = session.close().is_err();
+            let (is_vendor, failure_code) = if cleanup_failed {
+                (false, -1005)
+            } else if let Error::Vendor(raw) = error {
+                if raw < 0 {
+                    (true, raw)
+                } else {
+                    (false, code(error))
+                }
             } else {
-                code(error)
+                (false, code(error))
             };
-            reply(&mut output, &first, failure(code))?;
-            return if code == -1005 { Err(bad()) } else { Ok(()) };
+            reply(
+                &mut output,
+                &first,
+                open_failure(is_vendor, failure_code, Some(actual_version)),
+            )?;
+            return if cleanup_failed { Err(bad()) } else { Ok(()) };
         }
     };
-    reply(&mut output, &first, session.stage_trace())?;
+    reply(&mut output, &first, session.open_receipt(actual_version))?;
     let result = serve_open(
         &mut input,
         &mut output,

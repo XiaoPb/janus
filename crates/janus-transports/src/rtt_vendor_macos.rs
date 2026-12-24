@@ -2,6 +2,7 @@
 //! The intended native version and trust requirements must come from production policy, not
 //! preferences, IPC, environment, or a caller path. POSIX handles pin identity,
 //! not rename/write exclusion; directory/ACL trust is therefore mandatory.
+use super::rtt_vendor_unix as selection;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, c_void},
@@ -18,7 +19,6 @@ use std::{
 };
 
 const ROOT: &str = "/Applications/SEGGER";
-const REVIEWED_RELEASE: &str = "JLink_V980";
 const MAX_ASSET: u64 = 128 * 1024 * 1024;
 const CPU_X64: u32 = 0x0100_0007;
 const CPU_ARM64: u32 = 0x0100_000c;
@@ -41,20 +41,11 @@ fn profile_ok(digest: Option<[u8; 32]>, team: Option<&str>) -> bool {
 fn digest_matches(expected: Option<[u8; 32]>, actual: [u8; 32]) -> bool {
     actual != [0; 32] && expected.is_none_or(|digest| digest == actual)
 }
-fn release_name(name: &str) -> bool {
-    let Some(s) = name.strip_prefix("JLink_V") else {
-        return false;
-    };
-    !s.is_empty()
-        && s.len() <= 16
-        && s.as_bytes()[0].is_ascii_digit()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
-}
 fn release_target(target: &str) -> Option<&str> {
     let name = target
         .strip_prefix("/Applications/SEGGER/")
         .unwrap_or(target);
-    release_name(name).then_some(name)
+    selection::release_version(name).is_some().then_some(name)
 }
 fn library_name(name: &str) -> bool {
     if name == "libjlinkarm.dylib" {
@@ -472,7 +463,7 @@ fn verify_signature(path: &Path, team: Option<&str>) -> io::Result<()> {
     }
 }
 fn open_release(release: &str, library: &str) -> io::Result<Vec<Pin>> {
-    if release != REVIEWED_RELEASE || !library_name(library) {
+    if !selection::release_name(release) || !library_name(library) {
         return Err(denied());
     }
     let mut pins = roots()?;
@@ -496,8 +487,12 @@ pub(super) struct PreparedCandidate {
     expected: [u8; 32],
     digest: String,
     team: Option<String>,
+    version: Option<u32>,
 }
 impl PreparedCandidate {
+    pub(super) fn runtime_version(&self) -> Option<u32> {
+        self.version
+    }
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -557,7 +552,7 @@ fn candidate(
     expected: Option<[u8; 32]>,
     team: Option<&str>,
 ) -> io::Result<PreparedCandidate> {
-    if release != REVIEWED_RELEASE {
+    if !selection::release_name(release) {
         return Err(denied());
     }
     let mut pins = roots()?;
@@ -577,6 +572,7 @@ fn candidate(
         &library,
         false,
     )?);
+    let version = selection::expected_version(release, selection::library_version(&library))?;
     let (expected, digest) = inspect_asset(pins.last().unwrap(), expected)?;
     let path = Path::new(ROOT).join(release).join(&library);
     let prepared = PreparedCandidate {
@@ -587,6 +583,7 @@ fn candidate(
         expected,
         digest,
         team: team.map(str::to_owned),
+        version,
     };
     prepared.revalidate()?;
     Ok(prepared)
@@ -598,16 +595,27 @@ pub(super) fn prepare_vendor_profile(
     if !profile_ok(expected_digest, expected_team_id) {
         return Err(denied());
     }
-    // Only the exact intended software release is permitted before loading.
-    // A newer current alias does not suppress the separate protected V9.80
-    // installation. The fixed path itself cannot be a symlink.
+    // The root-owned official alias is a selection hint only. Resolve it
+    // to a single protected same-root versioned directory; reject escapes.
     let parents = roots()?;
-    if let Some(current) = alias(parents.last().unwrap(), "JLink")? {
-        if release_target(&current) == Some(REVIEWED_RELEASE) {
-            return candidate(REVIEWED_RELEASE, expected_digest, expected_team_id);
+    let parent = parents.last().unwrap();
+    let release = if let Some(current) = alias(parent, "JLink")? {
+        release_target(&current).ok_or_else(denied)?.to_owned()
+    } else {
+        match open_at(parent.file.as_raw_fd(), "JLink", true) {
+            Ok(_) => "JLink".to_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                selection::installed_releases(Path::new(ROOT))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "no installed SEGGER release")
+                    })?
+            }
+            Err(e) => return Err(e),
         }
-    }
-    candidate(REVIEWED_RELEASE, expected_digest, expected_team_id)
+    };
+    candidate(&release, expected_digest, expected_team_id)
 }
 
 #[cfg(test)]
@@ -684,13 +692,12 @@ mod tests {
         assert_eq!(
             library_target(
                 "/Applications/SEGGER/JLink_V980/libjlinkarm.9.80.dylib",
-                REVIEWED_RELEASE
+                "JLink_V980"
             ),
             Some("libjlinkarm.9.80.dylib")
         );
-        assert!(library_target("/tmp/libjlinkarm.9.80.dylib", REVIEWED_RELEASE).is_none());
-        assert!(library_target("../JLink_V981/libjlinkarm.9.80.dylib", REVIEWED_RELEASE).is_none());
-        assert_eq!(REVIEWED_RELEASE, "JLink_V980");
+        assert!(library_target("/tmp/libjlinkarm.9.80.dylib", "JLink_V980").is_none());
+        assert!(library_target("../JLink_V981/libjlinkarm.9.80.dylib", "JLink_V980").is_none());
     }
     #[test]
     fn dependency_paths_reject_loader_redirection() {

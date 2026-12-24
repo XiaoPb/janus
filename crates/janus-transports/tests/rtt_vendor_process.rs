@@ -15,7 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const HELLO: [u8; 16] = *b"JRTT-MOCK-V3-001";
+const HELLO: [u8; 16] = *b"JRTT-MOCK-V5-001";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -69,7 +69,19 @@ fn peer(mode: &str) {
             return;
         }
         let payload = match req.opcode {
-            Opcode::Open => vec![0],
+            Opcode::Open => {
+                let request = OpenRequest::decode(&req.payload).unwrap();
+                let mut receipt = vec![0];
+                receipt.extend(request.expected_version.unwrap_or(98000).to_le_bytes());
+                for stage in rtt_vendor_contract::OPEN_ORDER
+                    .into_iter()
+                    .chain([rtt_vendor_contract::Stage::Catalog])
+                {
+                    receipt.push(stage as u8);
+                    receipt.extend(0u32.to_le_bytes());
+                }
+                receipt
+            }
             Opcode::Catalog => vec![0, 1, 1, 0, 128, 0, 0, 0, 1, b'u', 1, 128, 0, 0, 0, 1, b'd'],
             Opcode::Read => {
                 assert_eq!(req.payload, [0, 3, 0, 0, 0]);
@@ -172,7 +184,7 @@ fn normal() {
     }
     let mut p = start("normal").unwrap();
     let request = OpenRequest {
-        profile_id: 1,
+        expected_version: Some(98000),
         expected_digest: [7; 32],
         expected_file: [8; 24],
         explicit: true,
@@ -191,11 +203,13 @@ fn normal() {
             inspect_only: false,
         },
     };
+    let opened = p
+        .call(Opcode::Open, request.encode().unwrap(), IO_TIMEOUT)
+        .unwrap();
+    assert_eq!(opened.payload.first(), Some(&0));
     assert_eq!(
-        p.call(Opcode::Open, request.encode().unwrap(), IO_TIMEOUT)
-            .unwrap()
-            .payload,
-        [0]
+        rtt_vendor_contract::decode_open_receipt(&opened.payload[1..]).map(|(v, _)| v),
+        request.expected_version
     );
     let catalog = p.call(Opcode::Catalog, vec![], IO_TIMEOUT).unwrap();
     assert_eq!(&catalog.payload[..3], &[0, 1, 1]);

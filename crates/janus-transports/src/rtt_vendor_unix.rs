@@ -17,56 +17,116 @@ use std::{
     path::Path,
 };
 
-#[derive(Clone, Copy)]
-pub(super) struct Profile {
-    pub id: u32,
-    pub version: u32,
-    pub digest: Option<[u8; 32]>,
-    #[cfg(target_os = "macos")]
-    pub team: Option<&'static str>,
-}
-// The previously evaluated 9.80 API shape, not a claim of Linux/macOS actual
-// library or hardware validation. Linux explicit mode trusts the local system
-// administrator's protected installation. macOS additionally requires Apple
-// Developer ID Application signature for the exact vendor legal organization.
-// Actual file digest is bound parent-to-child; no arbitrary path is admitted.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-static PROFILES: &[Profile] = &[Profile {
-    id: 98000,
-    version: 98000,
-    digest: None,
-    #[cfg(target_os = "macos")]
-    team: None,
-}];
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-static PROFILES: &[Profile] = &[];
-pub(super) fn profiles() -> &'static [Profile] {
-    PROFILES
-}
-pub(super) fn profile(id: u32) -> Option<Profile> {
-    let mut matches = profiles()
-        .iter()
-        .filter(|p| p.id == id && p.digest != Some([0; 32]));
-    let first = *matches.next()?;
-    if matches.next().is_some() {
-        None
-    } else {
-        Some(first)
+/// SEGGER's published pack grammar: major up to two digits, a two-digit
+/// minor, optional alphabetic patch (a=1..z=26), or dotted numeric form.
+/// The resulting number is the documented/observed DLL ABI version encoding.
+fn numeric_version(major: u32, minor: u32, patch: u32) -> Option<u32> {
+    if major > 99 || !(10..=99).contains(&minor) || patch > 26 {
+        return None;
     }
+    Some(major * 10000 + minor * 100 + patch)
 }
-pub(super) fn prepare(
-    profile: Profile,
-    expected: Option<[u8; 32]>,
-) -> io::Result<PreparedCandidate> {
-    let digest = match (profile.digest, expected) {
-        (Some(a), Some(b)) if a != b => return Err(denied()),
-        (Some(a), _) => Some(a),
-        (_, b) => b,
+fn digits(s: &str, min: usize, max: usize) -> Option<u32> {
+    ((min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+fn dotted_version(s: &str) -> Option<u32> {
+    let mut parts = s.split('.');
+    let major = digits(parts.next()?, 1, 2)?;
+    let minor = digits(parts.next()?, 1, 2)?;
+    let patch = digits(parts.next()?, 1, 2)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    numeric_version(major, minor, patch)
+}
+pub(super) fn release_version(name: &str) -> Option<u32> {
+    let value = name.strip_prefix("JLink_V")?;
+    if value.matches('.').count() == 2 {
+        return dotted_version(value);
+    }
+    let last = *value.as_bytes().last()?;
+    let (number, patch) = if last.is_ascii_lowercase() {
+        (value.get(..value.len() - 1)?, u32::from(last - b'a' + 1))
+    } else {
+        (value, 0)
     };
+    if let Some((major, minor)) = number.split_once('.') {
+        return numeric_version(digits(major, 1, 2)?, digits(minor, 2, 2)?, patch);
+    }
+    if !(3..=4).contains(&number.len()) || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let split = number.len() - 2;
+    numeric_version(
+        digits(&number[..split], 1, 2)?,
+        digits(&number[split..], 2, 2)?,
+        patch,
+    )
+}
+pub(super) fn release_name(name: &str) -> bool {
+    name == "JLink" || release_version(name).is_some()
+}
+pub(super) fn expected_version(
+    release: &str,
+    library_version: Option<u32>,
+) -> io::Result<Option<u32>> {
+    let folder = release_version(release);
+    if let (Some(a), Some(b)) = (folder, library_version) {
+        if a != b {
+            return Err(denied());
+        }
+    }
+    Ok(folder.or(library_version))
+}
+pub(super) fn library_version(name: &str) -> Option<u32> {
+    let value = name
+        .strip_prefix("libjlinkarm.so.")
+        .or_else(|| name.strip_prefix("libjlinkarm.")?.strip_suffix(".dylib"))?;
+    dotted_version(value)
+}
+pub(super) fn valid_runtime_version(version: u32) -> bool {
+    numeric_version(version / 10000, version / 100 % 100, version % 100) == Some(version)
+}
+/// No user-controlled search directories; enumerate only a previously checked
+/// official root, with a hard count cap. Protected candidate opens always use
+/// the existing descriptor-based platform checks. Alias preference is handled
+/// by each platform using readlinkat and strict same-directory resolution.
+pub(super) fn installed_releases(root: &Path) -> io::Result<Vec<String>> {
+    let mut result = Vec::new();
+    for (i, entry) in fs::read_dir(root)?.enumerate() {
+        if i >= 256 {
+            return Err(denied());
+        }
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(version) = release_version(&name) {
+            result.push((version, name));
+        }
+    }
+    result.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // Different textual versions with the same highest parsed version are
+    // ambiguous rather than an invitation to select arbitrary file contents.
+    if result
+        .first()
+        .zip(result.get(1))
+        .is_some_and(|(a, b)| a.0 == b.0)
+    {
+        return Err(denied());
+    }
+    Ok(result.into_iter().map(|(_, name)| name).collect())
+}
+pub(super) fn prepare(expected: Option<[u8; 32]>) -> io::Result<PreparedCandidate> {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        return Err(denied());
+    }
     #[cfg(target_os = "linux")]
-    return discovery::prepare_vendor_profile(digest);
+    return discovery::prepare_vendor_profile(expected);
     #[cfg(target_os = "macos")]
-    return discovery::prepare_vendor_profile(digest, profile.team);
+    return discovery::prepare_vendor_profile(expected, None);
 }
 
 /// User-scoped reservation, independent of the program's in-memory claim. USB
@@ -188,9 +248,68 @@ pub(super) fn verify_symbol(
 mod tests {
     use super::*;
     #[test]
-    fn profile_registry_cannot_be_populated_by_runtime_input() {
-        assert!(profile(0).is_none());
-        assert!(profile(u32::MAX).is_none());
-        assert!(profiles().iter().all(|p| p.digest != Some([0; 32])));
+    fn official_version_grammar_and_optional_authoritative_metadata() {
+        for (name, expected) in [
+            ("JLink_V980", 98000),
+            ("JLink_V794i", 79409),
+            ("JLink_V7.94i", 79409),
+            ("JLink_V9.80", 98000),
+            ("JLink_V10.10.10", 101010),
+            ("JLink_V1010j", 101010),
+            ("JLink_V010", 1000),
+        ] {
+            assert_eq!(release_version(name), Some(expected));
+            assert!(valid_runtime_version(expected));
+        }
+        for invalid in [
+            "JLink_V",
+            "JLink_V980xevil",
+            "JLink_V980/",
+            "../JLink_V980",
+            "JLink_V9.8.0",
+            "JLink_V9.80.27",
+            "JLink_V980A",
+        ] {
+            assert!(release_version(invalid).is_none());
+        }
+        assert_eq!(library_version("libjlinkarm.so.9.80.0"), Some(98000));
+        assert_eq!(library_version("libjlinkarm.7.94.9.dylib"), Some(79409));
+        assert_eq!(library_version("libjlinkarm.so.9"), None);
+        assert_eq!(expected_version("JLink", None).unwrap(), None);
+        assert_eq!(expected_version("JLink", Some(98000)).unwrap(), Some(98000));
+        assert!(expected_version("JLink_V980", Some(79409)).is_err());
+        assert!(!valid_runtime_version(0));
+        assert!(!valid_runtime_version(u32::MAX));
+    }
+    #[test]
+    fn bounded_installed_directory_order_and_same_version_conflict() {
+        let root = std::env::temp_dir().join(format!(
+            "janus-segger-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        for name in ["JLink_V794i", "JLink_V980", "JLink_V1010j", "unrelated"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        assert_eq!(
+            installed_releases(&root).unwrap(),
+            vec!["JLink_V1010j", "JLink_V980", "JLink_V794i"]
+        );
+        fs::create_dir(root.join("JLink_V10.10.10")).unwrap();
+        assert!(installed_releases(&root).is_err());
+        for name in [
+            "JLink_V794i",
+            "JLink_V980",
+            "JLink_V1010j",
+            "unrelated",
+            "JLink_V10.10.10",
+        ] {
+            fs::remove_dir(root.join(name)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
     }
 }

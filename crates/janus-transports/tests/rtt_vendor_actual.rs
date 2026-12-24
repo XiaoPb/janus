@@ -91,7 +91,7 @@ fn main() {
         *b = u8::from_str_radix(&guard.sha256()[i * 2..i * 2 + 2], 16).unwrap()
     }
     let request = OpenRequest {
-        profile_id: profile.id(),
+        expected_version: Some(profile.id()),
         expected_digest: digest,
         expected_file: guard.identity_key(),
         explicit: true,
@@ -141,7 +141,10 @@ fn main() {
             "actual Open response: {:?}",
             r.payload
         );
-        assert!(rtt_vendor_contract::decode_stage_trace(&r.payload[1..]).is_some());
+        assert_eq!(
+            rtt_vendor_contract::decode_open_receipt(&r.payload[1..]).map(|(v, _)| v),
+            request.expected_version
+        );
         let cat = worker
             .call(Opcode::Catalog, vec![], Duration::from_secs(2))
             .unwrap();

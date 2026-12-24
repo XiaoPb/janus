@@ -3095,10 +3095,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .max_h_full()
             .min_h_0();
         let (field, note) = match s.kind {
-            "uart" => (
-                "波特率 · 1–4000000",
-                "1.5 停止位仅支持 5 数据位 · 硬件流控接管 RTS",
-            ),
+            "uart" => ("波特率", "1.5 停止位仅支持 5 数据位 · 硬件流控接管 RTS"),
             "ble" if s.native_ble() => (
                 "连接超时 · 1–120 秒",
                 "GATT · 按服务与特征实例选择读写，重连后重新发现",
@@ -5156,9 +5153,9 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 "需要可信的本机 SEGGER DLL · 指定地址和通道"
             }
         } else if en {
-            "Experimental • protected SEGGER 9.80 installation required"
+            "Experimental • verified installed SEGGER library required"
         } else {
-            "实验性支持 · 需要受保护的 SEGGER 9.80 安装"
+            "实验性支持 · 需要受保护的 SEGGER 本机运行库"
         }
     });
     let mode_busy = busy || usb.is_some_and(|draft| draft.mode_busy());

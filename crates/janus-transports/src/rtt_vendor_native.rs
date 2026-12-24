@@ -61,6 +61,7 @@ pub(super) struct NativeVendor {
     tx: Tx,
     // A halt observation before verified target data and at stop must agree.
     was_halted: Option<bool>,
+    runtime_version: u32,
 }
 #[cfg(windows)]
 struct ProbeReservation(windows::Win32::Foundation::HANDLE);
@@ -205,9 +206,13 @@ impl NativeVendor {
         Self::verified_impl(request, true)
     }
     fn verified_impl(request: &OpenRequest, fixture: bool) -> Result<Self, Error> {
-        // No profile, no filesystem discovery, PnP probe or DLL execution.
-        #[cfg(unix)]
-        let profile = discovery::profile(request.profile_id).ok_or(Error::Unverified)?;
+        // Windows requires an observed file version; Unix may have no
+        // authoritative version metadata only in the exact official physical
+        // JLink directory. Neither accepts a caller supplied library path.
+        #[cfg(windows)]
+        if request.expected_version.is_none() {
+            return Err(Error::Unverified);
+        }
         if !request.config.valid() || !same_probe(request, fixture) {
             return Err(Error::Unverified);
         }
@@ -217,12 +222,16 @@ impl NativeVendor {
             .0
             .map_err(|_| Error::CandidateChanged)?;
         #[cfg(windows)]
-        if guard.runtime_version() != Some(request.profile_id) {
+        if guard.runtime_version() != request.expected_version {
             return Err(Error::CandidateChanged);
         }
         #[cfg(unix)]
-        let guard = discovery::prepare(profile, Some(request.expected_digest))
-            .map_err(|_| Error::Unverified)?;
+        let guard = discovery::prepare(Some(request.expected_digest))
+            .map_err(|_| Error::CandidateChanged)?;
+        #[cfg(unix)]
+        if guard.runtime_version() != request.expected_version {
+            return Err(Error::CandidateChanged);
+        }
         #[cfg(windows)]
         guard.revalidate().map_err(|_| Error::CandidateChanged)?;
         #[cfg(unix)]
@@ -310,11 +319,7 @@ impl NativeVendor {
             }};
         }
         let version = sym!("JLINKARM_GetDLLVersion", Query);
-        #[cfg(windows)]
-        let expected_version = request.profile_id;
-        #[cfg(unix)]
-        let expected_version = profile.version;
-        let vendor = Self {
+        let mut vendor = Self {
             exec: sym!("JLINKARM_ExecCommand", Cmd),
             select: sym!(
                 "JLINKARM_EMU_SelectByUSBSN",
@@ -348,14 +353,36 @@ impl NativeVendor {
             _guard: guard,
             _reservation: reservation,
             was_halted: None,
+            runtime_version: 0,
         };
-        if unsafe { version() } != expected_version as i32 {
+        // Resolve all required same-image ABI symbols first. The version query
+        // is the first actual vendor function; no probe has been opened or
+        // selected. Revalidate the mapped identity/signature/digest once more.
+        vendor
+            ._guard
+            .revalidate()
+            .map_err(|_| Error::CandidateChanged)?;
+        let actual =
+            u32::try_from(unsafe { version() }).map_err(|_| Error::RuntimeVersionMismatch)?;
+        if actual == 0
+            || request
+                .expected_version
+                .is_some_and(|expected| expected != actual)
+        {
             return Err(Error::RuntimeVersionMismatch);
         }
+        #[cfg(unix)]
+        if !discovery::valid_runtime_version(actual) {
+            return Err(Error::RuntimeVersionMismatch);
+        }
+        vendor.runtime_version = actual;
         Ok(vendor)
     }
 }
 impl Vendor for NativeVendor {
+    fn runtime_version(&self) -> u32 {
+        self.runtime_version
+    }
     fn action(&mut self, stage: Stage, c: &Config) -> Result<(), ()> {
         match stage {
             Stage::Resolve => self._guard.revalidate().map_err(|_| ()),
@@ -459,7 +486,7 @@ impl Vendor for NativeVendor {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        if up as usize > wire::MAX_CHANNELS || down as usize > wire::MAX_CHANNELS {
+        if up as usize > wire::MAX_CATALOG_CHANNELS || down as usize > wire::MAX_CATALOG_CHANNELS {
             return Err(-1001);
         };
         let mut catalog = Catalog::default();
@@ -476,9 +503,15 @@ impl Vendor for NativeVendor {
                 if result < 0 {
                     return Err(result);
                 }
-                if item.index != number || item.direction != direction || item.capacity == 0 {
+                if item.index != number || item.direction != direction {
                     return Err(-1001);
-                };
+                }
+                // A successfully returned zero-capacity descriptor is not
+                // configured yet. Preserve all other actual channel numbers
+                // without trying to read/consume or compact its index.
+                if item.capacity == 0 {
+                    continue;
+                }
                 let end = item.name.iter().position(|v| *v == 0).ok_or(-1001)?;
                 let name = std::str::from_utf8(&item.name[..end])
                     .map_err(|_| -1001)?

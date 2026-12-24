@@ -1,6 +1,9 @@
 //! Synthetic vendor contract. Does not link or load any actual vendor DLL.
 #[path = "../src/rtt_vendor_contract.rs"]
 mod contract;
+use contract as rtt_vendor_contract;
+#[path = "../src/rtt_vendor_worker.rs"]
+mod worker;
 use contract::{
     Catalog, Channel, Config, Error, Evidence, Frame, MAX_FRAME, MAX_IO, Opcode, OpenRequest,
     Sequence, Stage, Vendor, open,
@@ -13,6 +16,8 @@ struct Mock {
     rx: i32,
     tx: i32,
     received: Vec<(u8, Vec<u8>)>,
+    expected_read_channel: u8,
+    actual_version: u32,
 }
 impl Default for Mock {
     fn default() -> Self {
@@ -35,10 +40,15 @@ impl Default for Mock {
             rx: 0,
             tx: 0,
             received: vec![],
+            expected_read_channel: 0,
+            actual_version: 98000,
         }
     }
 }
 impl Vendor for Mock {
+    fn runtime_version(&self) -> u32 {
+        self.actual_version
+    }
     fn action(&mut self, stage: Stage, _: &Config) -> Result<(), ()> {
         self.calls.push(stage);
         if self.fail.contains(&stage) || self.fail_at == Some(self.calls.len() - 1) {
@@ -52,7 +62,7 @@ impl Vendor for Mock {
         self.catalog.clone()
     }
     fn read(&mut self, channel: u8, buf: &mut [u8]) -> i32 {
-        assert_eq!(channel, 0);
+        assert_eq!(channel, self.expected_read_channel);
         for (dest, src) in buf.iter_mut().zip([0, 255, 0x55]) {
             *dest = src;
         }
@@ -228,11 +238,15 @@ fn invalid_input_rejected_prior_to_symbol_or_probe_access() {
             ..base.clone()
         },
         Config {
-            up: Some(16),
+            speed_khz: 50_001,
             ..base.clone()
         },
         Config {
-            down: Some(16),
+            up: Some(u8::MAX),
+            ..base.clone()
+        },
+        Config {
+            down: Some(u8::MAX),
             ..base.clone()
         },
     ] {
@@ -477,7 +491,7 @@ fn close_retires_the_pipe_even_when_the_worker_reports_failure() {
 #[test]
 fn open_wire_is_bounded_and_no_raw_command_or_path_is_accepted() {
     let request = OpenRequest {
-        profile_id: 1,
+        expected_version: Some(98000),
         expected_digest: [7; 32],
         expected_file: [8; 24],
         explicit: true,
@@ -490,8 +504,20 @@ fn open_wire_is_bounded_and_no_raw_command_or_path_is_accepted() {
     let payload = request.encode().unwrap();
     assert_eq!(OpenRequest::decode(&payload).unwrap(), request);
     let mut wrong = payload.clone();
-    wrong[0] = 0;
+    wrong[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(OpenRequest::decode(&wrong).is_err());
+    let mut versionless = request.clone();
+    versionless.expected_version = None;
+    if cfg!(unix) {
+        assert_eq!(
+            OpenRequest::decode(&versionless.encode().unwrap()).unwrap(),
+            versionless
+        );
+    } else {
+        assert!(versionless.encode().is_err());
+    }
+    versionless.explicit = false;
+    assert!(versionless.encode().is_err());
     for n in 0..payload.len() {
         assert!(OpenRequest::decode(&payload[..n]).is_err());
     }
@@ -545,4 +571,325 @@ fn inspection_and_unselected_read_channel_are_not_data_authorization() {
     let mut s = open(&mut m, &config(), evidence()).unwrap();
     s.catalog().unwrap();
     assert_eq!(s.read_channel(1, &mut [0; 3]), Err(Error::InvalidConfig));
+}
+
+#[test]
+fn v5_large_catalog_and_sparse_selected_channels_do_not_expand_io() {
+    assert_eq!(
+        contract::MAX_CATALOG_CHANNELS,
+        janus_transports::rtt::MAX_CATALOG_CHANNELS
+    );
+    assert_eq!(
+        contract::MAX_SELECTED_UP,
+        janus_transports::rtt::MAX_SELECTED_UP
+    );
+    let dirs: Vec<_> = (0..255u8)
+        .map(|number| Channel {
+            number,
+            name: "x".repeat(128),
+            capacity: 128,
+        })
+        .collect();
+    let mut payload = vec![0, 255, 255];
+    for channel in dirs.iter().chain(&dirs) {
+        payload.push(channel.number);
+        payload.extend(channel.capacity.to_le_bytes());
+        payload.push(channel.name.len() as u8);
+        payload.extend(channel.name.as_bytes());
+    }
+    assert_eq!(payload.len(), contract::MAX_CATALOG_FRAME);
+    let frame = Frame {
+        seq: 2,
+        reply: true,
+        opcode: Opcode::Catalog,
+        payload,
+    };
+    let mut bytes = vec![];
+    frame.put(&mut bytes).unwrap();
+    assert_eq!(Frame::get(bytes.as_slice()).unwrap(), frame);
+    // Same advertised length must be rejected from the header alone for
+    // non-catalog opcodes/directions; no large I/O allocation or read.
+    for (reply, opcode) in [
+        (0, Opcode::Catalog),
+        (0, Opcode::Write),
+        (1, Opcode::Read),
+        (1, Opcode::Open),
+    ] {
+        let mut header = bytes[..16].to_vec();
+        header[5] = reply;
+        header[6] = opcode as u8;
+        let err = Frame::get(header.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+    let mut duplicate = frame.clone();
+    duplicate.payload[3 + 134] = 0;
+    assert!(duplicate.put(Vec::new()).is_err());
+    let mut sentinel = frame;
+    sentinel.payload[3] = 255;
+    assert!(sentinel.put(Vec::new()).is_err());
+
+    let sparse = dirs
+        .into_iter()
+        .filter(|c| c.number != 1)
+        .collect::<Vec<_>>();
+    let mut mock = Mock {
+        expected_read_channel: 254,
+        rx: 1,
+        catalog: Ok(Catalog {
+            up: sparse.clone(),
+            down: sparse,
+        }),
+        ..Default::default()
+    };
+    let mut cfg = config();
+    cfg.up = Some(254);
+    cfg.down = Some(254);
+    cfg.speed_khz = 1;
+    let mut session = open(&mut mock, &cfg, evidence()).unwrap();
+    assert_eq!(session.catalog().unwrap().up.len(), 254);
+    assert_eq!(
+        session.read_channel(1, &mut [0; 3]),
+        Err(Error::InvalidConfig)
+    );
+    assert_eq!(
+        session.read_channel(17, &mut [0; 3]),
+        Err(Error::InvalidConfig)
+    );
+    assert_eq!(session.read_channel(254, &mut [0; 3]).unwrap(), 1);
+    drop(session);
+    cfg.additional_up = (2..18).collect();
+    assert!(!cfg.valid(), "17 active Up rejected despite wide directory");
+    cfg.additional_up.pop();
+    assert!(cfg.valid());
+    cfg.down = Some(255);
+    assert!(!cfg.valid());
+}
+
+#[test]
+fn worker_version_mismatch_is_rejected_before_any_vendor_action() {
+    struct RejectBeforeOpen(u32);
+    impl Vendor for RejectBeforeOpen {
+        fn runtime_version(&self) -> u32 {
+            self.0
+        }
+        fn action(&mut self, _: Stage, _: &Config) -> Result<(), ()> {
+            panic!("must reject before opening probe");
+        }
+        fn catalog(&mut self) -> Result<Catalog, i32> {
+            panic!("no catalog");
+        }
+        fn read(&mut self, _: u8, _: &mut [u8]) -> i32 {
+            panic!("no read");
+        }
+        fn write(&mut self, _: u8, _: &[u8]) -> i32 {
+            panic!("no write");
+        }
+    }
+    for actual in [0, 97900, u32::MAX] {
+        let req = OpenRequest {
+            expected_version: Some(98000),
+            expected_digest: [7; 32],
+            expected_file: [8; 24],
+            explicit: true,
+            vendor: 0x1366,
+            product: 1,
+            interface: Some(2),
+            usb_serial: "123456789".into(),
+            config: config(),
+        };
+        let mut input = worker::HELLO.to_vec();
+        Frame {
+            seq: 1,
+            reply: false,
+            opcode: Opcode::Open,
+            payload: req.encode().unwrap(),
+        }
+        .put(&mut input)
+        .unwrap();
+        let mut output = vec![];
+        worker::serve(input.as_slice(), &mut output, |_| {
+            Ok(RejectBeforeOpen(actual))
+        })
+        .unwrap();
+        assert_eq!(&output[..16], &worker::HELLO);
+        let reply = Frame::get(&output[16..]).unwrap();
+        assert_eq!(reply.payload[0], 1);
+        assert_eq!(
+            contract::decode_open_failure(&reply.payload[1..]),
+            Some((false, -3005, None))
+        );
+    }
+}
+
+#[test]
+fn v5_open_receipt_requires_actual_version_and_exact_trace() {
+    let mut mock = Mock::default();
+    let mut session = open(&mut mock, &config(), evidence()).unwrap();
+    session.catalog().unwrap();
+    let payload = session.open_receipt(98000);
+    let (actual, stages) = contract::decode_open_receipt(&payload[1..]).unwrap();
+    assert_eq!(actual, 98000);
+    assert_eq!(stages.len(), contract::OPEN_ORDER.len() + 1);
+    let frame = Frame {
+        seq: 1,
+        reply: true,
+        opcode: Opcode::Open,
+        payload,
+    };
+    frame.put(Vec::new()).unwrap();
+    let mut bad = frame.clone();
+    bad.payload[1..5].fill(0);
+    assert!(bad.put(Vec::new()).is_err());
+    let mut bad = frame.clone();
+    bad.payload[5] = Stage::CloseProbe as u8;
+    assert!(bad.put(Vec::new()).is_err());
+    assert!(
+        Frame {
+            payload: vec![0],
+            ..frame
+        }
+        .put(Vec::new())
+        .is_err()
+    );
+}
+
+#[test]
+fn v5_open_failure_preserves_only_verified_runtime_version() {
+    let request = OpenRequest {
+        expected_version: if cfg!(unix) { None } else { Some(98000) },
+        expected_digest: [7; 32],
+        expected_file: [8; 24],
+        explicit: true,
+        vendor: 0x1366,
+        product: 1,
+        interface: Some(2),
+        usb_serial: "123456789".into(),
+        config: config(),
+    };
+    let mut input = worker::HELLO.to_vec();
+    Frame {
+        seq: 1,
+        reply: false,
+        opcode: Opcode::Open,
+        payload: request.encode().unwrap(),
+    }
+    .put(&mut input)
+    .unwrap();
+    let cases = [
+        (Err(Error::AbiSymbolMissing), (false, -3003, None)),
+        (
+            Ok(Mock {
+                fail: vec![Stage::DisableFirmwareUpgrade],
+                ..Default::default()
+            }),
+            (
+                false,
+                -2000 - i32::from(Stage::DisableFirmwareUpgrade as u8),
+                Some(98000),
+            ),
+        ),
+        (
+            Ok(Mock {
+                catalog: Err(-2),
+                ..Default::default()
+            }),
+            (false, -2, Some(98000)),
+        ),
+        // Vendor error codes can overlap internal diagnostic codes; the verified
+        // version comes from the actual preceding gate, not the numeric error.
+        (
+            Ok(Mock {
+                catalog: Err(-3005),
+                ..Default::default()
+            }),
+            (true, -3005, Some(98000)),
+        ),
+        (
+            Ok(Mock {
+                catalog: Err(-2001),
+                ..Default::default()
+            }),
+            (true, -2001, Some(98000)),
+        ),
+        (
+            Ok(Mock {
+                catalog: Err(-1005),
+                ..Default::default()
+            }),
+            (true, -1005, Some(98000)),
+        ),
+    ];
+    for (result, expected) in cases {
+        let mut output = vec![];
+        worker::serve(input.as_slice(), &mut output, |_| result).unwrap();
+        assert_eq!(&output[..16], &worker::HELLO);
+        let frame = Frame::get(&output[16..]).unwrap();
+        assert_eq!(frame.opcode, Opcode::Open);
+        assert_eq!(frame.payload[0], 1);
+        assert_eq!(
+            contract::decode_open_failure(&frame.payload[1..]),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn v5_open_failure_has_exact_strict_opcode_specific_shape() {
+    let mut payload = vec![1, 0];
+    payload.extend((-2000 - i32::from(Stage::DisableFirmwareUpgrade as u8)).to_le_bytes());
+    payload.extend(98000u32.to_le_bytes());
+    let frame = Frame {
+        seq: 1,
+        reply: true,
+        opcode: Opcode::Open,
+        payload,
+    };
+    let mut encoded = vec![];
+    frame.put(&mut encoded).unwrap();
+    assert_eq!(Frame::get(encoded.as_slice()).unwrap(), frame);
+    let mut legacy = encoded.clone();
+    legacy[4] = 4;
+    assert!(Frame::get(legacy.as_slice()).is_err());
+    for len in 0..frame.payload.len() {
+        assert!(
+            Frame {
+                payload: frame.payload[..len].to_vec(),
+                ..frame.clone()
+            }
+            .put(Vec::new())
+            .is_err()
+        );
+    }
+    let mut extra = frame.clone();
+    extra.payload.push(0);
+    assert!(extra.put(Vec::new()).is_err());
+    let mut invalid = frame.clone();
+    invalid.payload[2..6].fill(0);
+    assert!(invalid.put(Vec::new()).is_err());
+    let mut invalid = frame.clone();
+    invalid.payload[6..10].fill(255);
+    assert!(invalid.put(Vec::new()).is_err());
+    let mut invalid = frame.clone();
+    invalid.payload[1] = 2;
+    assert!(invalid.put(Vec::new()).is_err());
+    let mut invalid = frame.clone();
+    invalid.payload[1] = 1;
+    invalid.payload[6..10].fill(0);
+    assert!(invalid.put(Vec::new()).is_err());
+    let mut invalid = frame.clone();
+    invalid.payload[2..6].copy_from_slice(&(-3001i32).to_le_bytes());
+    assert!(invalid.put(Vec::new()).is_err());
+    let mut invalid = frame.clone();
+    invalid.payload[2..6].copy_from_slice(&(-12345i32).to_le_bytes());
+    assert!(invalid.put(Vec::new()).is_err());
+    for opcode in [Opcode::Catalog, Opcode::Read, Opcode::Write, Opcode::Close] {
+        let mut other = Frame {
+            opcode,
+            ..frame.clone()
+        };
+        assert!(other.put(Vec::new()).is_err());
+        other.payload = vec![1];
+        other.payload.extend((-1i32).to_le_bytes());
+        other.put(Vec::new()).unwrap();
+    }
 }

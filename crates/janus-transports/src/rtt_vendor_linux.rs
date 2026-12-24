@@ -3,6 +3,7 @@
 //! The loader must still be in a fresh sanitized worker and use only the
 //! absolute verified path with RTLD_NOW|RTLD_LOCAL. Trusted system libraries
 //! and the system dynamic loader remain part of the platform trust boundary.
+use super::rtt_vendor_unix as selection;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},
@@ -128,7 +129,12 @@ fn link_at(parent: &File, child: &OsStr, owner: u32) -> io::Result<Option<PathBu
         )
     } != 0
     {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(error)
+        };
     }
     let stat = unsafe { stat.assume_init() };
     if stat.st_mode & libc::S_IFMT != libc::S_IFLNK {
@@ -151,7 +157,6 @@ fn link_at(parent: &File, child: &OsStr, owner: u32) -> io::Result<Option<PathBu
     }
     Ok(Some(PathBuf::from(OsStr::from_bytes(&buf[..n as usize]))))
 }
-const REVIEWED_FOLDER: &str = "JLink_V980";
 fn lib_name(s: &OsStr) -> bool {
     let b = s.as_bytes();
     b == b"libjlinkarm.so"
@@ -179,13 +184,32 @@ fn choose_dir(
     owner: u32,
     check_fs: bool,
 ) -> io::Result<(File, PathBuf)> {
-    // The official "latest" alias is not a profile selection mechanism:
-    // updates can change that alias without changing the reviewed V9.80
-    // installation. Select the exact real directory, never load latest.
-    let selected = OsStr::new(REVIEWED_FOLDER);
-    let dir = open_at(parent, selected, true, owner, check_fs)?;
+    // A root-owned official alias may name a same-root versioned release;
+    // a protected real JLink directory is also valid. Never follow unknown
+    // symlinks or load from an arbitrary environment/CWD path.
+    let selected = if let Some(target) = link_at(parent, OsStr::new("JLink"), owner)? {
+        let name = same_directory_target(&target, base)?
+            .to_str()
+            .ok_or_else(denied)?;
+        if selection::release_version(name).is_none() {
+            return Err(denied());
+        }
+        name.to_owned()
+    } else {
+        match open_at(parent, OsStr::new("JLink"), true, owner, check_fs) {
+            Ok(dir) => return Ok((dir, base.join("JLink"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        selection::installed_releases(base)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no installed SEGGER release"))?
+    };
+    let dir = open_at(parent, OsStr::new(&selected), true, owner, check_fs)?;
     Ok((dir, base.join(selected)))
 }
+
 fn choose_lib(
     parent: &File,
     base: &Path,
@@ -418,8 +442,13 @@ pub(super) struct PreparedCandidate {
     digest: [u8; 32],
     hex: String,
     stamp: Metadata,
+    release: String,
+    version: Option<u32>,
 }
 impl PreparedCandidate {
+    pub(super) fn runtime_version(&self) -> Option<u32> {
+        self.version
+    }
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -440,7 +469,7 @@ impl PreparedCandidate {
         if path != self.path {
             return Err(denied());
         }
-        let (dirs, file, current_path) = open_install()?;
+        let (dirs, file, current_path) = open_install(Some(&self.release))?;
         let current = file.metadata()?;
         let pinned = self.file.metadata()?;
         if current_path != self.path
@@ -467,11 +496,21 @@ impl PreparedCandidate {
         self.revalidate()
     }
 }
-fn open_install() -> io::Result<(Vec<File>, File, PathBuf)> {
+fn open_install(release: Option<&str>) -> io::Result<(Vec<File>, File, PathBuf)> {
     let root = open_checked(libc::AT_FDCWD, &CString::new("/").unwrap(), true, 0, true)?;
     let opt = open_at(&root, OsStr::new("opt"), true, 0, true)?;
     let segger = open_at(&opt, OsStr::new("SEGGER"), true, 0, true)?;
-    let (dir, base) = choose_dir(&segger, Path::new(ROOT), 0, true)?;
+    let (dir, base) = if let Some(release) = release {
+        if !selection::release_name(release) {
+            return Err(denied());
+        }
+        (
+            open_at(&segger, OsStr::new(release), true, 0, true)?,
+            Path::new(ROOT).join(release),
+        )
+    } else {
+        choose_dir(&segger, Path::new(ROOT), 0, true)?
+    };
     let (file, path) = choose_lib(&dir, &base, 0, true)?;
     Ok((vec![root, opt, segger, dir], file, path))
 }
@@ -483,7 +522,18 @@ pub(super) fn prepare_vendor_profile(
     if expected_digest == Some([0; 32]) {
         return Err(denied());
     }
-    let (dirs, file, path) = open_install()?;
+    let (dirs, file, path) = open_install(None)?;
+    let release = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+        .ok_or_else(denied)?
+        .to_owned();
+    let library = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(denied)?;
+    let version = selection::expected_version(&release, selection::library_version(library))?;
     let stamp = file.metadata()?;
     let actual_digest = read_verified(&file, expected_digest, 0)?;
     if !same_object(&stamp, &file.metadata()?) {
@@ -496,6 +546,8 @@ pub(super) fn prepare_vendor_profile(
         digest: actual_digest,
         hex: actual_digest.iter().map(|b| format!("{b:02x}")).collect(),
         stamp,
+        release,
+        version,
     })
 }
 #[cfg(test)]
@@ -619,13 +671,12 @@ mod tests {
         let owner = parent.metadata().unwrap().uid();
         let (dir, path) = choose_dir(&parent, &base, owner, false).unwrap();
         assert_eq!(path, version);
-        // New official installations can move the latest symlink. They
-        // must not replace this backend's selected profile.
+        // Current official alias selection follows a new protected release.
         let other = base.join("JLink_V981");
         std::fs::create_dir(&other).unwrap();
         std::fs::remove_file(base.join("JLink")).unwrap();
         symlink("JLink_V981", base.join("JLink")).unwrap();
-        assert_eq!(choose_dir(&parent, &base, owner, false).unwrap().1, version);
+        assert_eq!(choose_dir(&parent, &base, owner, false).unwrap().1, other);
         std::fs::write(version.join("libjlinkarm.so.9"), b"test only").unwrap();
         std::fs::set_permissions(
             version.join("libjlinkarm.so.9"),
@@ -653,8 +704,15 @@ mod tests {
         std::fs::remove_file(version.join("libjlinkarm.so.9")).unwrap();
         std::fs::remove_file(base.join("JLink")).unwrap();
         std::fs::remove_dir(&version).unwrap();
-        // No approved profile, even though another version exists.
-        assert!(choose_dir(&parent, &base, owner, false).is_err());
+        // No alias: highest installed version is discovered.
+        assert_eq!(choose_dir(&parent, &base, owner, false).unwrap().1, other);
+        // A physical current directory is preferred and may have no name version.
+        std::fs::create_dir(base.join("JLink")).unwrap();
+        assert_eq!(
+            choose_dir(&parent, &base, owner, false).unwrap().1,
+            base.join("JLink")
+        );
+        std::fs::remove_dir(base.join("JLink")).unwrap();
         std::fs::remove_dir(&other).unwrap();
         std::fs::remove_dir(&base).unwrap();
     }
