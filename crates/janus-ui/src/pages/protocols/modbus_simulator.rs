@@ -84,6 +84,7 @@ enum Notice {
     Config,
     Start,
     Stop,
+    NetworkWrites,
     Value,
     Set,
     Load,
@@ -100,6 +101,10 @@ impl Notice {
                 "Start failed; check the bind port.",
             ),
             Self::Stop => ("停止失败", "Stop failed"),
+            Self::NetworkWrites => (
+                "设置客户端写入权限失败",
+                "Cannot change client write permission",
+            ),
             Self::Value => ("地址或值无效", "Invalid address or value"),
             Self::Set => ("设置本地模拟值失败", "Cannot set local simulated value"),
             Self::Load => ("读取模拟表失败", "Cannot load simulator table"),
@@ -174,11 +179,17 @@ pub(super) fn start(
     app.protocol_panel.modbus.simulator.page = 0;
     mark(app, cx, notice);
 }
-pub(super) fn stop(app: &mut JanusApp, window: &Window, cx: &mut Context<JanusApp>, revision: u64) {
+pub(super) fn stop(
+    app: &mut JanusApp,
+    window: &Window,
+    cx: &mut Context<JanusApp>,
+    revision: u64,
+    generation: u64,
+) {
     if current(app, window, revision) && app.service.modbus_simulator_status().is_some() {
         let notice = app
             .service
-            .modbus_simulator_stop()
+            .modbus_simulator_stop_for(generation)
             .err()
             .map(|_| Notice::Stop);
         mark(app, cx, notice);
@@ -256,6 +267,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                 ),
         );
     } else if let Some(s) = status.as_ref() {
+        let generation = s.generation;
         card = card
             .child(
                 plain(format!(
@@ -289,9 +301,51 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                     .outline()
                     .label(w("停止", "Stop"))
                     .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
-                        stop(app, window, cx, revision);
+                        stop(app, window, cx, revision, generation);
                     })),
             );
+        if s.owned {
+            let bound = s.endpoint;
+            let allow = s.config.allow_writes;
+            card = card
+                .child(hint(
+                    w(
+                        "由 AI 或 Lua 管理；网络写入仅可由本机用户开启。",
+                        "Managed by AI or Lua; only the local operator may enable network writes.",
+                    ),
+                    t,
+                ))
+                .child(
+                    regular_button(Button::new("modbus-simulator-owned-write-toggle"))
+                        .outline()
+                        .label(if allow {
+                            w("禁止客户端写入", "Disable client writes")
+                        } else {
+                            w(
+                                "允许客户端写入模拟数据",
+                                "Allow client writes to simulated data",
+                            )
+                        })
+                        .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                            if current(app, window, revision)
+                                && window.is_window_active()
+                                && app.service.modbus_simulator_status().is_some_and(|s| {
+                                    s.owned
+                                        && s.generation == generation
+                                        && s.endpoint == bound
+                                        && s.config.allow_writes == allow
+                                })
+                            {
+                                let notice = app
+                                    .service
+                                    .modbus_simulator_set_network_writes_for(generation, !allow)
+                                    .err()
+                                    .map(|_| Notice::NetworkWrites);
+                                mark(app, cx, notice);
+                            }
+                        })),
+                );
+        }
         let stats = &s.stats;
         card = card
             .child(
@@ -340,6 +394,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
     if let Some(s) = status.as_ref().filter(|s| s.stats.running) {
         let config = s.config.clone();
         let bound = s.endpoint;
+        let generation = s.generation;
         let table = e.table;
         let selected = select(
             "modbus-simulator-table",
@@ -474,7 +529,10 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                         if !current(app, window, revision)
                             || app.protocol_panel.modbus.simulator.table != table
                             || !app.service.modbus_simulator_status().is_some_and(|s| {
-                                s.stats.running && s.endpoint == bound && s.config == config
+                                s.stats.running
+                                    && s.generation == generation
+                                    && s.endpoint == bound
+                                    && s.config == config
                             })
                         {
                             return;
@@ -486,7 +544,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                         let notice = match (address, value) {
                             (Some(a), Some(v)) => app
                                 .service
-                                .modbus_simulator_set_local(table, a, v)
+                                .modbus_simulator_set_local_for(generation, table, a, v)
                                 .err()
                                 .map(|_| Notice::Set),
                             _ => Some(Notice::Value),

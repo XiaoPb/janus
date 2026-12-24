@@ -21,7 +21,7 @@ use crate::{
 mod parity;
 use parity::View;
 mod live;
-mod modbus;
+pub(crate) mod modbus;
 pub(crate) use live::{
     TargetCaption, applied_protocol_name, live_library, protocol_display_name, protocol_sidebar,
     target_captions, waveform_action,

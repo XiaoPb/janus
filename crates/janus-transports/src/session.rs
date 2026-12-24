@@ -592,7 +592,17 @@ impl Session {
     pub fn send_typed(
         &self,
         owner: &Arc<()>,
+        request: SendRequest,
+        active: impl FnOnce() -> bool,
+    ) -> Result<RequestId> {
+        self.send_typed_before(owner, request, None, active)
+    }
+
+    pub fn send_typed_before(
+        &self,
+        owner: &Arc<()>,
         mut request: SendRequest,
+        deadline: Option<Instant>,
         active: impl FnOnce() -> bool,
     ) -> Result<RequestId> {
         let caps = &self.capabilities;
@@ -618,7 +628,7 @@ impl Session {
             }
             _ => return Err(TransportError::Unsupported),
         }
-        self.submit_guarded(Operation::Write, None, Some(owner), active, |id| {
+        self.submit_guarded(Operation::Write, deadline, Some(owner), active, |id| {
             Command::Send(id, request)
         })
     }
@@ -680,7 +690,7 @@ impl Session {
         p.next += 1;
         let id = p.next;
         let command = make(id);
-        if deadline.is_some_and(|at| Instant::now() >= at) || !active() {
+        if !active() || deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(TransportError::Operation(
                 "send admission deadline expired".into(),
             ));
@@ -959,6 +969,16 @@ mod tests {
                     assert!(session.output.progress.try_lock().is_none());
                     false
                 })
+                .is_err()
+        );
+        assert!(
+            session
+                .send_typed_before(
+                    &owner,
+                    SendRequest::bytes([1]),
+                    Some(Instant::now()),
+                    || true
+                )
                 .is_err()
         );
         assert!(session.protocol_admission_idle(true));

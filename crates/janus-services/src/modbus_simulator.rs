@@ -6,12 +6,15 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+// Identity is process-wide: another AppService or a restarted listener at
+// the same endpoint cannot inherit a previously rendered local action.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 const MAX_CLIENTS: usize = 4;
 const MAX_ADU: usize = 260;
 const MAX_TABLE_SIZE: u16 = 4096;
@@ -68,15 +71,17 @@ struct Memory {
     holding: Vec<u16>,
     input: Vec<u16>,
     stats: SimulatorStats,
+    allow_writes: bool,
 }
 impl Memory {
-    fn new(size: u16) -> Self {
+    fn new(size: u16, allow_writes: bool) -> Self {
         let n = usize::from(size);
         Self {
             coils: vec![false; n],
             discrete: vec![false; n],
             holding: vec![0; n],
             input: vec![0; n],
+            allow_writes,
             stats: SimulatorStats {
                 running: true,
                 ..Default::default()
@@ -87,6 +92,7 @@ impl Memory {
 
 pub struct Simulator {
     config: SimulatorConfig,
+    generation: u64,
     endpoint: SocketAddr,
     memory: Arc<Mutex<Memory>>,
     stopping: Arc<AtomicBool>,
@@ -109,6 +115,16 @@ fn table_range(size: usize, start: u16, count: u16) -> Option<std::ops::Range<us
 
 impl Simulator {
     pub fn start(config: SimulatorConfig) -> io::Result<Self> {
+        Self::start_guarded(config, || true)
+    }
+
+    pub(crate) fn start_guarded(
+        config: SimulatorConfig,
+        active: impl Fn() -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        if !active() {
+            return Err(invalid("simulator owner no longer active"));
+        }
         if !matches!(config.bind.ip(), std::net::IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST)
             && !matches!(config.bind.ip(), std::net::IpAddr::V6(ip) if ip == std::net::Ipv6Addr::LOCALHOST)
         {
@@ -120,25 +136,24 @@ impl Simulator {
         if !(1..=MAX_TABLE_SIZE).contains(&config.table_size) {
             return Err(invalid("simulator table size must be 1..4096"));
         }
+        let generation = NEXT_GENERATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| io::Error::other("simulator generation exhausted"))?;
         let listener = TcpListener::bind(config.bind)?;
         listener.set_nonblocking(true)?;
         let endpoint = listener.local_addr()?;
-        let memory = Arc::new(Mutex::new(Memory::new(config.table_size)));
+        let memory = Arc::new(Mutex::new(Memory::new(
+            config.table_size,
+            config.allow_writes,
+        )));
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_memory = Arc::clone(&memory);
         let worker_stopping = Arc::clone(&stopping);
         let unit = config.unit_id;
-        let allow_writes = config.allow_writes;
         let worker = thread::Builder::new()
             .name("janus-modbus-simulator".into())
             .spawn(move || {
-                let result = serve(
-                    listener,
-                    &worker_memory,
-                    &worker_stopping,
-                    unit,
-                    allow_writes,
-                );
+                let result = serve(listener, &worker_memory, &worker_stopping, unit, &active);
                 let mut memory = lock(&worker_memory);
                 memory.stats.active_clients = 0;
                 memory.stats.running = false;
@@ -146,11 +161,16 @@ impl Simulator {
             })?;
         Ok(Self {
             config,
+            generation,
             endpoint,
             memory,
             stopping,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn endpoint(&self) -> SocketAddr {
@@ -159,6 +179,12 @@ impl Simulator {
     pub fn config(&self) -> &SimulatorConfig {
         &self.config
     }
+    /// Local operator only; synchronized with actual network mutation.
+    pub(crate) fn set_network_writes(&mut self, allow: bool) {
+        lock(&self.memory).allow_writes = allow;
+        self.config.allow_writes = allow;
+    }
+
     pub fn stats(&self) -> SimulatorStats {
         lock(&self.memory).stats
     }
@@ -197,11 +223,24 @@ impl Simulator {
     }
 
     pub fn set_local(&self, table: Table, address: u16, value: Value) -> io::Result<()> {
+        self.set_local_guarded(table, address, value, || true)
+    }
+
+    pub(crate) fn set_local_guarded(
+        &self,
+        table: Table,
+        address: u16,
+        value: Value,
+        active: impl Fn() -> bool,
+    ) -> io::Result<()> {
         let at = usize::from(address);
         if at >= usize::from(self.config.table_size) {
             return Err(invalid("simulator address out of range"));
         }
         let mut memory = lock(&self.memory);
+        if !active() {
+            return Err(invalid("simulator owner no longer active"));
+        }
         match (table, value) {
             (Table::Coils, Value::Bit(v)) => memory.coils[at] = v,
             (Table::DiscreteInputs, Value::Bit(v)) => memory.discrete[at] = v,
@@ -260,7 +299,10 @@ impl Peer {
     }
     /// Bounded work per slice. A partial header never blocks another client.
     /// The next ADU begins only after the previous reply has been sent.
-    fn tick(&mut self, memory: &Mutex<Memory>, unit: u8, allow_writes: bool) -> bool {
+    fn tick(&mut self, memory: &Mutex<Memory>, unit: u8, active: &dyn Fn() -> bool) -> bool {
+        if !active() {
+            return false;
+        }
         let now = Instant::now();
         if now.duration_since(self.activity) >= IDLE_TIMEOUT
             || self
@@ -321,7 +363,9 @@ impl Peer {
                 continue;
             }
             let pdu = &self.request[7..self.expected];
-            let answer = execute(memory, pdu, allow_writes);
+            let Some(answer) = execute(memory, pdu, active) else {
+                return false;
+            };
             self.response[..4].copy_from_slice(&self.request[..4]);
             self.response[4..6].copy_from_slice(&((answer.len() + 1) as u16).to_be_bytes());
             self.response[6] = unit;
@@ -347,10 +391,10 @@ fn serve(
     memory: &Mutex<Memory>,
     stop: &AtomicBool,
     unit: u8,
-    allow_writes: bool,
+    active: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let mut peers: Vec<Peer> = Vec::with_capacity(MAX_CLIENTS);
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && active() {
         // Accept a limited batch so connection churn cannot starve clients.
         for _ in 0..MAX_CLIENTS {
             match listener.accept() {
@@ -372,9 +416,9 @@ fn serve(
                 Err(e) => return Err(e),
             }
         }
-        peers.retain_mut(|p| p.tick(memory, unit, allow_writes));
+        peers.retain_mut(|p| p.tick(memory, unit, active));
         lock(memory).stats.active_clients = peers.len();
-        if !stop.load(Ordering::Acquire) {
+        if !stop.load(Ordering::Acquire) && active() {
             thread::park_timeout(IO_SLICE);
         }
     }
@@ -387,11 +431,15 @@ const ILLEGAL_VALUE: u8 = 3;
 fn be_word(pdu: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([pdu[at], pdu[at + 1]])
 }
-fn execute(memory: &Mutex<Memory>, pdu: &[u8], allow_writes: bool) -> Vec<u8> {
+fn execute(memory: &Mutex<Memory>, pdu: &[u8], active: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     let fc = pdu[0]; // MBAP guarantees one function byte or more.
     let mut m = lock(memory);
+    if !active() {
+        return None;
+    }
+    let allow_writes = m.allow_writes;
     m.stats.requests = m.stats.requests.saturating_add(1);
-    match function(&mut m, pdu, allow_writes) {
+    Some(match function(&mut m, pdu, allow_writes) {
         Ok(answer) => {
             if matches!(fc, 5 | 6 | 15 | 16) {
                 m.stats.writes = m.stats.writes.saturating_add(1);
@@ -402,7 +450,7 @@ fn execute(memory: &Mutex<Memory>, pdu: &[u8], allow_writes: bool) -> Vec<u8> {
             m.stats.exceptions = m.stats.exceptions.saturating_add(1);
             vec![fc | 0x80, exception]
         }
-    }
+    })
 }
 fn function(memory: &mut Memory, pdu: &[u8], allow_writes: bool) -> Result<Vec<u8>, u8> {
     let fc = pdu[0];

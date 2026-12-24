@@ -666,6 +666,7 @@ impl JanusApp {
             .child(glass.scope(shell, 91, || {
                 components::title_bar::render(self, shell, window, cx)
             }))
+            .children(crate::remote_modbus_write::banner(self, t, window, cx))
             .child(
                 observe_pair(self.layout_probe.as_ref(), Part::Rail, Part::Frame)
                     .flex_1()

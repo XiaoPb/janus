@@ -29,6 +29,7 @@ type Opener = Box<dyn FnOnce(&dyn Fn() -> bool) -> Outcome<Ready> + Send>;
 enum Purpose {
     Raw,
     Modbus,
+    ModbusWrite,
     Udp,
 }
 
@@ -190,6 +191,19 @@ impl LuaProfile {
         Ok(profile)
     }
 
+    /// Explicit separate profile; an existing read-only alias cannot be promoted.
+    pub fn modbus_write_serial(params: ConnectParams) -> Outcome<Self> {
+        let mut profile = Self::modbus_serial(params)?;
+        profile.purpose = Purpose::ModbusWrite;
+        Ok(profile)
+    }
+
+    pub fn modbus_write_tcp(target: NetworkTarget) -> Outcome<Self> {
+        let mut profile = Self::modbus_tcp(target)?;
+        profile.purpose = Purpose::ModbusWrite;
+        Ok(profile)
+    }
+
     pub fn udp(config: crate::UdpConfig, scope: crate::DialScope) -> Outcome<Self> {
         config.validate().map_err(|_| INVALID)?;
         let bind = config.bind.ip();
@@ -252,6 +266,7 @@ struct Lease {
     purpose: Purpose,
     typed_token: Option<Arc<()>>,
     udp_local: Option<SocketAddr>,
+    modbus_write_peer: Option<SocketAddr>,
     run: Weak<Run>,
     transient_mqtt: bool,
     retire: Arc<AtomicBool>,
@@ -271,6 +286,7 @@ impl Lease {
 
 /// Exact private capability; active flags are checked by the actual L0
 /// admission, not solely by the caller-side alias lookup.
+#[derive(Clone)]
 pub(super) struct TypedPermit {
     pub(super) token: Arc<()>,
     run: Weak<Run>,
@@ -287,6 +303,24 @@ impl AppService {
     pub fn is_typed_lua_session(&self, key: SessionKey) -> bool {
         self.lua_typed_session(key)
     }
+    /// Exact numeric peer captured from the successfully opened socket before
+    /// attachment. A write-capable TCP lease never follows DNS or reconnects
+    /// to a different peer. Ordinary/manual identities remain unchanged.
+    pub(super) fn lua_modbus_write_peer(&self, key: SessionKey) -> Option<SocketAddr> {
+        self.lua_leases
+            .owned
+            .get(&key)
+            .filter(|lease| lease.purpose == Purpose::ModbusWrite && lease.active())
+            .and_then(|lease| lease.modbus_write_peer)
+    }
+
+    pub(super) fn lua_modbus_write_session(&self, key: SessionKey) -> bool {
+        self.lua_leases
+            .owned
+            .get(&key)
+            .is_some_and(|lease| lease.purpose == Purpose::ModbusWrite)
+    }
+
     pub(super) fn lua_typed_session(&self, key: SessionKey) -> bool {
         self.lua_leases.typed_epochs.contains(&key)
     }
@@ -627,6 +661,88 @@ impl LuaConnections {
         };
         Ok((key, permit))
     }
+    fn typed_modbus_read(
+        &self,
+        app: &AppService,
+        alias: &str,
+    ) -> Outcome<(SessionKey, TypedPermit)> {
+        match self.grants.get(alias).map(|g| g.purpose) {
+            Some(Purpose::ModbusWrite) => self.typed(app, alias, Purpose::ModbusWrite),
+            _ => self.typed(app, alias, Purpose::Modbus),
+        }
+    }
+
+    pub fn modbus_prepare_write_guarded(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        request: janus_protocols::modbus::WriteRequest,
+        timeout_ms: u64,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Outcome<super::ModbusWritePreview> {
+        self.prepare_remote_modbus_write(
+            app,
+            alias,
+            request,
+            timeout_ms,
+            super::RemoteModbusWriteOrigin::Lua,
+            active,
+        )
+    }
+
+    /// MCP's trusted resident host entry point; the caller cannot supply an
+    /// origin string as a tool argument or impersonate the local operator.
+    pub fn modbus_prepare_write_for_mcp_guarded(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        request: janus_protocols::modbus::WriteRequest,
+        timeout_ms: u64,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Outcome<super::ModbusWritePreview> {
+        self.prepare_remote_modbus_write(
+            app,
+            alias,
+            request,
+            timeout_ms,
+            super::RemoteModbusWriteOrigin::Mcp,
+            active,
+        )
+    }
+
+    fn prepare_remote_modbus_write(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        request: janus_protocols::modbus::WriteRequest,
+        timeout_ms: u64,
+        origin: super::RemoteModbusWriteOrigin,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Outcome<super::ModbusWritePreview> {
+        let (key, permit) = self.typed(app, alias, Purpose::ModbusWrite)?;
+        if !active() {
+            return Err(EXPIRED);
+        }
+        app.lua_prepare_modbus_write(key, request, timeout_ms, permit, origin, Box::new(active))
+            .map_err(|_| UNAVAILABLE)
+    }
+
+    pub fn modbus_write_status(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        id: u64,
+    ) -> Outcome<super::RemoteModbusWriteStatus> {
+        let (key, permit) = self.typed(app, alias, Purpose::ModbusWrite)?;
+        app.lua_remote_write_status(key, id, &permit)
+            .ok_or(UNAVAILABLE)
+    }
+
+    pub fn modbus_cancel_write(&self, app: &mut AppService, alias: &str, id: u64) -> Outcome<bool> {
+        let (key, permit) = self.typed(app, alias, Purpose::ModbusWrite)?;
+        Ok(app.lua_cancel_remote_write(key, id, &permit))
+    }
+
     pub fn modbus_read(
         &self,
         app: &mut AppService,
@@ -646,7 +762,7 @@ impl LuaConnections {
         timeout_ms: u64,
         active: impl Fn() -> bool,
     ) -> Outcome<crate::RequestId> {
-        let (key, permit) = self.typed(app, alias, Purpose::Modbus)?;
+        let (key, permit) = self.typed_modbus_read(app, alias)?;
         if !active() {
             return Err(EXPIRED);
         }
@@ -666,11 +782,11 @@ impl LuaConnections {
         alias: &str,
         now: Instant,
     ) -> Outcome<Option<crate::ModbusStatus>> {
-        let (key, _) = self.typed(app, alias, Purpose::Modbus)?;
+        let (key, _) = self.typed_modbus_read(app, alias)?;
         // Drain a bounded exact-session waterline before presenting a terminal
         // status. An RX packet timestamped before its deadline may be queued.
         app.settle_modbus_events(key);
-        let (current, permit) = self.typed(app, alias, Purpose::Modbus)?;
+        let (current, permit) = self.typed_modbus_read(app, alias)?;
         if current != key || !permit.active() {
             return Err(UNAVAILABLE);
         }
@@ -979,6 +1095,15 @@ impl LuaConnections {
         let serial_port = ready.serial_port().map(str::to_owned);
         let typed_token = (grant.purpose != Purpose::Raw).then(|| Arc::new(()));
         let udp_local = ready.udp_local();
+        // Only write-purpose TCP uses this peer proof. The established socket
+        // obtains peer_endpoint from actual peer_addr(), never from the alias,
+        // caller's hostname or a second DNS resolution.
+        let modbus_write_peer = match (&ready, grant.purpose) {
+            (Ready::Network(network), Purpose::ModbusWrite) => {
+                Some(network.peer_endpoint.ok_or(UNAVAILABLE)?)
+            }
+            _ => None,
+        };
         if let Some(token) = &typed_token {
             ready.seal_typed(token)?;
         }
@@ -993,6 +1118,7 @@ impl LuaConnections {
                 purpose: grant.purpose,
                 typed_token,
                 udp_local,
+                modbus_write_peer,
                 run: Arc::downgrade(&self.run),
                 transient_mqtt: grant.transient_mqtt,
                 retire: Arc::new(AtomicBool::new(false)),
@@ -1205,6 +1331,182 @@ mod tests {
         }
         owner.shutdown(&mut app);
         assert!(owner.modbus_read(&mut app, "aux", req, 1000).is_err());
+        other.shutdown(&mut app);
+    }
+
+    #[test]
+    fn typed_modbus_write_requires_single_local_confirmation_and_owner() {
+        use janus_protocols::modbus::{WriteRequest, WriteValues};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = AppService::new();
+        let mut owner = roster(
+            LuaProfile::modbus_write_tcp(NetworkTarget::TcpScoped {
+                host: "localhost".into(),
+                port: listener.local_addr().unwrap().port(),
+                scope: crate::DialScope::Local,
+            })
+            .unwrap(),
+        );
+        let mut other = roster(
+            LuaProfile::modbus_tcp(NetworkTarget::Tcp(listener.local_addr().unwrap())).unwrap(),
+        );
+        owner.begin(&app, "aux").unwrap();
+        let key = opened(&mut owner, &mut app);
+        let mut peer = accept(&listener);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        other.begin(&app, "aux").unwrap();
+        let _ = opened(&mut other, &mut app);
+        let _other_peer = accept(&listener);
+        let mut writer2 = roster(
+            LuaProfile::modbus_write_tcp(NetworkTarget::Tcp(listener.local_addr().unwrap()))
+                .unwrap(),
+        );
+        writer2.begin(&app, "aux").unwrap();
+        let key2 = opened(&mut writer2, &mut app);
+        let _writer2_peer = accept(&listener);
+        let req = WriteRequest {
+            unit: 1,
+            address: 2,
+            values: WriteValues::SingleRegister(0x3456),
+        };
+        assert!(
+            other
+                .modbus_prepare_write_guarded(&mut app, "aux", req.clone(), 1000, || true)
+                .is_err()
+        );
+        let ticket = owner
+            .modbus_prepare_write_guarded(&mut app, "aux", req.clone(), 1000, || true)
+            .unwrap();
+        assert!(app.devices.protocol_admission_idle(key, true));
+        assert_eq!(app.modbus_remote_pending_writes()[0].id, ticket.id);
+        assert_eq!(ticket.label, listener.local_addr().unwrap().to_string());
+        assert_eq!(ticket.origin, Some(crate::RemoteModbusWriteOrigin::Lua));
+        assert_eq!(app.modbus_remote_pending_writes()[0].label, ticket.label);
+        assert_ne!(ticket.label, "aux");
+        // A changed recorded peer would invalidate the immutable preview,
+        // even if the epoch accidentally stayed the same. Actual TCP uses a
+        // single connected socket for its entire epoch; simulate corruption
+        // only in this isolated fixture and restore the original proof.
+        let lease = app.lua_leases.owned.get_mut(&key).unwrap();
+        lease.modbus_write_peer = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        assert!(app.modbus_confirm_remote_write(ticket.id).is_err());
+        assert!(app.devices.protocol_admission_idle(key, true));
+        app.lua_leases
+            .owned
+            .get_mut(&key)
+            .unwrap()
+            .modbus_write_peer = Some(listener.local_addr().unwrap());
+        let ticket = owner
+            .modbus_prepare_write_guarded(&mut app, "aux", req.clone(), 1000, || true)
+            .unwrap();
+        assert!(
+            other
+                .modbus_cancel_write(&mut app, "aux", ticket.id)
+                .is_err()
+        );
+        assert!(
+            !writer2
+                .modbus_cancel_write(&mut app, "aux", ticket.id)
+                .unwrap()
+        );
+        assert!(
+            writer2
+                .modbus_write_status(&mut app, "aux", ticket.id)
+                .is_err()
+        );
+        let ticket2 = writer2
+            .modbus_prepare_write_for_mcp_guarded(&mut app, "aux", req.clone(), 1000, || true)
+            .unwrap();
+        assert_eq!(ticket2.origin, Some(crate::RemoteModbusWriteOrigin::Mcp));
+        assert!(app.devices.protocol_admission_idle(key2, true));
+        assert!(
+            !owner
+                .modbus_cancel_write(&mut app, "aux", ticket2.id)
+                .unwrap()
+        );
+        assert!(
+            writer2
+                .modbus_cancel_write(&mut app, "aux", ticket2.id)
+                .unwrap()
+        );
+        assert!(
+            owner
+                .modbus_prepare_write_guarded(&mut app, "aux", req.clone(), 1000, || true)
+                .is_err()
+        );
+        assert!(app.modbus_confirm_write(key, ticket.id).is_err());
+        assert!(app.modbus_reject_remote_write(ticket.id));
+        assert!(app.modbus_confirm_remote_write(ticket.id).is_err());
+        assert_eq!(
+            owner
+                .modbus_write_status(&mut app, "aux", ticket.id)
+                .unwrap(),
+            crate::RemoteModbusWriteStatus::Cancelled
+        );
+
+        // Authorization changes between the local review and L0 admission.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard = checks.clone();
+        let stale = owner
+            .modbus_prepare_write_guarded(&mut app, "aux", req.clone(), 1000, move || {
+                guard.fetch_add(1, Ordering::AcqRel) < 4
+            })
+            .unwrap();
+        assert!(app.modbus_confirm_remote_write(stale.id).is_err());
+        assert!(app.devices.protocol_admission_idle(key, true));
+        assert_eq!(checks.load(Ordering::Acquire), 5);
+        assert_eq!(
+            owner
+                .modbus_write_status(&mut app, "aux", stale.id)
+                .unwrap(),
+            crate::RemoteModbusWriteStatus::Failed
+        );
+
+        let approved = owner
+            .modbus_prepare_write_guarded(&mut app, "aux", req.clone(), 1000, || true)
+            .unwrap();
+        let id = app.modbus_confirm_remote_write(approved.id).unwrap();
+        assert!(app.modbus_confirm_remote_write(approved.id).is_err());
+        assert!(
+            !owner
+                .modbus_cancel_write(&mut app, "aux", approved.id)
+                .unwrap()
+        );
+        assert_eq!(
+            owner
+                .modbus_write_status(&mut app, "aux", approved.id)
+                .unwrap(),
+            crate::RemoteModbusWriteStatus::Submitted(id)
+        );
+        let mut wire = [0u8; 12];
+        peer.read_exact(&mut wire).unwrap();
+        assert_eq!(&wire[2..], &[0, 0, 0, 6, 1, 6, 0, 2, 0x34, 0x56]);
+        peer.write_all(&wire).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            app.pump();
+            if owner
+                .modbus_status(&mut app, "aux")
+                .unwrap()
+                .is_some_and(|s| s.phase == crate::ModbusPhase::Matched)
+            {
+                break;
+            }
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        let expires = owner
+            .modbus_prepare_write_guarded(&mut app, "aux", req.clone(), 1000, || true)
+            .unwrap();
+        app.modbus_tick(expires.expires_at);
+        assert!(app.modbus_confirm_remote_write(expires.id).is_err());
+        let pending = owner
+            .modbus_prepare_write_guarded(&mut app, "aux", req, 1000, || true)
+            .unwrap();
+        owner.shutdown(&mut app);
+        assert!(app.modbus_confirm_remote_write(pending.id).is_err());
+        assert!(app.modbus_remote_pending_writes().is_empty());
+        writer2.shutdown(&mut app);
         other.shutdown(&mut app);
     }
 

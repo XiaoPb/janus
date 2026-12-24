@@ -59,8 +59,10 @@ pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
 mod modbus_read;
 mod modbus_simulator;
 mod protocol;
-pub use modbus_read::{ModbusTarget, ModbusWritePreview};
-pub use modbus_simulator::ModbusSimulatorStatus;
+pub use modbus_read::{
+    ModbusTarget, ModbusWritePreview, RemoteModbusWriteOrigin, RemoteModbusWriteStatus,
+};
+pub use modbus_simulator::{ModbusSimulatorOwner, ModbusSimulatorStatus};
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, MessageProtocol, ProtocolConfig,
     ProtocolRecord, ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus,
@@ -540,6 +542,7 @@ pub struct AppService {
     rfc2217_servers: network::Rfc2217Servers,
     modbus_write_tickets: modbus_read::ModbusWriteTickets,
     modbus_simulator: Option<crate::modbus_simulator::Simulator>,
+    modbus_simulator_owner: Option<modbus_simulator::SimulatorOwnerLease>,
     modbus_simulator_observed: Option<crate::modbus_simulator::SimulatorStats>,
 }
 
@@ -585,6 +588,7 @@ impl AppService {
             rfc2217_servers: Default::default(),
             modbus_write_tickets: Default::default(),
             modbus_simulator: None,
+            modbus_simulator_owner: None,
             modbus_simulator_observed: None,
         }
     }

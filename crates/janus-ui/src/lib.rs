@@ -18,6 +18,7 @@ pub mod pages;
 mod platform_paths;
 mod plot_smoke;
 mod privacy;
+mod remote_modbus_write;
 mod runtime_log;
 pub mod state;
 pub mod theme;
@@ -182,6 +183,7 @@ pub struct JanusApp {
     views: HashMap<DeviceId, DeviceView>,
     plot_paused: bool,
     last_error: Option<String>,
+    remote_modbus_pending: (Option<u64>, usize),
     /// Frame settings edited on the connect page; used for the next connect.
     serial_params: ConnectParams,
     /// Time origin for terminal line timestamps.
@@ -478,11 +480,16 @@ impl JanusApp {
                         view.drain_event_slice(Instant::now(), cx.background_executor().now());
                     let modbus_changed =
                         !view.is_mock() && view.service.modbus_tick(Instant::now());
+                    let pending = view.service.modbus_remote_pending_writes();
+                    let next_pending = (pending.first().map(|p| p.id), pending.len());
+                    let approval_changed = view.remote_modbus_pending != next_pending;
+                    view.remote_modbus_pending = next_pending;
                     if (!view.is_mock()
                         && (view.validate_live_repeats(cx)
                             | view.service.automation_tick_non_timers(Instant::now())))
                         | (view.is_mock() && view.devices_ui.tick(cx))
                         | (modbus_changed && view.route == Route::Protocols)
+                        | approval_changed
                         | show_clock
                     {
                         cx.notify();
@@ -560,6 +567,7 @@ impl JanusApp {
             views: HashMap::new(),
             plot_paused: false,
             last_error: None,
+            remote_modbus_pending: (None, 0),
             serial_params: ConnectParams {
                 port_name: active_port,
                 ..ConnectParams::default()

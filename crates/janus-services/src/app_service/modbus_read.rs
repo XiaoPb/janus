@@ -1,4 +1,4 @@
-//! Local operator-only Modbus transactions on existing exact byte-stream sessions.
+//! Operator-confirmed Modbus transactions on existing exact byte-stream sessions.
 //! The runtime is embedded in the ordinary transaction guard, not a new transport.
 use super::*;
 use crate::automation_plans::DeviceIdentity;
@@ -20,6 +20,7 @@ const WRITE_PREVIEW_TTL: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug)]
 pub struct ModbusWritePreview {
     pub id: u64,
+    pub origin: Option<RemoteModbusWriteOrigin>,
     pub key: SessionKey,
     pub mode: Mode,
     pub label: String,
@@ -34,6 +35,35 @@ struct AdmissionStamp {
     claimed: bool,
     last: Option<(Option<crate::RequestId>, ModbusPhase)>,
 }
+/// Set only by the trusted host entry point, never remote tool arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteModbusWriteOrigin {
+    Lua,
+    Mcp,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteModbusWriteStatus {
+    Pending,
+    Cancelled,
+    Submitted(crate::RequestId),
+    Failed,
+}
+struct RemoteWrite {
+    preview: ModbusWritePreview,
+    stamp: AdmissionStamp,
+    permit: super::lua_connect::TypedPermit,
+    active: Box<dyn Fn() -> bool + Send + Sync>,
+    status: RemoteModbusWriteStatus,
+}
+impl RemoteWrite {
+    fn valid(&self, now: Instant) -> bool {
+        now < self.preview.expires_at && self.permit.active() && (self.active)()
+    }
+    fn owns(&self, permit: &super::lua_connect::TypedPermit) -> bool {
+        std::sync::Arc::ptr_eq(&self.permit.token, &permit.token)
+    }
+}
+const MAX_REMOTE_WRITES: usize = 32;
 struct PreparedWrite {
     preview: ModbusWritePreview,
     stamp: AdmissionStamp,
@@ -43,6 +73,7 @@ struct PreparedWrite {
 pub(super) struct ModbusWriteTickets {
     sequence: u64,
     pending: Option<PreparedWrite>,
+    remote: std::collections::HashMap<SessionKey, RemoteWrite>,
 }
 fn stale_preview() -> Error {
     Error::Operation("Modbus write preview expired or changed; preview again".into())
@@ -108,7 +139,17 @@ impl AppService {
         // Incoming TCP peers, RFC2217, local echo, RTT, UDP and BLE do not have
         // an eligible matching identity; never infer from UI captions or ports.
         let (mode, label) = match (stream.source, self.automation_devices.get(&key.session_id)?) {
-            ("tcp", DeviceIdentity::Tcp { endpoint }) => (Mode::Tcp, endpoint.clone()),
+            ("tcp", DeviceIdentity::Tcp { endpoint }) => {
+                let label = if typed && self.lua_modbus_write_session(key) {
+                    // Fail closed if the write-purpose lease has no actual
+                    // peer proof; never display the configured DNS hostname as
+                    // if it were the connected address.
+                    self.lua_modbus_write_peer(key)?.to_string()
+                } else {
+                    endpoint.clone()
+                };
+                (Mode::Tcp, label)
+            }
             ("serial", DeviceIdentity::Uart { port }) if stream.modbus_serial_gap.is_some() => {
                 (Mode::Rtu, port.clone())
             }
@@ -252,6 +293,7 @@ impl AppService {
         self.modbus_write_tickets.sequence = id;
         let preview = ModbusWritePreview {
             id,
+            origin: None,
             key,
             mode: target.mode,
             label: target.label,
@@ -272,6 +314,187 @@ impl AppService {
             .filter(|p| Instant::now() < p.preview.expires_at)
             .map(|p| p.preview.clone())
     }
+    /// Stage a typed write, never queue transport IO. Pending tickets cannot be overwritten.
+    pub(super) fn lua_prepare_modbus_write(
+        &mut self,
+        key: SessionKey,
+        request: WriteRequest,
+        timeout_ms: u64,
+        permit: super::lua_connect::TypedPermit,
+        origin: RemoteModbusWriteOrigin,
+        active: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ModbusWritePreview, Error> {
+        self.reap_remote_modbus_writes(Instant::now());
+        if !permit.active() || !active() {
+            return Err(stale_preview());
+        }
+        let remote = &self.modbus_write_tickets.remote;
+        if remote
+            .get(&key)
+            .is_some_and(|p| p.status == RemoteModbusWriteStatus::Pending)
+            || (!remote.contains_key(&key) && remote.len() >= MAX_REMOTE_WRITES)
+        {
+            return Err(busy());
+        }
+        let (target, stamp) =
+            self.modbus_admission(key, &Operation::Write(request.clone()), timeout_ms, true)?;
+        if !permit.active() || !active() {
+            return Err(stale_preview());
+        }
+        let id = self
+            .modbus_write_tickets
+            .sequence
+            .checked_add(1)
+            .ok_or_else(stale_preview)?;
+        let preview = ModbusWritePreview {
+            id,
+            origin: Some(origin),
+            key,
+            mode: target.mode,
+            label: target.label,
+            request,
+            timeout_ms,
+            expires_at: Instant::now()
+                .checked_add(WRITE_PREVIEW_TTL)
+                .ok_or_else(stale_preview)?,
+        };
+        self.modbus_write_tickets.sequence = id;
+        self.modbus_write_tickets.remote.insert(
+            key,
+            RemoteWrite {
+                preview: preview.clone(),
+                stamp,
+                permit,
+                active,
+                status: RemoteModbusWriteStatus::Pending,
+            },
+        );
+        Ok(preview)
+    }
+
+    fn reap_remote_modbus_writes(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        self.modbus_write_tickets.remote.retain(|key, ticket| {
+            if self.devices.key(key.session_id) != Some(*key) || !ticket.permit.active() {
+                changed = true;
+                return false;
+            }
+            if ticket.status == RemoteModbusWriteStatus::Pending && !ticket.valid(now) {
+                ticket.status = RemoteModbusWriteStatus::Cancelled;
+                changed = true;
+            }
+            true
+        });
+        changed
+    }
+
+    /// The local UI is the only call site allowed to approve a staged ticket.
+    pub fn modbus_remote_pending_writes(&self) -> Vec<ModbusWritePreview> {
+        let now = Instant::now();
+        let mut pending: Vec<_> = self
+            .modbus_write_tickets
+            .remote
+            .values()
+            .filter(|p| p.status == RemoteModbusWriteStatus::Pending && p.valid(now))
+            .map(|p| p.preview.clone())
+            .collect();
+        pending.sort_unstable_by_key(|p| p.id);
+        pending
+    }
+
+    pub(super) fn lua_remote_write_status(
+        &mut self,
+        key: SessionKey,
+        id: u64,
+        permit: &super::lua_connect::TypedPermit,
+    ) -> Option<RemoteModbusWriteStatus> {
+        self.reap_remote_modbus_writes(Instant::now());
+        self.modbus_write_tickets
+            .remote
+            .get(&key)
+            .filter(|p| p.preview.id == id && p.owns(permit))
+            .map(|p| p.status)
+    }
+
+    pub(super) fn lua_cancel_remote_write(
+        &mut self,
+        key: SessionKey,
+        id: u64,
+        permit: &super::lua_connect::TypedPermit,
+    ) -> bool {
+        if let Some(ticket) = self.modbus_write_tickets.remote.get_mut(&key).filter(|p| {
+            p.preview.id == id && p.owns(permit) && p.status == RemoteModbusWriteStatus::Pending
+        }) {
+            ticket.status = RemoteModbusWriteStatus::Cancelled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn modbus_reject_remote_write(&mut self, id: u64) -> bool {
+        if let Some(ticket) = self
+            .modbus_write_tickets
+            .remote
+            .values_mut()
+            .find(|p| p.preview.id == id && p.status == RemoteModbusWriteStatus::Pending)
+        {
+            ticket.status = RemoteModbusWriteStatus::Cancelled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn modbus_confirm_remote_write(&mut self, id: u64) -> Result<crate::RequestId, Error> {
+        let key = self
+            .modbus_write_tickets
+            .remote
+            .iter()
+            .find(|(_, p)| p.preview.id == id && p.status == RemoteModbusWriteStatus::Pending)
+            .map(|(k, _)| *k)
+            .ok_or_else(stale_preview)?;
+        let mut ticket = self
+            .modbus_write_tickets
+            .remote
+            .remove(&key)
+            .ok_or_else(stale_preview)?;
+        // Consume once before revalidating; even a failed queue attempt cannot retry.
+        ticket.status = RemoteModbusWriteStatus::Failed;
+        let result = self.confirm_remote_write_inner(&ticket);
+        if let Ok(id) = result.as_ref() {
+            ticket.status = RemoteModbusWriteStatus::Submitted(*id);
+        }
+        self.modbus_write_tickets.remote.insert(key, ticket);
+        result
+    }
+
+    fn confirm_remote_write_inner(
+        &mut self,
+        ticket: &RemoteWrite,
+    ) -> Result<crate::RequestId, Error> {
+        if !ticket.valid(Instant::now()) {
+            return Err(stale_preview());
+        }
+        let preview = &ticket.preview;
+        let operation = Operation::Write(preview.request.clone());
+        let (target, stamp) =
+            self.modbus_admission(preview.key, &operation, preview.timeout_ms, true)?;
+        if stamp != ticket.stamp || target.mode != preview.mode || target.label != preview.label {
+            return Err(stale_preview());
+        }
+        self.queue_modbus_operation(
+            preview.key,
+            operation,
+            preview.timeout_ms,
+            target,
+            stamp,
+            Some(preview.expires_at),
+            Some((&ticket.permit, ticket.active.as_ref())),
+            &mut Instant::now,
+        )
+    }
+
     /// A stale callback cannot cancel a different newly-prepared preview.
     pub fn modbus_cancel_write(&mut self, id: u64) -> bool {
         if self
@@ -287,6 +510,11 @@ impl AppService {
         }
     }
     pub(super) fn cancel_modbus_write_for(&mut self, key: SessionKey) {
+        if let Some(ticket) = self.modbus_write_tickets.remote.get_mut(&key)
+            && ticket.status == RemoteModbusWriteStatus::Pending
+        {
+            ticket.status = RemoteModbusWriteStatus::Cancelled;
+        }
         if self
             .modbus_write_tickets
             .pending
@@ -390,6 +618,7 @@ impl AppService {
         if !permit.active() {
             return Err(unavailable());
         }
+        self.cancel_modbus_write_for(key);
         let operation = Operation::Read(request);
         let (target, stamp) = self.modbus_admission(key, &operation, timeout_ms, true)?;
         let mut clock = Instant::now;
@@ -449,7 +678,9 @@ impl AppService {
         let request = crate::SendRequest::bytes(bytes);
         let queued = if let Some((permit, active)) = permit {
             self.devices
-                .send_typed(key, request, &permit.token, || permit.active() && active())
+                .send_typed_before(key, request, &permit.token, expires_at, || {
+                    permit.active() && active() && permit.active()
+                })
         } else {
             match expires_at {
                 // Recheck the actual monotonic deadline inside the L0 admission
@@ -557,6 +788,8 @@ impl AppService {
         if changed {
             self.modbus_write_tickets.pending = None;
         }
+        changed |= self.reap_remote_modbus_writes(now);
+        changed |= self.reap_owned_modbus_simulator();
         let simulator_stats = self.modbus_simulator_status().map(|s| s.stats);
         changed |= simulator_stats != self.modbus_simulator_observed;
         self.modbus_simulator_observed = simulator_stats;

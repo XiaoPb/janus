@@ -164,7 +164,19 @@ struct Config {
     generation: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ModbusApproval {
+    Rejected,
+    NotSubmitted,
+    Submitted(u64),
+}
+
 enum Detail {
+    ModbusApproval {
+        ticket: u64,
+        key: janus_services::SessionKey,
+        result: ModbusApproval,
+    },
     RttVendor(janus_services::rtt::VendorReport),
     Diagnostic(janus_core::diagnostic::Incident),
     Static(&'static str),
@@ -180,6 +192,24 @@ impl std::fmt::Display for Detail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Static(value) => f.write_str(value),
+            Self::ModbusApproval {
+                ticket,
+                key,
+                result,
+            } => {
+                write!(
+                    f,
+                    "ticket={ticket} session={} epoch={} ",
+                    key.session_id, key.epoch
+                )?;
+                match result {
+                    ModbusApproval::Rejected => f.write_str("phase=rejected"),
+                    ModbusApproval::NotSubmitted => f.write_str("phase=not_submitted"),
+                    ModbusApproval::Submitted(request) => {
+                        write!(f, "phase=submitted request={request}")
+                    }
+                }
+            }
             Self::Diagnostic(incident) => write!(f, "{incident}"),
             Self::RttVendor(report) => write!(f, "{report}"),
             Self::Folder {
@@ -424,6 +454,27 @@ pub(crate) fn diagnostic(event: janus_core::diagnostic::Incident) {
         },
         "diagnostic",
         Detail::Diagnostic(event),
+    );
+}
+
+/// Local operator decision only. Never include raw values, host/port or credentials.
+pub(crate) fn modbus_approval(
+    ticket: u64,
+    key: janus_services::SessionKey,
+    result: ModbusApproval,
+) {
+    emit_fields(
+        if matches!(result, ModbusApproval::NotSubmitted) {
+            Level::Warn
+        } else {
+            Level::Info
+        },
+        "modbus_local_approval",
+        Detail::ModbusApproval {
+            ticket,
+            key,
+            result,
+        },
     );
 }
 
@@ -1152,6 +1203,24 @@ mod tests {
         set_config(&runtime, Some(first.clone()), Level::Info);
         wait_until(|| first.is_dir());
         enqueue(&runtime, Level::Info, "visible_first", Detail::Static("-"));
+        enqueue(
+            &runtime,
+            Level::Info,
+            "modbus_local_approval",
+            Detail::ModbusApproval {
+                ticket: 42,
+                key: janus_services::SessionKey {
+                    session_id: 7,
+                    epoch: 3,
+                },
+                result: ModbusApproval::Submitted(9),
+            },
+        );
+        wait_until(|| {
+            text(&first).contains(
+                "modbus_local_approval\tticket=42 session=7 epoch=3 phase=submitted request=9",
+            )
+        });
         enqueue(
             &runtime,
             Level::Debug,

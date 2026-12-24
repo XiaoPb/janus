@@ -94,6 +94,7 @@ fn write_preview_exact_identity_draft_timeout_and_expiry_are_required() {
         key,
         mode: Mode::Tcp,
         label: "fixture".into(),
+        origin: None,
         request: request.clone(),
         timeout_ms: timeout,
         expires_at: now + std::time::Duration::from_secs(1),
@@ -971,7 +972,7 @@ fn confirm_write(
     e.notice = result.err().map(Notice::from_error);
     cx.notify();
 }
-fn write_value_lines(request: &WriteRequest) -> Vec<String> {
+pub(crate) fn write_value_lines(request: &WriteRequest) -> Vec<String> {
     let list: Vec<String> = match &request.values {
         WriteValues::SingleCoil(v) => vec![u8::from(*v).to_string()],
         WriteValues::SingleRegister(v) => vec![format!("{v} (0x{v:04X})")],
@@ -2060,7 +2061,8 @@ fn modbus_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
     visual.update(|w, cx| {
         owner.update(cx, |app, cx| {
             let rev = app.protocol_panel.modbus.revision;
-            simulator::stop(app, w, cx, rev);
+            let generation = app.service.modbus_simulator_status().unwrap().generation;
+            simulator::stop(app, w, cx, rev, generation);
             assert!(app.service.modbus_simulator_status().is_none());
             app.service.request_disconnect(key).unwrap();
             app.service.request_disconnect(other).unwrap();

@@ -209,6 +209,16 @@ impl SessionManager {
         owner: &std::sync::Arc<()>,
         active: impl FnOnce() -> bool,
     ) -> Result<RequestId, Error> {
+        self.send_typed_before(key, request, owner, None, active)
+    }
+    pub(crate) fn send_typed_before(
+        &mut self,
+        key: SessionKey,
+        request: SendRequest,
+        owner: &std::sync::Arc<()>,
+        deadline: Option<std::time::Instant>,
+        active: impl FnOnce() -> bool,
+    ) -> Result<RequestId, Error> {
         let handle = self
             .devices
             .get(&key.session_id)
@@ -216,7 +226,7 @@ impl SessionManager {
             .ok_or(Error::Disconnected(key.session_id))?;
         handle
             .session
-            .send_typed(owner, request, active)
+            .send_typed_before(owner, request, deadline, active)
             .map_err(|e| Error::Operation(e.to_string()))
     }
     pub(crate) fn send_default_stream_before(
