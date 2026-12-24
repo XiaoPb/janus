@@ -19,7 +19,7 @@ mod windows_live;
 mod windows_prompt;
 
 const CURRENT: &str = "2026-07-28";
-const LEGACY: &str = "2025-11-25";
+const LEGACY: &str = janus_tools::mcp_local_rpc::VERSION;
 const PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const INFO: &str = "io.modelcontextprotocol/serverInfo";
@@ -413,10 +413,19 @@ impl State {
             let Some(version) = params.get("protocolVersion").and_then(Value::as_str) else {
                 return reply(error(id, -32602, "Invalid params"));
             };
-            // Opt-in exact pin. An incompatible request cannot activate this path.
-            if version != LEGACY
+            // Legacy initialize may counter-offer only the legacy revision we
+            // implement. It never selects the stateless modern revision or
+            // changes the independent local policy/grant.
+            if !janus_tools::mcp_local_rpc::valid_version_proposal(version)
                 || !params.get("capabilities").is_some_and(Value::is_object)
-                || !params.get("clientInfo").is_some_and(Value::is_object)
+                || !params
+                    .get("clientInfo")
+                    .and_then(|info| info.get("name"))
+                    .is_some_and(Value::is_string)
+                || !params
+                    .get("clientInfo")
+                    .and_then(|info| info.get("version"))
+                    .is_some_and(Value::is_string)
                 || self.handshake != Handshake::Idle
             {
                 return reply(error(

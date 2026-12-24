@@ -237,6 +237,46 @@ fn legacy_is_explicit_and_requires_completed_handshake() {
 }
 
 #[test]
+fn legacy_negotiation_counteroffers_only_implemented_revision_after_valid_proposal() {
+    let init = |id, version| {
+        json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{
+            "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}
+        }})
+    };
+    let list = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/list"});
+    let replies = drive(
+        Some(policy(false, true)),
+        &[
+            init(1, "latest"),
+            init(2, "2025-02-29"),
+            init(3, "2025-06-18"),
+            list(4),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            list(5),
+            init(6, "2025-11-25"),
+        ],
+    );
+    assert_eq!(replies[0]["error"]["code"], -32602);
+    assert_eq!(replies[1]["error"]["code"], -32602);
+    assert_eq!(replies[2]["result"]["protocolVersion"], LEGACY);
+    assert_eq!(
+        replies[3]["error"]["code"], -32602,
+        "counter-offer did not complete initialization"
+    );
+    assert_eq!(replies[4]["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        replies[5]["error"]["code"], -32602,
+        "duplicate initialize accepted"
+    );
+    let disabled = drive(Some(policy(false, false)), &[init(1, "2025-06-18")]);
+    assert_eq!(disabled[0]["error"]["code"], -32601);
+    // Even a syntactically valid modern proposal sent using legacy
+    // initialize does not select the stateless protocol.
+    let modern_proposal = drive(Some(policy(false, true)), &[init(1, CURRENT)]);
+    assert_eq!(modern_proposal[0]["result"]["protocolVersion"], LEGACY);
+}
+
+#[test]
 fn malformed_and_deep_lines_recover_and_unterminated_lines_never_execute() {
     let valid = modern(7, "server/discover", json!({})).to_string();
     let deep = "[".repeat(40) + "{}" + &"]".repeat(40);

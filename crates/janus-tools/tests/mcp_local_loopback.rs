@@ -32,14 +32,25 @@ async fn post(
     session: Option<&str>,
     payload: Value,
 ) -> HttpResponse {
+    post_with_version(address, bearer, session, payload, Some(VERSION)).await
+}
+
+async fn post_with_version(
+    address: SocketAddr,
+    bearer: &ClientToken,
+    session: Option<&str>,
+    payload: Value,
+    version: Option<&str>,
+) -> HttpResponse {
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut conn = BufReader::new(TcpStream::connect(address).await.unwrap());
         let body = payload.to_string();
         let session_header = session
             .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
             .unwrap_or_default();
+        let version_header=version.map(|v|format!("Mcp-Protocol-Version: {v}\r\n")).unwrap_or_default();
         let headers = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nMcp-Protocol-Version: {VERSION}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n{session_header}Content-Length: {}\r\n\r\n",
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\n{version_header}Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n{session_header}Content-Length: {}\r\n\r\n",
             bearer.expose(),
             body.len()
         );
@@ -238,12 +249,96 @@ async fn first_use_approval_session_ownership_and_revocation_through_http() {
     assert_eq!(*pending.lock().unwrap(), [client]);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(auth.lock().unwrap().approve(client, Instant::now()));
+    let proposal = |version: &str| {
+        let mut body = init();
+        body["params"]["protocolVersion"] = json!(version);
+        body
+    };
+    for invalid in ["latest", "2025-02-29", "2025-13-01"] {
+        let malformed =
+            post_with_version(address, &bearer, None, proposal(invalid), Some(invalid)).await;
+        assert_eq!(malformed.status, 400);
+        let invalid_body = post_with_version(address, &bearer, None, proposal(invalid), None).await;
+        assert_eq!(invalid_body.status, 200);
+        assert_eq!(invalid_body.body["error"]["code"], -32602);
+        assert!(invalid_body.session_id.is_none());
+    }
+    let mismatch = post_with_version(
+        address,
+        &bearer,
+        None,
+        proposal("2025-06-18"),
+        Some(VERSION),
+    )
+    .await;
+    assert_eq!(mismatch.status, 400);
+    let duplicate = post_with_version(
+        address,
+        &bearer,
+        None,
+        init(),
+        Some("2025-11-25\r\nMcp-Protocol-Version: 2025-11-25"),
+    )
+    .await;
+    assert_eq!(duplicate.status, 400);
+    let probe = json!({"jsonrpc":"2.0","id":42,"method":"server/discover","params":{}});
+    assert_eq!(
+        post_with_version(address, &bearer, None, probe, Some("2026-07-28"))
+            .await
+            .status,
+        400,
+        "legacy HTTP must not advertise modern support"
+    );
+    let no_header = post_with_version(address, &bearer, None, proposal("2025-03-26"), None).await;
+    assert_eq!(no_header.status, 200);
+    assert_eq!(no_header.body["result"]["protocolVersion"], VERSION);
+    assert_eq!(
+        delete_session(address, &bearer, no_header.session_id.as_deref(), "").await,
+        204
+    );
     let session = {
-        let reply = post(address, &bearer, None, init()).await;
+        let reply = post_with_version(
+            address,
+            &bearer,
+            None,
+            proposal("2025-06-18"),
+            Some("2025-06-18"),
+        )
+        .await;
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body["result"]["protocolVersion"], VERSION);
         reply.session_id.unwrap()
     };
+    assert_eq!(
+        post_with_version(
+            address,
+            &bearer,
+            Some(&session),
+            initialized(),
+            Some("2025-06-18")
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        post_with_version(address, &bearer, Some(&session), call(), Some("2025-06-18"))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        post_with_version(address, &bearer, Some(&session), call(), None)
+            .await
+            .body["error"]["code"],
+        -32002
+    );
+    assert_eq!(
+        post_with_version(address, &bearer, Some(&session), initialized(), None)
+            .await
+            .status,
+        202
+    );
     assert_eq!(
         post(address, &bearer, Some(&session), initialized())
             .await

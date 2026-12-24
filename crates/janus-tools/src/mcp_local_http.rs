@@ -23,7 +23,7 @@ use tokio::{
     task::JoinSet,
 };
 
-pub const VERSION: &str = "2025-11-25";
+pub const VERSION: &str = crate::mcp_local_rpc::VERSION;
 pub const MAX_BODY: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -198,9 +198,16 @@ where
         return empty(StatusCode::NOT_ACCEPTABLE);
     }
     let protocol = hyper::header::HeaderName::from_static("mcp-protocol-version");
-    if headers.contains_key(&protocol) && one(protocol) != Some(VERSION) {
-        return empty(StatusCode::BAD_REQUEST);
-    }
+    let protocol = if headers.contains_key(&protocol) {
+        let Some(version) =
+            one(protocol).filter(|version| crate::mcp_local_rpc::valid_version_proposal(version))
+        else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        Some(version.to_owned())
+    } else {
+        None
+    };
     let session_name = hyper::header::HeaderName::from_static("mcp-session-id");
     let session_id = if headers.contains_key(&session_name) {
         let Some(id) = one(session_name).filter(|id| {
@@ -214,6 +221,13 @@ where
     } else {
         None
     };
+    // Once a session ID is present, only its actually negotiated legacy
+    // revision is supported. Omission is inferred from the exact session ID
+    // by LocalRpc; this does not authenticate or create a session.
+    if (delete_session || session_id.is_some()) && protocol.as_deref().is_some_and(|v| v != VERSION)
+    {
+        return empty(StatusCode::BAD_REQUEST);
+    }
     // DELETE carries only the validated session header. Reject any body and
     // route through the same authenticated application dispatcher as POST.
     if delete_session {
@@ -257,6 +271,18 @@ where
         return empty(StatusCode::BAD_REQUEST);
     };
     if !body.is_object() {
+        return empty(StatusCode::BAD_REQUEST);
+    }
+    // Before initialize completes the header (if present) is a proposal,
+    // not an already negotiated version. Accept only the matching proposal;
+    // LocalRpc returns the actually implemented legacy revision.
+    if body["method"] == "initialize" && session_id.is_none() {
+        if let Some(version) = protocol.as_deref()
+            && body["params"]["protocolVersion"].as_str() != Some(version)
+        {
+            return empty(StatusCode::BAD_REQUEST);
+        }
+    } else if protocol.as_deref().is_some_and(|v| v != VERSION) {
         return empty(StatusCode::BAD_REQUEST);
     }
     match handler(

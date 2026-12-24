@@ -5,6 +5,36 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub const VERSION: &str = "2025-11-25";
+/// Validate a date-shaped protocol *proposal*, not a support list. A valid
+/// but unsupported proposal may receive our actually implemented legacy
+/// revision as a counter-offer; aliases such as "latest" are not versions.
+pub fn valid_version_proposal(version: &str) -> bool {
+    let b = version.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, v)| i == 4 || i == 7 || v.is_ascii_digit())
+    {
+        return false;
+    }
+    // The ASCII/length check above makes these fixed offsets safe.
+    let year = version[..4].parse::<u16>().unwrap_or(0);
+    let month = version[5..7].parse::<u8>().unwrap_or(0);
+    let day = version[8..].parse::<u8>().unwrap_or(0);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    year != 0 && (1..=last).contains(&day)
+}
+
 const MAX_SESSIONS: usize = 32;
 const MAX_SESSIONS_PER_CLIENT: usize = 8;
 const MAX_TOOL_NAME: usize = 128;
@@ -77,7 +107,9 @@ impl LocalRpc {
                 return error(id, -32600, "Invalid initialization");
             }
             let p = &value["params"];
-            if !p["protocolVersion"].is_string()
+            if !p["protocolVersion"]
+                .as_str()
+                .is_some_and(valid_version_proposal)
                 || !p["capabilities"].is_object()
                 || !p["clientInfo"]["name"].is_string()
                 || !p["clientInfo"]["version"].is_string()
@@ -200,6 +232,36 @@ impl LocalRpc {
 mod tests {
     use super::*;
     use crate::mcp_local_auth::LocalAuth;
+
+    #[test]
+    fn calendar_version_proposal_is_not_support_or_arbitrary_alias() {
+        for version in [
+            "2024-11-05",
+            "2025-03-26",
+            "2025-06-18",
+            VERSION,
+            "2026-07-28",
+            "2000-02-29",
+        ] {
+            assert!(valid_version_proposal(version), "{version}");
+        }
+        for version in [
+            "",
+            "latest",
+            "2025-1-01",
+            "2025-11-25 ",
+            "2025-02-29",
+            "1900-02-29",
+            "0000-01-01",
+            "2025-13-01",
+            "2025-00-01",
+            "2025-04-31",
+            "2025-03-00",
+            "２０２５-11-25",
+        ] {
+            assert!(!valid_version_proposal(version), "{version}");
+        }
+    }
 
     #[test]
     fn one_client_cannot_exhaust_global_session_capacity() {
