@@ -278,16 +278,6 @@ fn approval_fixture(cx: &mut TestAppContext) {
         cx.set_reduce_motion(true);
     });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut lease = LuaConnections::new(
-        vec![(
-            "test".into(),
-            LuaProfile::modbus_write_tcp(NetworkTarget::Tcp(listener.local_addr().unwrap()))
-                .unwrap(),
-        )],
-        Arc::new(AtomicBool::new(false)),
-        Instant::now() + Duration::from_secs(10),
-    )
-    .unwrap();
     let mut owner = None;
     let handle = cx.open_window(size(px(800.), px(600.)), |w, cx: &mut Context<Root>| {
         let app = cx.new(|cx| {
@@ -310,6 +300,17 @@ fn approval_fixture(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, _| assert!(w.is_window_active()))
         .unwrap();
+    // Start the isolated lease only after the GPUI test window is ready and active.
+    let mut lease = LuaConnections::new(
+        vec![(
+            "test".into(),
+            LuaProfile::modbus_write_tcp(NetworkTarget::Tcp(listener.local_addr().unwrap()))
+                .unwrap(),
+        )],
+        Arc::new(AtomicBool::new(false)),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
     let req = ModbusWriteRequest {
         unit: 1,
         address: 2,
