@@ -5,7 +5,7 @@ use std::io;
 pub const MAX_IO: usize = 16 * 1024;
 pub const MAX_CHANNELS: usize = 16;
 pub const MAX_FRAME: usize = MAX_IO + 8;
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -52,6 +52,11 @@ pub const OPEN_ORDER: [Stage; 19] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Unverified,
+    CandidateChanged,
+    LibraryLoad,
+    AbiSymbolMissing,
+    AbiSymbolOwner,
+    RuntimeVersionMismatch,
     InvalidConfig,
     StageFailed(Stage),
     CleanupFailed { operation: Stage, cleanup: Stage },
@@ -381,6 +386,9 @@ impl<V: Vendor> Drop for Session<'_, V> {
 /// path, command string, permissions or safety/evidence assertions cross the pipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRequest {
+    /// Windows: expected version derived from the protected DLL's fixed
+    /// version resource. Unix: existing approved platform profile ID.
+    /// Neither is permission; the worker independently re-verifies identity.
     pub profile_id: u32,
     pub expected_digest: [u8; 32],
     /// Exact host-pinned platform file identity. Never logged.

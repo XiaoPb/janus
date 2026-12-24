@@ -132,6 +132,7 @@ pub use janus_core::diagnostic::{DriverDiagnostic, DriverStatus};
 pub enum VendorStage {
     Fallback,
     Discover,
+    DiscoverCheck(u8, u8),
     Launch,
     Open,
     Catalog,
@@ -147,6 +148,7 @@ impl VendorStage {
         match self {
             Self::Fallback => "fallback",
             Self::Discover => "discover",
+            Self::DiscoverCheck(..) => "discover_check",
             Self::Launch => "launch",
             Self::Open => "open",
             Self::Catalog => "catalog",
@@ -176,6 +178,35 @@ impl VendorStage {
             Self::Address => "address",
             Self::Channels => "channels",
         }
+    }
+}
+fn discovery_cause(n: u8) -> &'static str {
+    match n {
+        1 => "install_missing",
+        2 => "path_rejected",
+        3 => "acl_rejected",
+        4 => "install_io",
+        5 => "pe_invalid",
+        6 => "version_metadata_mismatch",
+        7 => "unsigned_dll",
+        8 => "authenticode_failed",
+        9 => "authenticode_close_failed",
+        10 => "publisher_unverified",
+        11 => "file_identity_changed",
+        12 => "ambiguous_install",
+        13 => "required_export_missing_or_invalid",
+        14 => "invalid_imports",
+        _ => "no_eligible_install",
+    }
+}
+fn discovery_source(n: u8) -> &'static str {
+    match n {
+        1 => "standard",
+        2 => "registry_official",
+        3 => "registry_uninstall",
+        4 => "registry_user_hint",
+        5 => "protected_install",
+        _ => "none",
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -216,20 +247,17 @@ impl std::fmt::Display for VendorReport {
                     11 => "install_rejected",
                     12 => "verification_timeout",
                     13 => "install_io",
+                    n @ 21..=34 => discovery_cause((n - 20) as u8),
                     _ => "no_eligible_install",
                 }
             )?,
-            VendorStage::Discover => write!(
+            VendorStage::Discover => write!(f, " source={}", discovery_source(self.detail as u8))?,
+            VendorStage::DiscoverCheck(cause, source) => write!(
                 f,
-                " source={}",
-                match self.detail {
-                    1 => "standard",
-                    2 => "registry_official",
-                    3 => "registry_uninstall",
-                    4 => "registry_user_hint",
-                    5 => "protected_install",
-                    _ => "none",
-                }
+                " cause={} source={} code=0x{:08X}",
+                discovery_cause(cause),
+                discovery_source(source),
+                self.detail
             )?,
             VendorStage::Channels => write!(
                 f,

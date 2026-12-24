@@ -42,12 +42,14 @@ pub(super) enum LocalPermission {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(super) enum Architecture {
     WindowsX64,
     Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(super) struct LibraryIdentity {
     pub architecture: Architecture,
     pub version: u32,
@@ -70,6 +72,7 @@ pub(super) struct DriverObservation<'a> {
     pub vendor: VendorService,
 }
 
+#[cfg(test)]
 pub(super) struct Attempt<'a> {
     pub original: &'a Identity,
     pub incident: &'a Incident,
@@ -89,6 +92,7 @@ pub(super) enum Denied {
     ProfileNotApproved,
 }
 
+#[cfg(test)]
 pub(super) struct ApprovedProfile {
     id: u32,
     library: LibraryIdentity,
@@ -103,6 +107,7 @@ pub(super) struct ApprovedProfile {
     dependency_reference: &'static str,
     file_version: [u16; 4],
 }
+#[cfg(test)]
 impl ApprovedProfile {
     fn matches(&self, library: LibraryIdentity, service: &str) -> bool {
         self.library.architecture == library.architecture
@@ -122,11 +127,14 @@ impl ApprovedProfile {
     }
 }
 
-// Never imply vendor endorsement: only the narrowly evaluated installed-only software profile is enabled.
+// Historical exact V9.80 fixture evidence, retained for tests only; actual
+// Windows discovery now verifies the protected official signed runtime rather
+// than screening on a static version list.
 // Never populate from preferences, environment, arbitrary paths or API input.
 // Known software ABI, not probe model. Only user-installed native library;
 // no SEGGER SDK or binary is distributed. Local V9.80 evaluation supports the
 // reference sequence; older probe models remain hardware-qualification pending.
+#[cfg(test)]
 static APPROVED: &[ApprovedProfile] = &[ApprovedProfile {
     id: 98000,
     library: LibraryIdentity {
@@ -149,9 +157,11 @@ static APPROVED: &[ApprovedProfile] = &[ApprovedProfile {
     file_version: [9, 80, 0, 0],
 }];
 
+#[cfg(test)]
 pub(super) fn profiles() -> &'static [ApprovedProfile] {
     APPROVED
 }
+#[cfg(test)]
 pub(super) fn profile_by_id(id: u32) -> Option<&'static ApprovedProfile> {
     let mut items = APPROVED.iter().filter(|p| {
         p.id == id
@@ -170,6 +180,7 @@ pub(super) fn profile_by_id(id: u32) -> Option<&'static ApprovedProfile> {
         Some(first)
     }
 }
+#[cfg(test)]
 impl ApprovedProfile {
     pub(super) fn id(&self) -> u32 {
         self.id
@@ -195,9 +206,11 @@ impl ApprovedProfile {
 /// Opaque decision, not a hardware reservation. The future caller must consume
 /// it once with an exclusive same-probe claim and recheck library identity at
 /// load time. A failed or ambiguous acquisition must not retry or fall back.
+#[cfg(test)]
 pub(super) struct Admission<'a> {
     profile: &'a ApprovedProfile,
 }
+#[cfg(test)]
 impl Admission<'_> {
     pub(super) fn profile_id(&self) -> u32 {
         self.profile.id
@@ -228,32 +241,66 @@ pub(super) fn initial_failure_eligible(incident: &Incident) -> bool {
     matches!(incident.io_kind, Some(ErrorKind::Other)) && incident.os_code.is_none()
 }
 
+#[cfg(test)]
 pub(super) fn evaluate(attempt: Attempt<'_>) -> Result<Admission<'static>, Denied> {
     evaluate_registry(attempt, APPROVED)
 }
 
+/// Hardware fallback conditions, independent of the prepared installed DLL.
+/// Caller retains a protected, publisher-verified candidate, and the worker
+/// must independently rediscover and validate the exact identity/digest/version.
+pub(super) fn validate_driver(
+    original: &Identity,
+    incident: &Incident,
+    released: ClaimRelease,
+    revalidated: &DriverObservation<'_>,
+    permission: LocalPermission,
+) -> Result<(), Denied> {
+    validate_driver_common(original, incident, released, revalidated, permission)?;
+    if !revalidated.service.eq_ignore_ascii_case("jlink") {
+        return Err(Denied::DriverNotVerified);
+    }
+    Ok(())
+}
+fn validate_driver_common(
+    original: &Identity,
+    incident: &Incident,
+    released: ClaimRelease,
+    revalidated: &DriverObservation<'_>,
+    permission: LocalPermission,
+) -> Result<(), Denied> {
+    if !initial_failure_eligible(incident) {
+        return Err(Denied::WrongFailure);
+    }
+    if released != ClaimRelease::Confirmed {
+        return Err(Denied::ClaimNotReleased);
+    }
+    if !original.exact_jlink() || original != revalidated.identity {
+        return Err(Denied::AmbiguousIdentity);
+    }
+    if !healthy_incompatible(revalidated.diagnostic)
+        || revalidated.service.is_empty()
+        || revalidated.vendor != VendorService::RecognizedSegger
+    {
+        return Err(Denied::DriverNotVerified);
+    }
+    if permission != LocalPermission::ExplicitLocalSelection {
+        return Err(Denied::PermissionNotGranted);
+    }
+    Ok(())
+}
+#[cfg(test)]
 fn evaluate_registry<'a>(
     attempt: Attempt<'_>,
     approved: &'a [ApprovedProfile],
 ) -> Result<Admission<'a>, Denied> {
-    if !initial_failure_eligible(attempt.incident) {
-        return Err(Denied::WrongFailure);
-    }
-    if attempt.released != ClaimRelease::Confirmed {
-        return Err(Denied::ClaimNotReleased);
-    }
-    if !attempt.original.exact_jlink() || attempt.original != attempt.revalidated.identity {
-        return Err(Denied::AmbiguousIdentity);
-    }
-    if !healthy_incompatible(attempt.revalidated.diagnostic)
-        || attempt.revalidated.service.is_empty()
-        || attempt.revalidated.vendor != VendorService::RecognizedSegger
-    {
-        return Err(Denied::DriverNotVerified);
-    }
-    if attempt.permission != LocalPermission::ExplicitLocalSelection {
-        return Err(Denied::PermissionNotGranted);
-    }
+    validate_driver_common(
+        attempt.original,
+        attempt.incident,
+        attempt.released,
+        &attempt.revalidated,
+        attempt.permission,
+    )?;
     let mut matches = approved
         .iter()
         .filter(|p| p.matches(attempt.installed, attempt.revalidated.service));

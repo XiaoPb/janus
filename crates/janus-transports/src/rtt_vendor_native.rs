@@ -5,10 +5,7 @@ use super::rtt_vendor_contract as wire;
 #[cfg(unix)]
 use super::rtt_vendor_unix as discovery;
 #[cfg(windows)]
-use super::{
-    rtt_vendor_discovery::windows_observation as discovery, rtt_vendor_policy as policy,
-    windows_driver,
-};
+use super::{rtt_vendor_discovery::windows_observation as discovery, windows_driver};
 #[cfg(unix)]
 use discovery::ProbeReservation;
 #[cfg(unix)]
@@ -209,8 +206,6 @@ impl NativeVendor {
     }
     fn verified_impl(request: &OpenRequest, fixture: bool) -> Result<Self, Error> {
         // No profile, no filesystem discovery, PnP probe or DLL execution.
-        #[cfg(windows)]
-        let profile = policy::profile_by_id(request.profile_id).ok_or(Error::Unverified)?;
         #[cfg(unix)]
         let profile = discovery::profile(request.profile_id).ok_or(Error::Unverified)?;
         if !request.config.valid() || !same_probe(request, fixture) {
@@ -218,14 +213,18 @@ impl NativeVendor {
         }
         let reservation = ProbeReservation::take(request.config.serial)?;
         #[cfg(windows)]
-        let guard =
-            discovery::prepare_vendor_profile(profile.file_version(), &profile.certificate())
-                .map_err(|_| Error::Unverified)?;
+        let guard = discovery::prepare_vendor_runtime()
+            .0
+            .map_err(|_| Error::CandidateChanged)?;
+        #[cfg(windows)]
+        if guard.runtime_version() != Some(request.profile_id) {
+            return Err(Error::CandidateChanged);
+        }
         #[cfg(unix)]
         let guard = discovery::prepare(profile, Some(request.expected_digest))
             .map_err(|_| Error::Unverified)?;
         #[cfg(windows)]
-        guard.revalidate().map_err(|_| Error::Unverified)?;
+        guard.revalidate().map_err(|_| Error::CandidateChanged)?;
         #[cfg(unix)]
         guard
             .verify_mapped_identity(guard.path())
@@ -238,13 +237,13 @@ impl NativeVendor {
         if !guard.sha256().eq_ignore_ascii_case(&expected)
             || guard.identity_key() != request.expected_file
         {
-            return Err(Error::Unverified);
+            return Err(Error::CandidateChanged);
         };
         // Actual Windows worker should restrict all later dynamic resolutions to
         // System32. The reviewed profile must prove the selected DLL works under
         // that restriction. Never search CWD/PATH or unsigned companion modules.
         #[cfg(windows)]
-        let lib = {
+        let (lib, module) = {
             reject_redirect()?;
             use windows::Win32::System::LibraryLoader::{
                 LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
@@ -252,7 +251,7 @@ impl NativeVendor {
             unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }
                 .map_err(|_| Error::Unverified)?;
             let lib = unsafe { Library::load_with_flags(guard.path(), 0x800) }
-                .map_err(|_| Error::Unverified)?;
+                .map_err(|_| Error::LibraryLoad)?;
             let raw = lib.into_raw();
             let lib = unsafe { Library::from_raw(raw) };
             let mut name = [0u16; 32768];
@@ -271,28 +270,51 @@ impl NativeVendor {
                     &name[..n],
                 )))
                 .map_err(|_| Error::Unverified)?;
-            lib
+            (lib, windows::Win32::Foundation::HMODULE(raw as *mut c_void))
         };
         #[cfg(unix)]
         let lib = discovery::load(&guard)?;
         macro_rules! sym {
             ($name:literal,$ty:ty) => {{
                 let symbol = *unsafe { lib.get::<$ty>(concat!($name, "\0").as_bytes()) }
-                    .map_err(|_| Error::Unverified)?;
+                    .map_err(|_| Error::AbiSymbolMissing)?;
                 #[cfg(unix)]
                 discovery::verify_symbol(&guard, symbol as *const c_void)?;
+                #[cfg(windows)]
+                {
+                    use windows::{
+                        Win32::{
+                            Foundation::HMODULE,
+                            System::LibraryLoader::{
+                                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+                            },
+                        },
+                        core::PCWSTR,
+                    };
+                    let mut actual = HMODULE::default();
+                    unsafe {
+                        GetModuleHandleExW(
+                            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            PCWSTR(symbol as *const u16),
+                            &mut actual,
+                        )
+                    }
+                    .map_err(|_| Error::AbiSymbolOwner)?;
+                    if actual != module {
+                        return Err(Error::AbiSymbolOwner);
+                    }
+                }
                 symbol
             }};
         }
         let version = sym!("JLINKARM_GetDLLVersion", Query);
         #[cfg(windows)]
-        let expected_version = profile.library().version;
+        let expected_version = request.profile_id;
         #[cfg(unix)]
         let expected_version = profile.version;
-        if unsafe { version() } != expected_version as i32 {
-            return Err(Error::Unverified);
-        };
-        Ok(Self {
+        let vendor = Self {
             exec: sym!("JLINKARM_ExecCommand", Cmd),
             select: sym!(
                 "JLINKARM_EMU_SelectByUSBSN",
@@ -326,7 +348,11 @@ impl NativeVendor {
             _guard: guard,
             _reservation: reservation,
             was_halted: None,
-        })
+        };
+        if unsafe { version() } != expected_version as i32 {
+            return Err(Error::RuntimeVersionMismatch);
+        }
+        Ok(vendor)
     }
 }
 impl Vendor for NativeVendor {

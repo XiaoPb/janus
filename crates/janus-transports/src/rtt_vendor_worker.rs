@@ -4,7 +4,7 @@
 use super::rtt_vendor_contract as wire;
 use std::io::{self, Read, Write};
 use wire::{Catalog, Config, Error, Frame, Opcode, OpenRequest, Session, Vendor};
-pub const HELLO: [u8; 16] = *b"JANUS-RTT-V3-001";
+pub const HELLO: [u8; 16] = *b"JANUS-RTT-V4-001";
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid RTT worker request")
 }
@@ -15,6 +15,11 @@ fn code(error: Error) -> i32 {
         Error::InvalidConfig | Error::InvalidCount | Error::InvalidCatalog => -1001,
         Error::DownDisabled => -1002,
         Error::Unverified => -1003,
+        Error::CandidateChanged => -3001,
+        Error::LibraryLoad => -3002,
+        Error::AbiSymbolMissing => -3003,
+        Error::AbiSymbolOwner => -3004,
+        Error::RuntimeVersionMismatch => -3005,
         Error::StageFailed(stage) => -2000 - i32::from(stage as u8),
         Error::CleanupFailed { .. } => -1005,
         _ => -1006,

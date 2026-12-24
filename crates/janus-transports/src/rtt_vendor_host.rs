@@ -105,17 +105,21 @@ struct VendorIo {
     next: usize,
     down: bool,
     id: janus_core::diagnostic::DiagnosticId,
+    version: u32,
     closed: bool,
 }
 impl VendorIo {
     fn report(&self, stage: VendorStage, started: Instant, success: bool) {
+        self.report_detail(stage, started, success, 0);
+    }
+    fn report_detail(&self, stage: VendorStage, started: Instant, success: bool, detail: u32) {
         vendor_report(VendorReport {
             id: self.id,
             stage,
             success,
             elapsed_ms: started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
-            version: 98000,
-            detail: 0,
+            version: self.version,
+            detail,
             source: None,
         })
     }
@@ -289,52 +293,70 @@ fn open(
                     source: Some(incident),
                 });
             }
-            let mut candidate = None;
-            for profile in policy::profiles() {
-                if let Ok(guard) = discovery::prepare_vendor_profile(
-                    profile.file_version(),
-                    &profile.certificate(),
-                ) {
-                    let Some(hash) = digest(guard.sha256()) else {
-                        continue;
+            if !explicit {
+                policy::validate_driver(
+                    &identity,
+                    &incident,
+                    policy::ClaimRelease::Confirmed,
+                    &policy::DriverObservation {
+                        identity: &identity,
+                        diagnostic: observed.expect("validated driver"),
+                        service: "jlink",
+                        vendor: policy::VendorService::RecognizedSegger,
+                    },
+                    policy::LocalPermission::ExplicitLocalSelection,
+                )
+                .map_err(|_| rejected())?;
+            }
+            let (result, reports) = discovery::prepare_vendor_runtime();
+            match result {
+                Ok(guard) => {
+                    let hash = digest(guard.sha256())
+                        .ok_or_else(|| err(VendorStage::Discover, Reason::Integrity))?;
+                    let version = guard
+                        .runtime_version()
+                        .ok_or_else(|| err(VendorStage::Discover, Reason::Mismatch))?;
+                    let source = match guard.source() {
+                        discovery::DiscoverySource::Standard => 1,
+                        discovery::DiscoverySource::RegistryOfficial => 2,
+                        discovery::DiscoverySource::RegistryUninstall => 3,
+                        discovery::DiscoverySource::RegistryUser => 4,
                     };
-                    let admitted = if explicit {
-                        Some(profile.id())
-                    } else {
-                        policy::evaluate(policy::Attempt {
-                            original: &identity,
-                            incident: &incident,
-                            released: policy::ClaimRelease::Confirmed,
-                            revalidated: policy::DriverObservation {
-                                identity: &identity,
-                                diagnostic: observed.expect("validated driver"),
-                                service: "jlink",
-                                vendor: policy::VendorService::RecognizedSegger,
-                            },
-                            permission: policy::LocalPermission::ExplicitLocalSelection,
-                            installed: policy::LibraryIdentity {
-                                sha256: hash,
-                                ..profile.library()
-                            },
-                        })
-                        .ok()
-                        .map(|a| a.profile_id())
-                    };
-                    if let Some(id) = admitted {
-                        if candidate.is_some() {
-                            return Err(err(VendorStage::Discover, Reason::Conflict));
-                        }
-                        let source = match guard.source() {
+                    (Some((version, hash, guard, source)), 0, Reason::Unavailable)
+                }
+                Err(error) => {
+                    use discovery::RejectCause as C;
+                    for report in reports {
+                        let source = match report.source {
                             discovery::DiscoverySource::Standard => 1,
                             discovery::DiscoverySource::RegistryOfficial => 2,
                             discovery::DiscoverySource::RegistryUninstall => 3,
                             discovery::DiscoverySource::RegistryUser => 4,
                         };
-                        candidate = Some((id, hash, guard, source));
+                        vendor_report(VendorReport {
+                            id: incident.id,
+                            stage: VendorStage::DiscoverCheck(report.rejection.cause as u8, source),
+                            success: false,
+                            elapsed_ms: start.elapsed().as_millis().min(u128::from(u32::MAX))
+                                as u32,
+                            version: report.rejection.version,
+                            detail: report.rejection.code,
+                            source: None,
+                        });
                     }
+                    let failure = discovery::classify(&error, C::Io);
+                    let reason = match failure.cause {
+                        C::Missing => Reason::Unavailable,
+                        C::Acl => Reason::PermissionDenied,
+                        C::Io => Reason::Io,
+                        C::Version => Reason::Mismatch,
+                        C::Conflict => Reason::Conflict,
+                        C::Exports | C::Imports => Reason::Unsupported,
+                        _ => Reason::Integrity,
+                    };
+                    (None, 20 + failure.cause as u32, reason)
                 }
             }
-            (candidate, 0, Reason::Unavailable)
         };
         #[cfg(unix)]
         let (candidate, failure_detail, failure_reason) = {
@@ -378,7 +400,15 @@ fn open(
                 detail: failure_detail,
                 source: None,
             });
-            return Err(err(VendorStage::Discover, failure_reason));
+            let mut error = err(VendorStage::Discover, failure_reason);
+            #[cfg(windows)]
+            if let TransportError::Diagnosed { message, .. } = &mut error {
+                *message = format!(
+                    "SEGGER RTT: discover ({})",
+                    discovery_cause(failure_detail.saturating_sub(20) as u8)
+                );
+            }
+            return Err(error);
         };
         vendor_report(VendorReport {
             id: incident.id,
@@ -453,6 +483,7 @@ fn open(
             next: 0,
             down: !inspect_only && config.down.is_some(),
             id: incident.id,
+            version: profile_id,
             closed: false,
         };
         io.report(VendorStage::Launch, start, true);
@@ -467,11 +498,18 @@ fn open(
             .process
             .call(wire::Opcode::Open, payload, NATIVE_OPEN_TIMEOUT)
             .map_err(|e| call_error(VendorStage::Open, e))?;
-        io.report(VendorStage::Open, start, reply.payload.first() == Some(&0));
-        if reply.payload.first() != Some(&0) {
+        if reply.payload.first() == Some(&0) {
+            io.report(VendorStage::Open, start, true);
+        } else {
             let code = i32::from_le_bytes(reply.payload[1..].try_into().unwrap());
+            io.report_detail(VendorStage::Open, start, false, code as u32);
             if (-2016..=-2000).contains(&code) {
-                io.report(VendorStage::Phase((-2000 - code) as u8), start, false);
+                io.report_detail(
+                    VendorStage::Phase((-2000 - code) as u8),
+                    start,
+                    false,
+                    code as u32,
+                );
             }
             let terminal = io.process.finish(CLOSE_TIMEOUT);
             io.closed = true;
@@ -482,7 +520,35 @@ fn open(
             } else if let Some(claim) = io.claim.take() {
                 claim.quarantine();
             }
-            return Err(err(VendorStage::Open, Reason::Failed));
+            let (stage, reason, label) = match code {
+                -3001 => (
+                    VendorStage::Discover,
+                    Reason::Integrity,
+                    "installed_dll_changed",
+                ),
+                -3002 => (VendorStage::Open, Reason::Unavailable, "dll_load_failed"),
+                -3003 => (
+                    VendorStage::Open,
+                    Reason::Unsupported,
+                    "required_api_missing",
+                ),
+                -3004 => (VendorStage::Open, Reason::Integrity, "api_mapping_mismatch"),
+                -3005 => (
+                    VendorStage::Open,
+                    Reason::Mismatch,
+                    "dll_runtime_version_mismatch",
+                ),
+                n if (-2016..=-2000).contains(&n) => {
+                    let stage = VendorStage::Phase((-2000 - n) as u8);
+                    (stage, Reason::Failed, stage.label())
+                }
+                _ => (VendorStage::Open, Reason::Failed, "open_failed"),
+            };
+            let mut error = err(stage, reason);
+            if let TransportError::Diagnosed { message, .. } = &mut error {
+                *message = format!("SEGGER RTT: {label} ({})", reason.label());
+            }
+            return Err(error);
         }
         if cancelled() {
             io.close()?;
