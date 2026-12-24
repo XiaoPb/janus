@@ -2,6 +2,8 @@
 
 ## Access and permission levels
 
+The resident Streamable HTTP endpoint implements MCP 2025-11-25. A valid different initialize-version proposal can receive that actual supported version as a counter-offer; the client must accept it before use. After initialization, an explicit MCP-Protocol-Version header must match the negotiated version; an omitted header is inferred only from an identified session. Invalid/mismatching versions and unauthenticated/foreign sessions are rejected. The existing stdio adapter separately implements its modern 2026-07-28 path; its legacy path remains subject to the existing explicit configuration and authorization. These checks do not extend the tool or device permissions. Serial open tools accept a nonzero unsigned 32-bit baud rate (1–4294967295); actual driver/peer support and exact acknowledgement/readback still determine success.
+
 Start **Settings → MCP** in the running Janus desktop app. The listener is off on first use and restores its last on/off setting on restart; it uses Streamable HTTP at `http://127.0.0.1:37387/mcp`, not stdio. It rejects external and browser-origin traffic. Janus saves only token verifiers, trust dates and permission settings in the local user profile. It does not save live device sessions or MQTT credentials for MCP. The MCP client may send tool results to its model provider; grant only the data you intend to share.
 
 | Level | Capabilities |

@@ -27,3 +27,7 @@ Both processes validate physical file identity and SHA256, and the runtime libra
 - v0.6.7 POSIX 未使用真实 Linux/macOS 原厂库或 USB 探针，故为实验性支持。未来实测须经用户授权，使用可确认探针身份和固件的台架，明确 PING/PONG、二进制数据、通道、关闭/重连及丢帧指标；不可将软件测试等同硬件验收。
 
 Software-level tests are not hardware acceptance. Real Linux/macOS official libraries, USB probing and physical RTT have not been validated. Prior Windows validation concerns v0.6.6 Software 9.80 only; older hardware remains unverified. Future physical acceptance should use explicitly authorized fixtures with exact probe identity and compare sequence/drop counters, read/write and closure.
+
+## v0.6.8 compatibility update
+
+The fixed 9.80 profile described above is historical. New POSIX discovery selects a protected official alias or unambiguous versioned installation, with the same Linux ELF/root ownership and macOS real code-signing/ACL/dependency checks and same-file identity/digest on both parent and Worker. When a protected physical standard directory has no reliable version hint, the isolated Worker validates the actual positive GetDLLVersion before selecting/opening the probe; known hints must match. V5 is the private Worker protocol, not an external vendor or MCP wire version. Real POSIX hardware/library acceptance is still unverified.

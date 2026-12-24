@@ -52,7 +52,7 @@
 
 ### 串口、BLE、TCP 和 MQTT
 
-- 串口：`dev:configure_serial({baud_rate=115200, data_bits=8, parity="none", stop_bits=1})` 仅适用于本轮主动建立并授予写权限的串口，参数以驱动读回确认才算成功。校验支持 `none`、`odd`、`even`，不可更换串口或改写用户配置。 可选 `flow_control="none" | "xon_xoff" | "rts_cts"`；省略保持当前已应用流控（旧四字段调用与返回格式兼容），显式 `none` 才关闭流控。RTS/CTS 下不可手动 RTS。
+- 串口：`dev:configure_serial({baud_rate=115200, data_bits=8, parity="none", stop_bits=1})` 仅适用于本轮主动建立并授予写权限的串口，波特率为非零 u32（1–4294967295），实际驱动支持并回读匹配才视为成功，不代表所有硬件支持全部速率。校验支持 `none`、`odd`、`even`，不可更换串口或改写用户配置。 可选 `flow_control="none" | "xon_xoff" | "rts_cts"`；省略保持当前已应用流控（旧四字段调用与返回格式兼容），显式 `none` 才关闭流控。RTS/CTS 下不可手动 RTS。
 - BLE：`dev:services()` 返回当前会话已发现的服务、特征和通知/写入能力。发现列表不等同权限；`dev:write_char({service_uuid=...,characteristic_uuid=...}, bytes)` 只允许写入已授权 TX，读取服务需要读权限。默认或指定 `opts.mode="auto"` 使用会话已配置的响应模式，也可选 `with_response` 或 `without_response`。目标不支持指定模式时直接失败，不静默切换。`dev:next_notification({timeout_ms=...})` 读取授权 RX 的一条原始通知，返回 `bytes`、服务和特征 UUID、接收时间。
 - BLE 主动读取：Windows 上，本轮通过授权别名新建并授予读权限的 BLE 会话，可用 `dev:read_char({service_uuid=..., characteristic_uuid=...}[, opts])` 读取已冻结、可读的 RX 特征。两个 UUID 均需完整，可带连字符。对不具备条件的路径返回拒绝或不支持；不允许改读其他特征、借用 Janus 已连接的设备或仅凭写权限读取。成功返回原始字节串，允许为空；`opts.timeout_ms` 接受 1–600000 的整数，默认 1000 毫秒；单次实际等待取请求值、15 秒和本轮剩余时间中的最短值。若上一笔超时的系统读取仍在收尾，下一次读取可能暂不可用。读取结果只返回给调用者，不作为通知、普通 RX、日志、协议输入或收发计数。
 - BLE 动态通知：在自动化的「参数」中填写 `ble_notify_alias=ble:实际别名`、`ble_notify_service_uuid=完整服务UUID`、`ble_notify_characteristic_uuid=完整特征UUID`（每项一行），再为该别名勾选「读取」并启动。修改参数会清除授权。仅可用于本轮新开的、用户指定的额外通知特征；主 RX 不受影响，借用设备及其他路径没有权限。用 `dev:subscribe_notifications(path[,opts])` 订阅、`dev:next_secondary_notification(path[,opts])` 收一条原始字节（超时返回 nil）、`dev:unsubscribe_notifications(path)` 取消。三个接口使用同一完整 UUID 对象。超时整数 1–15000 毫秒，默认 1000；每轮每设备一个额外订阅，停止运行或断开即释放。额外通知不写入主协议、日志和计数。
