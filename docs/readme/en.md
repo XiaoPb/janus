@@ -2,13 +2,14 @@
 <h1 align="center">Janus</h1>
 <p align="center"><strong>Connect devices, exchange data, and view live waveforms.</strong></p>
 <p align="center">
-  <a href="https://github.com/XiaoPb/janus/releases"><img src="https://img.shields.io/github/v/release/XiaoPb/janus?label=version&color=c2410c" alt="Latest release"></a>
+  <a href="https://github.com/XiaoPb/janus/releases/latest"><img src="https://img.shields.io/github/v/release/XiaoPb/janus?label=version&color=c2410c" alt="Latest release"></a>
   <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub stars"></a>
   <a href="../upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="Target platforms: Windows, macOS, Linux"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 license"></a>
-  <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml"><img src="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml/badge.svg" alt="Desktop CI status"></a>
+  <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml?query=branch%3Amaster+event%3Apush"><img src="https://img.shields.io/github/actions/workflow/status/XiaoPb/janus/desktop.yml?branch=master&event=push&label=Main%20CI" alt="Main CI status"></a>
   <a href="https://afdian.com/a/xiaopb"><img src="https://img.shields.io/badge/Afdian-Support%20Janus-946CE6" alt="Support Janus on Afdian"></a>
 </p>
+<p align="center"><sub>Main CI reflects actual master push status; cancellation due to macOS hosted runner capacity may also appear red. Releases are published only after release gates pass; the <a href="https://github.com/XiaoPb/janus/releases/latest">latest release</a> includes signed checksum manifests.</sub></p>
 
 <p align="center"><a href="../../README.md">简体中文</a> · English</p>
 

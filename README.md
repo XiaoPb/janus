@@ -2,13 +2,14 @@
 <h1 align="center">Janus</h1>
 <p align="center"><strong>连接设备，收发数据，查看实时波形。</strong></p>
 <p align="center">
-  <a href="https://github.com/XiaoPb/janus/releases"><img src="https://img.shields.io/github/v/release/XiaoPb/janus?label=version&color=c2410c" alt="Latest release"></a>
+  <a href="https://github.com/XiaoPb/janus/releases/latest"><img src="https://img.shields.io/github/v/release/XiaoPb/janus?label=version&color=c2410c" alt="Latest release"></a>
   <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub 星标数"></a>
   <a href="docs/upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="目标平台：Windows、macOS、Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 许可证"></a>
-  <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml"><img src="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml/badge.svg" alt="桌面 CI 状态"></a>
+  <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml?query=branch%3Amaster+event%3Apush"><img src="https://img.shields.io/github/actions/workflow/status/XiaoPb/janus/desktop.yml?branch=master&event=push&label=Main%20CI" alt="主线 CI 状态"></a>
   <a href="https://afdian.com/a/xiaopb"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E6%94%AF%E6%8C%81%20Janus-946CE6" alt="在爱发电支持 Janus"></a>
 </p>
+<p align="center"><sub>Main CI 显示 master push 的实际状态：macOS 托管 Runner 资源不足导致取消时，也可能显示红色。正式发行仅在发布门禁通过后公开；<a href="https://github.com/XiaoPb/janus/releases/latest">最新正式发行</a>提供已签名校验清单。</sub></p>
 
 <p align="center">简体中文 · <a href="docs/readme/en.md">English</a></p>
 
