@@ -517,7 +517,7 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
             | Command::ConfigureSerialFraming(id, _)
             | Command::SetSerialLine(id, _)
             | Command::ReadSerialLines(id) => out.completed(id, Err(failure)),
-            Command::ResetRtt(_, _) => {
+            Command::ResetRtt(_, _, _) => {
                 return Err(io::Error::other("RTT reset unavailable for MQTT"));
             }
             Command::Close => return Ok(()),
@@ -1186,7 +1186,7 @@ async fn exchange(
                     result?;
                     outbound = Instant::now();
                 }
-                Ok(Command::ResetRtt(_, _)) => {
+                Ok(Command::ResetRtt(_, _, _)) => {
                     return Err(io::Error::new(
                         ErrorKind::Unsupported,
                         "RTT reset unavailable for MQTT",

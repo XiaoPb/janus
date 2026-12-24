@@ -62,7 +62,7 @@ mod rtt_vendor_worker;
 mod windows_driver;
 use crate::{
     TransportError,
-    session::{Boundary, Capabilities, Command, Output, Route, Session},
+    session::{Boundary, Capabilities, Command, Output, Route, RttResetMethod, Session},
 };
 use probe_rs::{
     Permissions,
@@ -75,7 +75,10 @@ use std::{
     collections::HashSet,
     io::Read,
     path::PathBuf,
-    sync::{Arc, LazyLock, OnceLock},
+    sync::{
+        Arc, LazyLock, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -708,6 +711,21 @@ fn io_error(e: impl std::fmt::Display) -> TransportError {
 }
 
 pub fn into_session(config: Config) -> (Session, Arc<OnceLock<Catalog>>) {
+    into_session_inner(config, None)
+}
+
+/// Internal local reset reconnect path only. It does not initiate a reset.
+pub fn into_reconnect_session(
+    config: Config,
+    cancelled: Arc<AtomicBool>,
+) -> (Session, Arc<OnceLock<Catalog>>) {
+    into_session_inner(config, Some(Arc::downgrade(&cancelled)))
+}
+
+fn into_session_inner(
+    config: Config,
+    reconnect_cancel: Option<Weak<AtomicBool>>,
+) -> (Session, Arc<OnceLock<Catalog>>) {
     let cache = Arc::new(OnceLock::new());
     let worker_cache = Arc::clone(&cache);
     let session = Session::new(
@@ -717,7 +735,15 @@ pub fn into_session(config: Config) -> (Session, Arc<OnceLock<Catalog>>) {
             tx: Route::Default,
             topics: false,
         },
-        move |commands, out| run(&config, &worker_cache, commands, out),
+        move |commands, out| {
+            run(
+                &config,
+                &worker_cache,
+                commands,
+                out,
+                reconnect_cancel.clone(),
+            )
+        },
     );
     (session, cache)
 }
@@ -814,12 +840,100 @@ fn selected_ups(
     Ok(result)
 }
 
+// Firmware can expose the RTT identifier before its selected rings are initialized.
+/// A successful sample is complete and stable across two metadata-only reads.
+const RECONNECT_CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
+const RECONNECT_CATALOG_INTERVAL: Duration = Duration::from_millis(20);
+
+fn wait_reconnect_catalog<T>(
+    primary: Option<u8>,
+    extra: &[u8],
+    down: Option<u8>,
+    mut cancelled: impl FnMut() -> bool,
+    mut expired: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+    mut read: impl FnMut() -> std::result::Result<Option<(T, Catalog)>, MetadataFailure>,
+) -> std::result::Result<(T, Catalog), MetadataFailure> {
+    let mut previous: Option<Catalog> = None;
+    let cancelled_error = || {
+        MetadataFailure::Fatal(TransportError::Io(
+            std::io::ErrorKind::Interrupted,
+            "RTT reconnect cancelled".into(),
+        ))
+    };
+    let timeout_error = || {
+        MetadataFailure::Fatal(TransportError::Io(
+            std::io::ErrorKind::TimedOut,
+            "RTT control block or selected channels did not become ready after reset".into(),
+        ))
+    };
+    loop {
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        if expired() {
+            return Err(timeout_error());
+        }
+        let sample = read();
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        if expired() {
+            return Err(timeout_error());
+        }
+        if let Some((value, catalog)) = sample?
+            && selected_ups(&catalog.up, primary, extra).is_ok()
+            && channel_index(&catalog.down, down).is_ok()
+        {
+            if previous.as_ref().is_some_and(|old| {
+                old.address == catalog.address && old.up == catalog.up && old.down == catalog.down
+            }) {
+                return Ok((value, catalog));
+            }
+            previous = Some(catalog);
+        } else {
+            previous = None;
+        }
+        pause();
+    }
+}
+
+fn reconnect_open_guard(cancel: &Weak<AtomicBool>, closing: bool) -> Result<Arc<AtomicBool>> {
+    cancel
+        .upgrade()
+        .filter(|flag| !closing && !flag.load(Ordering::Acquire))
+        .ok_or_else(|| {
+            TransportError::Io(
+                std::io::ErrorKind::Interrupted,
+                "RTT reconnect cancelled".into(),
+            )
+        })
+}
+
 fn run(
     config: &Config,
     cache: &OnceLock<Catalog>,
     commands: flume::Receiver<Command>,
     out: Output,
+    reconnect_cancel: Option<Weak<AtomicBool>>,
 ) -> Result<()> {
+    if let Some(cancelled) = &reconnect_cancel {
+        // The reconnect intent must stay on the exact resolved probe-rs target.
+        if config.backend != Backend::ProbeRs
+            || config.allow_vendor_fallback
+            || !matches!(config.location, Location::Address(_))
+            || config
+                .probe
+                .serial
+                .as_ref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(TransportError::Unsupported);
+        }
+        // A dead owner must not open anything; ownership is held only while
+        // establishing this connection, never in the long-running driver.
+        drop(reconnect_open_guard(cancelled, out.is_closing())?);
+    }
     if config.up.is_none() && config.additional_up.is_empty() && config.down.is_none() {
         return Err(invalid("at least one RTT channel is required"));
     }
@@ -838,43 +952,78 @@ fn run(
         #[allow(unreachable_code)]
         return Err(TransportError::Unsupported);
     }
+    let reset_out = out.clone();
     let mut transfer = Some((commands, out));
-    let result = with_rtt(config, |core, rtt, catalog| {
-        let (commands, out) = transfer.take().expect("single RTT connection");
-        let up = selected_ups(&catalog.up, config.up, &config.additional_up)?;
-        let down = channel_index(&catalog.down, config.down)?;
-        // This path has positively attached through probe-rs. A serial is
-        // required for exact physical-probe identity after releasing the claim.
-        let reconnect = config
-            .probe
-            .serial
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|_| {
-                let mut reconnect = config.clone();
-                reconnect.backend = Backend::ProbeRs;
-                reconnect.allow_vendor_fallback = false;
-                reconnect.location = Location::Address(catalog.address);
-                reconnect
-            });
-        let _ = cache.set(catalog);
-        if let Some(reconnect) = reconnect {
-            out.opened_rtt_reset_capable(reconnect);
-        } else {
-            out.opened();
-        }
-        pump(
-            &mut Native {
-                core,
-                rtt,
-                up,
-                next_up: 0,
-                down,
+    let result = (|| {
+        let addr = validated_rtt_address(config)?;
+        let owner = claim_probe(config)?;
+        let (exit, hardware) = with_rtt_claimed(
+            config,
+            addr,
+            &owner,
+            reconnect_cancel.as_ref().map(|c| (c, &reset_out)),
+            |core, rtt, catalog, hardware| {
+                let (commands, out) = transfer.take().expect("single RTT connection");
+                if let Some(cancelled) = &reconnect_cancel {
+                    drop(reconnect_open_guard(cancelled, out.is_closing())?);
+                }
+                let up = selected_ups(&catalog.up, config.up, &config.additional_up)?;
+                let down = channel_index(&catalog.down, config.down)?;
+                // Only an actual probe-rs attachment with exact serial identity
+                // supplies capability. Native/Bridge never use this path.
+                let reconnect = config
+                    .probe
+                    .serial
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|_| {
+                        let mut reconnect = config.clone();
+                        reconnect.backend = Backend::ProbeRs;
+                        reconnect.allow_vendor_fallback = false;
+                        reconnect.location = Location::Address(catalog.address);
+                        reconnect
+                    });
+                let _ = cache.set(catalog);
+                if let Some(reconnect) = reconnect {
+                    out.opened_rtt_reset_capable(reconnect, hardware.is_some());
+                } else {
+                    out.opened();
+                }
+                let exit = pump_control(
+                    &mut Native {
+                        core,
+                        rtt,
+                        up,
+                        next_up: 0,
+                        down,
+                    },
+                    commands,
+                    out,
+                    true,
+                )?;
+                Ok((exit, hardware))
             },
-            commands,
-            out,
-        )
-    });
+        )?;
+        // The old Native, RTT metadata and probe-rs SDK Session have been
+        // dropped on return from with_rtt_claimed. Keep the exact Janus Claim
+        // until the separately opened probe-reset request has also closed.
+        if let PumpExit::HardwareReset { id, deadline } = exit {
+            hardware_reset_after_drop(
+                &reset_out,
+                id,
+                deadline,
+                || {
+                    open_hardware_reset_probe(
+                        config,
+                        &owner,
+                        hardware.ok_or(TransportError::Unsupported)?,
+                    )
+                },
+                |probe| probe.target_reset().map_err(|error| io_error(error)),
+            )?;
+        }
+        Ok(())
+    })();
     #[cfg(all(windows, feature = "rtt-vendor-native"))]
     if let (Err(error), Some((commands, out))) = (&result, transfer) {
         if out.is_closing() {
@@ -1625,10 +1774,7 @@ fn set_jlink_attached_rate(
     Ok(reported)
 }
 
-fn with_rtt<T>(
-    config: &Config,
-    run: impl FnOnce(probe_rs::Core<'_>, Rtt, Catalog) -> Result<T>,
-) -> Result<T> {
+fn validated_rtt_address(config: &Config) -> Result<Option<u64>> {
     if config.chip.trim().is_empty() {
         return Err(invalid("target chip is required"));
     }
@@ -1644,7 +1790,11 @@ fn with_rtt<T>(
         "RTT resolved control block {addr:x?}, target {}, core {}",
         config.chip, config.core
     );
-    let _owner = Claim::take(&config.probe).map_err(|error| {
+    Ok(addr)
+}
+
+fn claim_probe(config: &Config) -> Result<Claim> {
+    Claim::take(&config.probe).map_err(|error| {
         let incident = Incident::new(
             Domain::Rtt,
             Operation::ProbeOpen,
@@ -1663,9 +1813,10 @@ fn with_rtt<T>(
             incident,
             message: error.to_string(),
         }
-    })?;
-    let lister = Lister::new();
-    let probes = lister.list_all();
+    })
+}
+
+fn exact_probe<'a>(config: &Config, probes: &'a [DebugProbeInfo]) -> Result<&'a DebugProbeInfo> {
     let mut matches = probes.iter().filter(|p| ProbeId::from(*p) == config.probe);
     let Some(info) = matches.next() else {
         return Err(failed_probe_selection(
@@ -1681,8 +1832,12 @@ fn with_rtt<T>(
             "selected USB probe identity is ambiguous",
         ));
     }
+    Ok(info)
+}
+
+fn open_selected_probe(config: &Config, info: &DebugProbeInfo) -> Result<probe_rs::probe::Probe> {
     let driver = preflight_driver(&config.probe, true);
-    let mut probe = info.open().map_err(|e| {
+    info.open().map_err(|e| {
         typed_probe_error(
             &config.probe,
             Operation::ProbeOpen,
@@ -1690,7 +1845,177 @@ fn with_rtt<T>(
             format!("open failed: open probe: {e}"),
             driver,
         )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardwareResetProbe {
+    JLink,
+    StLink,
+}
+
+/// Positive concrete factory proof from the successful probe-rs selection.
+/// The API does not establish reset-wire continuity or actual target reboot.
+/// CMSIS-DAP's ResetResponse status/execute are discarded by probe-rs 0.32.0
+/// and can represent a vendor-specific sequence; do not offer it as pin reset.
+fn hardware_reset_probe(info: &DebugProbeInfo) -> Option<HardwareResetProbe> {
+    if info.is_probe_type::<probe_rs::probe::jlink::JLinkFactory>() {
+        Some(HardwareResetProbe::JLink)
+    } else if info.is_probe_type::<probe_rs::probe::stlink::StLinkFactory>() {
+        Some(HardwareResetProbe::StLink)
+    } else {
+        None
+    }
+}
+
+fn open_hardware_reset_probe(
+    config: &Config,
+    owner: &Claim,
+    expected: HardwareResetProbe,
+) -> Result<probe_rs::probe::Probe> {
+    if owner.0 != config.probe
+        || !config
+            .probe
+            .serial
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(TransportError::Unsupported);
+    }
+    let probes = Lister::new().list_all();
+    let info = exact_probe(config, &probes)?;
+    if hardware_reset_probe(info) != Some(expected) {
+        return Err(TransportError::Unsupported);
+    }
+    // Raw probe open only. No attach, no target writes except the one explicit
+    // reset request, no alternate device or backend, and no erase permissions.
+    open_selected_probe(config, info)
+}
+
+fn hardware_reset_after_drop<P>(
+    out: &Output,
+    id: crate::session::RequestId,
+    deadline: Instant,
+    prepare: impl FnOnce() -> Result<P>,
+    reset: impl FnOnce(&mut P) -> Result<()>,
+) -> Result<()> {
+    if !out.rtt_reset_can_issue(id, RttResetMethod::HardwarePin, deadline) {
+        return Ok(());
+    }
+    let mut probe = match prepare() {
+        Ok(probe) => probe,
+        Err(error) => {
+            out.fail_rtt_reset_before_issue(id, RttResetMethod::HardwarePin, error);
+            return Ok(());
+        }
+    };
+    if out.begin_rtt_reset(id, RttResetMethod::HardwarePin, deadline) {
+        out.finish_rtt_reset_call(id, reset(&mut probe));
+    }
+    Ok(())
+}
+
+/// Only a previously acknowledged and retired reset session uses this path.
+/// On the same ordinary fresh attach, validate and resample the pinned block,
+/// never scan or consume data. Fatal metadata and permission errors are not
+/// interpreted as firmware startup progress.
+fn resolve_reconnect_metadata(
+    core: &mut probe_rs::Core<'_>,
+    config: &Config,
+    addr: Option<u64>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    out: &Output,
+) -> std::result::Result<(Rtt, Catalog), MetadataFailure> {
+    use probe_rs::MemoryInterface;
+    let address = addr.ok_or_else(|| {
+        MetadataFailure::Fatal(invalid(
+            "RTT reconnect requires the original control block address",
+        ))
     })?;
+    let target = core.target();
+    let name = &target.cores[config.core].name;
+    let ram: Vec<_> = target
+        .memory_map
+        .iter()
+        .filter_map(|region| match region {
+            MemoryRegion::Ram(r) if !r.is_alias && r.cores.contains(name) => Some(r.range.clone()),
+            _ => None,
+        })
+        .collect();
+    let end = rtt_ram_end(&ram, address).ok_or_else(|| {
+        MetadataFailure::Fatal(invalid("RTT address is outside the selected core's RAM"))
+    })?;
+    wait_reconnect_catalog(
+        config.up,
+        &config.additional_up,
+        config.down,
+        || cancel.load(Ordering::Acquire) || out.is_closing(),
+        || Instant::now() >= deadline,
+        || {
+            std::thread::sleep(
+                RECONNECT_CATALOG_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            )
+        },
+        || {
+            let mut magic = [0; Rtt::RTT_ID.len()];
+            core.read(address, &mut magic)
+                .map_err(|error| metadata_error(address, error.into()))?;
+            if magic != Rtt::RTT_ID {
+                return Ok(None);
+            }
+            validate_rtt_extent(core, address, end)?;
+            let mut rtt = match Rtt::attach_at(core, address) {
+                Ok(rtt) => rtt,
+                Err(probe_rs::rtt::Error::ControlBlockNotFound) => return Ok(None),
+                Err(error) => return Err(metadata_error(address, error)),
+            };
+            let catalog = channel_catalog(&mut rtt);
+            Ok(Some((rtt, catalog)))
+        },
+    )
+}
+
+fn with_rtt<T>(
+    config: &Config,
+    run: impl FnOnce(probe_rs::Core<'_>, Rtt, Catalog) -> Result<T>,
+) -> Result<T> {
+    let addr = validated_rtt_address(config)?;
+    let owner = claim_probe(config)?;
+    with_rtt_claimed(config, addr, &owner, None, |core, rtt, catalog, _| {
+        run(core, rtt, catalog)
+    })
+}
+
+fn with_rtt_claimed<T>(
+    config: &Config,
+    addr: Option<u64>,
+    owner: &Claim,
+    reconnect: Option<(&Weak<AtomicBool>, &Output)>,
+    run: impl FnOnce(probe_rs::Core<'_>, Rtt, Catalog, Option<HardwareResetProbe>) -> Result<T>,
+) -> Result<T> {
+    debug_assert_eq!(owner.0, config.probe);
+    let reconnect = reconnect
+        .map(|(weak, out)| reconnect_open_guard(weak, out.is_closing()).map(|flag| (flag, out)))
+        .transpose()?;
+    let probes = Lister::new().list_all();
+    let info = exact_probe(config, &probes)?;
+    let hardware = hardware_reset_probe(info);
+    let verify_reconnect_open = || {
+        if reconnect
+            .as_ref()
+            .is_some_and(|(flag, out)| flag.load(Ordering::Acquire) || out.is_closing())
+        {
+            Err(TransportError::Io(
+                std::io::ErrorKind::Interrupted,
+                "RTT reconnect cancelled".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    verify_reconnect_open()?;
+    let mut probe = open_selected_probe(config, info)?;
     // The actual physical interface is selected only during normal attach.
     let jlink_swd = probe.get_name() == "J-Link" && probe.protocol() == Some(WireProtocol::Swd);
     let auto = config.speed_khz == 0;
@@ -1707,6 +2032,7 @@ fn with_rtt<T>(
     };
     #[cfg(test)]
     let attach_start = std::time::Instant::now();
+    verify_reconnect_open()?;
     let mut session = probe
         .attach(config.chip.trim(), Permissions::default())
         .map_err(|e| {
@@ -1723,6 +2049,16 @@ fn with_rtt<T>(
         "RTT target attach {:.3} ms",
         attach_start.elapsed().as_secs_f64() * 1000.
     );
+    // One shared deadline after the fresh ordinary attach, even if an Auto
+    // rate trial is retried for a genuine recoverable communication error.
+    let ready_deadline = Instant::now() + RECONNECT_CATALOG_TIMEOUT;
+    let resolve = |core: &mut probe_rs::Core<'_>, twice| {
+        if let Some((cancel, out)) = &reconnect {
+            resolve_reconnect_metadata(core, config, addr, ready_deadline, cancel, out)
+        } else {
+            resolve_metadata(core, config, addr, twice)
+        }
+    };
     let mut maximum = None;
     let (actual_speed_khz, (rtt, mut catalog)) = if jlink_swd && auto {
         #[cfg(test)]
@@ -1741,7 +2077,7 @@ fn with_rtt<T>(
             let mut core = session
                 .core(config.core)
                 .map_err(|e| MetadataFailure::Fatal(open_error(e)))?;
-            resolve_metadata(&mut core, config, addr, true)
+            resolve(&mut core, true)
         })?
     } else {
         let actual = if let Some(rate) = initial_speed {
@@ -1754,7 +2090,7 @@ fn with_rtt<T>(
         let mut core = session.core(config.core).map_err(open_error)?;
         (
             actual,
-            resolve_metadata(&mut core, config, addr, auto).map_err(MetadataFailure::into_error)?,
+            resolve(&mut core, auto).map_err(MetadataFailure::into_error)?,
         )
     };
     remember_address(config, catalog.address);
@@ -1766,8 +2102,21 @@ fn with_rtt<T>(
     };
     #[cfg(test)]
     eprintln!("RTT rate {:?} (post-attach={jlink_swd})", catalog.rate);
+    // Release the transient readiness owner before entering the live pump.
+    // The driver's closure retains only Weak, so a finished reset ticket can
+    // free its slot even while this fresh session remains connected.
+    drop(reconnect);
     let core = session.core(config.core).map_err(open_error)?;
-    run(core, rtt, catalog)
+    run(core, rtt, catalog, hardware)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpExit {
+    Closed,
+    HardwareReset {
+        id: crate::session::RequestId,
+        deadline: Instant,
+    },
 }
 
 fn pump(io: &mut impl ChannelIo, commands: flume::Receiver<Command>, out: Output) -> Result<()> {
@@ -1782,6 +2131,20 @@ fn pump_inner(
     out: Output,
     adaptive: bool,
 ) -> Result<()> {
+    // Non-reset-capable callers (including SEGGER Native and the physical A/B
+    // fixture) must never acquire a deferred hardware reset request.
+    match pump_control(io, commands, out, adaptive)? {
+        PumpExit::Closed => Ok(()),
+        PumpExit::HardwareReset { .. } => Err(TransportError::Unsupported),
+    }
+}
+
+fn pump_control(
+    io: &mut impl ChannelIo,
+    commands: flume::Receiver<Command>,
+    out: Output,
+    adaptive: bool,
+) -> Result<PumpExit> {
     let mut buf = [0; 4096];
     let mut active = false;
     let mut active_polls = 0;
@@ -1794,7 +2157,7 @@ fn pump_inner(
     loop {
         // Never drain an unbounded RX backlog ahead of a write or close.
         if out.is_closing() {
-            return Ok(());
+            return Ok(PumpExit::Closed);
         }
         let command = if pending.is_some() {
             Ok(None)
@@ -1810,15 +2173,20 @@ fn pump_inner(
             commands.recv_timeout(IDLE).map(Some)
         };
         match command {
-            Ok(Some(Command::Close)) | Err(flume::RecvTimeoutError::Disconnected) => return Ok(()),
-            Ok(Some(Command::ResetRtt(id, deadline))) => {
-                if out.begin_rtt_reset(id, deadline) {
+            Ok(Some(Command::Close)) | Err(flume::RecvTimeoutError::Disconnected) => {
+                return Ok(PumpExit::Closed);
+            }
+            Ok(Some(Command::ResetRtt(id, RttResetMethod::HardwarePin, deadline))) => {
+                return Ok(PumpExit::HardwareReset { id, deadline });
+            }
+            Ok(Some(Command::ResetRtt(id, RttResetMethod::System, deadline))) => {
+                if out.begin_rtt_reset(id, RttResetMethod::System, deadline) {
                     // A reset invalidates RTT metadata even if the API reports
                     // an error. Execute once and terminate old IO immediately.
                     let result = io.reset_target_once();
                     out.finish_rtt_reset_call(id, result);
                 }
-                return Ok(());
+                return Ok(PumpExit::Closed);
             }
             Ok(Some(Command::Send(id, request))) => {
                 if !io.can_write() {
@@ -2215,7 +2583,7 @@ mod tests {
                 topics: false,
             },
             move |commands, out| {
-                out.opened_rtt_reset_capable(config.clone());
+                out.opened_rtt_reset_capable(config.clone(), false);
                 pump(
                     &mut ResetFixtureIo {
                         calls: captured.clone(),
@@ -2229,6 +2597,242 @@ mod tests {
             },
         );
         (session, calls, entered_rx, leave_tx)
+    }
+
+    #[test]
+    fn hardware_reset_capability_uses_concrete_factory_not_display_name_or_firmware() {
+        use probe_rs::probe::{
+            cmsisdap::CmsisDapFactory, jlink::JLinkFactory, stlink::StLinkFactory,
+        };
+        let make = |factory: &'static dyn probe_rs::probe::ProbeFactory, serial: &str| {
+            DebugProbeInfo::new(
+                "arbitrary-fixture-label",
+                0x1366,
+                1,
+                Some(serial.into()),
+                factory,
+                Some(2),
+                false,
+            )
+        };
+        let jlink = make(&JLinkFactory, "synthetic-one");
+        assert_eq!(
+            hardware_reset_probe(&jlink),
+            Some(HardwareResetProbe::JLink)
+        );
+        let stlink = make(&StLinkFactory, "synthetic-one");
+        assert_eq!(
+            hardware_reset_probe(&stlink),
+            Some(HardwareResetProbe::StLink)
+        );
+        let dap = make(&CmsisDapFactory, "synthetic-one");
+        assert_eq!(hardware_reset_probe(&dap), None);
+        let cfg = Config {
+            backend: Backend::ProbeRs,
+            probe: ProbeId::from(&jlink),
+            chip: "fixture".into(),
+            core: 0,
+            speed_khz: 1000,
+            location: Location::Address(0x20000100),
+            up: Some(0),
+            additional_up: vec![],
+            down: None,
+            allow_vendor_fallback: false,
+        };
+        let others = [make(&JLinkFactory, "other-serial"), stlink, dap];
+        assert!(exact_probe(&cfg, &others).is_err());
+        let only = [make(&JLinkFactory, "synthetic-one")];
+        assert!(exact_probe(&cfg, &only).is_ok());
+        let ambiguous = [
+            make(&JLinkFactory, "synthetic-one"),
+            make(&JLinkFactory, "synthetic-one"),
+        ];
+        assert!(exact_probe(&cfg, &ambiguous).is_err());
+    }
+
+    #[derive(Clone, Copy)]
+    enum PinFixture {
+        Success,
+        Failure,
+        Cancel,
+        Expire,
+        OpenFailed,
+    }
+
+    struct FakeRawResetProbe(Arc<parking_lot::Mutex<Vec<&'static str>>>);
+    impl Drop for FakeRawResetProbe {
+        fn drop(&mut self) {
+            self.0.lock().push("raw_release");
+        }
+    }
+
+    #[test]
+    fn hardware_reset_runs_after_old_sdk_drop_under_same_claim_and_rechecks_final_gate() {
+        use crate::session::RttResetOutcome;
+        for scenario in [
+            PinFixture::Success,
+            PinFixture::Failure,
+            PinFixture::Cancel,
+            PinFixture::Expire,
+            PinFixture::OpenFailed,
+        ] {
+            let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let observed = calls.clone();
+            let (read_enter, reading) = flume::bounded(1);
+            let (release_read, read_release) = flume::bounded(1);
+            let (preparing, prepared) = flume::bounded(1);
+            let (release_prepare, prepare_release) = flume::bounded(1);
+            let config = Config {
+                backend: Backend::ProbeRs,
+                probe: ProbeId {
+                    vendor: 0x1366,
+                    product: 1,
+                    serial: Some("synthetic-pin-claim".into()),
+                    interface: Some(2),
+                    kind: "J-Link".into(),
+                },
+                chip: "fixture".into(),
+                core: 0,
+                speed_khz: 1000,
+                location: Location::Address(0x20000100),
+                up: Some(0),
+                additional_up: vec![],
+                down: None,
+                allow_vendor_fallback: false,
+            };
+            let exact = config.probe.clone();
+            let mut session = Session::new(
+                Capabilities {
+                    boundary: Boundary::Stream,
+                    rx: Route::Default,
+                    tx: Route::Default,
+                    topics: false,
+                },
+                move |commands, out| {
+                    let _claim = Claim::take(&config.probe)?;
+                    out.opened_rtt_reset_capable(config.clone(), true);
+                    let exit = pump_control(
+                        &mut ResetFixtureIo {
+                            calls: observed.clone(),
+                            entered: Some(read_enter.clone()),
+                            leave: read_release.clone(),
+                            result: ResetFixtureResult::Success,
+                        },
+                        commands,
+                        out.clone(),
+                        true,
+                    )?;
+                    let PumpExit::HardwareReset { id, deadline } = exit else {
+                        return Ok(());
+                    };
+                    // Old IO gone; exact claim still prevents another Janus owner.
+                    assert_eq!(observed.lock().as_slice(), ["read", "release"]);
+                    hardware_reset_after_drop(
+                        &out,
+                        id,
+                        deadline,
+                        || {
+                            assert!(Claim::take(&config.probe).is_err());
+                            observed.lock().push("raw_open");
+                            preparing.send(()).unwrap();
+                            prepare_release
+                                .recv_timeout(Duration::from_secs(5))
+                                .unwrap();
+                            if matches!(scenario, PinFixture::OpenFailed) {
+                                return Err(io_error("synthetic raw open failed"));
+                            }
+                            Ok(FakeRawResetProbe(observed.clone()))
+                        },
+                        |_| {
+                            assert!(Claim::take(&config.probe).is_err());
+                            observed.lock().push("hardware_pin");
+                            if matches!(scenario, PinFixture::Failure) {
+                                Err(io_error("synthetic reset USB failure"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                },
+            );
+            let events = session.take_events().unwrap();
+            let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.open().unwrap();
+            assert_eq!(next(), Event::Opening);
+            assert_eq!(next(), Event::Opened);
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+            let system = session
+                .rtt_reset_witness_for(RttResetMethod::System)
+                .unwrap();
+            let hardware = session
+                .rtt_reset_witness_for(RttResetMethod::HardwarePin)
+                .unwrap();
+            assert_eq!(system.method(), RttResetMethod::System);
+            assert_eq!(hardware.method(), RttResetMethod::HardwarePin);
+            let deadline = Instant::now()
+                + if matches!(scenario, PinFixture::Expire) {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(5)
+                };
+            let id = session.reset_rtt_if_idle(hardware, deadline).unwrap();
+            assert!(
+                session.reset_rtt_if_idle(system, deadline).is_err(),
+                "cannot replace an admitted method"
+            );
+            release_read.send(()).unwrap();
+            prepared.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                Claim::take(&exact).is_err(),
+                "claim covers raw re-open window"
+            );
+            if matches!(scenario, PinFixture::Cancel) {
+                session.close().unwrap();
+            }
+            if matches!(scenario, PinFixture::Expire) {
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    std::thread::park_timeout(remaining);
+                }
+            }
+            release_prepare.send(()).unwrap();
+            assert_eq!(next(), Event::Closing);
+            let Event::RttResetFinished {
+                request_id,
+                outcome,
+            } = next()
+            else {
+                panic!("expected typed reset receipt")
+            };
+            assert_eq!(request_id, id);
+            let expected_calls = match scenario {
+                PinFixture::Success => {
+                    assert_eq!(outcome, RttResetOutcome::Confirmed);
+                    vec!["read", "release", "raw_open", "hardware_pin", "raw_release"]
+                }
+                PinFixture::Failure => {
+                    assert!(matches!(outcome, RttResetOutcome::Unknown(_)));
+                    vec!["read", "release", "raw_open", "hardware_pin", "raw_release"]
+                }
+                PinFixture::Cancel | PinFixture::Expire => {
+                    assert_eq!(outcome, RttResetOutcome::NotIssued);
+                    vec!["read", "release", "raw_open", "raw_release"]
+                }
+                PinFixture::OpenFailed => {
+                    let RttResetOutcome::NotIssuedWithError(error) = outcome else {
+                        panic!("actual raw-open error must be in the reset receipt")
+                    };
+                    assert!(error.to_string().contains("synthetic raw open failed"));
+                    // No second generic Error; the next event must be Closed.
+                    vec!["read", "release", "raw_open"]
+                }
+            };
+            assert!(matches!(next(), Event::Closed { .. }));
+            assert_eq!(calls.lock().as_slice(), expected_calls.as_slice());
+            assert!(
+                Claim::take(&exact).is_ok(),
+                "old and raw probe claim release precedes terminal event"
+            );
+        }
     }
 
     #[test]
@@ -2246,6 +2850,12 @@ mod tests {
             assert_eq!(next(), Event::Opening);
             assert_eq!(next(), Event::Opened);
             entered.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!session.rtt_reset_capable_for(RttResetMethod::HardwarePin));
+            assert!(
+                session
+                    .rtt_reset_witness_for(RttResetMethod::HardwarePin)
+                    .is_none()
+            );
             let witness = session.rtt_reset_witness().unwrap();
             let duplicate = session.rtt_reset_witness().unwrap();
             assert_eq!(witness.reconnect_config().backend, Backend::ProbeRs);
@@ -2787,6 +3397,133 @@ mod tests {
             [(1, Route::Default), (0, Route::RttUp(2))]
         );
         assert!(selected_ups(&channels, Some(4), &[4]).is_err());
+    }
+
+    #[test]
+    fn reconnect_open_guard_is_transient_and_rejects_cancelled_abandoned_owner() {
+        let owner = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(&owner);
+        let opening = reconnect_open_guard(&weak, false).unwrap();
+        assert_eq!(Arc::strong_count(&owner), 2);
+        drop(opening);
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert!(reconnect_open_guard(&weak, true).is_err());
+        owner.store(true, Ordering::Release);
+        assert!(reconnect_open_guard(&weak, false).is_err());
+        drop(owner);
+        assert!(weak.upgrade().is_none());
+        assert!(reconnect_open_guard(&weak, false).is_err());
+    }
+
+    fn reset_catalog(up: &[usize], down: &[usize]) -> Catalog {
+        let channels = |indices: &[usize]| {
+            indices
+                .iter()
+                .map(|&number| ChannelInfo {
+                    number,
+                    name: None,
+                    capacity: 32,
+                })
+                .collect()
+        };
+        Catalog {
+            address: 0x20001000,
+            up: channels(up),
+            down: channels(down),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reconnect_catalog_waits_for_selected_rings_without_reading_data() {
+        let polls = std::cell::Cell::new(0);
+        let pauses = std::cell::Cell::new(0);
+        let (value, catalog) = wait_reconnect_catalog(
+            Some(0),
+            &[2],
+            Some(1),
+            || false,
+            || polls.get() >= 8,
+            || pauses.set(pauses.get() + 1),
+            || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                Ok(match count {
+                    1 => None,
+                    2 => Some((count, reset_catalog(&[0], &[]))),
+                    _ => Some((count, reset_catalog(&[0, 2, 42], &[1]))),
+                })
+            },
+        )
+        .expect("selected directory becomes ready");
+        assert!(value >= 3 && value < 8);
+        assert_eq!(catalog.up.len(), 3);
+        assert_eq!(
+            selected_ups(&catalog.up, Some(0), &[2]).unwrap(),
+            [(0, Route::Default), (1, Route::RttUp(2))]
+        );
+        assert_eq!(pauses.get(), polls.get() - 1);
+    }
+
+    #[test]
+    fn reconnect_catalog_stops_on_deadline_cancellation_or_fatal_metadata() {
+        let calls = std::cell::Cell::new(0);
+        let incomplete = || {
+            calls.set(calls.get() + 1);
+            Ok(Some(((), reset_catalog(&[0], &[]))))
+        };
+        let deadline = wait_reconnect_catalog(
+            Some(0),
+            &[2],
+            Some(1),
+            || false,
+            || calls.get() >= 3,
+            || {},
+            incomplete,
+        );
+        assert!(matches!(
+            deadline,
+            Err(MetadataFailure::Fatal(TransportError::Io(
+                std::io::ErrorKind::TimedOut,
+                _
+            )))
+        ));
+        assert_eq!(calls.get(), 3);
+        calls.set(0);
+        let cancelled = wait_reconnect_catalog(
+            Some(0),
+            &[2],
+            Some(1),
+            || calls.get() >= 1,
+            || false,
+            || {},
+            incomplete,
+        );
+        assert!(matches!(
+            cancelled,
+            Err(MetadataFailure::Fatal(TransportError::Io(
+                std::io::ErrorKind::Interrupted,
+                _
+            )))
+        ));
+        assert_eq!(calls.get(), 1);
+        calls.set(0);
+        let fatal = wait_reconnect_catalog::<()>(
+            Some(0),
+            &[2],
+            Some(1),
+            || false,
+            || false,
+            || {},
+            || {
+                calls.set(calls.get() + 1);
+                Err(MetadataFailure::Fatal(invalid("malformed control block")))
+            },
+        );
+        assert!(
+            matches!(fatal, Err(MetadataFailure::Fatal(TransportError::InvalidConfiguration(ref message))) if message=="malformed control block")
+        );
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

@@ -167,7 +167,7 @@ pub(crate) enum Command {
     SetSerialLine(RequestId, crate::SerialLineControl),
     ReadSerialLines(RequestId),
     /// Never exposed through Control, MCP, Lua or generic send APIs.
-    ResetRtt(RequestId, Instant),
+    ResetRtt(RequestId, RttResetMethod, Instant),
     #[cfg(feature = "ble-native")]
     GattWrite(RequestId, SendRequest, crate::ble::WriteMode),
     Close,
@@ -193,10 +193,18 @@ struct Progress {
     // write admission, not only successful byte totals, per open cycle.
     write_admitted: bool,
     typed_owner: Option<Weak<()>>,
-    rtt_reset_config: Option<crate::rtt::Config>,
+    rtt_reset_config: Option<(crate::rtt::Config, bool)>,
     rtt_reset: Option<RttResetPending>,
     rx: u64,
     tx: u64,
+}
+
+/// Explicit local operator choice. HardwarePin sends one probe hardware-reset
+/// request; the board wiring and actual reboot cannot be inferred from its ACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RttResetMethod {
+    System,
+    HardwarePin,
 }
 
 /// An SDK-confirmed reset is not evidence that target firmware has booted or
@@ -204,12 +212,16 @@ struct Progress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RttResetOutcome {
     NotIssued,
+    /// The hardware-reset preparation failed before the reset API was invoked.
+    /// The causal error belongs to this receipt, not a second generic error.
+    NotIssuedWithError(TransportError),
     Confirmed,
     Unknown(TransportError),
 }
 
 struct RttResetPending {
     id: RequestId,
+    method: RttResetMethod,
     issued: bool,
     outcome: Option<RttResetOutcome>,
 }
@@ -257,30 +269,72 @@ impl Output {
     /// Capability comes from the *actual* successful probe-rs attachment, not
     /// the requested backend (which may have fallen back). Native/Bridge never
     /// call this, and anonymous probes cannot supply a stable reconnect target.
-    pub(crate) fn opened_rtt_reset_capable(&self, config: crate::rtt::Config) {
+    pub(crate) fn opened_rtt_reset_capable(&self, config: crate::rtt::Config, hardware_pin: bool) {
         let mut p = self.progress.lock();
         if p.state == State::Opening {
-            p.rtt_reset_config = Some(config);
+            p.rtt_reset_config = Some((config, hardware_pin));
             p.state = State::Open;
         }
         drop(p);
         self.emit(Event::Opened);
     }
 
-    pub(crate) fn begin_rtt_reset(&self, id: RequestId, deadline: Instant) -> bool {
+    fn reset_can_issue(
+        p: &Progress,
+        id: RequestId,
+        method: RttResetMethod,
+        deadline: Instant,
+    ) -> bool {
+        p.state == State::Open
+            && Instant::now() < deadline
+            && p.pending.is_empty()
+            && p.rtt_reset
+                .as_ref()
+                .is_some_and(|r| r.id == id && r.method == method && !r.issued)
+    }
+
+    /// Advisory precheck before expensive preparation. The issue gate is
+    /// independently checked under the same admission lock after preparation.
+    pub(crate) fn rtt_reset_can_issue(
+        &self,
+        id: RequestId,
+        method: RttResetMethod,
+        deadline: Instant,
+    ) -> bool {
+        Self::reset_can_issue(&self.progress.lock(), id, method, deadline)
+    }
+
+    pub(crate) fn begin_rtt_reset(
+        &self,
+        id: RequestId,
+        method: RttResetMethod,
+        deadline: Instant,
+    ) -> bool {
         let mut p = self.progress.lock();
-        if p.state != State::Open || Instant::now() >= deadline || !p.pending.is_empty() {
+        if !Self::reset_can_issue(&p, id, method, deadline) {
             return false;
         }
-        let Some(reset) = p
+        p.rtt_reset.as_mut().expect("checked exact reset").issued = true;
+        true
+    }
+
+    pub(crate) fn fail_rtt_reset_before_issue(
+        &self,
+        id: RequestId,
+        method: RttResetMethod,
+        error: TransportError,
+    ) {
+        let mut p = self.progress.lock();
+        if let Some(reset) = p
             .rtt_reset
             .as_mut()
-            .filter(|reset| reset.id == id && !reset.issued)
-        else {
-            return false;
-        };
-        reset.issued = true;
-        true
+            .filter(|r| r.id == id && r.method == method && !r.issued && r.outcome.is_none())
+        {
+            reset.outcome = Some(RttResetOutcome::NotIssuedWithError(error.diagnosed(
+                janus_core::diagnostic::Domain::Rtt,
+                janus_core::diagnostic::Operation::Reset,
+            )));
+        }
     }
 
     /// Store, rather than emit, the SDK result: the receipt is published by
@@ -488,7 +542,12 @@ impl Output {
         // SDK confirmation is downgraded if subsequent driver cleanup failed.
         let result = if let Some(reset) = reset {
             let outcome = if !reset.issued {
-                RttResetOutcome::NotIssued
+                match reset.outcome {
+                    Some(RttResetOutcome::NotIssuedWithError(error)) => {
+                        RttResetOutcome::NotIssuedWithError(error)
+                    }
+                    _ => RttResetOutcome::NotIssued,
+                }
             } else {
                 match (reset.outcome, result.as_ref()) {
                     (Some(RttResetOutcome::Unknown(error)), _) => RttResetOutcome::Unknown(error),
@@ -505,14 +564,14 @@ impl Output {
                     ),
                 }
             };
-            let issued = reset.issued;
+            let carried = reset.issued || matches!(outcome, RttResetOutcome::NotIssuedWithError(_));
             self.emit(Event::RttResetFinished {
                 request_id: reset.id,
                 outcome,
             });
-            // The typed receipt owns an issued failure. Avoid a second generic
-            // error incident for the same operation; retain pre-issue IO errors.
-            if issued { Ok(()) } else { result }
+            // The receipt owns its causal preparation or issued failure. Keep
+            // unrelated pre-issue transport IO failures as normal lifecycle errors.
+            if carried { Ok(()) } else { result }
         } else {
             result
         };
@@ -573,9 +632,14 @@ pub struct RttResetWitness {
     owner: Weak<Mutex<Progress>>,
     cycle: u64,
     reconnect: crate::rtt::Config,
+    method: RttResetMethod,
 }
 
 impl RttResetWitness {
+    pub fn method(&self) -> RttResetMethod {
+        self.method
+    }
+
     pub fn reconnect_config(&self) -> &crate::rtt::Config {
         &self.reconnect
     }
@@ -583,14 +647,24 @@ impl RttResetWitness {
 
 impl Session {
     pub fn rtt_reset_capable(&self) -> bool {
+        self.rtt_reset_capable_for(RttResetMethod::System)
+    }
+
+    pub fn rtt_reset_capable_for(&self, method: RttResetMethod) -> bool {
         let p = self.output.progress.lock();
         p.state == State::Open
-            && p.rtt_reset_config.is_some()
+            && p.rtt_reset_config
+                .as_ref()
+                .is_some_and(|(_, hardware)| method == RttResetMethod::System || *hardware)
             && p.rtt_reset.is_none()
             && p.typed_owner.is_none()
     }
 
     pub fn rtt_reset_witness(&self) -> Option<RttResetWitness> {
+        self.rtt_reset_witness_for(RttResetMethod::System)
+    }
+
+    pub fn rtt_reset_witness_for(&self, method: RttResetMethod) -> Option<RttResetWitness> {
         let p = self.output.progress.lock();
         if p.state != State::Open
             || p.open_cycle == u64::MAX
@@ -599,10 +673,15 @@ impl Session {
         {
             return None;
         }
+        let (config, hardware) = p.rtt_reset_config.as_ref()?;
+        if method == RttResetMethod::HardwarePin && !*hardware {
+            return None;
+        }
         Some(RttResetWitness {
             owner: Arc::downgrade(&self.output.progress),
             cycle: p.open_cycle,
-            reconnect: p.rtt_reset_config.clone()?,
+            reconnect: config.clone(),
+            method,
         })
     }
 
@@ -619,7 +698,13 @@ impl Session {
         if p.state != State::Open || p.open_cycle == u64::MAX || p.open_cycle != witness.cycle {
             return Err(TransportError::NotOpen);
         }
-        if p.rtt_reset_config.is_none() || p.typed_owner.is_some() || p.rtt_reset.is_some() {
+        if !p
+            .rtt_reset_config
+            .as_ref()
+            .is_some_and(|(_, hardware)| witness.method == RttResetMethod::System || *hardware)
+            || p.typed_owner.is_some()
+            || p.rtt_reset.is_some()
+        {
             return Err(TransportError::Unsupported);
         }
         if !p.pending.is_empty() || p.mqtt_recovering {
@@ -636,7 +721,7 @@ impl Session {
         self.commands
             .as_ref()
             .ok_or(TransportError::NotOpen)?
-            .try_send(Command::ResetRtt(id, deadline))
+            .try_send(Command::ResetRtt(id, witness.method, deadline))
             .map_err(|e| {
                 if matches!(e, flume::TrySendError::Full(_)) {
                     TransportError::QueueFull
@@ -649,6 +734,7 @@ impl Session {
         p.next = id;
         p.rtt_reset = Some(RttResetPending {
             id,
+            method: witness.method,
             issued: false,
             outcome: None,
         });
