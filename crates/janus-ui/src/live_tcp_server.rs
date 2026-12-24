@@ -2078,8 +2078,19 @@ fn udp_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
         });
     });
     draw(visual); // The form is on the existing TCP page.
-    visual.update(|_, cx| {
-        owner.update(cx, |app, cx| app.connect_network(Route::Tcp, false, cx));
+    // The real service replaces the mock service after constructing JanusApp.
+    // Its original GUI pump is therefore not observing this new service's
+    // wake receiver. Keep an independent reliable observer for this fixture.
+    let (ready, observed) = visual.update(|_, cx| {
+        owner.update(cx, |app, cx| {
+            let ready = app.service.wakeups();
+            let observed = app.service.subscribe(
+                janus_services::EventFilter::all()
+                    .event_kind(janus_services::AppEventKind::Transport),
+            );
+            app.connect_network(Route::Tcp, false, cx);
+            (ready, observed)
+        })
     });
     let until = Instant::now() + Duration::from_secs(3);
     let (key, bind) = loop {
@@ -2101,25 +2112,132 @@ fn udp_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
         std::thread::yield_now();
     };
     assert_ne!(bind.port(), 0);
-    // An actual binary packet and an actual zero-length packet arrive from
-    // different sources. The explicit TX destination remains the first peer.
-    peer_a.send_to(&[0, 255], bind).unwrap();
-    peer_b.send_to(&[], bind).unwrap();
+    // First dispatch the exact current session's startup prefix. A shared
+    // coalesced wake is permission to check the raw queue, not proof of RX.
+    visual.update(|_, cx| {
+        owner.update(cx, |app, _| {
+            app.service.dispatch_ready();
+            app.drain_event_slice(Instant::now(), Instant::now());
+            assert_eq!(
+                app.service
+                    .live_session(key)
+                    .expect("exact UDP epoch")
+                    .state,
+                janus_services::TransportState::Open,
+            );
+            assert_eq!(app.service.fixture_queued_l0_events(key), Some(0));
+        });
+    });
+    let startup: Vec<_> = observed.try_iter().collect();
+    assert!(
+        startup.iter().any(|event| matches!(
+            event, janus_services::AppEvent::Transport {
+                session, event: janus_services::TransportEvent::Opened, ..
+            } if *session == key
+        )),
+        "no observed Opened event for exact UDP session"
+    );
+    assert!(
+        !startup.iter().any(|event| matches!(
+            event,
+            janus_services::AppEvent::Transport {
+                event: janus_services::TransportEvent::Data { .. },
+                ..
+            }
+        )),
+        "unexpected UDP traffic before the fixture sent any datagrams"
+    );
+    while ready.try_recv().is_ok() {}
+    let wait_raw = |visual: &mut VisualTestContext, expected: usize| {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (queued, state) = visual.update(|_, cx| {
+                let app = owner.read(cx);
+                (
+                    app.service.fixture_queued_l0_events(key),
+                    app.service.live_session(key).map(|live| live.state),
+                )
+            });
+            assert_eq!(
+                state,
+                Some(janus_services::TransportState::Open),
+                "exact UDP session ended before raw event admission"
+            );
+            let queued = queued.expect("exact UDP epoch disappeared");
+            assert!(
+                queued <= expected,
+                "unexpected extra raw L0 events: {queued}/{expected}"
+            );
+            if queued == expected {
+                break;
+            }
+            ready.recv_deadline(until).unwrap_or_else(|error| {
+                panic!(
+                    "UDP raw event admission: queued {queued}/{expected}, state {state:?}: {error}"
+                )
+            });
+        }
+    };
+    let dispatch_raw = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            owner.update(cx, |app, _| app.service.dispatch_ready());
+        });
+        observed
+            .try_iter()
+            .map(|event| match event {
+                janus_services::AppEvent::Transport {
+                    session,
+                    event: janus_services::TransportEvent::Data { packet, .. },
+                    ..
+                } => {
+                    assert_eq!(session, key, "wrong UDP epoch");
+                    assert_eq!(packet.boundary, janus_services::Boundary::Datagram);
+                    (packet.direction, packet.route, packet.payload.to_vec())
+                }
+                other => panic!("unexpected raw UDP service event: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // Both real datagrams are still sent once, back-to-back, from different
+    // sources. Do not mistake byte counts for empty datagram admission.
+    assert_eq!(peer_a.send_to(&[0, 255], bind).unwrap(), 2);
+    assert_eq!(peer_b.send_to(&[], bind).unwrap(), 0);
+    wait_raw(visual, 2);
+    let raw = dispatch_raw(visual);
+    assert_eq!(raw.len(), 2, "exactly two real UDP receive events");
+    assert!(raw.contains(&(
+        janus_services::Direction::Rx,
+        janus_services::Route::UdpPeer(a),
+        vec![0, 255]
+    )));
+    assert!(raw.contains(&(
+        janus_services::Direction::Rx,
+        janus_services::Route::UdpPeer(b),
+        Vec::new()
+    )));
     let until = Instant::now() + Duration::from_secs(3);
+    // Now test the GUI FIFO projection alone; raw transport delivery has
+    // already been independently proved. Each slice admits at least one
+    // pending event, even under load, so do not busy-wait on OS transport.
     loop {
-        let complete = visual.update(|_, cx| {
+        let (messages, bytes, online, epoch) = visual.update(|_, cx| {
             owner.update(cx, |app, _cx| {
-                app.service.dispatch_ready();
                 app.drain_event_slice(Instant::now(), Instant::now());
                 let s = &app.devices_ui.mock.sessions[&key.session_id];
-                s.rx_messages == 2
+                (s.rx_messages, s.rx, s.online, s.epoch)
             })
         });
-        if complete {
+        assert!(
+            online && epoch == key.epoch && messages <= 2,
+            "unexpected UDP GUI projection: messages={messages} bytes={bytes} online={online} epoch={epoch}"
+        );
+        if messages == 2 {
             break;
         }
-        assert!(Instant::now() < until, "real datagrams not displayed");
-        std::thread::yield_now();
+        assert!(
+            Instant::now() < until,
+            "two raw UDP events were delivered but GUI only projected {messages} messages/{bytes} bytes"
+        );
     }
     visual.update(|w, cx| {
         owner.update(cx, |app, _cx| {
@@ -2142,20 +2260,34 @@ fn udp_workspace_fixture(cx: &mut gpui_kit::TestAppContext) {
     });
     let mut one = [0u8; 1];
     assert_eq!(peer_a.recv_from(&mut one).unwrap(), (0, bind));
+    // Socket receipt proves the peer got the empty TX, but its terminal
+    // completion still belongs to the exact live queue and UI FIFO.
+    wait_raw(visual, 1);
+    let raw = dispatch_raw(visual);
+    assert_eq!(
+        raw,
+        vec![(
+            janus_services::Direction::Tx,
+            janus_services::Route::UdpPeer(a),
+            Vec::new()
+        )]
+    );
     let until = Instant::now() + Duration::from_secs(3);
     loop {
-        let complete = visual.update(|_, cx| {
+        let packets = visual.update(|_, cx| {
             owner.update(cx, |app, _| {
-                app.service.dispatch_ready();
                 app.drain_event_slice(Instant::now(), Instant::now());
-                app.devices_ui.mock.sessions[&key.session_id].tx_packets == 1
+                app.devices_ui.mock.sessions[&key.session_id].tx_packets
             })
         });
-        if complete {
+        assert!(packets <= 1, "extra UDP TX projection: {packets}");
+        if packets == 1 {
             break;
         }
-        assert!(Instant::now() < until, "empty TX completion not displayed");
-        std::thread::yield_now();
+        assert!(
+            Instant::now() < until,
+            "exact empty UDP TX completed but GUI did not display it"
+        );
     }
     for language in [Language::English, Language::SimplifiedChinese] {
         visual.update(|w, cx| {
