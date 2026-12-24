@@ -40,30 +40,42 @@ Windows Setup and MSI let you choose an installation folder on first install; up
 
 ## Features
 
-| Workflow | What you can do |
-| --- | --- |
-| Connect and debug | Send, receive, inspect, and record data over UART, BLE GATT, TCP client or server, unicast UDP, RFC 2217, RTT, or MQTT 3.1.1 / 5.0. |
-| Protocols and waveforms | Bind a decoder to a device, perform local Modbus RTU / TCP reads and confirmed writes, or use the TCP simulator, plot parsed data live, and record CSV files. Import local UTF-8 files containing CSV data for comparison. |
-| Automation | Save commands and send sequences, schedule sends, set up automatic replies, or use the optional Lua script runner. |
-| Appearance and workspace | Choose full-window artwork and material, and adjust component opacity independently. Supports detached windows and light/dark appearance; hover over a collapsed sidebar icon to see its function name. |
-| Local AI access | Connect local MCP clients with explicit permission levels; UDP, read-only Modbus, individually confirmed Modbus writes and local simulator control each use independent, default-off grants. |
-| Device tools | Prepare updates and check the result in the SMP / MCUmgr or Goodix OTA workspace. Verify firmware and device compatibility before upgrading. |
+### Device connectivity and debugging
 
-RTT supports a local J-Link bridge and direct USB probe access. The first opening defaults to Auto USB and enumerates probes without automatically attaching to the target. It supports automatic control-block location, chip/debug-speed selection, and multiple Up channels. The status bar distinguishes active from inactive channels. Windows x64 can use the existing SEGGER driver via an already installed, verified J-Link DLL under narrowly scoped fallback conditions, automatically discovering standard and officially registered local custom installation directories. Select probe-rs or SEGGER Native explicitly; native Linux/macOS x64/arm64 likewise discovers and verifies the installed official library dynamically and remains experimental without hardware validation. ELF/AXF selection displays the resolved control block address. See the [RTT guide](../help/modules/rtt.en.md). Physical acceptance to date uses Windows and an nRF54L15 DK / J-Link; other platforms and probes require their applicable drivers. Windows DLL discovery verifies the actual signed file and mandatory safety capabilities rather than using a fixed software-version allowlist.
+| Module | Core capabilities | Supported scope |
+| --- | --- | --- |
+| [Serial UART / VT100](../screens/uart/README.md) | Text and HEX I/O, traffic search, interactive terminal | Custom baud rates, XON/XOFF, RTS/CTS, DTR/RTS, Break and line status |
+| [BLE](../help/modules/ble.en.md) | Device scanning, GATT service and characteristic discovery, data exchange | Selected write characteristic, multiple notify characteristics, source filtering |
+| [TCP](../help/modules/tcp.en.md) | Client connections, server listening, multiple peers | Independent traffic and recording per session |
+| [UDP](../help/modules/tcp.en.md) | Fixed-peer unicast, multi-source listener | IPv4 / IPv6, datagram boundaries, source addresses, empty datagrams; listener TX requires an explicit fixed destination |
+| [RFC 2217](../help/modules/rfc2217.en.md) | Remote serial client and serial forwarding server | Remote serial parameters, flow-control negotiation and line status |
+| [RTT](../help/modules/rtt.en.md) | Direct USB probes, automatic control-block location / ELF / AXF resolution, multiple Up channels | Auto, probe-rs, SEGGER Native, J-Link Bridge; reset and reconnect on capability-confirmed probe-rs sessions |
+| [MQTT](../help/modules/mqtt.en.md) | Broker connections, topic subscriptions and publication, message previews | MQTT 3.1.1 / 5.0; TCP, TLS, WS, WSS; QoS, Retain, in-process session recovery; MQTT 5 Clean Start, session expiry and advanced subscriptions |
 
-Local application diagnostics provide operation/category and diagnostic IDs, with a read-only Windows J-Link driver check and setup guidance. See [Settings and logs](../help/modules/settings.en.md#diagnose-an-error).
+On first opening, RTT enumerates USB probes without automatically connecting to the target. Native discovers and verifies installed J-Link libraries, including officially registered custom Windows paths. Windows uses controlled compatibility fallback; Native on Linux/macOS is experimental and has not been hardware-validated; physical acceptance to date uses Windows nRF54L15 DK / J-Link. Bridge uses the default local channel 0. MQTT session recovery does not survive app restarts.
 
-MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start, session expiry, and advanced subscriptions. It can recover a session within the same process, but not across an app restart.
+### Data analysis, automation and tools
 
-UART also has a [VT100 screen](../screens/uart/README.md): a dark interactive view with a bounded grid sized to the workspace. Type directly into the screen to send; switch back to use the traffic log or HEX mode. The desktop uses GPUI Kit 1.0. See [About](../screens/settings/README.md) for the component versions in your build.
+| Module | Core capabilities | Supported scope |
+| --- | --- | --- |
+| [Device protocols](../help/modules/protocols.en.md) | Protocol binding, rule preview, decoding, commands and CSV recording | Text, delimiter, regex, JSON, Wave Text / Regex, JustFloat, Wave Binary, GH µProtocol / GH RPC / RPC |
+| [Modbus](../help/modules/protocols.en.md) | RTU / TCP master, register and coil reads/writes, TCP simulator | Read FC01–04, write FC05/06/15/16; local simulator, device writes require confirmation |
+| [Waveforms and CSV](../help/modules/plot.en.md) | Live multi-chart plots, large offline CSVs, zoom, cursor readout, statistics and export | Offline CSV uses UTF-8; up to four traces per chart, linked X axes, per-trace offsets and background indexing |
+| [Recording and replay](../help/modules/tools.en.md#recording-and-replay) | Record device traffic, offline replay, pause, step and export | JCAP and legacy DAT/LOG recording; offline JCAP or DAT/IDX replay never sends data to hardware |
+| [Automation](../help/modules/automation.en.md) | Command library, periodic sends, sequences and auto-reply | Explicit device and I/O routes, response matching and job controls |
+| [Lua scripting](../guides/lua/en/README.md) | Multi-device coordination, protocol calls, custom automation | Separate Lua Worker included by default in official release packages; scoped run permissions |
+| [Local MCP](../help/modules/mcp-tools.en.md) | AI client integration, device queries, connection management, I/O and automation | Off by default, loopback only; tiered permissions, independent UDP/Modbus grants, individual human confirmation for Modbus writes |
+| [Firmware updates](../screens/ota/README.md) | Firmware package checks, version reads, transfer and progress | BLE SMP / MCUmgr and Goodix DFU; requires a compatible device |
+| [GH3220 offline production test](../help/modules/factory.en.md) | Rehearse production steps, configure thresholds, review verdicts | Synthetic fixtures or JSON plan and fixture; no control of real hardware |
+| [Toolbox](../help/modules/tools.en.md) | HEX, CRC, text codecs, baud rate calculator, stopwatch | Local conversion, CRC-16/MODBUS, Base64, clock and divider error calculation |
+| [Workspace and appearance](../help/modules/workspace.en.md) | Session tabs, detached windows, search, light/dark themes and full-window artwork | Window materials, component opacity, collapsed-sidebar tooltips; GPUI Kit 1.0 ([component versions](../screens/settings/README.md)) |
+| [Settings and diagnostics](../help/modules/settings.en.md#diagnose-an-error) | Local storage configuration, unified notifications and application logs | Operation causes and diagnostic IDs, read-only Windows J-Link driver check |
 
 ![Janus waveform workspace](images/waveform-en.jpg)
 
 *Plot workspace: view channels from a sample CSV, or open a live plot from a device protocol.*
 
 [Serial and VT100](images/terminal-en.jpg) · [Protocol decoding](images/protocols-en.jpg) · [Lua automation](images/lua-en.jpg) · [Firmware updates](images/ota_goodix-en.jpg)
-
-Local MCP is off by default. When enabled, it listens only on the loopback interface and exposes tools according to the permissions you grant. See the [MCP tool reference](../help/modules/mcp-tools.en.md).
 
 ## Documentation and contributing
 

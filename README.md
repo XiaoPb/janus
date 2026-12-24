@@ -40,30 +40,42 @@ Windows Setup 和 MSI 首次安装时可以选择安装目录，后续同类型�
 
 ## 功能
 
-| 工作流 | 能做什么 |
-| --- | --- |
-| 连接与调试 | 串口、BLE GATT、TCP 客户端与服务端、UDP 单播、RFC 2217、RTT、MQTT 3.1.1 / 5.0；支持收发、查看和记录数据。 |
-| 协议与波形 | 将协议绑定到设备，支持 Modbus RTU / TCP 本地读写主站及 TCP 模拟从站，查看解析后的实时曲线并记录 CSV；也可按 CSV 内容导入本地 UTF-8 文件进行比较。 |
-| 自动化 | 保存命令和发送序列，设置定时发送与自动回复，或使用可选的 Lua 脚本运行器。 |
-| 外观与工作区 | 可选择整窗背景图与窗口材质，独立调节组件透明度，支持独立窗口和浅色/深色外观；侧栏收起时悬停图标即可查看功能名称。 |
-| 本机 AI 接入 | 本机 MCP 按访问等级和独立能力授权；UDP、Modbus 只读、逐次确认写入及本机模拟器分别独立授权，默认关闭。 |
-| 设备工具 | 使用 SMP / MCUmgr 或 Goodix OTA 页面准备升级并核对结果；升级前请确认固件与设备匹配。 |
+### 设备连接与调试
 
-RTT 支持本地 J-Link 桥接和 USB 探针直连，首次打开默认 USB 自动并自动枚举探针，不会自动连接目标；可自动定位控制块、选择芯片、调试速率及多个 Up 通道，底部区分启用与未启用通道。Windows x64 可在严格限定条件下借助已安装的 J-Link 软件兼容现有 SEGGER 驱动（自动识别标准目录及官方登记的本地自定义安装目录，按实际签名和安全能力验证 DLL，不限定固定软件版本）；可显式选择 probe-rs 或 SEGGER 原厂，Linux/macOS x64/arm64 原厂后端也动态发现并验证官方已安装运行库，为实验性支持（未做实物验收）。ELF/AXF 选档后直接显示解析出的控制块地址。详见 [RTT 使用说明](docs/help/modules/rtt.md)。目前实际硬件验收为 Windows nRF54L15 DK / J-Link，其他平台及探针按各自驱动要求使用。
+| 模块 | 核心功能 | 支持范围 |
+| --- | --- | --- |
+| [串口 UART / VT100](docs/screens/uart/README.md) | 文本与 HEX 收发、日志检索、交互式终端 | 波特率自定义、XON/XOFF、RTS/CTS、DTR/RTS、Break 及线路状态 |
+| [BLE](docs/help/modules/ble.md) | 设备扫描、GATT 服务与特征值发现、数据收发 | 指定写入特征值、多特征值通知、按来源筛选 |
+| [TCP](docs/help/modules/tcp.md) | 客户端连接、服务端监听、多客户端管理 | 每个会话独立收发与记录 |
+| [UDP](docs/help/modules/tcp.md) | 单播固定对端、多源监听 | IPv4 / IPv6、报文边界、来源地址、空报文；监听发送需显式配置固定目的端 |
+| [RFC 2217](docs/help/modules/rfc2217.md) | 远程串口客户端、串口转发服务端 | 远程串口参数、流控协商、线路状态 |
+| [RTT](docs/help/modules/rtt.md) | USB 探针直连、控制块自动定位 / ELF / AXF 解析、多 Up 通道 | Auto、probe-rs、SEGGER Native、J-Link Bridge；支持能力确认后的 probe-rs 复位并重连 |
+| [MQTT](docs/help/modules/mqtt.md) | Broker 连接、主题订阅与发布、消息预览 | MQTT 3.1.1 / 5.0；TCP、TLS、WS、WSS；QoS、Retain、进程内会话恢复；MQTT 5 支持 Clean Start、会话过期及高级订阅 |
 
-本地应用诊断记录操作、原因与诊断编号，并对所选 Windows J-Link 接口提供只读驱动检查和配置指南。参见[设置和应用日志](docs/help/modules/settings.md)。
+RTT 首次打开自动枚举 USB 探针，不自动连接目标。原厂模式自动发现并验证已安装的 J-Link 运行库（含 Windows 官方登记的自定义安装目录）。Windows 使用受控兼容回退；Linux/macOS 原厂模式为实验性，尚未真机验收；目前真机验收为 Windows nRF54L15 DK / J-Link。Bridge 使用本地默认通道 0。MQTT 会话恢复不跨应用重启。
 
-MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start、会话过期和高级订阅选项。支持在同一进程内恢复会话，不支持应用重启后接续。
+### 数据分析、自动化与工具
 
-串口另有 [VT100 屏幕](docs/screens/uart/README.md)：在按工作区大小调整行列的深色屏幕中直接收发；切回后仍可使用原收发记录和 HEX 模式。桌面界面使用 GPUI Kit 1.0，运行中的核心组件版本可在[关于页](docs/screens/settings/README.md)查看。
+| 模块 | 核心功能 | 支持范围 |
+| --- | --- | --- |
+| [设备协议](docs/help/modules/protocols.md) | 协议绑定、规则预览、数据解析、命令与 CSV 录制 | 文本、分隔符、正则、JSON、Wave Text / Regex、JustFloat、Wave Binary、GH µProtocol / GH RPC / RPC |
+| [Modbus](docs/help/modules/protocols.md) | RTU / TCP 主站、读写寄存器及线圈、TCP 模拟从站 | 读取 FC01–04，写入 FC05/06/15/16；本机模拟器，设备写入需确认 |
+| [波形与 CSV](docs/help/modules/plot.md) | 多图实时绘图、大 CSV 离线分析、缩放、悬停读数、统计与导出 | 离线 CSV 使用 UTF-8；每图最多 4 条曲线，支持 X 轴联动、分通道偏移及后台索引 |
+| [记录与回放](docs/help/modules/tools.md#记录与回放) | 设备收发录制、离线回放、暂停、单步、导出 | JCAP 与传统 DAT/LOG 录制；JCAP、DAT/IDX 离线回放，不向设备发送数据 |
+| [自动化](docs/help/modules/automation.md) | 命令库、定时发送、命令序列、自动回复 | 指定设备和收发线路，支持响应匹配与任务控制 |
+| [Lua 脚本](docs/guides/lua/zh-CN/README.md) | 多设备协同、协议调用、定制自动化 | 独立 Lua Worker，正式发行默认包含；按运行权限操作 |
+| [本机 MCP](docs/help/modules/mcp-tools.md) | AI 客户端接入、设备查询、管理、收发与自动化 | 默认关闭、仅回环监听；分级授权，UDP / Modbus 等能力独立启用，Modbus 写入逐次人工确认 |
+| [固件升级](docs/screens/ota/README.md) | 固件包检查、版本读取、升级传输与进度 | BLE SMP / MCUmgr、Goodix DFU；需匹配实际设备 |
+| [GH3220 离线产测](docs/help/modules/factory.md) | 产测流程演练、阈值配置、结果判定 | 合成样例或 JSON 测试计划与样例；不控制真实硬件 |
+| [工具箱](docs/help/modules/tools.md) | HEX、CRC、文本编解码、波特率计算、计时器 | 本地转换、CRC-16/MODBUS、Base64、时钟与分频误差计算 |
+| [工作区与外观](docs/help/modules/workspace.md) | 多会话标签、独立窗口、搜索、浅色/深色与整窗背景 | 窗口材质、组件透明度、折叠栏提示；桌面使用 GPUI Kit 1.0（[组件版本](docs/screens/settings/README.md)） |
+| [设置与诊断](docs/help/modules/settings.md) | 本地存储配置、统一通知、应用诊断日志 | 操作原因与诊断编号、Windows J-Link 只读驱动检测 |
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 
 *绘图工作区：打开示例 CSV 后，按通道查看波形。也可从设备协议打开实时绘图。*
 
 [串口与 VT100](docs/readme/images/terminal.jpg) · [协议解析](docs/readme/images/protocols.jpg) · [Lua 自动化](docs/readme/images/lua.jpg) · [固件升级](docs/readme/images/ota_goodix.jpg)
-
-本机 MCP 默认关闭。启用后仅监听回环接口，并按你的授权向本机客户端开放工具。详见 [MCP 工具参考](docs/help/modules/mcp-tools.md)。
 
 ## 文档与贡献
 
