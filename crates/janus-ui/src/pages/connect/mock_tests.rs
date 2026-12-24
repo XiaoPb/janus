@@ -141,6 +141,21 @@ fn route_constraints_and_config_generation() {
 }
 
 #[test]
+fn mock_serial_config_accepts_nonzero_u32_but_other_limits_stay() {
+    let mut uart = Session::new(1, "uart", 0);
+    for rate in ["4000001", "12000000", "4294967295"] {
+        assert!(uart.apply(rate).is_ok());
+    }
+    for rate in ["0", "4294967296", "-1", "1.5"] {
+        assert!(uart.apply(rate).is_err());
+    }
+    let mut tcp = Session::new(2, "tcp", 0);
+    assert!(tcp.apply("65536").is_err());
+    let mut ble = Session::new(3, "ble", 0);
+    assert!(ble.apply("121").is_err());
+}
+
+#[test]
 fn discovery_filter_matches_endpoint_metadata() {
     for (k, q, n) in [
         ("uart", "com7 cp210X", 1),

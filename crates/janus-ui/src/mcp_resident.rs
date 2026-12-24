@@ -1132,7 +1132,7 @@ fn direct_tools(mask: u32) -> Vec<Value> {
             "session":number(1,9_007_199_254_740_991)
         })),
         tool("uart_open", "Open one enumerated serial port using the supplied settings.", &["port"], json!({
-            "port":string(),"baud_rate":number(1,4_000_000),"data_bits":number(5,8),
+            "port":string(),"baud_rate":number(1,u32::MAX.into()),"data_bits":number(5,8),
             "parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2),"flow_control":{"enum":["none","xon_xoff","rts_cts"]}
         })),
         tool("ble_scan", "Start a bounded local BLE scan.", &[], json!({"seconds":number(1,20)})),
@@ -1149,7 +1149,7 @@ fn direct_tools(mask: u32) -> Vec<Value> {
             "host":string(),"port":number(1,65_535)
         })),
         tool("rfc2217_open", "Open an RFC 2217 client data stream at an IP address or localhost.", &["host","port"], json!({
-            "host":string(),"port":number(1,65_535),"baud_rate":number(1,4_000_000),
+            "host":string(),"port":number(1,65_535),"baud_rate":number(1,u32::MAX.into()),
             "data_bits":number(5,8),"parity":{"enum":["none","even","odd"]},"stop_bits":number(1,2),"flow_control":{"enum":["none","xon_xoff","rts_cts"]}
         })),
         tool("mqtt_open", "Connect to one MQTT broker. Configure the exact topics used by this connection; TLS/WSS use a local saved profile.", &[], json!({
@@ -1192,8 +1192,7 @@ fn direct_serial(
     args: &serde_json::Map<String, Value>,
     port: &str,
 ) -> Option<janus_services::ConnectParams> {
-    let baud_rate = direct_number(args, "baud_rate", Some(115200_u32))
-        .filter(|n| (1..=4_000_000).contains(n))?;
+    let baud_rate = direct_number(args, "baud_rate", Some(115200_u32)).filter(|n| *n != 0)?;
     let data_bits = direct_number(args, "data_bits", Some(8_u8)).filter(|n| (5..=8).contains(n))?;
     let stop_bits = direct_number(args, "stop_bits", Some(1_u8)).filter(|n| (1..=2).contains(n))?;
     let parity = match direct_string(args, "parity", Some("none"), 4)? {
@@ -3360,6 +3359,43 @@ mod tests {
             assert!(!scope.receive(&packet));
         }
         assert!(Scope::Tcp.accepts_boundary(Boundary::Stream));
+    }
+
+    #[test]
+    fn direct_serial_rate_parser_and_four_tool_schemas_share_nonzero_u32() {
+        let parse = |value: Value| direct_serial(value.as_object().unwrap(), "fixture");
+        for rate in [1, 4_000_001, 12_000_000, u32::MAX] {
+            assert_eq!(parse(json!({"baud_rate":rate})).unwrap().baud_rate, rate);
+        }
+        for value in [
+            json!(0),
+            json!(4294967296_u64),
+            json!(-1),
+            json!(1.5),
+            json!("12000000"),
+            json!(null),
+        ] {
+            assert!(parse(json!({"baud_rate":value})).is_none());
+        }
+        let mut perms = permitted();
+        perms.modbus_read = true;
+        perms.modbus_write = true;
+        perms.connections = true;
+        perms.receive = true;
+        perms.send = true;
+        let mut tools = direct_tools(u32::MAX);
+        tools.extend(typed::tools(perms, u32::MAX));
+        for name in [
+            "uart_open",
+            "rfc2217_open",
+            "modbus_rtu_open",
+            "modbus_rtu_write_open",
+        ] {
+            let schema = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let rate = &schema["inputSchema"]["properties"]["baud_rate"];
+            assert_eq!(rate["minimum"], json!(1), "{name}");
+            assert_eq!(rate["maximum"], json!(u32::MAX), "{name}");
+        }
     }
 
     #[test]

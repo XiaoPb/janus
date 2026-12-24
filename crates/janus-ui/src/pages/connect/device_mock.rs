@@ -391,7 +391,7 @@ impl Session {
             } else if self.kind == "tcp" {
                 65535
             } else {
-                4_000_000
+                u32::MAX
             };
             if !matches!(v.parse::<u32>(),Ok(x) if x>0&&x<=limit) {
                 return Err("数值超出允许范围，请检查参数");

@@ -962,6 +962,21 @@ mod tests {
     }
 
     #[test]
+    fn hardware_uart_baud_accepts_nonzero_u32_without_claiming_driver_support() {
+        let mut profile = Profile::sample("uart", 0);
+        for rate in [1, 4_000_001, 12_000_000, u32::MAX] {
+            profile.baud = rate.to_string();
+            assert_eq!(params("fixture".into(), &profile).unwrap().baud_rate, rate);
+            assert!(profile.verify("ble", 3).is_ok());
+        }
+        for rate in ["0", "4294967296", "-1", "1.5", "1e6", ""] {
+            profile.baud = rate.into();
+            assert!(params("fixture".into(), &profile).is_err(), "{rate}");
+            assert!(profile.verify("ble", 3).is_err(), "{rate}");
+        }
+    }
+
+    #[test]
     fn hardware_frame_rejects_unrepresentable_stops() {
         let mut p = Profile::sample("uart", 0);
         p.bits = 5;

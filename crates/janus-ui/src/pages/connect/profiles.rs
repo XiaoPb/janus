@@ -202,8 +202,8 @@ impl Profile {
     }
     pub fn verify(&self, k: &str, i: usize) -> Result<(), &'static str> {
         if k == "uart" || (k == "ble" && i == 3) {
-            if !matches!(self.baud.parse::<u32>(), Ok(1..=4_000_000)) {
-                return Err("波特率必须为 1–4000000 的整数");
+            if !matches!(self.baud.parse::<u32>(), Ok(1..)) {
+                return Err("波特率必须为正整数（32 位无符号）");
             }
             if !(5..=8).contains(&self.bits) || (self.stop == 2 && self.bits != 5) {
                 return Err("1.5 停止位仅支持 5 数据位");

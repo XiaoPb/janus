@@ -617,6 +617,61 @@ mod tests {
     }
 
     #[test]
+    fn high_baud_driver_reject_or_clamp_rolls_back_without_false_success() {
+        use std::cell::Cell;
+        let old = DCB {
+            BaudRate: 115_200,
+            ..Default::default()
+        };
+        let desired = DCB {
+            BaudRate: 12_000_000,
+            ..old
+        };
+        for clamp in [false, true] {
+            let live = Cell::new(old);
+            let result = transact(
+                old,
+                desired,
+                || Ok(live.get()),
+                |state| {
+                    if state.BaudRate == desired.BaudRate {
+                        if !clamp {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "fixture rejects high baud",
+                            ));
+                        }
+                        live.set(DCB {
+                            BaudRate: 4_000_000,
+                            ..*state
+                        });
+                    } else {
+                        live.set(*state);
+                    }
+                    Ok(())
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(crate::TransportError::InvalidConfiguration(_))
+            ));
+            assert!(same_dcb(&old, &live.get()));
+        }
+        let live = Cell::new(old);
+        transact(
+            old,
+            desired,
+            || Ok(live.get()),
+            |state| {
+                live.set(*state);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(live.get().BaudRate, desired.BaudRate);
+    }
+
+    #[test]
     fn writes_resume_only_unwritten_tail_and_respect_progress_budget() {
         let start = Instant::now();
         let clock = std::cell::Cell::new(start);

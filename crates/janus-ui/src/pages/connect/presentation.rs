@@ -68,8 +68,8 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "模拟重试" => "Retry (mock)",
         "收起检查" => "Hide check",
         "最近 · 点击回填" => "Recent · Select to load",
-        "波特率必须为 1–4000000 的整数" => {
-            "Baud rate must be an integer from 1 to 4000000."
+        "波特率必须为正整数（32 位无符号）" => {
+            "Baud rate must be a positive 32-bit unsigned integer."
         }
         "1.5 停止位仅支持 5 数据位" => "1.5 stop bits require 5 data bits.",
         "请填写主机名或地址，不含路径或凭据" => {
@@ -181,7 +181,6 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "等待 SUBACK" => "pending",
         "返回基础参数" => "Basic settings",
         "高级参数" => "Advanced settings",
-        "波特率 · 1–4000000" => "Baud rate · 1–4000000",
         "1.5 停止位仅支持 5 数据位 · 硬件流控接管 RTS" => {
             "1.5 stop bits require 5 data bits · Hardware flow controls RTS"
         }

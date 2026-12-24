@@ -58,6 +58,56 @@ fn loopback_server_echoes_actual_framing_ack() {
     }
     server.stop().unwrap();
 }
+#[test]
+fn high_baud_loopback_client_requires_actual_exact_ack() {
+    use crate::Transport;
+    struct BaudPeer(bool);
+    impl Read for BaudPeer {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            Fake.read(buffer)
+        }
+    }
+    impl Write for BaudPeer {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            Fake.write(data)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Fake.flush()
+        }
+    }
+    impl SerialEndpoint for BaudPeer {
+        fn command(&mut self, request: Command) -> io::Result<Option<Command>> {
+            Ok(Some(match request {
+                Command::Baud(rate) if self.0 && rate > 4_000_000 => Command::Baud(4_000_000),
+                other => other,
+            }))
+        }
+    }
+    for clamp in [false, true] {
+        let mut server = Rfc2217Server::start_with((Ipv4Addr::LOCALHOST, 0).into(), move || {
+            Ok(Box::new(BaudPeer(clamp)))
+        })
+        .unwrap();
+        let mut client = Rfc2217Client::new(
+            server.local_addr(),
+            janus_core::ConnectParams {
+                baud_rate: 12_000_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = client.open();
+        if clamp {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("Refused"), "{error}");
+        } else {
+            result.unwrap();
+        }
+        client.close().unwrap();
+        server.stop().unwrap();
+    }
+}
+
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,

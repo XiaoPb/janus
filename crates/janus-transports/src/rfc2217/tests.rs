@@ -86,6 +86,30 @@ fn passive_and_simultaneous_negotiation_are_idempotent() {
     assert!(!n.ready());
 }
 #[test]
+fn high_baud_rate_uses_full_u32_wire_and_exact_ack() {
+    for rate in [4_000_001_u32, 12_000_000, u32::MAX] {
+        let request = Command::Baud(rate);
+        let mut decoded = vec![1];
+        decoded.extend_from_slice(&rate.to_be_bytes());
+        assert_eq!(Command::decode(Role::Server, &decoded), Ok(request.clone()));
+        assert_eq!(request.check_config_reply(&Command::Baud(rate)), Ok(()));
+        assert_eq!(
+            request.check_config_reply(&Command::Baud(rate - 1)),
+            Err(WireError::Refused)
+        );
+        let bytes = request.encode(Role::Client).unwrap();
+        if rate == u32::MAX {
+            assert_eq!(
+                bytes,
+                [
+                    FF, 250, COM_PORT, 1, FF, FF, FF, FF, FF, FF, FF, FF, FF, 240
+                ]
+            );
+        }
+    }
+}
+
+#[test]
 fn actual_framing_response_and_wire_roles() {
     let request = Command::Baud(0x0000_ff00);
     let bytes = request.encode(Role::Client).unwrap();

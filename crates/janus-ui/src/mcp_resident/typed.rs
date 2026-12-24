@@ -68,12 +68,12 @@ pub(super) fn tools(permissions: Permissions, mask: u32) -> Vec<Value> {
         })),
         tool("udp_poll", "Check the local send acknowledgement; it is not a remote delivery receipt.", &["device","id"], json!({"device":device(),"id":request()})),
         tool("modbus_rtu_open", "Open a dedicated Modbus RTU read-only UART connection.", &["port"], json!({
-            "port":string(),"baud_rate":number(1,4_000_000),"data_bits":{"type":"integer","const":8},"parity":{"enum":["none","even","odd"]},
+            "port":string(),"baud_rate":number(1,u32::MAX.into()),"data_bits":{"type":"integer","const":8},"parity":{"enum":["none","even","odd"]},
             "stop_bits":number(1,2),"flow_control":{"enum":["none","rts_cts"]}
         })),
         tool("modbus_tcp_open", "Open a dedicated Modbus TCP read-only connection.", &["host","port"], json!({"host":string(),"port":number(1,65535)})),
         tool("modbus_rtu_write_open", "Open an explicit Modbus RTU write-capable lease; every write requires local operator confirmation.", &["port"], json!({
-            "port":string(),"baud_rate":number(1,4_000_000),"data_bits":{"type":"integer","const":8},"parity":{"enum":["none","even","odd"]},
+            "port":string(),"baud_rate":number(1,u32::MAX.into()),"data_bits":{"type":"integer","const":8},"parity":{"enum":["none","even","odd"]},
             "stop_bits":number(1,2),"flow_control":{"enum":["none","rts_cts"]}
         })),
         tool("modbus_tcp_write_open", "Open an explicit Modbus TCP write-capable lease; every write requires local operator confirmation.", &["host","port"], json!({"host":string(),"port":number(1,65535)})),
