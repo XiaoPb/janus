@@ -15,8 +15,9 @@ use crate::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    AnyElement, AnyWindowHandle, AppContext, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window,
     base::{
         Selectable,
         input::{InputEvent, InputState},
@@ -69,6 +70,55 @@ mod protocol_source;
 mod source_devices;
 mod zoom;
 type Cx<'a> = Context<'a, JanusApp>;
+
+fn notify_plot_failure(
+    app: &mut JanusApp,
+    scope: crate::operation_notice::NoticeScope,
+    detail: String,
+) {
+    use crate::operation_notice::{Notice, NoticeKind};
+    let en = app.language == janus_services::Language::English;
+    let caption = if en {
+        "Plot operation failed"
+    } else {
+        "绘图操作失败"
+    };
+    app.enqueue_notice(Notice::new(NoticeKind::Error, caption, status(&detail, en)).scope(scope));
+}
+
+fn defer_plot_failure(cx: &mut Cx<'_>, origin: AnyWindowHandle, detail: String) {
+    let weak = cx.weak_entity();
+    cx.defer(move |cx| {
+        let _ = weak.update(cx, |app, cx| {
+            notify_plot_failure(
+                app,
+                crate::operation_notice::NoticeScope::Window(origin),
+                detail,
+            );
+            cx.notify();
+        });
+    });
+}
+
+fn defer_csv_failure(cx: &mut Cx<'_>, origin: AnyWindowHandle, issue: CsvIssue) {
+    let weak = cx.weak_entity();
+    cx.defer(move |cx| {
+        let _ = weak.update(cx, |app, cx| {
+            let en = app.language == janus_services::Language::English;
+            use crate::operation_notice::{Notice, NoticeKind, NoticeScope};
+            let caption = if en {
+                "CSV operation failed"
+            } else {
+                "CSV 操作失败"
+            };
+            app.enqueue_notice(
+                Notice::new(NoticeKind::Error, caption, csv_status(&issue, en))
+                    .scope(NoticeScope::Window(origin)),
+            );
+            cx.notify();
+        });
+    });
+}
 
 #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 pub(crate) mod mcp_view {
@@ -634,6 +684,7 @@ struct Pane {
     file: Import,
     title: String,
     preview: Preview,
+    preview_operation_failed: bool,
     suggested_skip: Option<usize>,
     pending: bool,
     segment: Option<CsvSegmentSelection>,
@@ -805,6 +856,7 @@ impl PlotWorkspace {
                 String::new()
             },
             preview: Preview::default(),
+            preview_operation_failed: false,
             suggested_skip: None,
             pending: false,
             segment: None,
@@ -1301,6 +1353,7 @@ impl PlotWorkspace {
             cancel.store(true, Ordering::Release);
         }
         self.pane.preview.invalidate();
+        self.pane.preview_operation_failed = false;
         self.pane.indexed_preview = None;
         self.pane.index_progress = None;
         self.pane.suggested_skip = None;
@@ -1485,7 +1538,10 @@ impl PlotWorkspace {
                             }
                             w.pane.entry = SourcePage::Csv;
                             w.invalidate();
-                            w.pane.preview.error = Some("无法打开文件选择器".into());
+                            let issue: CsvIssue = "无法打开文件选择器".into();
+                            defer_csv_failure(cx, window.window_handle(), issue.clone());
+                            w.pane.preview.error = Some(issue);
+                            w.pane.preview_operation_failed = true;
                         }
                     }
                     cx.notify();
@@ -1502,6 +1558,8 @@ impl PlotWorkspace {
     fn confirm_csv_preview(&mut self, window: &Window, cx: &mut Cx<'_>) {
         let Some(source) = self.pane.indexed_preview.clone() else {
             if let Err(error) = self.commit_csv_preview() {
+                defer_csv_failure(cx, window.window_handle(), error.clone());
+                self.pane.preview_operation_failed = matches!(&error, CsvIssue::Message(_));
                 self.pane.preview.error = Some(error)
             };
             return;
@@ -1520,7 +1578,7 @@ impl PlotWorkspace {
                 .background_spawn(async move { verify.verify_current(&check) })
                 .await;
             let _ = this.update_in(cx, move |app, window, cx| {
-                pane::apply(app, window, cx, |app, _, cx| {
+                pane::apply(app, window, cx, |app, window, cx| {
                     let w = &mut app.plot_workspace;
                     if cancel.load(Ordering::Acquire)
                         || w.pane.preview.revision != token
@@ -1537,12 +1595,18 @@ impl PlotWorkspace {
                     match result {
                         Ok(()) => {
                             if let Err(e) = w.commit_csv_preview() {
+                                defer_csv_failure(cx, window.window_handle(), e.clone());
+                                w.pane.preview_operation_failed =
+                                    matches!(&e, CsvIssue::Message(_));
                                 w.pane.preview.error = Some(e)
                             }
                         }
                         Err(error) => {
                             w.pane.indexed_preview = None;
-                            w.pane.preview.error = Some(CsvIssue::Message(error));
+                            let issue = CsvIssue::Message(error);
+                            defer_csv_failure(cx, window.window_handle(), issue.clone());
+                            w.pane.preview.error = Some(issue);
+                            w.pane.preview_operation_failed = true;
                         }
                     }
                     cx.notify();
@@ -1954,7 +2018,17 @@ impl PlotWorkspace {
                                 Ok(csv_open::PlotInput::Memory(data)) => {
                                     w.pane.preview.resolve(token, Ok(data))
                                 }
-                                Err(error) => w.pane.preview.resolve(token, Err(error)),
+                                Err(error) => {
+                                    if matches!(&error, CsvIssue::Message(_)) {
+                                        w.pane.preview_operation_failed = true;
+                                        defer_csv_failure(
+                                            cx,
+                                            window.window_handle(),
+                                            error.clone(),
+                                        );
+                                    }
+                                    w.pane.preview.resolve(token, Err(error));
+                                }
                             }
                             if apply
                                 && (!w.pane.confirming_csv || accepted)
@@ -1962,13 +2036,21 @@ impl PlotWorkspace {
                                     || w.pane.indexed_preview.is_some())
                                 && let Err(error) = w.commit_csv_preview()
                             {
+                                defer_csv_failure(cx, window.window_handle(), error.clone());
+                                w.pane.preview_operation_failed =
+                                    matches!(&error, CsvIssue::Message(_));
                                 w.pane.preview.error = Some(error);
                             }
                             if initial_read && w.pane.confirming_csv {
                                 window.focus(&w.pane.import_focus, cx);
                             }
                         }
-                        Err(err) => w.pane.preview.resolve(token, Err(CsvIssue::Message(err))),
+                        Err(err) => {
+                            let issue = CsvIssue::Message(err);
+                            defer_csv_failure(cx, window.window_handle(), issue.clone());
+                            w.pane.preview_operation_failed = true;
+                            w.pane.preview.resolve(token, Err(issue));
+                        }
                     }
                     cx.notify();
                 })
@@ -1976,7 +2058,7 @@ impl PlotWorkspace {
         })
         .detach();
     }
-    fn save(&mut self, task: Export, cx: &mut Cx<'_>) {
+    fn save(&mut self, task: Export, origin: AnyWindowHandle, cx: &mut Cx<'_>) {
         let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into())) else {
             return;
         };
@@ -2050,7 +2132,25 @@ impl PlotWorkspace {
                 }) {
                     doc.saving = false;
                     doc.indexed_save_cancel = None;
-                    doc.notice = Some(outcome.unwrap_or_else(|e| e));
+                    match outcome {
+                        Ok(message) => doc.notice = Some(message),
+                        Err(message)
+                            if matches!(
+                                message.as_str(),
+                                "已取消保存" | "CSV operation canceled."
+                            ) =>
+                        {
+                            doc.notice = Some(message)
+                        }
+                        Err(message) => {
+                            doc.notice = None;
+                            notify_plot_failure(
+                                app,
+                                crate::operation_notice::NoticeScope::Window(origin),
+                                message,
+                            );
+                        }
+                    }
                     cx.notify();
                 }
             });
@@ -3380,7 +3480,16 @@ fn csv_options(
     let fields = source_fields(&w.pane.file).unwrap_or_default();
     let location = w.pane.preview.error.as_ref().and_then(csv_location);
     if let Some(error) = &w.pane.preview.error {
-        let mut status = csv_status(error, en);
+        let mut status = if w.pane.preview_operation_failed {
+            if en {
+                "CSV unavailable"
+            } else {
+                "CSV 不可用"
+            }
+            .to_owned()
+        } else {
+            csv_status(error, en)
+        };
         if w.pane.segment.is_some() && location.is_some() {
             status = if en {
                 format!("Within this segment: {status}")
@@ -5365,7 +5474,7 @@ fn render_chart(
         &format!("{prefix}-png"),
         if en { "Save PNG" } else { "保存 PNG" },
         cx,
-        move |w, _, cx| {
+        move |w, window, cx| {
             let Some(d) = w.current() else { return };
             let frame = if d.is_indexed() {
                 let c = &d.charts[id];
@@ -5391,11 +5500,9 @@ fn render_chart(
                 Snapshot::capture(&d.data, &d.charts[id], t)
             };
             match frame {
-                Ok(snapshot) => w.save(Export::Png(snapshot), cx),
+                Ok(snapshot) => w.save(Export::Png(snapshot), window.window_handle(), cx),
                 Err(e) => {
-                    if let Some(doc) = w.current_mut() {
-                        doc.notice = Some(e)
-                    }
+                    defer_plot_failure(cx, window.window_handle(), e);
                 }
             }
         },
@@ -5909,12 +6016,16 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         None,
         t.accent,
         cx,
-        |w, _, _| {
+        |w, window, cx| {
             w.pane.editor = None;
             w.pane.fixed_editor = None;
             w.pane.error = None;
-            if let Some(doc) = w.current_mut() {
-                add_chart::append_empty(doc);
+            if let Some(doc) = w.current_mut()
+                && !add_chart::append_empty(doc)
+            {
+                if let Some(error) = doc.notice.take() {
+                    defer_plot_failure(cx, window.window_handle(), error);
+                }
             }
         },
     );
@@ -6322,10 +6433,14 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             .child(functions::available(f, t, en, cx))
             .into_any_element();
     }
-    if let Some(error) = indexed::source_error(w, d) {
+    if indexed::source_error(w, d).is_some() {
         root = root.child(
             row()
-                .child(div().text_color(rgb(t.danger)).child(status(error, en)))
+                .child(div().text_color(rgb(t.danger)).child(if en {
+                    "CSV source unavailable"
+                } else {
+                    "CSV 数据源不可用"
+                }))
                 .child(button(
                     "reload-indexed-source",
                     if en {

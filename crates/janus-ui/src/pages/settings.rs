@@ -416,6 +416,26 @@ fn disclosure_body(t: &Tokens) -> Div {
 }
 
 pub(crate) use updates::check_if_due;
+pub(crate) fn dispatch_update_notice_action(
+    app: &mut JanusApp,
+    action: crate::operation_notice::NoticeAction,
+    cx: &mut Context<JanusApp>,
+) -> bool {
+    updates::dispatch_action(app, action, cx)
+}
+fn settings_notice(
+    app: &mut JanusApp,
+    kind: crate::operation_notice::NoticeKind,
+    zh: &'static str,
+    en_text: &'static str,
+) {
+    let en = app.language == AppLanguage::English;
+    app.enqueue_notice(crate::operation_notice::Notice::new(
+        kind,
+        visual::word(en, "设置", "Settings"),
+        visual::word(en, zh, en_text),
+    ));
+}
 pub(crate) use visual::path_readout;
 
 pub(crate) fn restart_update_available(app: &JanusApp) -> bool {
@@ -473,6 +493,9 @@ fn choice(
             move |app, index, _, _| {
                 set(&mut app.preferences, index);
                 app.preferences.state.note = None;
+                if id == "update-channel" {
+                    updates::option_failure_notice(app);
+                }
             },
             cx,
         ))
@@ -527,6 +550,15 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     let previous_main_sidebar = p.state.applied.main_sidebar_expanded;
     if p.commit(persist.then(storage::location)).is_err() {
         crate::runtime_log::emit(crate::runtime_log::Event::PreferencesFailed);
+        let en = this.language == AppLanguage::English;
+        let message = p.feedback(en).unwrap_or_else(|| {
+            visual::word(en, "无法应用设置", "Couldn't apply settings").to_owned()
+        });
+        this.enqueue_notice(crate::operation_notice::Notice::new(
+            crate::operation_notice::NoticeKind::Error,
+            visual::word(en, "设置", "Settings"),
+            message,
+        ));
         cx.notify();
         return;
     }
@@ -535,6 +567,12 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     }
     let s = &mut p.state;
     if !dirty {
+        settings_notice(
+            this,
+            crate::operation_notice::NoticeKind::Success,
+            "设置已保存",
+            "Settings saved",
+        );
         cx.notify();
         return;
     }
@@ -553,6 +591,20 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
         Storage => this.sync_storage(),
         _ => {}
     }
+    let (zh, en_text) = if persist {
+        ("设置已保存并应用", "Settings saved and applied")
+    } else {
+        (
+            "已应用于当前进程，未写入磁盘",
+            "Applied for this run. No settings saved.",
+        )
+    };
+    settings_notice(
+        this,
+        crate::operation_notice::NoticeKind::Success,
+        zh,
+        en_text,
+    );
     cx.notify();
 }
 fn choose_storage_root(this: &mut JanusApp, _window: &mut Window, cx: &mut Context<JanusApp>) {
@@ -614,7 +666,12 @@ fn choose_storage_root(this: &mut JanusApp, _window: &mut Window, cx: &mut Conte
                         prefs.state.note = None;
                     }
                     Ok(None) => {}
-                    Err(()) => prefs.state.note = Some(Feedback::Message("无法选择目录。")),
+                    Err(()) => settings_notice(
+                        app,
+                        crate::operation_notice::NoticeKind::Error,
+                        "无法选择目录。",
+                        "Could not choose the folder.",
+                    ),
                 }
             }
             cx.notify();
@@ -1294,8 +1351,12 @@ pub fn render(
                                                 && app.preferences.state.applied.path
                                                     == original_root
                                             {
-                                                app.preferences.state.note =
-                                                    Some(Feedback::Message("无法打开目录。"));
+                                                settings_notice(
+                                                    app,
+                                                    crate::operation_notice::NoticeKind::Error,
+                                                    "无法打开目录。",
+                                                    "Could not open the folder.",
+                                                );
                                                 cx.notify();
                                             }
                                         });
@@ -1494,11 +1555,10 @@ pub fn render(
         } else {
             state.draft.validate(section)
         };
-        let warning = result.is_err() || matches!(state.note, Some(Feedback::SaveFailed(_)));
+        let warning = result.is_err();
         let message = result
             .err()
             .map(|value| localized_feedback(value, locale == "en").to_owned())
-            .or_else(|| prefs.feedback(locale == "en"))
             .unwrap_or_default();
         content = content
             .child(

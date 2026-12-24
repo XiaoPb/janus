@@ -52,7 +52,7 @@ fn write_report(path: &Path, text: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn save(app: &mut JanusApp, text: String, en: bool, cx: &mut Context<'_, JanusApp>) {
+fn save(app: &mut JanusApp, text: String, _en: bool, cx: &mut Context<'_, JanusApp>) {
     if app.preferences.feedback.saving {
         return;
     }
@@ -60,6 +60,13 @@ fn save(app: &mut JanusApp, text: String, en: bool, cx: &mut Context<'_, JanusAp
         app.preferences.state.applied.storage_root(),
         || Some(".".into()),
     ) else {
+        settings_notice(
+            app,
+            crate::operation_notice::NoticeKind::Error,
+            "无法选择保存位置",
+            "Couldn't choose save location",
+        );
+        cx.notify();
         return;
     };
     let name = format!(
@@ -90,13 +97,23 @@ fn save(app: &mut JanusApp, text: String, en: bool, cx: &mut Context<'_, JanusAp
             let p = &mut app.preferences;
             if p.feedback.saving {
                 p.feedback.saving = false;
-                p.transfer = result.map(|ok| {
-                    if ok {
-                        visual::word(en, "已保存", "Saved")
+                p.transfer = None;
+                if let Some(ok) = result {
+                    let (kind, zh, en_text) = if ok {
+                        (
+                            crate::operation_notice::NoticeKind::Success,
+                            "反馈已保存",
+                            "Feedback saved",
+                        )
                     } else {
-                        visual::word(en, "保存失败", "Save failed")
-                    }
-                });
+                        (
+                            crate::operation_notice::NoticeKind::Error,
+                            "反馈保存失败",
+                            "Couldn't save feedback",
+                        )
+                    };
+                    settings_notice(app, kind, zh, en_text);
+                }
                 cx.notify();
             }
         });
@@ -163,8 +180,12 @@ fn actions(
                             .is_err()
                         {
                             let _ = this.update(cx, |app, cx| {
-                                app.preferences.transfer =
-                                    Some(visual::word(en, "无法打开目录。", "Cannot open folder."));
+                                settings_notice(
+                                    app,
+                                    crate::operation_notice::NoticeKind::Error,
+                                    "无法打开目录。",
+                                    "Cannot open folder.",
+                                );
                                 cx.notify();
                             });
                         }

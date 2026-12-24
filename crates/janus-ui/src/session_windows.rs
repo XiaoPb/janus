@@ -92,6 +92,10 @@ impl JanusApp {
         })
     }
 
+    pub(crate) fn primary_notice_window(&self) -> AnyWindowHandle {
+        self.session_windows.primary
+    }
+
     pub(crate) fn session_action_window(&self, route: Route, id: u64) -> AnyWindowHandle {
         self.session_windows
             .windows

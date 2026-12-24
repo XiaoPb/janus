@@ -344,7 +344,10 @@ fn load_selection(app: &mut JanusApp, selected: Selection, cx: &mut Context<Janu
                     p.artwork.picked = Some(asset);
                     p.state.note = None;
                 }
-                Err(_) => p.artwork.failed = true,
+                Err(_) => {
+                    p.artwork.failed=true;
+                    settings_notice(app,crate::operation_notice::NoticeKind::Error,"无法加载背景图片。请选择本地 PNG、JPEG 或 WebP（16 MiB、1200 万像素以内）。","Couldn't load the background. Choose a local PNG, JPEG or WebP (16 MiB, 12 MP maximum).");
+                },
             }
             cx.notify();
         });
@@ -424,7 +427,10 @@ fn choose(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
                     p.state.note = None;
                 }
                 Ok(None) => (),
-                Err(()) => p.artwork.failed = true,
+                Err(()) => {
+                    p.artwork.failed=true;
+                    settings_notice(app,crate::operation_notice::NoticeKind::Error,"无法加载背景图片。请选择本地 PNG、JPEG 或 WebP（16 MiB、1200 万像素以内）。","Couldn't load the background. Choose a local PNG, JPEG or WebP (16 MiB, 12 MP maximum).");
+                },
             }
             cx.notify();
         });
@@ -480,7 +486,10 @@ fn change_filter(app: &mut JanusApp, sigma: u8, mix: u8, cx: &mut Context<JanusA
                             p.artwork.picked = Some(asset);
                         }
                     }
-                    Err(_) => p.artwork.failed = true,
+                    Err(_) => {
+                    p.artwork.failed=true;
+                    settings_notice(app,crate::operation_notice::NoticeKind::Error,"无法加载背景图片。请选择本地 PNG、JPEG 或 WebP（16 MiB、1200 万像素以内）。","Couldn't load the background. Choose a local PNG, JPEG or WebP (16 MiB, 12 MP maximum).");
+                },
                 }
                 cx.notify();
             });
@@ -681,7 +690,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
                 .rounded(crate::ui::design::corner::MD)
                 .bg(rgb(t.surface)),
         )
-    } else if p.artwork.failed || (s.is_some() && image.is_none()) {
+    } else if !p.artwork.failed && s.is_some() && image.is_none() {
         body = body.child(
             note(
                 &t,

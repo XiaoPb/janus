@@ -84,8 +84,6 @@ pub fn render(context: &PageContext<'_>, cx: &mut gpui_kit::Context<JanusApp>) -
     page = page.child(recent_card(context, &tokens, cx));
     if mock {
         page = page.child(status_card(context, &tokens, cx));
-    } else if let Some(error) = context.last_error {
-        page = page.child(div().text_color(rgb(tokens.danger)).child(error.to_owned()));
     }
     page.into_any_element()
 }
@@ -185,7 +183,7 @@ fn port_card(
         .flex_col()
         .gap(crate::ui::design::text_space::SM)
         .child(body);
-    if let Some(error) = context.scan_error {
+    if mock && let Some(error) = context.scan_error {
         body = body.child(
             div()
                 .text_sm()
@@ -508,7 +506,9 @@ fn status_card(
         );
     }
 
-    if let Some(error) = context.last_error {
+    if context.mock()
+        && let Some(error) = context.last_error
+    {
         body = body
             .child(divider(tokens))
             .child(section_label(

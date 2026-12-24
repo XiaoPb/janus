@@ -183,6 +183,7 @@ pub struct JanusApp {
     views: HashMap<DeviceId, DeviceView>,
     plot_paused: bool,
     last_error: Option<String>,
+    operation_notices: operation_notice::NoticeQueue,
     remote_modbus_pending: (Option<u64>, usize),
     /// Frame settings edited on the connect page; used for the next connect.
     serial_params: ConnectParams,
@@ -484,6 +485,9 @@ impl JanusApp {
                     let next_pending = (pending.first().map(|p| p.id), pending.len());
                     let approval_changed = view.remote_modbus_pending != next_pending;
                     view.remote_modbus_pending = next_pending;
+                    view.collect_network_notices();
+                    view.poll_protocol_csv_errors();
+                    view.flush_operation_notices(cx);
                     if (!view.is_mock()
                         && (view.validate_live_repeats(cx)
                             | view.service.automation_tick_non_timers(Instant::now())))
@@ -534,7 +538,7 @@ impl JanusApp {
             });
 
         let terminal_input = Self::new_terminal_input(window, cx);
-        Self {
+        let mut app = Self {
             service,
 
             events,
@@ -567,6 +571,7 @@ impl JanusApp {
             views: HashMap::new(),
             plot_paused: false,
             last_error: None,
+            operation_notices: operation_notice::NoticeQueue::default(),
             remote_modbus_pending: (None, 0),
             serial_params: ConnectParams {
                 port_name: active_port,
@@ -600,7 +605,14 @@ impl JanusApp {
             search,
             help_window: help::HelpWindow::default(),
             session_windows: session_windows::Dock::new(window),
+        };
+        if let Some(detail) = app.scan_error.clone() {
+            app.report_operation_error(operation_notice::NoticeScope::Primary, detail);
         }
+        if app.runtime_log_failed && !app.is_mock() {
+            app.report_log_unavailable();
+        }
+        app
     }
 
     pub fn active_device(&self) -> &DeviceTab {
@@ -755,6 +767,10 @@ impl JanusApp {
             Err(error) => {
                 self.available_ports.clear();
                 self.scan_error = Some(error.to_string());
+                self.report_operation_error(
+                    operation_notice::NoticeScope::Primary,
+                    error.to_string(),
+                );
             }
         }
         let available = self.available_ports.clone();
@@ -848,8 +864,12 @@ impl JanusApp {
                     });
                 }
                 Err(error) => {
-                    self.terminal_input_error = Some(
-                        t!("send_failed", locale = locale, message = error.to_string()).to_string(),
+                    let message =
+                        t!("send_failed", locale = locale, message = error.to_string()).to_string();
+                    self.terminal_input_error = Some(message.clone());
+                    self.report_operation_error(
+                        operation_notice::NoticeScope::Window(window.window_handle()),
+                        message,
                     );
                 }
             },
@@ -1011,7 +1031,42 @@ impl JanusApp {
     }
 
     pub fn set_last_error(&mut self, error: impl Into<String>) {
-        self.last_error = Some(error.into());
+        let message = error.into();
+        self.last_error = Some(message.clone());
+        self.report_operation_error(operation_notice::NoticeScope::Primary, message);
+    }
+
+    pub(crate) fn report_operation_error(
+        &mut self,
+        scope: operation_notice::NoticeScope,
+        message: impl Into<String>,
+    ) {
+        let caption = if self.language == Language::English {
+            "Operation failed"
+        } else {
+            "操作失败"
+        };
+        self.enqueue_notice(
+            operation_notice::Notice::new(operation_notice::NoticeKind::Error, caption, message)
+                .scope(scope)
+                .dedup_displayed_incident(),
+        );
+    }
+
+    fn report_log_unavailable(&mut self) {
+        let (title, detail) = if self.language == Language::English {
+            (
+                "Application log unavailable",
+                "Check the application log folder and storage permissions.",
+            )
+        } else {
+            ("应用日志不可用", "请检查应用日志目录及存储权限。")
+        };
+        self.enqueue_notice(operation_notice::Notice::new(
+            operation_notice::NoticeKind::Warn,
+            title,
+            detail,
+        ));
     }
 
     pub(crate) fn sync_storage(&mut self) {
@@ -1133,6 +1188,9 @@ impl JanusApp {
         if log_failed != self.runtime_log_failed {
             self.runtime_log_failed = log_failed;
             changed |= self.route == Route::Settings;
+            if log_failed && !self.is_mock() {
+                self.report_log_unavailable();
+            }
         }
         while budget.can_take(Instant::now()) {
             let Ok(event) = self.events.try_recv() else {
@@ -1174,6 +1232,12 @@ impl JanusApp {
                     }
                     self.views.remove(&device_id);
                     self.terminal_log.remove(&device_id);
+                    if reason != "closed" && reason != "disconnected" {
+                        self.report_operation_error(
+                            operation_notice::NoticeScope::Tab(Route::Uart, device_id),
+                            reason.clone(),
+                        );
+                    }
                     self.last_error = Some(reason);
                     changed = true;
                 }
@@ -1184,6 +1248,10 @@ impl JanusApp {
                         .any(|device| device.device_id == device_id)
                     {
                         self.last_error = Some(error.to_string());
+                        self.report_operation_error(
+                            operation_notice::NoticeScope::Tab(Route::Uart, device_id),
+                            error.to_string(),
+                        );
                         changed = true;
                     }
                 }
@@ -1261,10 +1329,18 @@ impl JanusApp {
                     }
                 }
                 AppEvent::Transport { session, event, .. } => {
+                    let network_notice = self.devices_ui.transport_failure_notice(session, &event);
                     changed |= self.observe_serial_settings(session, &event);
+                    let repeat_notice = self.devices_ui.repeat_timeout_notice(session, &event);
                     changed |= self.devices_ui.observe_repeat(session, &event);
+                    if let Some((scope, message)) = repeat_notice {
+                        self.report_operation_error(scope, message);
+                    }
                     let is_data = matches!(&event, janus_services::TransportEvent::Data { .. });
                     let network_changed = self.devices_ui.observe_network(session, event);
+                    if network_changed && let Some((scope, message)) = network_notice {
+                        self.report_operation_error(scope, message);
+                    }
                     if is_data {
                         samples |= network_changed;
                     } else {
@@ -1466,6 +1542,7 @@ mod mcp_resident;
 mod mcp_tray_windows;
 #[cfg(windows)]
 mod mcp_window;
+mod operation_notice;
 mod shell;
 
 fn theme_for_appearance(appearance: WindowAppearance) -> ThemeMode {

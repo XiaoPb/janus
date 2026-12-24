@@ -483,9 +483,10 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
             .await;
         let _ = this.update_in(cx, |app, w, cx| {
             if let Some(ws) = app.toolbox.editor_for_mut(owner) {
-                if let Some((file, script)) = script
-                    && ws.lua.source.read(cx).value().as_str() == before.as_str()
-                {
+                if ws.lua.source.read(cx).value().as_str() != before.as_str() {
+                    return;
+                }
+                if let Some((file, script)) = script {
                     if let Some(file) = file {
                         ws.lua.choose_file(ScriptChoice::File(file), script, w, cx);
                     } else {
@@ -495,6 +496,7 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
                 } else {
                     ws.notice = Some(("导入失败", "Import failed"));
                 }
+                publish_editor_failure(app, owner, w.window_handle());
                 cx.notify();
             }
         });
@@ -505,7 +507,7 @@ fn is_lua(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("lua"))
 }
-fn export_script(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+fn export_script(app: &mut JanusApp, origin: AnyWindowHandle, cx: &mut Context<JanusApp>) {
     let Some(ws) = app.toolbox.automation.as_ref() else {
         return;
     };
@@ -538,13 +540,14 @@ fn export_script(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
                 } else {
                     ("导出失败", "Export failed")
                 });
+                publish_editor_failure(app, owner, origin);
                 cx.notify();
             }
         });
     })
     .detach();
 }
-fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+fn save(app: &mut JanusApp, origin: AnyWindowHandle, cx: &mut Context<JanusApp>) {
     let Some(ws) = app.toolbox.automation.as_mut() else {
         return;
     };
@@ -553,6 +556,7 @@ fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     let source = e.source.read(cx).value().to_string();
     if name.is_empty() || source.trim().is_empty() {
         ws.notice = Some(("请填写名称和脚本", "Enter a name and script"));
+        publish_current_failure(app, origin);
         cx.notify();
         return;
     }
@@ -594,6 +598,7 @@ fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
         ws.lua.selected = Some((id, revision));
         ws.lua.local_file = None;
     }
+    publish_current_failure(app, origin);
     cx.notify();
 }
 struct Live {
@@ -1342,11 +1347,21 @@ fn worker_failure(error: &str) -> Option<janus_core::diagnostic::Reason> {
     })
 }
 
-fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
+fn publish_lua_launch_failure(app: &mut JanusApp, origin: AnyWindowHandle) {
+    if let Some(ws) = app.toolbox.automation.as_mut() {
+        let note = take_operation_failure(&mut ws.notice);
+        let incident = ws.lua.diagnostic;
+        publish_failure(app, origin, note, incident);
+    }
+}
+
+fn launch(app: &mut JanusApp, action: Action, origin: AnyWindowHandle, cx: &mut Context<JanusApp>) {
     use janus_core::diagnostic::{Operation, Reason};
     let Some(path) = worker_path() else {
         if let Some(ws) = app.toolbox.automation.as_mut() {
             ws.lua.diagnostic = Some(lua_failure(Operation::Launch, Reason::Unavailable));
+            ws.notice = Some(("Lua 组件不可用", "Lua worker unavailable"));
+            publish_lua_launch_failure(app, origin);
             cx.notify();
         }
         return;
@@ -1364,6 +1379,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         ws.refresh_saved_library();
         ws.lua.diagnostic = Some(lua_failure(Operation::Launch, Reason::Unavailable));
         ws.notice = Some(("无法启动", "Could not start"));
+        publish_lua_launch_failure(app, origin);
         cx.notify();
         return;
     }
@@ -1391,6 +1407,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 Some(lua_failure(Operation::Launch, Reason::Invalid));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("参数无效", "Invalid parameters"));
+            publish_lua_launch_failure(app, origin);
             cx.notify();
             return;
         }
@@ -1426,6 +1443,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 Some(lua_failure(Operation::Launch, Reason::Unavailable));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
+            publish_lua_launch_failure(app, origin);
             cx.notify();
             return;
         }
@@ -1444,6 +1462,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 Some(lua_failure(Operation::Launch, Reason::Unavailable));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
+            publish_lua_launch_failure(app, origin);
             cx.notify();
             return;
         }
@@ -1497,6 +1516,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 Some(lua_failure(Operation::Launch, Reason::Unavailable));
             app.toolbox.automation.as_mut().unwrap().notice =
                 Some(("会话不可用", "Session unavailable"));
+            publish_lua_launch_failure(app, origin);
             cx.notify();
             return;
         };
@@ -1539,6 +1559,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                     Some(lua_failure(Operation::Launch, Reason::Unavailable));
                 app.toolbox.automation.as_mut().unwrap().notice =
                     Some(("会话不可用", "Session unavailable"));
+                publish_lua_launch_failure(app, origin);
                 cx.notify();
                 return;
             }
@@ -1644,6 +1665,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                     Some(lua_failure(Operation::Launch, Reason::Unavailable));
                 app.toolbox.automation.as_mut().unwrap().notice =
                     Some(("会话不可用", "Session unavailable"));
+                publish_lua_launch_failure(app, origin);
                 cx.notify();
                 return;
             }
@@ -1725,6 +1747,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                         });
                     }
                 }
+                let note = take_operation_failure(&mut ws.notice);
+                publish_failure(app, origin, note, diagnostic);
                 cx.notify();
             }
         });
@@ -1776,9 +1800,9 @@ pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
         .label(tr(en, "运行", "Run"))
         .primary()
         .disabled(disabled)
-        .on_click(cx.listener(move |app, _, _, cx| {
+        .on_click(cx.listener(move |app, _, w, cx| {
             if current_editor(app, owner).is_some() {
-                launch(app, Action::Live, cx)
+                launch(app, Action::Live, w.window_handle(), cx)
             }
         }))
 }
@@ -1860,6 +1884,7 @@ pub(super) fn view(
             } else {
                 ws.notice = Some(("导入失败", "Import failed"));
             }
+            publish_current_failure(app, w.window_handle());
             cx.notify()
         },
         cx,
@@ -1888,9 +1913,9 @@ pub(super) fn view(
                 .label(tr("保存版本", "Save version"))
                 .outline()
                 .disabled(blank)
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, w, cx| {
                     if current_editor(app, owner).is_some() {
-                        save(app, cx)
+                        save(app, w.window_handle(), cx)
                     }
                 })),
         );
@@ -1914,9 +1939,9 @@ pub(super) fn view(
                 .outline()
                 .label(tr("导出", "Export"))
                 .disabled(blank)
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, w, cx| {
                     if current_editor(app, owner).is_some() {
-                        export_script(app, cx)
+                        export_script(app, w.window_handle(), cx)
                     }
                 })),
         );
@@ -1970,9 +1995,9 @@ pub(super) fn view(
                 .label(label)
                 .outline()
                 .disabled(busy || blank)
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, w, cx| {
                     if current_editor(app, owner).is_some() {
-                        launch(app, action, cx)
+                        launch(app, action, w.window_handle(), cx)
                     }
                 })),
         );
@@ -2049,13 +2074,6 @@ pub(super) fn view(
         .child(actions)
         .children(additional)
         .children(opening);
-    if let Some(id) = e.diagnostic {
-        page = page.child(
-            div()
-                .min_w_0()
-                .child(format!("{}: {id}", tr("诊断编号", "Diagnostic ID"))),
-        );
-    }
     for v in e.output.iter().take(64) {
         page = page.child(div().min_w_0().truncate().child(v.clone()));
     }

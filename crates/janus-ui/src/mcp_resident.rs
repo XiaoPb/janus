@@ -2539,6 +2539,27 @@ fn server(
     });
 }
 
+fn local_mcp_notice(
+    app: &mut JanusApp,
+    kind: crate::operation_notice::NoticeKind,
+    zh: &'static str,
+    en_text: &'static str,
+) {
+    let en = app.language == Language::English;
+    app.enqueue_notice(crate::operation_notice::Notice::new(
+        kind,
+        "MCP",
+        if en { en_text } else { zh },
+    ));
+}
+fn local_mcp_storage_error(app: &mut JanusApp) {
+    local_mcp_notice(
+        app,
+        crate::operation_notice::NoticeKind::Error,
+        "无法读取或保存 MCP 授权",
+        "Could not read or save MCP authorization",
+    );
+}
 pub(crate) fn restore(
     app: &mut JanusApp,
     window: &mut gpui_kit::Window,
@@ -2549,7 +2570,11 @@ pub(crate) fn restore(
     }
     match crate::platform_paths::config_dir().map(|root| store::Snapshot::read(&root)) {
         Some(Ok(saved)) if saved.enabled => start(app, window, cx, false),
-        Some(Err(_)) => app.preferences.mcp_resident.storage_failed = true,
+        Some(Err(_)) => {
+            app.preferences.mcp_resident.storage_failed = true;
+            local_mcp_storage_error(app);
+            cx.notify();
+        }
         _ => {}
     }
 }
@@ -2568,6 +2593,8 @@ fn start(
     let state = &mut app.preferences.mcp_resident;
     let Some((store, mut snapshot)) = loaded else {
         state.storage_failed = true;
+        local_mcp_storage_error(app);
+        cx.notify();
         return;
     };
     if !manual && !snapshot.enabled {
@@ -2575,12 +2602,16 @@ fn start(
     }
     let Ok(auth) = snapshot.auth() else {
         state.storage_failed = true;
+        local_mcp_storage_error(app);
+        cx.notify();
         return;
     };
     if manual && !snapshot.enabled {
         snapshot.enabled = true;
         if store.write(&snapshot).is_err() {
             state.storage_failed = true;
+            local_mcp_storage_error(app);
+            cx.notify();
             return;
         }
     }
@@ -2611,6 +2642,13 @@ fn start(
     {
         s.stop();
         s.failed = true;
+        local_mcp_notice(
+            app,
+            crate::operation_notice::NoticeKind::Error,
+            "无法启动本地 MCP",
+            "Could not start local MCP",
+        );
+        cx.notify();
         return;
     }
     let handle = window.window_handle();
@@ -2632,6 +2670,8 @@ fn start(
                         Message::Failed => {
                             app.preferences.mcp_resident.stop();
                             app.preferences.mcp_resident.failed = true;
+                            local_mcp_notice(app,crate::operation_notice::NoticeKind::Error,"本地 MCP 服务启动失败或已停止","Local MCP service failed to start or stopped");
+                            cx.notify();
                         }
                         Message::Trust(id) => {
                             let Some((ticket, renewal)) = grants.lock().ok().and_then(|auth| {
@@ -2707,6 +2747,7 @@ fn start(
                                                         auth.commit_approval(record);
                                                     } else {
                                                         auth.cancel_prompt(id, ticket, false);
+                                                        local_mcp_storage_error(app);
                                                     }
                                                 }
                                             } else {
@@ -2843,6 +2884,8 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                                     let state = &mut app.preferences.mcp_resident;
                                     if state.persist_edit(|s| s.enabled = false) {
                                         state.stop();
+                                    } else {
+                                        local_mcp_storage_error(app);
                                     }
                                 }
                                 cx.notify();
@@ -2883,19 +2926,6 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             row().child(status).child(crate::ui::badge(t, tone, label)),
         ));
     }
-    if s.storage_failed {
-        root = root.child(card(
-            None,
-            controls().child(crate::ui::badge(
-                t,
-                crate::ui::BadgeTone::Danger,
-                w(
-                    "无法读取或保存 MCP 授权",
-                    "Could not read or save MCP authorization",
-                ),
-            )),
-        ));
-    }
     if !s.enabled {
         return root;
     }
@@ -2915,11 +2945,23 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     let token_button = regular_button(Button::new("resident-mcp-token"))
         .label(w("生成并复制客户端令牌", "Generate and copy client token"))
         .on_click(cx.listener(|app, _, _, cx| {
-            if let Some(auth) = app.preferences.mcp_resident.grants.as_ref()
-                && let Ok(mut auth) = auth.lock()
-                && let Ok((_, token)) = auth.issue(Instant::now())
-            {
+            let token = app
+                .preferences
+                .mcp_resident
+                .grants
+                .as_ref()
+                .and_then(|auth| auth.lock().ok()?.issue(Instant::now()).ok())
+                .map(|(_, token)| token);
+            if let Some(token) = token {
                 cx.write_to_clipboard(ClipboardItem::new_string(token.expose().to_owned()));
+            } else {
+                local_mcp_notice(
+                    app,
+                    crate::operation_notice::NoticeKind::Error,
+                    "无法生成客户端令牌",
+                    "Couldn't generate client token",
+                );
+                cx.notify();
             }
         }));
     let mut templates = controls();
@@ -2950,6 +2992,14 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         });
                     if let Some(config) = config {
                         cx.write_to_clipboard(ClipboardItem::new_string(config));
+                    } else {
+                        local_mcp_notice(
+                            app,
+                            crate::operation_notice::NoticeKind::Error,
+                            "无法生成客户端配置",
+                            "Couldn't generate client configuration",
+                        );
+                        cx.notify();
                     }
                 })),
         );
@@ -2979,6 +3029,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 let mut snapshot = state.snapshot(&auth);
                 snapshot.clients.clear();
                 if !state.save_snapshot(&snapshot) {
+                    local_mcp_storage_error(app);
                     cx.notify();
                     return;
                 }
@@ -3008,6 +3059,8 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 if state.enabled {
                     if state.persist_edit(|s| s.permissions = preset.permissions()) {
                         state.set_permissions(preset.permissions());
+                    } else {
+                        local_mcp_storage_error(app);
                     }
                     cx.notify();
                 }
@@ -3066,6 +3119,8 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         if state.enabled {
                             if state.persist_edit(|s| s.permissions.set(capability, *enabled)) {
                                 state.set_capability(capability, *enabled);
+                            } else {
+                                local_mcp_storage_error(app);
                             }
                             cx.notify();
                         }
@@ -3124,6 +3179,8 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                             state.suspend_client(owner);
                             state.clients.retain(|c| c.id != owner);
                             state.editing = state.clients.first().map(|c| c.id);
+                        } else {
+                            local_mcp_storage_error(app);
                         }
                     }
                     cx.notify();
@@ -3146,17 +3203,18 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                         .checked(direct & capability.bit() != 0)
                         .on_change(cx.listener(move |app, _: &bool, _, cx| {
                             let state = &mut app.preferences.mcp_resident;
-                            if state.editing == Some(owner)
-                                && state.permissions.connections
-                                && state.persist_edit(|s| {
+                            if state.editing == Some(owner) && state.permissions.connections {
+                                if state.persist_edit(|s| {
                                     if let Some(client) =
                                         s.clients.iter_mut().find(|c| c.record.id() == owner)
                                     {
                                         client.direct ^= capability.bit();
                                     }
-                                })
-                            {
-                                state.toggle_direct(owner, capability);
+                                }) {
+                                    state.toggle_direct(owner, capability);
+                                } else {
+                                    local_mcp_storage_error(app);
+                                }
                             }
                             cx.notify();
                         })),

@@ -109,6 +109,7 @@ fn import(
         multiple: false,
         prompt: None,
     });
+    let origin = _w.window_handle();
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(paths))) = picker.await else {
             return;
@@ -184,6 +185,7 @@ fn import(
                 Ok((None, _)) if pending.is_some() => editor.import = pending,
                 _ => editor.notice = Some(("导入失败", "Import failed")),
             }
+            publish_editor_failure(app, owner, origin);
             cx.notify()
         });
     })
@@ -209,7 +211,7 @@ fn mode_export(mut lib: Library, section: usize) -> Library {
     lib.scripts.clear();
     lib
 }
-fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
+fn export(app: &mut JanusApp, origin: AnyWindowHandle, cx: &mut Ctx<'_>) {
     let Some(ws) = app.toolbox.automation.as_ref() else {
         return;
     };
@@ -263,6 +265,7 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
                 } else {
                     ("导出失败", "Export failed")
                 });
+                publish_editor_failure(app, owner, origin);
                 cx.notify()
             }
         });
@@ -311,7 +314,7 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 regular_button(Button::new(("auto-merge", id)))
                     .outline()
                     .label(label)
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(cx.listener(move |app, _, w, cx| {
                         let Some(ws) = current_editor(app, owner) else {
                             return;
                         };
@@ -325,6 +328,7 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                                 Err(_) => ws.notice = Some(("导入失败", "Import failed")),
                             }
                         }
+                        publish_current_failure(app, w.window_handle());
                         cx.notify()
                     })),
             );
@@ -355,9 +359,9 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .outline()
                 .label(tr(en, "导出", "Export"))
                 .disabled(ws.file.is_none())
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, w, cx| {
                     if current_editor(app, owner).is_some() {
-                        export(app, cx)
+                        export(app, w.window_handle(), cx)
                     }
                 })),
         )

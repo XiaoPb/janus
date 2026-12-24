@@ -2,6 +2,7 @@
 use super::parity::{heading, hint, panel, row, stack};
 use super::*;
 use crate::Route;
+use crate::operation_notice::{Notice as OperationNotice, NoticeKind, NoticeScope};
 use crate::pages::choice::select;
 use gpui_kit::AnyWindowHandle;
 use janus_services::{
@@ -564,7 +565,6 @@ pub(super) struct Editor {
     address: Entity<InputState>,
     quantity: Entity<InputState>,
     timeout: Entity<InputState>,
-    notice: Option<Notice>,
     page: usize,
 }
 impl Editor {
@@ -587,7 +587,6 @@ impl Editor {
             address: input("0"),
             quantity: input("1"),
             timeout: input("1000"),
-            notice: None,
             page: 0,
         };
         for input in [
@@ -602,7 +601,6 @@ impl Editor {
                     && app.protocol_panel.modbus.pending_write.is_some()
                 {
                     cancel_preview(app);
-                    app.protocol_panel.modbus.notice = Some(Notice::StalePreview);
                     cx.notify();
                 }
             })
@@ -618,7 +616,6 @@ impl Editor {
     }
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        self.notice = None;
         self.page = 0;
     }
     fn parse_write(
@@ -725,6 +722,12 @@ fn choose_target(
         cx.notify();
     }
 }
+fn operation_error(app: &mut JanusApp, window: &Window, notice: Notice) {
+    app.enqueue_notice(
+        OperationNotice::new(NoticeKind::Error, "Modbus", notice.label(app.language))
+            .scope(NoticeScope::Window(window.window_handle())),
+    );
+}
 fn switch_raw(
     app: &mut JanusApp,
     w: &Window,
@@ -742,7 +745,9 @@ fn switch_raw(
     let result = app.service.modbus_use_raw(key);
     let e = &mut app.protocol_panel.modbus;
     e.invalidate();
-    e.notice = result.err().map(Notice::from_error);
+    if let Err(err) = result {
+        operation_error(app, w, Notice::from_error(err));
+    }
     cx.notify();
 }
 fn read_once(
@@ -769,7 +774,9 @@ fn read_once(
     });
     let e = &mut app.protocol_panel.modbus;
     e.invalidate();
-    e.notice = result.err();
+    if let Err(notice) = result {
+        operation_error(app, w, notice);
+    }
     cx.notify();
 }
 fn release(
@@ -790,7 +797,9 @@ fn release(
     let result = app.service.modbus_release(key);
     let e = &mut app.protocol_panel.modbus;
     e.invalidate();
-    e.notice = result.err().map(Notice::from_error);
+    if let Err(err) = result {
+        operation_error(app, w, Notice::from_error(err));
+    }
     cx.notify();
 }
 
@@ -927,7 +936,7 @@ fn prepare_write(
     e.invalidate();
     match result {
         Ok(preview) => e.pending_write = Some(preview.id),
-        Err(notice) => e.notice = Some(notice),
+        Err(notice) => operation_error(app, w, notice),
     };
     cx.notify();
 }
@@ -960,7 +969,7 @@ fn confirm_write(
             });
     if !matches {
         cancel_preview(app);
-        app.protocol_panel.modbus.notice = Some(Notice::StalePreview);
+        operation_error(app, w, Notice::StalePreview);
         cx.notify();
         return;
     }
@@ -969,7 +978,9 @@ fn confirm_write(
     let e = &mut app.protocol_panel.modbus;
     e.pending_write = None;
     e.invalidate();
-    e.notice = result.err().map(Notice::from_error);
+    if let Err(err) = result {
+        operation_error(app, w, Notice::from_error(err));
+    }
     cx.notify();
 }
 pub(crate) fn write_value_lines(request: &WriteRequest) -> Vec<String> {
@@ -1072,9 +1083,6 @@ fn render_write(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
         .child(field(values,regular_input(&e.write_values).aria_label(values),t))
         .child(hint(if e.write_kind.bit(){w("线圈用 0 或 1；多个值用逗号或空白分隔。","Coils: 0 or 1; separate multiple values by commas or whitespace.")}else{w("原始无符号 16 位值，可用十进制或 0xHEX；多个值用逗号或空白分隔。","Raw unsigned 16-bit values, decimal or 0xHEX; separate values by commas or whitespace.")},t))
         .child(hint(w("先预览，再确认发送；不会自动重试。首次操作需要空闲的新连接。","Preview first, then confirm the send. No automatic retries. An idle, fresh connection is required for the first operation."),t));
-    if let Some(n) = e.notice {
-        card = card.child(plain(n.label(lang)).text_color(rgb(t.danger)));
-    }
     let status = active.and_then(|t| app.service.modbus_status(t.key));
     let mut actions = row().flex_wrap();
     let pending = app
@@ -1323,9 +1331,6 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
             ),
             t,
         ));
-    }
-    if let Some(notice) = e.notice {
-        card = card.child(plain(notice.label(lang)).text_color(rgb(t.danger)));
     }
     let mut actions = row().flex_wrap();
     let status = active.and_then(|d| app.service.modbus_status(d.key));

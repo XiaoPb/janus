@@ -30,7 +30,7 @@ pub(super) const SESSION_INVALID_JSON: &str = "Invalid JSON";
 pub(super) const SESSION_CONFIRM_RETAIN: &str = "Confirm clearing retained message";
 pub(super) const SESSION_CONFIRM_EMPTY: &str = "Confirm empty payload";
 
-fn session_error(reason: &str, en: bool) -> &str {
+pub(super) fn session_error(reason: &str, en: bool) -> &str {
     match reason {
         SESSION_DUPLICATE_SUB => tr2(en, "已订阅或等待确认", SESSION_DUPLICATE_SUB),
         SESSION_INVALID_SUB => tr2(en, "订阅筛选器无效", SESSION_INVALID_SUB),
@@ -695,6 +695,8 @@ impl JanusApp {
         if self.route != Route::Mqtt || self.devices_ui.active_tab("mqtt").is_some() {
             return;
         }
+        let en = self.language == Language::English;
+        let tokens = self.ui_tokens();
         let ui = &mut self.devices_ui;
         let wide = has_rail(panel_grid(ui.workspace_width, "mqtt"));
         let Some(net) = &mut ui.network else { return };
@@ -717,6 +719,27 @@ impl JanusApp {
         }
         net.errors.remove(&Route::Mqtt);
         book.status = None;
+        let profile_notice =
+            |book: &mut Book, notice: UiNotice, w: &mut Window, cx: &mut Cx<'_>| {
+                use crate::operation_notice::{Notice, NoticeKind, show};
+                let kind = if matches!(notice, UiNotice::ProfileSaved) {
+                    NoticeKind::Success
+                } else {
+                    NoticeKind::Error
+                };
+                show(
+                    Notice::new(
+                        kind,
+                        if en { "MQTT profiles" } else { "MQTT 配置" },
+                        notice.localized(en),
+                    )
+                    .language(en),
+                    tokens,
+                    w,
+                    cx,
+                );
+                book.status = Some(notice);
+            };
         let was_delete = std::mem::take(&mut book.deleting);
         cx.notify();
         match act {
@@ -889,7 +912,7 @@ impl JanusApp {
                         s.kind == "mqtt"
                             && s.network.as_ref().and_then(|l| l.profile_id.as_ref()) == Some(id)
                     }) {
-                        book.status = Some(UiNotice::CloseProfileTab);
+                        profile_notice(book, UiNotice::CloseProfileTab, w, cx);
                         return;
                     }
                     if !was_delete {
@@ -904,11 +927,11 @@ impl JanusApp {
                     let websocket_path = book.ws_path(cx);
                     let name = book.name(cx);
                     if name.is_empty() {
-                        book.status = Some(UiNotice::ProfileNameRequired);
+                        profile_notice(book, UiNotice::ProfileNameRequired, w, cx);
                         return;
                     }
                     if let Err(err) = target("mqtt", &p, &ca, false) {
-                        book.status = Some(err);
+                        profile_notice(book, err, w, cx);
                         return;
                     }
                     if websocket_path.as_deref().is_some_and(|path| {
@@ -919,17 +942,17 @@ impl JanusApp {
                             p.tls,
                         )
                     }) {
-                        book.status = Some(UiNotice::InvalidConnection);
+                        profile_notice(book, UiNotice::InvalidConnection, w, cx);
                         return;
                     }
                     let Some(keep_alive) = value(&book.keep_alive, cx).trim().parse::<u16>().ok()
                     else {
-                        book.status = Some(UiNotice::InvalidConnection);
+                        profile_notice(book, UiNotice::InvalidConnection, w, cx);
                         return;
                     };
                     let mqtt5_session_expiry = if book.protocol == MqttVersion::V5 {
                         let Some(expiry) = book.mqtt5_expiry(cx) else {
-                            book.status = Some(UiNotice::InvalidConnection);
+                            profile_notice(book, UiNotice::InvalidConnection, w, cx);
                             return;
                         };
                         expiry
@@ -961,7 +984,7 @@ impl JanusApp {
                     profiles.push(profile);
                 }
                 if !path().is_some_and(|p| MqttProfile::save_book(&p, &profiles).is_ok()) {
-                    book.status = Some(UiNotice::ProfileSaveFailed);
+                    profile_notice(book, UiNotice::ProfileSaveFailed, w, cx);
                     return;
                 }
                 book.profiles = profiles;
@@ -974,7 +997,7 @@ impl JanusApp {
                     net.ca_pick = None;
                 }
                 book.selected = selected;
-                book.status = Some(UiNotice::ProfileSaved);
+                profile_notice(book, UiNotice::ProfileSaved, w, cx);
             }
         }
     }
@@ -1275,12 +1298,6 @@ pub(in super::super) fn landing(
         .children(
             ui.network
                 .as_ref()
-                .filter(|n| n.history_error)
-                .map(|_| text(history::unavailable(en), t.danger)),
-        )
-        .children(
-            ui.network
-                .as_ref()
                 .and_then(|n| n.history.as_ref())
                 .filter(|h| !busy && !h.brokers.is_empty())
                 .map(|h| {
@@ -1564,9 +1581,6 @@ pub(in super::super) fn landing(
             ),
             t.danger,
         ))
-    }
-    if let Some(msg) = net.errors.get(&Route::Mqtt).or(b.status.as_ref()) {
-        main = main.child(text(msg.localized(en).to_owned(), t.ink).truncate())
     }
     let mut footer = line()
         .flex_shrink_0()
@@ -2645,12 +2659,10 @@ pub(in super::super) fn session(
         .p(px(space::MD))
         .overflow_y_scroll()
         .child(toolbar);
-    if let Some(err) = link
-        .error
-        .as_deref()
-        .or_else(|| (!s.error.is_empty()).then(|| session_error(s.error, en)))
-    {
-        page = page.child(text(err, t.danger).truncate())
+    // Empty/retained payload prompts are an intentional safety confirmation,
+    // not operation failures. Keep the existing local confirmation affordance.
+    if matches!(s.error, SESSION_CONFIRM_RETAIN | SESSION_CONFIRM_EMPTY) {
+        page = page.child(text(session_error(s.error, en), t.warn).truncate());
     }
     page.child(body)
         .child(publisher)
@@ -3132,7 +3144,7 @@ impl JanusApp {
             Some(options)
         })();
         let Some(options) = options else {
-            net.errors.insert(Route::Mqtt, UiNotice::InvalidConnection);
+            net.record_error(Route::Mqtt, UiNotice::InvalidConnection);
             cx.notify();
             return;
         };
@@ -3310,6 +3322,7 @@ impl JanusApp {
         {
             return false;
         }
+        let en = self.language == Language::English;
         let Some(s) = self.devices_ui.mock.sessions.get_mut(&id) else {
             return false;
         };
@@ -3344,6 +3357,11 @@ impl JanusApp {
             } else {
                 SESSION_INVALID_SUB
             };
+            let detail = session_error(s.error, en).to_owned();
+            self.report_operation_error(
+                crate::operation_notice::NoticeScope::Tab(Route::Mqtt, id),
+                detail,
+            );
             cx.notify();
             return false;
         };
@@ -3361,6 +3379,7 @@ impl JanusApp {
         link.view.aliases.retain(|name, _| {
             snapshot.subscriptions.contains(name) || snapshot.pending.contains(name)
         });
+        let mut failure = None;
         let accepted = match self.service.execute(link.key, request) {
             Ok(request) => {
                 s.error = "";
@@ -3381,12 +3400,20 @@ impl JanusApp {
                 true
             }
             Err(e) => {
-                link.error = Some(e.to_string());
+                let detail = e.to_string();
+                link.error = Some(detail.clone());
+                failure = Some(detail);
                 false
             }
         };
         if let Some(snapshot) = self.service.mqtt_snapshot(link.key) {
             link.view.snapshot = snapshot;
+        }
+        if let Some(detail) = failure {
+            self.report_operation_error(
+                crate::operation_notice::NoticeScope::Tab(Route::Mqtt, id),
+                detail,
+            );
         }
         cx.notify();
         accepted

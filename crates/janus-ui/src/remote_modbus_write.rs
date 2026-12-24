@@ -198,14 +198,14 @@ fn review(
                         }).unwrap_or(false);
                         w.close_dialog(cx);
                         // Report local admission, not a claim that the target applied a write.
-                        use gpui_kit::component::notification::{Notification, NotificationDelivery};
+                        use crate::operation_notice::{Notice,NoticeKind,show};
                         let message = match (submitted,en) {
                             (true,true) => "Modbus write queued; response pending.",
                             (true,false) => "Modbus 写入已入队，等待回复。",
                             (false,true) => "Modbus write not submitted. Review a fresh request.",
                             (false,false) => "Modbus 写入未提交，请核对新请求。",
                         };
-                        w.push_notification(Notification::new().delivery(NotificationDelivery::InApp).message(message), cx);
+                        show(Notice::new(if submitted{NoticeKind::Info}else{NoticeKind::Error},"Modbus",message).language(en), t,w,cx);
                     })))
     });
 }

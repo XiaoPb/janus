@@ -1,6 +1,7 @@
 //! R6 real sessions. Editor values are drafts, never transport operations.
 use super::parity::{heading, hint, panel, row, stack};
 use super::*;
+use crate::operation_notice::{Notice as OperationNotice, NoticeKind, NoticeScope};
 use crate::{Route, pages::choice::select};
 use janus_services::{
     CommandPreview, ProtocolCommand, ProtocolConfig, ProtocolDescriptor, ProtocolSnapshot,
@@ -19,6 +20,21 @@ const FIELD_MAX_WIDTH: f32 = 292.;
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod tests;
+
+fn protocol_operation_error(
+    app: &mut JanusApp,
+    window: gpui_kit::AnyWindowHandle,
+    detail: impl Into<String>,
+) {
+    app.enqueue_notice(
+        OperationNotice::new(
+            NoticeKind::Error,
+            wf(app.language, "协议", "Protocol"),
+            detail,
+        )
+        .scope(NoticeScope::Window(window)),
+    );
+}
 
 fn defaults(id: &str) -> (String, String) {
     let Some(form) = simple_schema::builtin(id) else {
@@ -457,7 +473,11 @@ impl JanusApp {
         };
         let result = request.bind(&mut self.service, b, reset);
         match result {
-            Err(err) => e.feedback = Some(err),
+            Err(_) => protocol_operation_error(
+                self,
+                window.window_handle(),
+                Notice::Apply.label(self.language),
+            ),
             Ok(next) => {
                 self.finish_protocol_binding(next, reset, None, window, cx);
             }
@@ -1050,7 +1070,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                         .label(w("预览编码", "Preview bytes"))
                         .on_click(crate::JanusApp::window_listener(
                             cx,
-                            move |app, _, _, cx| {
+                            move |app, _, window, cx| {
                                 if !app.binding_open(b) {
                                     return;
                                 }
@@ -1066,7 +1086,11 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                                         .map_err(|_| Notice::Encode)
                                 }) {
                                     Ok(preview) => e.preview = Some(preview),
-                                    Err(err) => e.message = Some(err),
+                                    Err(err) => protocol_operation_error(
+                                        app,
+                                        window.window_handle(),
+                                        err.label(lang),
+                                    ),
                                 }
                                 cx.notify();
                             },
@@ -1077,7 +1101,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                         .label(w("发送", "Send"))
                         .on_click(crate::JanusApp::window_listener(
                             cx,
-                            move |app, _, _, cx| {
+                            move |app, _, window, cx| {
                                 if !app.binding_open(b) {
                                     return;
                                 }
@@ -1086,18 +1110,22 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                                     return;
                                 }
                                 e.preview = None;
-                                e.message = Some(
-                                    match e.command(cx).and_then(|cmd| {
-                                        let preview = app
-                                            .service
-                                            .preview_command(b, cmd)
-                                            .map_err(|_| Notice::Encode)?;
-                                        app.service.send_command(preview).map_err(|_| Notice::Send)
-                                    }) {
-                                        Ok(_) => Notice::Submitted,
-                                        Err(err) => err,
-                                    },
-                                );
+                                e.message = None;
+                                let result = e.command(cx).and_then(|cmd| {
+                                    let preview = app
+                                        .service
+                                        .preview_command(b, cmd)
+                                        .map_err(|_| Notice::Encode)?;
+                                    app.service.send_command(preview).map_err(|_| Notice::Send)
+                                });
+                                match result {
+                                    Ok(_) => e.message = Some(Notice::Submitted),
+                                    Err(err) => protocol_operation_error(
+                                        app,
+                                        window.window_handle(),
+                                        err.label(lang),
+                                    ),
+                                }
                                 cx.notify();
                             },
                         )),

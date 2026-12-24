@@ -504,13 +504,6 @@ impl Draft {
             ElfSelection::Cancelled => {
                 Some(text(w("已取消选择", "Selection cancelled"), t.ink_muted))
             }
-            ElfSelection::Failed => Some(text(
-                w(
-                    "未找到有效的 RTT 控制块地址",
-                    "No valid RTT control block address found",
-                ),
-                t.danger,
-            )),
             _ => None,
         });
         let extra_label = w("额外 Up 通道", "Additional Up channels");
@@ -1258,7 +1251,29 @@ impl JanusApp {
                     draft.elf = result;
                     field.update(cx, |input, cx| input.set_value(value, window, cx));
                 } else {
+                    let failed = matches!(result, ElfSelection::Failed);
                     draft.elf = result;
+                    if failed {
+                        let en = app.language == Language::English;
+                        let detail = if en {
+                            "No valid RTT control block address found"
+                        } else {
+                            "未找到有效的 RTT 控制块地址"
+                        };
+                        use janus_core::diagnostic::{
+                            Domain, Incident, Operation, Reason, Severity, report,
+                        };
+                        let id = report(Incident::new(
+                            Domain::Rtt,
+                            Operation::Inspect,
+                            Reason::Invalid,
+                            Severity::Warn,
+                        ));
+                        app.report_operation_error(
+                            crate::operation_notice::NoticeScope::Window(window.window_handle()),
+                            format!("{detail} [{id}]"),
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1286,7 +1301,7 @@ impl JanusApp {
             return;
         }
         let Some(target) = draft.target(cx) else {
-            net.errors.insert(Route::Rtt, UiNotice::RttUsbInvalid);
+            net.record_error(Route::Rtt, UiNotice::RttUsbInvalid);
             cx.notify();
             return;
         };
@@ -1324,7 +1339,7 @@ impl JanusApp {
                                 Some(driver) => UiNotice::RttDriverFailure(message, driver),
                                 None => UiNotice::Raw(message),
                             };
-                            net.errors.insert(Route::Rtt, notice);
+                            net.record_error(Route::Rtt, notice);
                         }
                     }
                 }

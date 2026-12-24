@@ -34,7 +34,7 @@ fn rtt_bridge_endpoint(port: &str) -> Result<std::net::SocketAddr, UiNotice> {
     Ok((std::net::Ipv4Addr::LOCALHOST, port.get()).into())
 }
 // Store the reason, never a label formatted in the locale of the triggering event.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum UiNotice {
     PortRange,
     HostRequired,
@@ -102,6 +102,13 @@ impl From<UiNotice> for String {
     fn from(notice: UiNotice) -> Self {
         notice.diagnostic().to_owned()
     }
+}
+
+pub(super) fn mqtt_empty_send_confirmation(message: &str) -> bool {
+    matches!(
+        message,
+        mqtt::SESSION_CONFIRM_RETAIN | mqtt::SESSION_CONFIRM_EMPTY
+    )
 }
 
 fn scan_failure(message: String) -> String {
@@ -450,6 +457,8 @@ pub(super) struct Network {
     lua_ble_reservations: Vec<(ScanDevice, std::sync::Weak<()>)>,
     busy: HashSet<Route>,
     errors: HashMap<Route, UiNotice>,
+    pending_errors: std::collections::VecDeque<UiNotice>,
+    grouped_errors: usize,
     book: Option<mqtt::Book>,
     ca_pick: Option<String>,
     scan: Scan,
@@ -457,6 +466,7 @@ pub(super) struct Network {
     default_scan_seconds: u16,
     history: Option<history::History>,
     history_error: bool,
+    history_error_reported: bool,
     history_writer: Option<history::Writer>,
     tcp_server: tcp_server::ServerUi,
     rtt_port: Option<Entity<InputState>>,
@@ -466,6 +476,14 @@ pub(super) struct Network {
     rfc_server: rfc2217::ServerUi,
 }
 impl Network {
+    fn record_error(&mut self, route: Route, notice: UiNotice) {
+        self.errors.insert(route, notice.clone());
+        if self.pending_errors.len() < 32 {
+            self.pending_errors.push_back(notice);
+        } else {
+            self.grouped_errors = self.grouped_errors.saturating_add(1);
+        }
+    }
     #[cfg(windows)]
     pub(super) fn busy_for_restart(&self) -> bool {
         self.scan.busy
@@ -823,10 +841,7 @@ impl Link {
             .filter(|_| online)
             .and_then(|g| g.tx_control(self.key, height, en, cx))
     }
-    pub(super) fn controls(&self, mut page: Div, t: &Tokens) -> Div {
-        if let Some(e) = &self.error {
-            page = page.child(text(e.clone(), t.danger).px(px(space::MD)));
-        }
+    pub(super) fn controls(&self, page: Div, _t: &Tokens) -> Div {
         page
     }
 }
@@ -1027,6 +1042,42 @@ impl DeviceWorkspace {
             .and_then(recording_name)
             .unwrap_or_default()
     }
+    pub(crate) fn transport_failure_notice(
+        &self,
+        key: SessionKey,
+        event: &TransportEvent,
+    ) -> Option<(crate::operation_notice::NoticeScope, String)> {
+        let session = self.mock.sessions.get(&key.session_id)?;
+        let link = session
+            .network
+            .as_ref()
+            .filter(|l| session.online && l.key == key)?;
+        let route = Route::ALL
+            .into_iter()
+            .find(|route| route.key() == session.workspace_kind())?;
+        let detail = match event {
+            TransportEvent::CommandCompleted {
+                request_id,
+                result: Err(error),
+            } if link.pending.contains_key(request_id) => error.display_with_diagnostic(),
+            TransportEvent::Error(error) | TransportEvent::SendFailed { error, .. } => {
+                error.display_with_diagnostic()
+            }
+            TransportEvent::Closed { reason }
+                if reason != "closed"
+                    && link.error.as_deref() != Some(reason.as_str())
+                    && !link.close_tab =>
+            {
+                reason.clone()
+            }
+            _ => return None,
+        };
+        Some((
+            crate::operation_notice::NoticeScope::Tab(route, key.session_id),
+            detail,
+        ))
+    }
+
     pub(crate) fn observe_network(&mut self, key: SessionKey, event: TransportEvent) -> bool {
         let Some(s) = self
             .mock
@@ -1620,7 +1671,13 @@ impl JanusApp {
         }
         if !s.disconnect_after_flush {
             if let Err(e) = self.service.request_disconnect(link.key) {
-                link.error = Some(e.to_string());
+                let detail = e.to_string();
+                link.error = Some(detail.clone());
+                let route = self.route;
+                self.report_operation_error(
+                    crate::operation_notice::NoticeScope::Tab(route, id),
+                    detail,
+                );
                 return;
             }
             s.disconnect_after_flush = true;
@@ -1664,7 +1721,9 @@ impl JanusApp {
                 rx
             }
             Err(e) => {
-                net.scan.result = Some(Err(scan_failure(e)));
+                let detail = scan_failure(e);
+                net.scan.result = Some(Err(detail.clone()));
+                net.record_error(Route::Ble, UiNotice::Raw(detail));
                 cx.notify();
                 return;
             }
@@ -1692,6 +1751,7 @@ impl JanusApp {
                         if !done && scan.cancel.is_none() {
                             return true;
                         }
+                        let mut failure = None;
                         match result {
                             Ok(devices) => {
                                 let mut current =
@@ -1717,12 +1777,20 @@ impl JanusApp {
                             Err(e) => {
                                 scan.list = None;
                                 scan.selected = None;
-                                scan.result = Some(Err(scan_failure(e)));
+                                let detail = scan_failure(e);
+                                scan.result = Some(Err(detail.clone()));
+                                failure = Some(detail);
                             }
                         }
                         if done {
                             scan.busy = false;
                             scan.cancel.take();
+                        }
+                        if let Some(detail) = failure {
+                            app.report_operation_error(
+                                crate::operation_notice::NoticeScope::Primary,
+                                detail,
+                            );
                         }
                         cx.notify();
                         !done
@@ -1770,6 +1838,45 @@ impl JanusApp {
             .is_some_and(|link| link.label == "Local fixture")
     }
 
+    pub(crate) fn collect_network_notices(&mut self) {
+        let en = self.language == Language::English;
+        let Some(net) = self.devices_ui.network.as_mut() else {
+            return;
+        };
+        let notices = std::mem::take(&mut net.pending_errors);
+        let grouped = std::mem::take(&mut net.grouped_errors);
+        let new_history_error = net.history_error && !net.history_error_reported;
+        net.history_error_reported = net.history_error;
+        if new_history_error {
+            self.report_operation_error(
+                crate::operation_notice::NoticeScope::Primary,
+                history::unavailable(en),
+            );
+        }
+        for notice in notices {
+            let mut detail = notice.localized(en).to_owned();
+            if let UiNotice::RttDriverFailure(_, driver) = &notice
+                && let Some(hint) = rtt_driver_hint(driver.status, en)
+            {
+                detail.push_str("\n");
+                detail.push_str(hint);
+            }
+            self.report_operation_error(crate::operation_notice::NoticeScope::Primary, detail);
+        }
+        if grouped != 0 {
+            let detail = if en {
+                format!("{grouped} further network errors; see application logs")
+            } else {
+                format!("另有 {grouped} 条网络错误，请查看应用日志")
+            };
+            self.enqueue_notice(crate::operation_notice::Notice::new(
+                crate::operation_notice::NoticeKind::Warn,
+                if en { "Network errors" } else { "网络错误" },
+                detail,
+            ));
+        }
+    }
+
     pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
         if route == Route::Tcp
             && !echo
@@ -1801,7 +1908,7 @@ impl JanusApp {
             return;
         };
         let Some(config) = net.udp.as_ref().and_then(|d| d.config(cx)) else {
-            net.errors.insert(
+            net.record_error(
                 Route::Tcp,
                 UiNotice::Raw(if self.language == Language::English {
                     "Invalid UDP endpoints".into()
@@ -1863,7 +1970,7 @@ impl JanusApp {
                         }
                     }
                     Err(e) => {
-                        net.errors.insert(Route::Tcp, UiNotice::Raw(e));
+                        net.record_error(Route::Tcp, UiNotice::Raw(e));
                     }
                 }
                 cx.notify();
@@ -1926,7 +2033,7 @@ impl JanusApp {
                 .any(|(peer, hold)| peer.same_device(&device) && hold.strong_count() != 0)
             {
                 net.busy.remove(&route);
-                net.errors.insert(route, UiNotice::DeviceConnected);
+                net.record_error(route, UiNotice::DeviceConnected);
                 cx.notify();
                 return;
             }
@@ -1939,7 +2046,7 @@ impl JanusApp {
                         .and_then(|l| l.ble_peer.as_ref())
                         .is_some_and(|p| p.same_device(&device))
             }) {
-                net.errors.insert(route, UiNotice::DeviceConnected);
+                net.record_error(route, UiNotice::DeviceConnected);
                 net.busy.remove(&route);
                 cx.notify();
                 return;
@@ -2011,7 +2118,7 @@ impl JanusApp {
                             ui.select_tab("ble", Some(id));
                         }
                         Err(e) => {
-                            net.errors.insert(route, UiNotice::Raw(e));
+                            net.record_error(route, UiNotice::Raw(e));
                         }
                     }
                     cx.notify();
@@ -2042,7 +2149,7 @@ impl JanusApp {
             && net.tcp_server.rfc_client_selected();
         let rtt_usb = if rtt_bridge && net.rtt_usb.as_ref().is_some_and(|d| d.mode.is_usb()) {
             let Some(config) = net.rtt_usb.as_ref().and_then(|d| d.config(cx)) else {
-                net.errors.insert(route, UiNotice::RttUsbInvalid);
+                net.record_error(route, UiNotice::RttUsbInvalid);
                 cx.notify();
                 return;
             };
@@ -2063,7 +2170,7 @@ impl JanusApp {
             {
                 Some(path) if config.up.is_some() => Some(path.to_path_buf()),
                 _ => {
-                    net.errors.insert(route, UiNotice::RttDefmtElf);
+                    net.record_error(route, UiNotice::RttDefmtElf);
                     cx.notify();
                     return;
                 }
@@ -2076,7 +2183,7 @@ impl JanusApp {
             match rtt_bridge_endpoint(&port.read(cx).value()) {
                 Ok(endpoint) => Some(endpoint),
                 Err(error) => {
-                    net.errors.insert(route, error);
+                    net.record_error(route, error);
                     cx.notify();
                     return;
                 }
@@ -2111,7 +2218,7 @@ impl JanusApp {
                     && session.profile.port == p.port
             })
         {
-            net.errors.insert(route, UiNotice::DeviceConnected);
+            net.record_error(route, UiNotice::DeviceConnected);
             cx.notify();
             return;
         }
@@ -2133,7 +2240,7 @@ impl JanusApp {
                         == mqtt_websocket_path.as_ref()
             })
         {
-            net.errors.insert(route, UiNotice::ClientIdInUse);
+            net.record_error(route, UiNotice::ClientIdInUse);
             cx.notify();
             return;
         }
@@ -2207,6 +2314,7 @@ impl JanusApp {
             Err(e) => {
                 if rfc {
                     net.tcp_server.rfc_failure = Some(true);
+                    net.record_error(route, e);
                 } else if let Some((id, epoch)) = source {
                     if let Some(s) = ui.mock.sessions.get_mut(&id).filter(|s| s.epoch == epoch) {
                         s.config_error = if self.language == Language::English {
@@ -2216,7 +2324,17 @@ impl JanusApp {
                         };
                     }
                 } else {
-                    net.errors.insert(route, e);
+                    net.record_error(route, e);
+                }
+                if !rfc && let Some((id, _)) = source {
+                    self.report_operation_error(
+                        crate::operation_notice::NoticeScope::Tab(route, id),
+                        if self.language == Language::English {
+                            "Invalid connection parameters"
+                        } else {
+                            "连接参数无效"
+                        },
+                    );
                 }
                 cx.notify();
                 return;
@@ -2365,9 +2483,9 @@ impl JanusApp {
                     Err(e) => {
                         if rfc {
                             net.tcp_server.rfc_failure = Some(false);
-                            net.errors.insert(route, UiNotice::Raw(e));
+                            net.record_error(route, UiNotice::Raw(e));
                         } else if rtt_bridge {
-                            net.errors.insert(
+                            net.record_error(
                                 route,
                                 if failed_defmt {
                                     UiNotice::Raw(e)
@@ -2390,11 +2508,15 @@ impl JanusApp {
                                     "连接失败"
                                 };
                                 if let Some(link) = s.network.as_mut() {
-                                    link.error = Some(e);
+                                    link.error = Some(e.clone());
                                 }
+                                app.report_operation_error(
+                                    crate::operation_notice::NoticeScope::Tab(route, id),
+                                    e,
+                                );
                             }
                         } else {
-                            net.errors.insert(route, UiNotice::Raw(e));
+                            net.record_error(route, UiNotice::Raw(e));
                         }
                     }
                 }
@@ -2437,7 +2559,14 @@ impl JanusApp {
         req.route = janus_services::Route::UdpPeer(peer);
         match self.service.send_request(key, req) {
             Ok(_) => link.error = None,
-            Err(e) => link.error = Some(e.to_string()),
+            Err(e) => {
+                let detail = e.to_string();
+                link.error = Some(detail.clone());
+                self.report_operation_error(
+                    crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                    detail,
+                );
+            }
         }
     }
     pub(super) fn network_action(
@@ -2501,6 +2630,15 @@ impl JanusApp {
                 .to_string();
                 if k == "mqtt" && !exact(&topic) {
                     s.error = mqtt::SESSION_EXACT_TOPIC;
+                    let detail = mqtt::session_error(
+                        mqtt::SESSION_EXACT_TOPIC,
+                        self.language == Language::English,
+                    )
+                    .to_owned();
+                    self.report_operation_error(
+                        crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                        detail,
+                    );
                     return;
                 }
                 if matches!(a, Action::Subscribe) {
@@ -2512,6 +2650,15 @@ impl JanusApp {
                         || link.pending.values().any(|v| v == &topic)
                     {
                         s.error = mqtt::SESSION_DUPLICATE_SUB;
+                        let detail = mqtt::session_error(
+                            mqtt::SESSION_DUPLICATE_SUB,
+                            self.language == Language::English,
+                        )
+                        .to_owned();
+                        self.report_operation_error(
+                            crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                            detail,
+                        );
                         return;
                     }
                     match self.service.execute(key, Control::Subscribe(topic.clone())) {
@@ -2523,7 +2670,14 @@ impl JanusApp {
                             link.pending.insert(id, topic);
                             link.error = None;
                         }
-                        Err(e) => link.error = Some(e.to_string()),
+                        Err(e) => {
+                            let detail = e.to_string();
+                            link.error = Some(detail.clone());
+                            self.report_operation_error(
+                                crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                                detail,
+                            );
+                        }
                     }
                     return;
                 }
@@ -2537,6 +2691,15 @@ impl JanusApp {
                     && serde_json::from_str::<serde_json::Value>(&value).is_err()
                 {
                     s.error = mqtt::SESSION_INVALID_JSON;
+                    let detail = mqtt::session_error(
+                        mqtt::SESSION_INVALID_JSON,
+                        self.language == Language::English,
+                    )
+                    .to_owned();
+                    self.report_operation_error(
+                        crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                        detail,
+                    );
                     return;
                 }
                 let empty = k == "mqtt" && value.is_empty();
@@ -2559,6 +2722,11 @@ impl JanusApp {
                     Ok(v) => v,
                     Err(e) => {
                         s.error = e;
+                        let detail = tr(self.language == Language::English, e).to_owned();
+                        self.report_operation_error(
+                            crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                            detail,
+                        );
                         return;
                     }
                 };
@@ -2605,7 +2773,14 @@ impl JanusApp {
                         f.draft
                             .update(cx, |input, cx| input.set_value(String::new(), w, cx));
                     }
-                    Err(e) => s.network.as_mut().unwrap().error = Some(e.to_string()),
+                    Err(e) => {
+                        let detail = e.to_string();
+                        s.network.as_mut().unwrap().error = Some(detail.clone());
+                        self.report_operation_error(
+                            crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                            detail,
+                        );
+                    }
                 }
             }
             Action::Pause
@@ -2870,15 +3045,9 @@ impl Network {
             .pt(px(space::SM))
             .border_t_1()
             .border_color(rgb(t.line));
-        let mut notice = self
-            .errors
-            .get(&route)
-            .map(|e| text(e.localized(en).to_owned(), t.danger));
+        let notice = None;
         let count;
         if k == "ble" {
-            if let Some(Err(e)) = &self.scan.result {
-                notice = Some(text(e.clone(), t.danger));
-            }
             count = self
                 .scan
                 .list
@@ -3588,6 +3757,87 @@ mod tests {
         assert_eq!(ui.active_tab("mqtt"), Some(3));
         assert!(ui.mock.sessions[&4].lines.is_empty());
     }
+    #[test]
+    fn operation_notice_observes_exact_pending_command_once_and_preserves_route() {
+        use crate::operation_notice::NoticeScope;
+        let mut ui = DeviceWorkspace::default();
+        let key = fixture(&mut ui, 1, "mqtt");
+        let other = fixture(&mut ui, 2, "mqtt");
+        ui.mock
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .network
+            .as_mut()
+            .unwrap()
+            .pending
+            .insert(8, "sensor/1".into());
+        let error = janus_transports::TransportError::Operation("fixture failed".into());
+        let ack = TransportEvent::CommandCompleted {
+            request_id: 8,
+            result: Err(error),
+        };
+        assert!(ui.transport_failure_notice(other, &ack).is_none());
+        assert!(
+            ui.transport_failure_notice(
+                SessionKey {
+                    epoch: key.epoch + 1,
+                    ..key
+                },
+                &ack
+            )
+            .is_none()
+        );
+        let (scope, detail) = ui.transport_failure_notice(key, &ack).unwrap();
+        assert_eq!(scope, NoticeScope::Tab(Route::Mqtt, key.session_id));
+        assert!(detail.contains("fixture failed"));
+        assert!(ui.observe_network(key, ack.clone()));
+        assert!(ui.transport_failure_notice(key, &ack).is_none());
+        assert_eq!(
+            ui.mock.sessions[&1]
+                .network
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref(),
+            Some(detail.as_str())
+        );
+        assert!(
+            ui.mock.sessions[&2]
+                .network
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none()
+        );
+        assert!(
+            ui.transport_failure_notice(
+                key,
+                &TransportEvent::Closed {
+                    reason: "closed".into()
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn network_attempts_are_queued_even_with_same_error_and_bounded() {
+        let mut net = Network::default();
+        net.record_error(Route::Tcp, UiNotice::InvalidConnection);
+        net.record_error(Route::Tcp, UiNotice::InvalidConnection);
+        assert_eq!(net.pending_errors.len(), 2);
+        for _ in 0..100 {
+            net.record_error(Route::Rtt, UiNotice::RttUsbInvalid);
+        }
+        assert_eq!(net.pending_errors.len(), 32);
+        assert_eq!(net.grouped_errors, 70);
+        assert!(matches!(
+            net.errors.get(&Route::Rtt),
+            Some(UiNotice::RttUsbInvalid)
+        ));
+    }
+
     #[test]
     fn suback_and_close_are_correlated_without_cross_session_fallback() {
         let mut ui = DeviceWorkspace::default();

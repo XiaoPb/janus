@@ -1,4 +1,4 @@
-use super::tcp_server::{listener_bind, notify_start_failure, start_failure_reason};
+use super::tcp_server::{listener_bind, notify_start_failure};
 use super::*;
 use janus_services::{ConnectParams, ListenerStartReason, Parity};
 
@@ -279,7 +279,6 @@ struct BridgeRow {
     endpoint: std::net::SocketAddr,
     serial: String,
     status: Option<BridgeStatus>,
-    stop_failed: bool,
 }
 #[derive(PartialEq, Eq)]
 struct BridgeStatus {
@@ -309,8 +308,12 @@ impl ServerUi {
     pub(super) fn ensure(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         self.draft.get_or_insert_with(|| Draft::new(w, cx));
     }
-    pub(super) fn refresh(&mut self, service: &janus_services::AppService) {
+    pub(super) fn refresh(
+        &mut self,
+        service: &janus_services::AppService,
+    ) -> Option<ListenerStartReason> {
         self.apply_scan(service.scan_serial_checked().ok());
+        self.error
     }
     fn apply_scan(&mut self, ports: Option<Vec<janus_services::SerialPortInfo>>) {
         if let Some(ports) = ports {
@@ -330,17 +333,20 @@ impl ServerUi {
             self.error = Some(ListenerStartReason::SerialScanFailed);
         }
     }
-    pub(super) fn poll(&mut self, service: &janus_services::AppService) -> bool {
+    pub(super) fn poll(&mut self, service: &janus_services::AppService) -> (bool, Vec<String>) {
         let mut changed = false;
+        let mut errors = Vec::new();
         for tab in self.rows.values_mut().filter(|t| t.status.is_some()) {
-            changed |= tab.update_status(service.rfc2217_server_status(tab.id).map(Into::into));
+            let status = service.rfc2217_server_status(tab.id);
+            if !tab.status.as_ref().is_some_and(|s| s.failed) {
+                if let Some(detail) = status.as_ref().and_then(|s| s.last_error.as_ref()) {
+                    errors.push(detail.clone());
+                }
+            }
+            changed |= tab.update_status(status.map(Into::into));
         }
         super::tcp_server::prune_stopped(&mut self.rows, |row| row.status.is_none());
-        changed
-    }
-    pub(super) fn entry_status(&self, en: bool) -> Option<String> {
-        self.error
-            .map(|reason| start_failure_reason(reason, en).into())
+        (changed, errors)
     }
     fn serial_picker(&self, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
         let label = if en { "Serial port" } else { "串口" };
@@ -384,11 +390,23 @@ impl ServerUi {
                 .child(
                     crate::ui::regular_button(Button::new("rfc-server-rescan"))
                         .label(if en { "Refresh" } else { "刷新" })
-                        .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
-                            if let Some(n) = app.devices_ui.network.as_mut() {
-                                n.rfc_server.refresh(&app.service);
-                                cx.notify();
+                        .on_click(JanusApp::window_listener(cx, |app, _, window, cx| {
+                            let failure = app
+                                .devices_ui
+                                .network
+                                .as_mut()
+                                .and_then(|n| n.rfc_server.refresh(&app.service));
+                            if let Some(reason) = failure {
+                                notify_start_failure(
+                                    reason,
+                                    true,
+                                    app.language == Language::English,
+                                    app.ui_tokens(),
+                                    window,
+                                    cx,
+                                );
                             }
+                            cx.notify();
                         })),
                 ),
         )
@@ -407,7 +425,7 @@ impl JanusApp {
             return;
         }
         let ui = &mut n.rfc_server;
-        ui.refresh(&self.service);
+        let _ = ui.refresh(&self.service);
         let request = match ui.error {
             Some(reason) => Err(reason),
             None => ui
@@ -427,7 +445,6 @@ impl JanusApp {
                         endpoint: info.endpoint,
                         serial: info.serial_path.clone(),
                         status: Some(info.into()),
-                        stop_failed: false,
                     },
                 );
                 ui.error = None;
@@ -450,6 +467,7 @@ impl JanusApp {
         let Some(n) = self.devices_ui.network.as_mut() else {
             return;
         };
+        let mut failure = None;
         if let Some(row) = n
             .rfc_server
             .rows
@@ -459,9 +477,16 @@ impl JanusApp {
             if row.status.is_none() {
                 n.rfc_server.rows.remove(&id);
             } else {
-                row.stop_failed = self.service.stop_rfc2217_server(row.id).is_err();
+                failure = self
+                    .service
+                    .stop_rfc2217_server(row.id)
+                    .err()
+                    .map(|e| e.to_string());
                 row.update_status(self.service.rfc2217_server_status(row.id).map(Into::into));
             }
+        }
+        if let Some(detail) = failure {
+            self.report_operation_error(crate::operation_notice::NoticeScope::Primary, detail);
         }
     }
 
@@ -486,7 +511,6 @@ impl JanusApp {
             };
             let peer = status.and_then(|s| s.peer);
             let clients = usize::from(peer.is_some());
-            let failed = status.is_some_and(|s| s.failed);
             let mut summary = format!(
                 "{detail} · {clients} {}",
                 if en { "clients" } else { "个客户端" }
@@ -494,14 +518,6 @@ impl JanusApp {
             if let Some(peer) = peer {
                 summary.push_str(&format!(" · {peer}"));
             }
-            if failed {
-                summary.push_str(if en {
-                    " · Bridge error"
-                } else {
-                    " · 桥接错误"
-                });
-            }
-            summary.push_str(super::tcp_server::stop_error(row.stop_failed, en));
             rows.push(ServerItem {
                 id: ServerId::Rfc(id),
                 endpoint: Some(EndpointKey::new(TcpProtocol::Rfc2217, row.endpoint)),
@@ -525,7 +541,6 @@ fn bridge_status_repaints_only_meaningful_transitions() {
         endpoint,
         serial: "COM9".into(),
         status: None,
-        stop_failed: false,
     };
     let listening = || {
         Some(BridgeStatus {

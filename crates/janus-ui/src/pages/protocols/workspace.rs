@@ -79,6 +79,24 @@ impl Capture {
         });
     }
 
+    fn take_failure_notice(
+        &mut self,
+        language: Language,
+        window: gpui_kit::AnyWindowHandle,
+    ) -> Option<crate::operation_notice::Notice> {
+        let failure = self.feedback.take()?;
+        let mut notice = crate::operation_notice::Notice::new(
+            crate::operation_notice::NoticeKind::Error,
+            wf(language, "CSV 录制", "CSV recording"),
+            failure.label(language),
+        )
+        .scope(crate::operation_notice::NoticeScope::Window(window));
+        if let Some(id) = self.diagnostic.take() {
+            notice = notice.incident(id);
+        }
+        Some(notice)
+    }
+
     fn after_binding(
         service: &mut janus_services::AppService,
         binding: StreamBinding,
@@ -174,6 +192,9 @@ pub(super) struct Desk {
     confirm: Option<StreamBinding>,
     active: Option<u64>,
     tabs: Vec<Tab>,
+    csv_polled_at: Option<std::time::Instant>,
+    csv_observed:
+        std::collections::HashMap<u64, (StreamBinding, janus_core::diagnostic::DiagnosticId)>,
 }
 impl Desk {
     fn navigation(&self, language: Language) -> Tabs {
@@ -250,6 +271,73 @@ impl Desk {
         }
     }
 }
+// The worker records failures once with a process-local monotonic diagnostic
+// ID. Use precisely that validated suffix to distinguish successive recordings
+// of the same binding, rather than copying arbitrary error text to UI.
+fn csv_incident(error: &str) -> Option<janus_core::diagnostic::DiagnosticId> {
+    let (_, suffix) = error.rsplit_once(" [J")?;
+    let (process, sequence) = suffix.strip_suffix(']')?.split_once('-')?;
+    janus_core::diagnostic::DiagnosticId::from_parts(process.parse().ok()?, sequence.parse().ok()?)
+}
+
+impl JanusApp {
+    /// Background worker failures cannot originate from a render callback.
+    /// Poll bounded live/owned bindings at low cadence and publish one notice
+    /// per recording incident, including while the selected route is elsewhere.
+    pub(crate) fn poll_protocol_csv_errors(&mut self) {
+        let now = std::time::Instant::now();
+        let desk = &mut self.protocol_panel.live.desk;
+        if desk
+            .csv_polled_at
+            .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(250))
+        {
+            return;
+        }
+        desk.csv_polled_at = Some(now);
+        let mut candidates: Vec<_> = desk
+            .tabs
+            .iter()
+            .map(|tab| (tab.lease.binding, Some(tab.id)))
+            .collect();
+        for binding in self.service.protocol_bindings() {
+            if !candidates.iter().any(|(b, _)| *b == binding) {
+                candidates.push((binding, None));
+            }
+        }
+        let mut notices = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        for (binding, owner) in candidates {
+            let Some(status) = self.service.protocol_csv_status(binding) else {
+                continue;
+            };
+            let Some(id) = status.error.as_deref().and_then(csv_incident) else {
+                continue;
+            };
+            seen.insert(binding.device_id, (binding, id));
+            if desk.csv_observed.get(&binding.device_id) == Some(&(binding, id)) {
+                continue;
+            }
+            let mut notice = crate::operation_notice::Notice::new(
+                crate::operation_notice::NoticeKind::Error,
+                wf(self.language, "CSV 录制", "CSV recording"),
+                csv_failure(&status, self.language),
+            )
+            .incident(id);
+            if let Some(tab) = owner {
+                notice = notice.scope(crate::operation_notice::NoticeScope::Tab(
+                    Route::Protocols,
+                    tab,
+                ));
+            }
+            notices.push(notice);
+        }
+        desk.csv_observed = seen;
+        for notice in notices {
+            self.enqueue_notice(notice);
+        }
+    }
+}
+
 fn protocol_status(mut label: String, s: &janus_services::ProtocolSummary, en: bool) -> String {
     for (zh, english, value, always) in [
         ("缓存帧数", "Cached frames", s.cached_frames, true),
@@ -316,13 +404,7 @@ impl ProtocolPanel {
         } else {
             format!("{protocol} · {state}")
         };
-        if let Some(failure) = tab.capture.feedback {
-            label.push_str(" · CSV · ");
-            label.push_str(failure.label(app.language));
-            if let Some(id) = tab.capture.diagnostic {
-                label.push_str(&format!(" ({id})"));
-            }
-        } else if let Some(csv) = app.service.protocol_csv_status(b) {
+        if let Some(csv) = app.service.protocol_csv_status(b) {
             label.push_str(" · ");
             label.push_str(&csv_text(Some(&csv), app.language));
         }
@@ -387,12 +469,15 @@ pub(super) fn open_after_binding(
         .applied
         .get(&binding.device_id)
         .cloned();
-    let capture = Capture::after_binding(
+    let mut capture = Capture::after_binding(
         &mut app.service,
         binding,
         &app.preferences.applied().path,
         app.devices_ui.recording_name(lease.session),
     );
+    if let Some(notice) = capture.take_failure_notice(app.language, window.window_handle()) {
+        app.enqueue_notice(notice);
+    }
     let desk = &mut app.protocol_panel.live.desk;
     desk.rebound(lease, caption);
     if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
@@ -521,7 +606,15 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                                         v.plot_points.clear();
                                     }
                                 }
-                                Err(error) => e.feedback = Some(error.to_string()),
+                                Err(_) => protocol_operation_error(
+                                    app,
+                                    window.window_handle(),
+                                    wf(
+                                        app.language,
+                                        "无法解绑协议，请检查连接状态",
+                                        "Cannot unbind; check the connection state",
+                                    ),
+                                ),
                             }
                         }
                         cx.notify();
@@ -736,23 +829,32 @@ fn capture(
                 )
                 .on_click(crate::JanusApp::window_listener(
                     cx,
-                    move |app, _, _, cx| {
+                    move |app, _, window, cx| {
                         if !app.binding_open(b) {
                             return;
                         }
-                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
-                            && let Some(path) = capture_root(
+                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                            if let Some(path) = capture_root(
                                 &app.preferences.applied().path,
                                 std::env::home_dir(),
                                 None,
-                            )
-                        {
-                            tab.capture.start(
-                                &mut app.service,
-                                b,
-                                &path,
-                                app.devices_ui.recording_name(tab.lease.session),
-                            );
+                            ) {
+                                tab.capture.start(
+                                    &mut app.service,
+                                    b,
+                                    &path,
+                                    app.devices_ui.recording_name(tab.lease.session),
+                                );
+                            } else {
+                                tab.capture
+                                    .set_failure(Some(CaptureActionFailure::Directory));
+                            }
+                            if let Some(notice) = tab
+                                .capture
+                                .take_failure_notice(app.language, window.window_handle())
+                            {
+                                app.enqueue_notice(notice);
+                            }
                             cx.notify();
                         }
                     },
@@ -764,7 +866,7 @@ fn capture(
                 .disabled(!active)
                 .on_click(crate::JanusApp::window_listener(
                     cx,
-                    move |app, _, _, cx| {
+                    move |app, _, window, cx| {
                         if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
                             let failure = app
                                 .service
@@ -772,6 +874,12 @@ fn capture(
                                 .err()
                                 .map(|_| CaptureActionFailure::Stop);
                             tab.capture.set_failure(failure);
+                            if let Some(notice) = tab
+                                .capture
+                                .take_failure_notice(app.language, window.window_handle())
+                            {
+                                app.enqueue_notice(notice);
+                            }
                             cx.notify();
                         }
                     },
@@ -889,6 +997,28 @@ mod tests {
                 .label(Language::SimplifiedChinese)
                 .contains("无法停止录制")
         );
+    }
+
+    #[test]
+    fn csv_worker_notice_uses_recording_incident_not_arbitrary_diagnostic_text() {
+        assert_eq!(
+            csv_incident("private details [J123-4]").unwrap().parts(),
+            (123, 4)
+        );
+        assert_ne!(
+            csv_incident("private details [J123-4]"),
+            csv_incident("private details [J123-5]")
+        );
+        for invalid in [
+            "no incident",
+            "[J1-2]",
+            "x [J0-2]",
+            "x [J1-0]",
+            "x [J1-2] extra",
+            "x [J1-2-3]",
+        ] {
+            assert!(csv_incident(invalid).is_none());
+        }
     }
 
     #[test]

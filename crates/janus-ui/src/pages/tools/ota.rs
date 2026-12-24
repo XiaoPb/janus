@@ -207,6 +207,17 @@ fn choose(app: &mut JanusApp, p: Protocol, _window: &mut Window, cx: &mut Contex
                             .unwrap_or_default();
                         address.update(cx, |input, cx| input.set_value(value, window, cx));
                     }
+                    if let Some(error) = draft.error {
+                        let id = draft.diagnostic;
+                        let en = app.language == janus_services::Language::English;
+                        super::operation_failure(
+                            app,
+                            window.window_handle(),
+                            ("固件读取失败", "Firmware load failed"),
+                            message(error, en),
+                            id,
+                        );
+                    }
                 }
                 cx.notify();
             })
@@ -466,7 +477,13 @@ impl Draft {
     }
 }
 
-fn start(app: &mut JanusApp, p: Protocol, probe: bool, cx: &mut Context<JanusApp>) {
+fn start(
+    app: &mut JanusApp,
+    p: Protocol,
+    probe: bool,
+    origin: AnyWindowHandle,
+    cx: &mut Context<JanusApp>,
+) {
     if app.is_mock() {
         return;
     }
@@ -506,6 +523,7 @@ fn start(app: &mut JanusApp, p: Protocol, probe: bool, cx: &mut Context<JanusApp
     match task {
         Err(e) => {
             d.finish(Err(e), en);
+            notify_terminal_failure(app, p, origin);
             return;
         }
         Ok(job) => d.live = Some(job),
@@ -522,6 +540,9 @@ fn start(app: &mut JanusApp, p: Protocol, probe: bool, cx: &mut Context<JanusApp
                         .ota
                         .edit(p)
                         .poll(app.language == janus_services::Language::English);
+                    if !active {
+                        notify_terminal_failure(app, p, origin);
+                    }
                     cx.notify();
                     active
                 }),
@@ -532,6 +553,19 @@ fn start(app: &mut JanusApp, p: Protocol, probe: bool, cx: &mut Context<JanusApp
         }
     })
     .detach();
+}
+
+fn notify_terminal_failure(app: &mut JanusApp, p: Protocol, origin: AnyWindowHandle) {
+    let draft = app.toolbox.ota.get(p);
+    if let (Some(Err(detail)), Some(id)) = (&draft.outcome, draft.diagnostic) {
+        let detail = detail.clone();
+        let caption = if draft.probing {
+            ("设备预检失败", "Device preflight failed")
+        } else {
+            ("升级失败", "Upgrade failed")
+        };
+        super::operation_failure(app, origin, caption, detail, Some(id));
+    }
 }
 
 fn device(
@@ -579,26 +613,29 @@ fn device(
         );
         panel = panel.child(tracks.row(title, control));
     }
-    panel = panel.child(
-        actions()
-            .child(
-                regular_button(Button::new("ota-ble"))
-                    .label(tr("扫描与连接", "Scan and connect"))
-                    .outline()
-                    .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
-                        app.goto(crate::Route::Ble);
-                        app.select_tab(None);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                regular_button(Button::new("ota-probe"))
-                    .label(tr("读取版本", "Read version"))
-                    .outline()
-                    .disabled(d.busy() || selected.is_none())
-                    .on_click(cx.listener(move |app, _, _, cx| start(app, p, true, cx))),
-            ),
-    );
+    panel =
+        panel.child(
+            actions()
+                .child(
+                    regular_button(Button::new("ota-ble"))
+                        .label(tr("扫描与连接", "Scan and connect"))
+                        .outline()
+                        .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
+                            app.goto(crate::Route::Ble);
+                            app.select_tab(None);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    regular_button(Button::new("ota-probe"))
+                        .label(tr("读取版本", "Read version"))
+                        .outline()
+                        .disabled(d.busy() || selected.is_none())
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            start(app, p, true, w.window_handle(), cx)
+                        })),
+                ),
+        );
     if selected.is_some()
         && let Some(info) = &d.device_info
     {
@@ -790,7 +827,9 @@ fn progress(
                             || d.package.is_none()
                             || d.selected(&ctx.service.ota_devices(p)).is_none(),
                     )
-                    .on_click(cx.listener(move |app, _, _, cx| start(app, p, false, cx))),
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        start(app, p, false, w.window_handle(), cx)
+                    })),
             ),
         );
     }
@@ -819,12 +858,9 @@ fn progress(
     }
     match &d.outcome {
         Some(Ok(msg)) if !d.probing => panel.child(div().text_color(rgb(t.ok)).child(msg.clone())),
-        Some(Err(msg)) => panel.child(
-            div().text_color(rgb(t.danger)).child(
-                d.diagnostic
-                    .map_or_else(|| msg.clone(), |id| format!("{msg} ({id})")),
-            ),
-        ),
+        Some(Err(msg)) if d.diagnostic.is_none() => {
+            panel.child(div().text_color(rgb(t.ink_muted)).child(msg.clone()))
+        }
         _ => panel,
     }
 }
@@ -914,14 +950,11 @@ pub(super) fn view(
     );
     if draft.pending {
         firmware = firmware.child(tr("读取中", "Reading"));
-    } else if let Some(error) = draft.error {
-        let label = message(error, en);
+    } else if draft.error.is_some() {
         firmware = firmware.child(
-            div().text_color(rgb(t.warn)).child(
-                draft
-                    .diagnostic
-                    .map_or_else(|| label.to_owned(), |id| format!("{label} ({id})")),
-            ),
+            div()
+                .text_color(rgb(t.warn))
+                .child(tr("固件无效", "Invalid firmware")),
         );
     } else if let Some(pkg) = draft.package.as_ref() {
         let info = pkg.info();

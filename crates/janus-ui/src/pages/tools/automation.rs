@@ -1108,6 +1108,62 @@ fn pick(ws: &Workspace, i: usize, label: &'static str, cx: &mut Ctx<'_>) -> Div 
         cx,
     ))
 }
+fn take_operation_failure(
+    note: &mut Option<(&'static str, &'static str)>,
+) -> Option<(&'static str, &'static str)> {
+    let (_, english) = note.as_ref()?;
+    matches!(
+        *english,
+        "Could not load library"
+            | "Could not save library"
+            | "Save the draft first"
+            | "Invalid parameters"
+            | "Could not start"
+            | "Session unavailable"
+            | "Import failed"
+            | "Export failed"
+            | "Enter a name and script"
+            | "Script failed"
+            | "Timeout"
+            | "Lua worker version mismatch"
+            | "Lua worker unavailable"
+    )
+    .then(|| note.take())
+    .flatten()
+}
+fn publish_failure(
+    app: &mut JanusApp,
+    origin: AnyWindowHandle,
+    note: Option<(&'static str, &'static str)>,
+    incident: Option<janus_core::diagnostic::DiagnosticId>,
+) {
+    if let Some((zh, en)) = note {
+        let detail = tr(app.language == janus_services::Language::English, zh, en);
+        super::operation_failure(
+            app,
+            origin,
+            ("自动化操作失败", "Automation operation failed"),
+            detail,
+            incident,
+        );
+    }
+}
+fn publish_current_failure(app: &mut JanusApp, origin: AnyWindowHandle) {
+    let note = app
+        .toolbox
+        .automation
+        .as_mut()
+        .and_then(|ws| take_operation_failure(&mut ws.notice));
+    publish_failure(app, origin, note, None);
+}
+fn publish_editor_failure(app: &mut JanusApp, owner: u64, origin: AnyWindowHandle) {
+    let note = app
+        .toolbox
+        .editor_for_mut(owner)
+        .and_then(|ws| take_operation_failure(&mut ws.notice));
+    publish_failure(app, origin, note, None);
+}
+
 fn action(ws: &Workspace, id: &'static str, label: &'static str, cx: &mut Ctx<'_>) -> Button {
     let owner = ws.owner;
     regular_button(Button::new(format!("auto-{owner}-{id}")))
@@ -1121,6 +1177,7 @@ fn action(ws: &Workspace, id: &'static str, label: &'static str, cx: &mut Ctx<'_
                 ws.preview = None;
                 ws.notice = Some(("参数无效", "Invalid parameters"))
             }
+            publish_current_failure(app, w.window_handle());
             cx.notify()
         }))
 }
@@ -1244,13 +1301,14 @@ fn start_button(owner: u64, once: bool, disabled: bool, en: bool, cx: &mut Ctx<'
         b.primary().label(tr(en, "运行", "Run"))
     };
     b.disabled(disabled)
-        .on_click(cx.listener(move |app, _, _, cx| {
+        .on_click(cx.listener(move |app, _, w, cx| {
             if current_editor(app, owner).is_none() {
                 return;
             }
             let err = run(app, once, cx).is_err();
             app.toolbox.automation.as_mut().unwrap().notice =
                 err.then_some(("无法启动", "Could not start"));
+            publish_current_failure(app, w.window_handle());
             cx.notify()
         }))
 }
@@ -1460,7 +1518,7 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         label,
         Some(selected),
         choices,
-        move |app, file, _, cx| {
+        move |app, file, w, cx| {
             if app
                 .toolbox
                 .automation
@@ -1500,6 +1558,7 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             } else {
                 ws.local_files[section] = None;
             }
+            publish_current_failure(app, w.window_handle());
             cx.notify()
         },
         cx,
@@ -1511,7 +1570,7 @@ fn bind_catalog_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
         .outline()
         .label(tr(en, "绑定当前设备", "Bind device"))
         .disabled(ws.key.is_none())
-        .on_click(cx.listener(move |app, _, _, cx| {
+        .on_click(cx.listener(move |app, _, w, cx| {
             if current_editor(app, owner).is_none() {
                 return;
             }
@@ -1532,6 +1591,7 @@ fn bind_catalog_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
                 } else {
                     ws.notice = Some(("会话不可用", "Session unavailable"));
                 }
+                publish_current_failure(app, w.window_handle());
                 cx.notify()
             }
         }))
@@ -1602,6 +1662,7 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     if let Some(expected) = &expected_file {
                         if ws.has_draft(cx) {
                             ws.notice = Some(("请先保存草稿", "Save the draft first"));
+                            publish_current_failure(app, w.window_handle());
                             cx.notify();
                             return;
                         }
@@ -1627,6 +1688,7 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                         ws.load_item(kind, i, w, cx);
                         ws.dirty = false;
                     }
+                    publish_current_failure(app, w.window_handle());
                     cx.notify()
                 })),
         );
@@ -1639,7 +1701,7 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             actions = actions.child(
                 Checkbox::new(format!("auto-enable-{i}"))
                     .checked(ws.library.rules[i].enabled)
-                    .on_change(cx.listener(move |app, on: &bool, _, cx| {
+                    .on_change(cx.listener(move |app, on: &bool, w, cx| {
                         let Some(ws) = current_editor(app, owner) else {
                             return;
                         };
@@ -1647,6 +1709,7 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                         lib.rules[i].enabled = *on;
                         lib.rules[i].revision += 1;
                         ws.save(lib);
+                        publish_current_failure(app, w.window_handle());
                         cx.notify()
                     })),
             );
@@ -1679,7 +1742,7 @@ fn moves(ws: &Workspace, kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> D
             regular_button(Button::new(format!("auto-order-{kind}-{i}-{act}")))
                 .outline()
                 .label(label)
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, w, cx| {
                     fn apply<T>(v: &mut Vec<T>, i: usize, a: usize) {
                         if i < v.len() {
                             match a {
@@ -1709,6 +1772,7 @@ fn moves(ws: &Workspace, kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> D
                         }
                         ws.save(lib);
                     }
+                    publish_current_failure(app, w.window_handle());
                     cx.notify()
                 })),
         );
@@ -2444,6 +2508,7 @@ impl JanusApp {
             } else {
                 ("会话不可用", "Session unavailable")
             });
+            publish_current_failure(self, w.window_handle());
             cx.notify();
             return false;
         }
@@ -2532,7 +2597,7 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
                 .outline()
                 .label(label)
                 .disabled(!clear && ws.key.is_none())
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, w, cx| {
                     if current_editor(app, owner).is_none() {
                         return;
                     }
@@ -2589,6 +2654,7 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
                     } else {
                         ws.notice = Some(("会话不可用", "Session unavailable"));
                     }
+                    publish_current_failure(app, w.window_handle());
                     cx.notify()
                 })),
         );

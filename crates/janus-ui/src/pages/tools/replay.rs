@@ -387,6 +387,7 @@ impl Drop for Workspace {
     }
 }
 fn open_picker(app: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>) {
+    let origin = window.window_handle();
     let state = &mut app.toolbox.replay;
     if state.busy {
         return;
@@ -445,7 +446,7 @@ fn open_picker(app: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusAp
                         state.current_us = 0;
                         state.playhead_us = 0;
                     }
-                    Err(e) => state.error = Some(e.to_string()),
+                    Err(e) => report_error(app, origin, e.to_string()),
                 }
             }
             cx.notify();
@@ -465,7 +466,7 @@ fn seek_target(value: u64, time: bool) -> Option<Seek> {
         value.checked_sub(1).map(Seek::Frame)
     }
 }
-fn seek(app: &mut JanusApp, target: Seek, cx: &mut Context<JanusApp>) {
+fn seek(app: &mut JanusApp, target: Seek, origin: AnyWindowHandle, cx: &mut Context<JanusApp>) {
     let state = &mut app.toolbox.replay;
     if !state.ready() {
         return;
@@ -521,14 +522,14 @@ fn seek(app: &mut JanusApp, target: Seek, cx: &mut Context<JanusApp>) {
                     state.playhead_us = frame.elapsed_us;
                     state.append(vec![frame]);
                 }
-                Err(e) => state.error = Some(e.to_string()),
+                Err(e) => report_error(app, origin, e.to_string()),
             }
             cx.notify();
         });
     })
     .detach();
 }
-fn play(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+fn play(app: &mut JanusApp, origin: AnyWindowHandle, cx: &mut Context<JanusApp>) {
     let state = &mut app.toolbox.replay;
     if state.playing {
         state.paused();
@@ -613,8 +614,8 @@ fn play(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
                         true
                     }
                     Err(e) => {
-                        state.error = Some(e.to_string());
                         state.paused();
+                        report_error(app, origin, e.to_string());
                         cx.notify();
                         false
                     }
@@ -636,6 +637,7 @@ fn play(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
 fn export(
     app: &mut JanusApp,
     format: janus_services::capture_export::ExportFormat,
+    origin: AnyWindowHandle,
     cx: &mut Context<JanusApp>,
 ) {
     let state = &mut app.toolbox.replay;
@@ -698,13 +700,23 @@ fn export(
                 match result {
                     Ok(_) => state.notice = true,
                     Err(_) if cancelled => {}
-                    Err(e) => state.error = Some(e.to_string()),
+                    Err(e) => report_error(app, origin, e.to_string()),
                 }
             }
             cx.notify();
         });
     })
     .detach();
+}
+fn report_error(app: &mut JanusApp, origin: AnyWindowHandle, detail: String) {
+    app.toolbox.replay.error = Some(detail.clone());
+    super::operation_failure(
+        app,
+        origin,
+        ("回放操作失败", "Replay operation failed"),
+        detail,
+        None,
+    );
 }
 fn short_display(text: &str, max: usize) -> String {
     let mut chars = text.chars();
@@ -767,14 +779,6 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                 "Read-only replay. Capture data is never sent to devices.",
             ),
         ));
-    if let Some(error) = &s.error {
-        body = body.child(
-            div()
-                .text_sm()
-                .text_color(rgb(t.danger))
-                .child(format!("{}: {error}", w("操作失败", "Operation failed"))),
-        );
-    }
     if s.notice {
         body = body.child(note(t, w("导出完成", "Exported")));
     }
@@ -846,16 +850,18 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                 })
                 .primary()
                 .disabled(!ready && !s.playing)
-                .on_click(JanusApp::window_listener(cx, |app, _, _, cx| play(app, cx))),
+                .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
+                    play(app, w.window_handle(), cx)
+                })),
         )
         .child(
             regular_button(Button::new("replay-step"))
                 .label(w("下一帧", "Next frame"))
                 .outline()
                 .disabled(!ready || s.playing || s.next >= summary.frames)
-                .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
+                .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
                     let i = app.toolbox.replay.next;
-                    seek(app, Seek::Frame(i), cx);
+                    seek(app, Seek::Frame(i), w.window_handle(), cx);
                 })),
         )
         .child(
@@ -863,8 +869,8 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                 .label(w("回到开头", "Rewind"))
                 .outline()
                 .disabled(!ready || s.playing)
-                .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
-                    seek(app, Seek::Frame(0), cx)
+                .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
+                    seek(app, Seek::Frame(0), w.window_handle(), cx)
                 })),
         );
     for (i, label) in ["0.25×", "0.5×", "1×", "2×", "4×"].iter().enumerate() {
@@ -901,7 +907,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                     .label(label)
                     .outline()
                     .disabled(!ready || s.playing)
-                    .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                    .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                         let value = app
                             .toolbox
                             .replay
@@ -909,9 +915,9 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                             .as_ref()
                             .and_then(|f| f.read(cx).value().trim().parse::<u64>().ok());
                         if let Some(target)=value.and_then(|v|seek_target(v,time)) {
-                            seek(app,target,cx)
+                            seek(app,target,w.window_handle(),cx)
                         } else {
-                            app.toolbox.replay.error = Some(word(en,"请输入有效帧号（从 1 开始）或非负毫秒数","Enter a valid frame (starting at 1) or non-negative milliseconds").into());
+                            report_error(app,w.window_handle(),word(en,"请输入有效帧号（从 1 开始）或非负毫秒数","Enter a valid frame (starting at 1) or non-negative milliseconds").into());
                             cx.notify();
                         }
                     })),
@@ -941,8 +947,8 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                     .label(format!("#{}", n + 1))
                     .outline()
                     .disabled(!ready || s.playing)
-                    .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                        seek(app, Seek::Frame(n), cx)
+                    .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                        seek(app, Seek::Frame(n), w.window_handle(), cx)
                     })),
             );
         }
@@ -986,8 +992,8 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
             .label(format!("{} {label}", w("导出", "Export")))
             .outline()
             .disabled(s.busy || !s.accepted || s.playing)
-            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                export(app, format, cx)
+            .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                export(app, format, w.window_handle(), cx)
             })),
         );
     }

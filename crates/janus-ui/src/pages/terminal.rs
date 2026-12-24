@@ -489,7 +489,9 @@ pub fn render(
                         })),
                 ),
             ));
-        if let Some(error) = context.last_error {
+        if context.mock()
+            && let Some(error) = context.last_error
+        {
             page = page.child(
                 div()
                     .text_sm()
@@ -513,12 +515,15 @@ pub fn render(
             terminal,
             device_id,
             context.active.connected,
+            context.mock(),
             &tokens,
             locale,
             cx,
         ));
 
-    if let Some(error) = context.last_error {
+    if context.mock()
+        && let Some(error) = context.last_error
+    {
         page = page.child(
             div()
                 .text_sm()
@@ -723,6 +728,7 @@ fn send_panel(
     terminal: &TerminalPageData<'_>,
     device_id: DeviceId,
     connected: bool,
+    mock: bool,
     tokens: &Tokens,
     locale: &str,
     cx: &mut gpui_kit::Context<crate::JanusApp>,
@@ -769,7 +775,7 @@ fn send_panel(
         .flex_col()
         .gap(crate::ui::design::text_space::SM)
         .child(controls);
-    if let Some(error) = terminal.input_error {
+    if mock && let Some(error) = terminal.input_error {
         panel = panel.child(
             div()
                 .text_sm()

@@ -59,7 +59,8 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
             .label(w("选择声明文件", "Choose YAML"))
             .on_click(crate::JanusApp::window_listener(
                 cx,
-                move |app, _, _, cx| {
+                move |app, _, window, cx| {
+                    let owner = window.window_handle();
                     let e = &mut app.protocol_panel.live;
                     e.invalidate();
                     let revision = e.revision;
@@ -70,7 +71,27 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
                         prompt: None,
                     });
                     cx.spawn(async move |this, cx| {
-                        if let Ok(Ok(Some(mut paths))) = picker.await
+                        let selected = match picker.await {
+                            Ok(Ok(paths)) => paths,
+                            Ok(Err(_)) | Err(_) => {
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.protocol_panel.live.revision == revision {
+                                        protocol_operation_error(
+                                            app,
+                                            owner,
+                                            wf(
+                                                app.language,
+                                                "无法打开文件选择器",
+                                                "Cannot open file picker",
+                                            ),
+                                        );
+                                        cx.notify();
+                                    }
+                                });
+                                return;
+                            }
+                        };
+                        if let Some(mut paths) = selected
                             && let Some(path) = paths.pop()
                         {
                             let parsed = cx.background_spawn(async move { load(&path) }).await;
@@ -81,17 +102,24 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
                                 }
                                 match parsed {
                                     Ok(d) if d.profile.protocol == e.id => e.declaration = Some(d),
-                                    Ok(_) => {
-                                        e.feedback = Some(
-                                            wf(
-                                                app.language,
-                                                "声明与所选协议不匹配",
-                                                "Protocol mismatch",
-                                            )
-                                            .into(),
-                                        )
-                                    }
-                                    Err(err) => e.feedback = Some(err),
+                                    Ok(_) => protocol_operation_error(
+                                        app,
+                                        owner,
+                                        wf(
+                                            app.language,
+                                            "声明与所选协议不匹配",
+                                            "Protocol mismatch",
+                                        ),
+                                    ),
+                                    Err(_) => protocol_operation_error(
+                                        app,
+                                        owner,
+                                        wf(
+                                            app.language,
+                                            "无法读取或解析 YAML 声明文件",
+                                            "Cannot read or parse the YAML declaration",
+                                        ),
+                                    ),
                                 }
                                 cx.notify();
                             });

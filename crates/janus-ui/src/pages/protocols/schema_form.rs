@@ -209,6 +209,7 @@ fn activate(
     id: u64,
     binding: StreamBinding,
     r: &'static CommandRow,
+    window: &Window,
     cx: &mut Context<JanusApp>,
 ) {
     let desk = &app.protocol_panel.live.desk;
@@ -296,7 +297,15 @@ fn activate(
             .map_err(|e| e.to_string())
     };
     match prepared {
-        Err(err) => q.error = Some(err),
+        Err(_) => protocol_operation_error(
+            app,
+            window.window_handle(),
+            tr(
+                en,
+                "无法准备命令，请检查参数及设备状态",
+                "Cannot prepare the command; check parameters and device state",
+            ),
+        ),
         Ok(ticket) if !(rpc || register || q.may_send(r, &profile)) => q.ticket = Some(ticket),
         Ok(ticket) => {
             // The service validates the freshly prepared single-use ticket at submission.
@@ -309,7 +318,15 @@ fn activate(
                     q.sent = Some((rid, bytes));
                     q.output.insert(r.id.clone(), (rid, q.kind(r)));
                 }
-                Err(err) => q.error = Some(err.to_string()),
+                Err(_) => protocol_operation_error(
+                    app,
+                    window.window_handle(),
+                    tr(
+                        en,
+                        "发送失败，请检查连接",
+                        "Send failed; check the connection",
+                    ),
+                ),
             }
         }
     }
@@ -572,7 +589,7 @@ impl Form<'_> {
                     .tooltip(note.clone().unwrap_or_else(|| label.clone()))
                     .on_click(crate::JanusApp::window_listener(
                         cx,
-                        move |app, _, _, cx| activate(app, id, binding, r, cx),
+                        move |app, _, window, cx| activate(app, id, binding, r, window, cx),
                     ));
                 actions = actions.child(if enabled { action.outline() } else { action });
             } else {
@@ -612,9 +629,6 @@ impl Form<'_> {
                     ));
                 }
                 line = line.child(preview);
-            }
-            if let Some(e) = &q.error {
-                line = line.child(plain(e.clone()));
             }
         }
         line

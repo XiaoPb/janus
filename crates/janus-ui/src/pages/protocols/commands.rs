@@ -16,7 +16,6 @@ pub(super) struct Queries {
     focus: Option<&'static str>,
     output: std::collections::BTreeMap<String, (u64, Option<u8>)>,
     ticket: Option<TypedPreview>,
-    error: Option<String>,
     previous: std::collections::VecDeque<(TypedStatus, String)>,
     sent: Option<(u64, String)>,
     expanded: Option<u64>,
@@ -32,7 +31,6 @@ impl Queries {
     pub(super) fn reset(&mut self) {
         self.focus = None;
         self.ticket = None;
-        self.error = None;
     }
     fn remember(&mut self, s: TypedStatus) {
         if self

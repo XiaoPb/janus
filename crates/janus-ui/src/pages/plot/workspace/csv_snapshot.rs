@@ -90,7 +90,7 @@ impl PlotWorkspace {
             let request = match binding.indexed_request(source.clone()) {
                 Ok(request) => request,
                 Err(error) => {
-                    doc.notice = Some(error);
+                    defer_plot_failure(cx, window.window_handle(), error);
                     return;
                 }
             };
@@ -152,8 +152,13 @@ impl PlotWorkspace {
                             });
                         }
                         Err(error) => {
-                            doc.notice = Some(error);
+                            doc.notice = None;
                             doc.output = None;
+                            notify_plot_failure(
+                                app,
+                                crate::operation_notice::NoticeScope::Window(origin),
+                                error,
+                            );
                         }
                     }
                     cx.notify();
@@ -168,7 +173,7 @@ impl PlotWorkspace {
             .any(|&(col, delta)| doc.data.window(col, range, delta).stats.n != 0)
         {
             doc.output = None;
-            doc.notice = Some("选区没有有效原始样本".into());
+            defer_plot_failure(cx, window.window_handle(), "选区没有有效原始样本".into());
             return;
         }
         doc.notice = None;
@@ -328,7 +333,7 @@ pub(super) fn dialog(
                                     "另存 CSV…"
                                 },
                                 cx,
-                                move |w, _, cx| {
+                                move |w, window, cx| {
                                     if w.pane.active == tab
                                         && let Some(s) = w.current().and_then(|d| d.output.as_ref())
                                     {
@@ -337,7 +342,7 @@ pub(super) fn dialog(
                                         } else {
                                             Export::Csv(s.text.clone())
                                         };
-                                        w.save(task, cx);
+                                        w.save(task, window.window_handle(), cx);
                                     }
                                 },
                             )

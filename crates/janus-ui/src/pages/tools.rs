@@ -37,6 +37,28 @@ use gpui_kit::{
 use jobs::{JobApi, MockJobs, Segment};
 use local::{Operation, Operation::*, Stopwatch, calculate};
 use std::time::{Duration, Instant};
+/// Publish a failure at the originating operation, never from a render pass.
+fn operation_failure(
+    app: &mut JanusApp,
+    window: AnyWindowHandle,
+    caption: (&'static str, &'static str),
+    detail: impl Into<String>,
+    incident: Option<janus_core::diagnostic::DiagnosticId>,
+) {
+    use crate::operation_notice::{Notice, NoticeKind, NoticeScope};
+    let caption = if app.language == janus_services::Language::English {
+        caption.1
+    } else {
+        caption.0
+    };
+    let mut notice =
+        Notice::new(NoticeKind::Error, caption, detail).scope(NoticeScope::Window(window));
+    if let Some(id) = incident {
+        notice = notice.incident(id);
+    }
+    app.enqueue_notice(notice);
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Tool {
     #[default]

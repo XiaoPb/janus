@@ -1,11 +1,4 @@
-use gpui_kit::{
-    Anchor, FontWeight, Modifiers, Role,
-    component::{
-        WindowExt,
-        live_region::LiveRegion,
-        notification::{Notification, NotificationDelivery},
-    },
-};
+use gpui_kit::{Modifiers, Role};
 use janus_services::ListenerStartReason;
 use std::net::SocketAddr;
 
@@ -65,10 +58,7 @@ pub(super) fn start_failure_reason(reason: ListenerStartReason, en: bool) -> &'s
     if en { labels.1 } else { labels.0 }
 }
 
-const LISTENER_TOAST_OUTER_PADDING: f32 = 0.;
 const TCP_ENTRY_BODY_MIN_HEIGHT: f32 = 224.;
-const LISTENER_TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-struct ListenerFailureToast;
 
 pub(super) fn notify_start_failure(
     reason: ListenerStartReason,
@@ -78,65 +68,19 @@ pub(super) fn notify_start_failure(
     window: &mut Window,
     cx: &mut Cx<'_>,
 ) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NOTIFICATION_ID: AtomicUsize = AtomicUsize::new(0);
-    let id = NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+    use crate::operation_notice::{Notice, NoticeKind, show};
     let title = match (rfc, en) {
         (false, false) => "TCP 监听失败",
         (false, true) => "TCP listen failed",
         (true, false) => "RFC 2217 监听失败",
         (true, true) => "RFC 2217 listen failed",
     };
-    let detail = start_failure_reason(reason, en);
-    window.push_notification(
-        Notification::new()
-            .id1::<ListenerFailureToast>(id)
-            .delivery(NotificationDelivery::InApp)
-            .placement(Anchor::BottomRight)
-            .autohide(false)
-            .p(px(LISTENER_TOAST_OUTER_PADDING))
-            .border_color(rgb(t.line))
-            .bg(rgb(t.surface))
-            .rounded(crate::ui::design::corner::LG)
-            .content(move |_, _, _| {
-                col()
-                    .id(("listener-failure-alert", id))
-                    .role(Role::Alert)
-                    .min_w_0()
-                    .child(
-                        div()
-                            .px(px(space::MD))
-                            .pr(px(space::XL + space::SM))
-                            .py(px(space::SM))
-                            .border_b_1()
-                            .border_color(rgb(t.line))
-                            .bg(rgb(t.background))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.danger))
-                            .child(title),
-                    )
-                    .child(
-                        LiveRegion::new(("listener-failure-reason", id), detail)
-                            .assertive()
-                            .p(px(space::MD))
-                            .whitespace_normal()
-                            .text_sm()
-                            .text_color(rgb(t.ink)),
-                    )
-                    .into_any_element()
-            }),
+    show(
+        Notice::new(NoticeKind::Error, title, start_failure_reason(reason, en)).language(en),
+        t,
+        window,
         cx,
     );
-    // The Kit countdown pauses under focus. This notice has a fixed lifetime
-    // and uses an instance ID so a prior timeout cannot dismiss a later notice.
-    cx.spawn_in(window, async move |app, cx| {
-        cx.background_executor().timer(LISTENER_TOAST_TTL).await;
-        let _ = app.update_in(cx, |_, window, cx| {
-            window.remove_notification1::<ListenerFailureToast>(id, cx);
-        });
-    })
-    .detach();
 }
 
 use super::*;
@@ -153,7 +97,6 @@ struct ListenerRow {
     owner_revision: u64,
     stopped: bool,
     failed: bool,
-    stop_failed: bool,
 }
 #[derive(Default)]
 pub(super) struct ServerUi {
@@ -202,7 +145,6 @@ impl ServerUi {
                 owner_revision: 0,
                 stopped: false,
                 failed: false,
-                stop_failed: false,
             },
         );
         self.error = None;
@@ -478,9 +420,13 @@ impl JanusApp {
             return false;
         };
         let mut tcp = std::mem::take(&mut net.tcp_server);
-        let changed = net.rfc_server.poll(&self.service)
-            | tcp.poll_listeners(&mut self.service, ui, self.preferences.applied());
+        let (rfc_changed, errors) = net.rfc_server.poll(&self.service);
+        let changed =
+            rfc_changed | tcp.poll_listeners(&mut self.service, ui, self.preferences.applied());
         ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+        for detail in errors {
+            self.report_operation_error(crate::operation_notice::NoticeScope::Primary, detail);
+        }
         changed
     }
 
@@ -510,8 +456,13 @@ impl JanusApp {
         let Some(row) = net.tcp_server.rows.get_mut(&id) else {
             return false;
         };
+        let mut failure = None;
         if !row.stopped {
-            row.stop_failed = self.service.stop_tcp_listener(id).is_err();
+            failure = self
+                .service
+                .stop_tcp_listener(id)
+                .err()
+                .map(|e| e.to_string());
             row.stopped = self.service.tcp_listener_status(id).is_none();
         }
         if row.stopped {
@@ -524,6 +475,12 @@ impl JanusApp {
             for (key, _) in peers {
                 retire_unopened_peer(ui, key);
             }
+        }
+        if let Some(detail) = failure {
+            self.report_operation_error(
+                crate::operation_notice::NoticeScope::Tab(Route::Tcp, tab),
+                detail,
+            );
         }
         true
     }
@@ -592,25 +549,9 @@ impl JanusApp {
     pub(super) fn tcp_listener_footer(&self, en: bool) -> Option<String> {
         let net = self.devices_ui.network.as_ref()?;
         if self.devices_ui.active_tab("tcp").is_none() {
-            if net.tcp_server.rfc_server {
-                return net.rfc_server.entry_status(en);
-            }
-            if net.tcp_server.rfc_client_selected() {
-                return net.tcp_server.rfc_failure.map(|invalid| {
-                    match (invalid, en) {
-                        (true, true) => "Invalid RFC 2217 parameters",
-                        (true, false) => "RFC 2217 参数无效",
-                        (false, true) => "RFC 2217 connection failed",
-                        (false, false) => "RFC 2217 连接失败",
-                    }
-                    .into()
-                });
-            }
-            return net
-                .tcp_server
-                .error
-                .filter(|_| net.tcp_server.server)
-                .map(|reason| start_failure_reason(reason, en).into());
+            // Entry failures are delivered once via the shared operation notice.
+            // Retain typed error state for controller gating, not footer text.
+            return None;
         }
         let id = self
             .devices_ui
@@ -618,12 +559,11 @@ impl JanusApp {
             .checked_sub(LISTENER_TAB_BASE)?;
         let row = net.tcp_server.rows.get(&id)?;
         Some(format!(
-            "{} · {} · {} {}{}",
+            "{} · {} · {} {}",
             row.endpoint,
             row.state_label(en),
             row.peers.len(),
             if en { "clients" } else { "个客户端" },
-            stop_error(row.stop_failed, en)
         ))
     }
     pub(crate) fn has_tcp_listener_tab(&self, tab: u64) -> bool {
@@ -772,11 +712,23 @@ impl JanusApp {
             net.errors.remove(&Route::Tcp);
         }
         net.tcp_server.select_mode(mode);
-        if mode == 3 && !already_rfc_server {
-            net.rfc_server.refresh(&self.service);
-        }
+        let failure = if mode == 3 && !already_rfc_server {
+            net.rfc_server.refresh(&self.service)
+        } else {
+            None
+        };
         if let Some(handles) = &net.tcp_server.mode_focus {
             handles[mode].focus(w, cx);
+        }
+        if let Some(reason) = failure {
+            notify_start_failure(
+                reason,
+                true,
+                self.language == Language::English,
+                self.ui_tokens(),
+                w,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -900,9 +852,6 @@ impl JanusApp {
             modes = modes.child(item);
         }
         let mut body = col().min_h_0().min_w_0().flex_1();
-        if net.history_error && !net.tcp_server.rfc_server && !net.tcp_server.rfc_client {
-            body = body.child(text(history::unavailable(en), t.danger));
-        }
         if net.tcp_server.udp_selected() {
             body = body.child(super::udp::form(self, t, cx));
         } else if net.tcp_server.rfc_server || net.tcp_server.rfc_client {
@@ -1079,10 +1028,9 @@ impl JanusApp {
                 client_jump: None,
                 name: format!("TCP · {}", row.endpoint),
                 detail: format!(
-                    "{state} · {} {}{}",
+                    "{state} · {} {}",
                     row.peers.len(),
                     if en { "clients" } else { "个客户端" },
-                    stop_error(row.stop_failed, en),
                 ),
                 stopped: row.stopped,
                 en,
@@ -1183,14 +1131,6 @@ impl JanusApp {
                 .w_full()
                 .h(px(SERVER_ROW_HEIGHT * count.min(3) as f32)),
         )
-    }
-}
-
-pub(super) fn stop_error(failed: bool, en: bool) -> &'static str {
-    match (failed, en) {
-        (true, true) => " · Stop failed",
-        (true, false) => " · 停止失败",
-        _ => "",
     }
 }
 
@@ -1585,7 +1525,7 @@ fn listener_feedback_is_specific_and_safe_in_both_locales() {
             start_failure_reason(SerialPortLeased, en)
         );
     }
-    assert_eq!(LISTENER_TOAST_TTL.as_secs(), 5);
+    assert_eq!(crate::operation_notice::TTL.as_secs(), 5);
 }
 
 #[test]

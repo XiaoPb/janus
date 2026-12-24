@@ -94,7 +94,6 @@ fn cancel_popup(e: &mut Editor, id: u64) {
 
 pub(super) struct Draft {
     binding: StreamBinding,
-    failed: bool,
     id: &'static str,
     pattern: Entity<InputState>,
     mapping: Entity<InputState>,
@@ -144,14 +143,13 @@ fn choose(
         let state = cx.new(|cx| InputState::new(window, cx).default_value(value));
         cx.subscribe(&state, move |app, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
-                && let Some(d) = app
+                && app
                     .protocol_panel
                     .live
                     .sidebars
-                    .get_mut(&b.device_id)
-                    .filter(|d| d.binding == b)
+                    .get(&b.device_id)
+                    .is_some_and(|d| d.binding == b)
             {
-                d.failed = false;
                 cx.notify();
             }
         })
@@ -162,7 +160,6 @@ fn choose(
         b.device_id,
         Draft {
             binding: b,
-            failed: false,
             id,
             pattern: input(pattern),
             mapping: input(mapping),
@@ -304,11 +301,11 @@ fn apply(app: &mut JanusApp, b: StreamBinding, window: &mut Window, cx: &mut Con
                 choose(app, next, next.protocol.id, window, cx);
             }
         }
-        Err(_) => {
-            if let Some(d) = app.protocol_panel.live.sidebars.get_mut(&b.device_id) {
-                d.failed = true;
-            }
-        }
+        Err(_) => protocol_operation_error(
+            app,
+            window.window_handle(),
+            Notice::Apply.label(app.language),
+        ),
     }
     cx.notify();
 }
@@ -377,7 +374,6 @@ pub(crate) fn protocol_sidebar(
                     .filter(|d| d.binding == b)
                 {
                     d.named = named;
-                    d.failed = false;
                 }
             },
             move |app, prefix| {
@@ -389,7 +385,6 @@ pub(crate) fn protocol_sidebar(
                     .filter(|d| d.binding == b)
                 {
                     d.prefix = prefix;
-                    d.failed = false;
                 }
             },
         ));
@@ -402,12 +397,18 @@ pub(crate) fn protocol_sidebar(
             regular_button(Button::new(("sidebar-stop-csv", device_id)))
                 .label(wf(app.language, "停止录制", "Stop recording"))
                 .disabled(!capture.is_some_and(|s| s.active))
-                .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
                     if app.binding_open(b) {
-                        if app.service.stop_protocol_csv(b).is_err()
-                            && let Some(d) = app.protocol_panel.live.sidebars.get_mut(&b.device_id)
-                        {
-                            d.failed = true;
+                        if app.service.stop_protocol_csv(b).is_err() {
+                            protocol_operation_error(
+                                app,
+                                window.window_handle(),
+                                wf(
+                                    app.language,
+                                    "无法停止 CSV 录制",
+                                    "Cannot stop CSV recording",
+                                ),
+                            );
                         }
                         cx.notify();
                     }
@@ -417,13 +418,6 @@ pub(crate) fn protocol_sidebar(
     let enabled = (draft.is_some() && (idle || reuse)
         || !popup && draft.is_none() && waveform_supported(b.protocol.id))
         && (b.transport != janus_services::TransportType::BleNative || paths.is_some());
-    if draft.is_some_and(|d| d.failed) {
-        card = card.child(div().text_color(rgb(t.danger)).child(wf(
-            app.language,
-            "失败",
-            "Failed",
-        )));
-    }
     let draft_id = draft.map(|d| d.pattern.entity_id());
     card.child(
         regular_button(Button::new(("sidebar-apply", device_id)))

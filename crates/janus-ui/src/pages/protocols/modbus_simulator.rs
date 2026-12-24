@@ -122,7 +122,6 @@ pub(super) struct Editor {
     page: u16,
     address: Entity<InputState>,
     value: Entity<InputState>,
-    notice: Option<Notice>,
 }
 impl Editor {
     pub(super) fn new(w: &mut Window, cx: &mut Context<JanusApp>) -> Self {
@@ -136,7 +135,6 @@ impl Editor {
             page: 0,
             address: input("0"),
             value: input("0"),
-            notice: None,
         }
     }
     fn config(&self, cx: &Context<JanusApp>) -> Option<Config> {
@@ -151,10 +149,21 @@ impl Editor {
 fn current(app: &JanusApp, w: &Window, revision: u64) -> bool {
     context_current(app, w, revision, true) && app.protocol_panel.modbus.tool == ToolMode::Simulator
 }
-fn mark(app: &mut JanusApp, cx: &mut Context<JanusApp>, notice: Option<Notice>) {
+fn mark(app: &mut JanusApp, window: &Window, cx: &mut Context<JanusApp>, notice: Option<Notice>) {
     let e = &mut app.protocol_panel.modbus;
     e.invalidate();
-    e.simulator.notice = notice;
+    if let Some(notice) = notice {
+        app.enqueue_notice(
+            crate::operation_notice::Notice::new(
+                crate::operation_notice::NoticeKind::Error,
+                wf(app.language, "Modbus 模拟器", "Modbus simulator"),
+                notice.label(app.language),
+            )
+            .scope(crate::operation_notice::NoticeScope::Window(
+                window.window_handle(),
+            )),
+        );
+    }
     cx.notify();
 }
 
@@ -177,7 +186,7 @@ pub(super) fn start(
             .map(|_| Notice::Start),
     };
     app.protocol_panel.modbus.simulator.page = 0;
-    mark(app, cx, notice);
+    mark(app, window, cx, notice);
 }
 pub(super) fn stop(
     app: &mut JanusApp,
@@ -192,7 +201,7 @@ pub(super) fn stop(
             .modbus_simulator_stop_for(generation)
             .err()
             .map(|_| Notice::Stop);
-        mark(app, cx, notice);
+        mark(app, window, cx, notice);
     }
 }
 pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
@@ -253,7 +262,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                         {
                             let e = &mut app.protocol_panel.modbus.simulator;
                             e.allow_writes = !e.allow_writes;
-                            mark(app, cx, None);
+                            mark(app, window, cx, None);
                         }
                     })),
                 )
@@ -341,7 +350,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                                     .modbus_simulator_set_network_writes_for(generation, !allow)
                                     .err()
                                     .map(|_| Notice::NetworkWrites);
-                                mark(app, cx, notice);
+                                mark(app, window, cx, notice);
                             }
                         })),
                 );
@@ -387,9 +396,6 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                     )),
             );
     }
-    if let Some(notice) = e.notice {
-        card = card.child(plain(notice.label(lang)).text_color(rgb(t.danger)));
-    }
     let mut root = stack().gap(px(space::MD)).child(card);
     if let Some(s) = status.as_ref().filter(|s| s.stats.running) {
         let config = s.config.clone();
@@ -420,7 +426,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                     let e = &mut app.protocol_panel.modbus.simulator;
                     e.table = table;
                     e.page = 0;
-                    mark(app, cx, None);
+                    mark(app, window, cx, None);
                 }
             },
             cx,
@@ -500,7 +506,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                                 .is_some_and(|s| s.stats.running && s.endpoint == bound)
                         {
                             app.protocol_panel.modbus.simulator.page = next;
-                            mark(app, cx, None);
+                            mark(app, window, cx, None);
                         }
                     })),
             );
@@ -552,7 +558,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                         if notice.is_none() {
                             app.protocol_panel.modbus.simulator.page = address.unwrap() / PAGE_SIZE;
                         }
-                        mark(app, cx, notice);
+                        mark(app, window, cx, notice);
                     })),
             );
         root = root.child(panel);

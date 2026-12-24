@@ -125,7 +125,11 @@ impl JanusApp {
             _ => return,
         };
         let Some((path, legacy)) = storage_paths() else {
-            e.feedback = Some(wf(lang, "未找到设置目录", "Settings directory unavailable").into());
+            protocol_operation_error(
+                self,
+                w.window_handle(),
+                wf(lang, "未找到设置目录", "Settings directory unavailable"),
+            );
             cx.notify();
             return;
         };
@@ -187,7 +191,18 @@ impl JanusApp {
                 }
                 let msg = match result {
                     Ok(None) => wf(lang, "草稿已保存", "Draft saved").to_owned(),
-                    Err(err) => err,
+                    Err(_) => {
+                        protocol_operation_error(
+                            app,
+                            w.window_handle(),
+                            if save {
+                                wf(lang, "无法保存协议草稿", "Cannot save protocol draft")
+                            } else {
+                                wf(lang, "无法读取协议草稿", "Cannot load protocol draft")
+                            },
+                        );
+                        return;
+                    }
                     Ok(Some(cfg)) => {
                         if let Some(desc) = catalog
                             .iter()
@@ -203,7 +218,12 @@ impl JanusApp {
                             e.mapping.update(cx, |i, cx| i.set_value(mapping, w, cx));
                             wf(lang, "已读入草稿，未应用", "Draft loaded, not applied").to_owned()
                         } else {
-                            wf(lang, "草稿不兼容", "Incompatible draft").to_owned()
+                            protocol_operation_error(
+                                app,
+                                w.window_handle(),
+                                wf(lang, "草稿不兼容", "Incompatible draft"),
+                            );
+                            return;
                         }
                     }
                 };

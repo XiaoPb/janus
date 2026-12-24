@@ -260,6 +260,47 @@ pub(super) fn stop_for_mqtt_recovery(
 }
 
 impl DeviceWorkspace {
+    /// Only a late completion of the exact pending write is distinct from
+    /// generic transport SendFailed/Error notices. Stale owners never report.
+    pub(crate) fn repeat_timeout_notice(
+        &self,
+        key: SessionKey,
+        event: &TransportEvent,
+    ) -> Option<(crate::operation_notice::NoticeScope, String)> {
+        let TransportEvent::Data {
+            packet,
+            request_id: Some(id),
+        } = event
+        else {
+            return None;
+        };
+        if packet.direction != Direction::Tx {
+            return None;
+        }
+        let live = self
+            .fields
+            .get(&key.session_id)?
+            .repeat
+            .as_ref()?
+            .live
+            .as_ref()?;
+        if live.key != key
+            || !live
+                .pending
+                .is_some_and(|(request, deadline)| request == *id && packet.timestamp >= deadline)
+        {
+            return None;
+        }
+        let session = self.mock.sessions.get(&key.session_id)?;
+        let route = Route::ALL
+            .into_iter()
+            .find(|route| route.key() == session.workspace_kind())?;
+        Some((
+            crate::operation_notice::NoticeScope::Tab(route, key.session_id),
+            "循环发送超时 / Repeat send timed out".into(),
+        ))
+    }
+
     pub(crate) fn observe_repeat(&mut self, key: SessionKey, event: &TransportEvent) -> bool {
         let Some(f) = self.fields.get_mut(&key.session_id) else {
             return false;
@@ -373,11 +414,22 @@ impl JanusApp {
             &mut self.service,
         );
         f.repeat_open = f.repeat.is_none();
+        if f.repeat.is_none() {
+            self.report_operation_error(
+                crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                if self.language == Language::English {
+                    "Cannot start repeat send; check input and connection"
+                } else {
+                    "无法启动循环发送，请检查输入和连接"
+                },
+            );
+        }
     }
 
     pub(crate) fn validate_live_repeats(&mut self, cx: &Cx<'_>) -> bool {
         let ui = &mut self.devices_ui;
         let mut changed = false;
+        let mut notices = Vec::new();
         for (&id, f) in &mut ui.fields {
             let Some(run) = &mut f.repeat else { continue };
             // Navigation only changes what is displayed. A run remains bound to
@@ -392,6 +444,23 @@ impl JanusApp {
                     )
                 });
             if !valid {
+                // A terminal service failure without a transport event (e.g.
+                // deadline) still needs one notice. Transport errors that
+                // consumed the repeat earlier leave no Run to examine.
+                if let Some(live) = &run.live
+                    && self
+                        .service
+                        .automation_snapshot(live.key)
+                        .is_some_and(|snapshot| {
+                            snapshot.id == live.run_id && snapshot.error.is_some()
+                        })
+                    && let Some(session) = ui.mock.sessions.get(&id)
+                    && let Some(route) = Route::ALL
+                        .into_iter()
+                        .find(|route| route.key() == session.workspace_kind())
+                {
+                    notices.push(crate::operation_notice::NoticeScope::Tab(route, id));
+                }
                 // Remove authority for exactly this service run, not merely
                 // the UI owner. This wakes a Timer even if its next slot is far away.
                 if let Some(live) = run.live.as_ref() {
@@ -401,6 +470,16 @@ impl JanusApp {
                 f.repeat = None;
                 changed = true;
             }
+        }
+        for scope in notices {
+            self.report_operation_error(
+                scope,
+                if self.language == Language::English {
+                    "Repeat send failed"
+                } else {
+                    "循环发送失败"
+                },
+            );
         }
         changed
     }

@@ -322,7 +322,7 @@ fn line_controls(
                 button.child(Icon::new(IconId::Retry).size(px(control::INLINE_ICON)))
             }
         });
-    let mut body = col().child(
+    col().child(
         div()
             .flex()
             .w_full()
@@ -330,14 +330,7 @@ fn line_controls(
             .items_center()
             .gap(px(space::XS))
             .children(buttons),
-    );
-    if state.failed {
-        body = body.child(text(
-            l("串口线路操作失败", "Serial line operation failed"),
-            t.danger,
-        ));
-    }
-    body
+    )
 }
 
 const PARAMETER_LABEL_WIDTH: f32 = 110.;
@@ -448,7 +441,7 @@ pub(super) fn sidebar(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx
                     cx.notify();
                 })),
         );
-        if !s.config_error.is_empty() {
+        if !s.hardware && !s.config_error.is_empty() {
             body = body.child(text(tr(en, s.config_error), t.danger));
         }
         let state = &f.tools.uart_lines;
@@ -506,7 +499,7 @@ pub(super) fn sidebar(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx
                 })),
         );
     }
-    if !s.config_error.is_empty() {
+    if !s.hardware && !s.config_error.is_empty() {
         body = body.child(text(tr(en, s.config_error), t.danger));
     }
     body
@@ -542,7 +535,7 @@ pub(super) fn render(
                 en,
                 true,
             ));
-        if !s.config_error.is_empty() {
+        if !s.hardware && !s.config_error.is_empty() {
             card = card.child(text(tr(en, s.config_error), t.danger));
         }
         return card.child(

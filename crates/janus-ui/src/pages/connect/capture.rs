@@ -133,6 +133,9 @@ pub(super) struct Capture {
     segment: Option<PathBuf>,
     status: Option<Status>,
     request_error: Option<String>,
+    owner: Option<janus_services::SessionKey>,
+    notified_request: Option<String>,
+    notified_failure: Option<String>,
 }
 
 impl Capture {
@@ -146,6 +149,9 @@ impl Capture {
             segment: None,
             status: None,
             request_error: None,
+            owner: None,
+            notified_request: None,
+            notified_failure: None,
         }
     }
     fn locked(&self) -> bool {
@@ -188,7 +194,13 @@ impl Capture {
         }
     }
     fn poll(&mut self, id: u64, service: &AppService) -> bool {
-        if !self.locked() {
+        if !self.locked()
+            || self.owner.is_some_and(|owner| {
+                service
+                    .session_key(id)
+                    .is_some_and(|current| current != owner)
+            })
+        {
             return false;
         }
         let next = service.recording_status(id);
@@ -212,7 +224,12 @@ impl Capture {
         match a {
             Action::Choose(i) => self.choose_format(i),
             Action::Record if self.enabled(session.online && !session.disconnect_after_flush) => {
-                let result = if self.locked() {
+                let stopping = self.locked();
+                if !stopping {
+                    self.owner = service.session_key(id);
+                }
+                self.notified_request = None;
+                let result = if stopping {
                     service
                         .stop_recording(id)
                         .map(|_| self.status = Some(Status::Draining))
@@ -249,9 +266,10 @@ impl Capture {
                     result.map(|_| {
                         self.segment = None;
                         self.status = Some(Status::Starting);
+                        self.notified_failure = None;
                     })
                 };
-                let operation = if self.locked() {
+                let operation = if stopping {
                     janus_core::diagnostic::Operation::CaptureStop
                 } else {
                     janus_core::diagnostic::Operation::CaptureStart
@@ -274,6 +292,35 @@ impl Capture {
             }
             _ => {}
         }
+    }
+    fn take_notices(&mut self, en: bool) -> Vec<String> {
+        let mut notices = Vec::new();
+        let failure = match &self.status {
+            Some(Status::Failed(err)) => Some(err.clone()),
+            _ => None,
+        };
+        for (error, seen) in [
+            (&self.request_error, &mut self.notified_request),
+            (&failure, &mut self.notified_failure),
+        ] {
+            if let Some(error) = error.as_ref().filter(|error| seen.as_ref() != Some(*error)) {
+                *seen = Some(error.clone());
+                let mut notice = failure_hint(error, en).to_owned();
+                // Preserve only the existing typed diagnostic suffix, not
+                // unstructured OS errors or private paths.
+                if let Some((_, suffix)) = error.rsplit_once(" [J")
+                    && let Some((process, sequence)) =
+                        suffix.strip_suffix(']').and_then(|s| s.split_once('-'))
+                    && let (Ok(process), Ok(sequence)) = (process.parse(), sequence.parse())
+                    && let Some(id) =
+                        janus_core::diagnostic::DiagnosticId::from_parts(process, sequence)
+                {
+                    notice.push_str(&format!(" [{id}]"));
+                }
+                notices.push(notice);
+            }
+        }
+        notices
     }
     pub(super) fn label(&self, en: bool) -> &'static str {
         if self.request_error.is_some() || self.directory.is_none() {
@@ -376,13 +423,6 @@ impl Capture {
                 },
                 t.danger,
             ));
-        }
-        let failure = self.request_error.as_deref().or(match &self.status {
-            Some(Status::Failed(err)) => Some(err.as_str()),
-            _ => None,
-        });
-        if let Some(reason) = failure {
-            info = info.child(text(failure_hint(reason, en), t.danger));
         }
         if let Some(hint) = self.partial_recovery_hint(en) {
             info = info.child(text(hint, t.warn));
@@ -532,14 +572,28 @@ impl JanusApp {
 
     pub(crate) fn poll_captures(&mut self) -> bool {
         let ui = &mut self.devices_ui;
+        let en = self.language == Language::English;
         let mut changed = false;
+        let mut notices = Vec::new();
         for (&id, f) in &mut ui.fields {
             if let Some(r) = &mut f.capture {
                 changed |= r.poll(id, &self.service);
+                let route = crate::Route::ALL
+                    .into_iter()
+                    .find(|route| route.key() == if r.kind == "udp" { "tcp" } else { r.kind });
+                let scope = route.map_or(crate::operation_notice::NoticeScope::Primary, |route| {
+                    crate::operation_notice::NoticeScope::Tab(route, id)
+                });
+                notices.extend(r.take_notices(en).into_iter().map(|notice| (scope, notice)));
             }
         }
         for (&id, r) in &mut ui.detached {
             changed |= r.poll(id, &self.service);
+            notices.extend(
+                r.take_notices(en)
+                    .into_iter()
+                    .map(|notice| (crate::operation_notice::NoticeScope::Primary, notice)),
+            );
         }
         // Keep recent summaries on the connection page, never evict pending drains.
         let mut finished = BTreeMap::new();
@@ -557,6 +611,10 @@ impl JanusApp {
             ui.detached.remove(&id);
             changed = true;
         }
+        for (scope, notice) in notices {
+            self.report_operation_error(scope, notice);
+            changed = true;
+        }
         changed
     }
 }
@@ -564,6 +622,19 @@ impl JanusApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_capture_failure_is_reported_once_without_raw_path() {
+        let mut rec = Capture::new("uart", "fixture", "data", true, false);
+        rec.request_error = Some(r"Permission denied C:\private [J123-4]".into());
+        let first = rec.take_notices(true);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("[J123-4]") && !first[0].contains("private"));
+        assert!(rec.take_notices(true).is_empty());
+        rec.status = Some(Status::Failed("recording worker stopped [J123-5]".into()));
+        assert!(rec.take_notices(true)[0].contains("[J123-5]"));
+        assert!(rec.take_notices(true).is_empty());
+    }
+
     #[test]
     fn recording_resolves_platform_explicit_and_documents_paths() {
         let expected = crate::platform_paths::default_recording_root().unwrap();

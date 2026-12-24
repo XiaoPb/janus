@@ -274,7 +274,7 @@ fn pick(app: &mut JanusApp, kind: Input, window: &Window, cx: &mut Context<Janus
         multiple: false,
         prompt: None,
     });
-    let _ = window;
+    let origin = window.window_handle();
     // The chooser can outlive its window or tab. Commit only to the same page generation.
     page.pending = true;
     let generation = page.generation;
@@ -305,7 +305,18 @@ fn pick(app: &mut JanusApp, kind: Input, window: &Window, cx: &mut Context<Janus
             page.pending = false;
             match value {
                 Some(Ok((path, data))) => page.replace(path, data),
-                Some(Err(error)) => page.errors[kind.index()] = Some(error),
+                Some(Err(error)) => {
+                    page.errors[kind.index()] = Some(error);
+                    let en = app.language == janus_services::Language::English;
+                    let detail = format!("{}: {}", kind.label(en), error_label(error, en));
+                    super::operation_failure(
+                        app,
+                        origin,
+                        ("产测导入失败", "Factory import failed"),
+                        detail,
+                        None,
+                    );
+                }
                 None => {}
             }
             cx.notify();
@@ -478,7 +489,8 @@ pub(super) fn view(
     let notices = [Input::Plan, Input::Fixture]
         .into_iter()
         .filter_map(|kind| {
-            page.errors[kind.index()].map(|e| format!("{}: {}", kind.label(en), error_label(e, en)))
+            page.errors[kind.index()]
+                .map(|_| format!("{}: {}", kind.label(en), word(en, "无效", "Invalid")))
         });
     let mismatch = page.plan.is_some() && page.fixture.is_some() && !page.paired();
     let setup = div()

@@ -6,6 +6,9 @@ use super::*;
 use crate::components::app_icon::Icon;
 use crate::components::app_icon::IconId;
 #[cfg(windows)]
+use crate::operation_notice::NoticeKey;
+use crate::operation_notice::{Notice, NoticeAction, NoticeKind};
+#[cfg(windows)]
 use gpui_kit::component::Sizable;
 use std::time::{Duration, Instant};
 
@@ -59,10 +62,6 @@ fn update_io_diagnostic(operation: Operation, error: &std::io::Error) -> Option<
     ))
 }
 
-fn with_diagnostic(text: &str, id: Option<DiagnosticId>) -> String {
-    id.map_or_else(|| text.to_owned(), |id| format!("{text} ({id})"))
-}
-
 #[derive(Default)]
 pub(super) struct State {
     in_flight: bool,
@@ -74,6 +73,12 @@ pub(super) struct State {
     #[cfg(windows)]
     download_diagnostic: Option<DiagnosticId>,
     save_failed: bool,
+    announced_tag: Option<String>,
+    automatic_error: Option<Reason>,
+    #[cfg(windows)]
+    attempt_id: u64,
+    #[cfg(windows)]
+    ready_notice: Option<NoticeKey>,
     #[cfg(windows)]
     download: Download,
     #[cfg(windows)]
@@ -103,7 +108,96 @@ enum Download {
     Failed,
 }
 
+#[cfg(windows)]
+fn exact_ready(
+    ready: bool,
+    current_generation: u64,
+    current_attempt: u64,
+    result: Option<&Result<Check, release_feed::FeedError>>,
+    generation: u64,
+    tag: &str,
+    attempt: u64,
+) -> bool {
+    ready
+        && current_generation == generation
+        && current_attempt == attempt
+        && matches!(result,Some(Ok(Check::Available{tag:current,..})) if current==tag)
+}
+
 impl State {
+    fn check_notice(
+        &mut self,
+        outcome: &Result<Check, release_feed::FeedError>,
+        automatic: bool,
+        en: bool,
+    ) -> Option<Notice> {
+        let w = |zh, en_text| word(en, zh, en_text);
+        let title = w("更新", "Update");
+        match outcome {
+            Ok(Check::Available { tag, .. }) => {
+                self.automatic_error = None;
+                if automatic && self.announced_tag.as_ref() == Some(tag) {
+                    return None;
+                }
+                self.announced_tag = Some(tag.clone());
+                Some(
+                    Notice::new(
+                        NoticeKind::Update,
+                        title,
+                        format!("{} {tag}", w("发现新版本", "New version available:")),
+                    )
+                    .action(NoticeAction::OpenUpdate),
+                )
+            }
+            Ok(Check::Current | Check::Empty) => {
+                self.automatic_error = None;
+                if automatic {
+                    return None;
+                }
+                Some(Notice::new(
+                    NoticeKind::Info,
+                    title,
+                    if matches!(outcome, Ok(Check::Current)) {
+                        w("已是最新版本", "You're up to date")
+                    } else {
+                        w("本通道暂无发布", "No releases in this channel")
+                    },
+                ))
+            }
+            Err(error) => {
+                let reason = feed_reason(*error)?;
+                if automatic && self.automatic_error == Some(reason) {
+                    return None;
+                }
+                if automatic {
+                    self.automatic_error = Some(reason);
+                }
+                let notice = Notice::new(
+                    NoticeKind::Warn,
+                    title,
+                    w("检查更新失败", "Couldn't check for updates"),
+                );
+                Some(if let Some(id) = self.check_diagnostic {
+                    notice.incident(id)
+                } else {
+                    notice
+                })
+            }
+        }
+    }
+    #[cfg(windows)]
+    fn ready_matches(&self, generation: u64, tag: &str, attempt_id: u64) -> bool {
+        exact_ready(
+            self.restart_available(),
+            self.generation,
+            self.attempt_id,
+            self.result.as_ref(),
+            generation,
+            tag,
+            attempt_id,
+        )
+    }
+
     fn can_check(&self) -> bool {
         #[cfg(windows)]
         if matches!(
@@ -170,6 +264,8 @@ impl State {
         self.checked_at = None;
         self.result = None;
         self.check_diagnostic = None;
+        self.announced_tag = None;
+        self.automatic_error = None;
         #[cfg(windows)]
         {
             self.download_diagnostic = None;
@@ -401,6 +497,7 @@ impl RenderOnce for RouteInput {
                                 } else if p.updates.route_invalid || p.updates.route_save_failed {
                                     set_route_mode(p, binding.automatic, &raw);
                                 }
+                                option_failure_notice(app);
                                 cx.notify();
                             });
                         }
@@ -456,6 +553,7 @@ impl RenderOnce for RouteInput {
                         let saved = owner
                             .update(cx, |app, cx| {
                                 let saved = set_route_mode(&mut app.preferences, automatic, value);
+                                option_failure_notice(app);
                                 cx.notify();
                                 saved
                             })
@@ -492,7 +590,82 @@ fn update_network_allowed(
     delivery.github_checks() && !mock && !memory_only && accepted
 }
 
+pub(super) fn dismiss_stale_ready(app: &mut JanusApp) {
+    #[cfg(windows)]
+    {
+        let state = &mut app.preferences.updates;
+        if let Some(NoticeKey::UpdateReady(generation, tag, attempt)) = &state.ready_notice
+            && !state.ready_matches(*generation, tag, *attempt)
+        {
+            let key = state.ready_notice.take().expect("ready key");
+            app.dismiss_notice(&key);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}
+pub(super) fn option_failure_notice(app: &mut JanusApp) {
+    dismiss_stale_ready(app);
+    let state = &app.preferences.updates;
+    let en = app.language == AppLanguage::English;
+    let w = |zh, en_text| word(en, zh, en_text);
+    #[cfg(windows)]
+    let save_failed = state.save_failed || state.route_save_failed;
+    #[cfg(not(windows))]
+    let save_failed = state.save_failed;
+    if save_failed {
+        app.enqueue_notice(Notice::new(
+            NoticeKind::Error,
+            w("更新设置", "Update settings"),
+            w("无法保存更新设置", "Couldn't save update settings"),
+        ));
+    }
+}
+pub(super) fn dispatch_action(
+    app: &mut JanusApp,
+    action: NoticeAction,
+    cx: &mut Context<JanusApp>,
+) -> bool {
+    match action {
+        NoticeAction::OpenUpdate => {
+            if crate::windows_delivery::current().github_checks() && !app.shell_locked() {
+                super::open_update(app, cx);
+            }
+            true
+        }
+        NoticeAction::RestartUpdate {
+            generation,
+            tag,
+            attempt_id,
+        } => {
+            #[cfg(windows)]
+            {
+                if !app
+                    .preferences
+                    .updates
+                    .ready_matches(generation, &tag, attempt_id)
+                {
+                    return true;
+                }
+                if app.shell_locked() {
+                    return false;
+                }
+                start_restart(app, cx);
+                !app.preferences
+                    .updates
+                    .ready_matches(generation, &tag, attempt_id)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (generation, tag, attempt_id);
+                true
+            }
+        }
+    }
+}
+
 pub(crate) fn check_if_due(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    dismiss_stale_ready(app);
     if crate::windows_delivery::current().github_checks()
         && !app.is_mock()
         && !app.preferences.memory_only
@@ -530,14 +703,17 @@ fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>, _automatic: bool)
             .background_spawn(async move { release_feed::check(channel) })
             .await;
         let _ = entity.update(cx, |app, cx| {
+            let en = app.language == AppLanguage::English;
             let state = &mut app.preferences.updates;
             state.in_flight = false;
+            let mut notice = None;
             if state.generation == generation {
                 state.checked_at = Some(janus_core::time::local_now());
                 state.check_diagnostic = outcome
                     .as_ref()
                     .err()
                     .and_then(|error| feed_diagnostic(Operation::Check, *error));
+                notice = state.check_notice(&outcome, _automatic, en);
                 state.result = Some(outcome);
                 #[cfg(windows)]
                 {
@@ -550,6 +726,9 @@ fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>, _automatic: bool)
                 && app.preferences.applied().auto_download_updates
             {
                 start_download(app, cx, true);
+            }
+            if let Some(notice) = notice {
+                app.enqueue_notice(notice);
             }
             cx.notify();
         });
@@ -597,8 +776,14 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>, automatic: boo
         .applied()
         .update_channel
         .unwrap_or(Channel::Stable);
+    dismiss_stale_ready(app);
     let state = &mut app.preferences.updates;
     let generation = state.generation;
+    let Some(attempt_id) = state.attempt_id.checked_add(1) else {
+        return;
+    };
+    state.attempt_id = attempt_id;
+    let notice_tag = tag.clone();
     let progress = Arc::new(Mutex::new((0, 0)));
     let cancel = Arc::new(release_feed::DownloadCancel::default());
     if automatic {
@@ -611,6 +796,14 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>, automatic: boo
         cancel: cancel.clone(),
         automatic,
     };
+    if !automatic {
+        let en = app.language == AppLanguage::English;
+        app.enqueue_notice(Notice::new(
+            NoticeKind::Info,
+            word(en, "更新", "Update"),
+            word(en, "开始下载更新", "Downloading update"),
+        ));
+    }
     cx.notify();
     cx.spawn(async move |entity, cx| {
         let worker_cancel = cancel.clone();
@@ -631,21 +824,66 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>, automatic: boo
             })
             .await;
         let _ = entity.update(cx, |app, cx| {
+            let en = app.language == AppLanguage::English;
+            let w = |zh, en_text| word(en, zh, en_text);
             let state = &mut app.preferences.updates;
-            if state.generation == generation && matches!(state.download, Download::Fetching { .. })
+            if state.generation == generation
+                && state.attempt_id == attempt_id
+                && matches!(state.download, Download::Fetching { .. })
             {
+                let mut notice = None;
                 state.download = if cancel.requested() {
                     Download::Idle
                 } else {
                     match result {
-                        Ok(ready) => Download::Ready(Box::new(ready)),
+                        Ok(ready) => {
+                            let key =
+                                NoticeKey::UpdateReady(generation, notice_tag.clone(), attempt_id);
+                            state.ready_notice = Some(key.clone());
+                            notice = Some(
+                                Notice::new(
+                                    NoticeKind::Update,
+                                    w("更新已就绪", "Update ready"),
+                                    format!(
+                                        "{} {}",
+                                        w("已完成签名和文件校验", "Signed package verified:"),
+                                        notice_tag
+                                    ),
+                                )
+                                .key(key)
+                                .action(
+                                    NoticeAction::RestartUpdate {
+                                        generation,
+                                        tag: notice_tag.clone(),
+                                        attempt_id,
+                                    },
+                                ),
+                            );
+                            Download::Ready(Box::new(ready))
+                        }
                         Err(error) => {
                             state.download_diagnostic =
                                 update_io_diagnostic(Operation::Download, &error);
+                            let failure = Notice::new(
+                                NoticeKind::Error,
+                                w("更新下载失败", "Update download failed"),
+                                w(
+                                    "无法下载或验证更新",
+                                    "Couldn't download or verify the update",
+                                ),
+                            );
+                            notice = Some(if let Some(id) = state.download_diagnostic {
+                                failure.incident(id)
+                            } else {
+                                failure
+                            });
                             Download::Failed
                         }
                     }
                 };
+                if let Some(notice) = notice {
+                    app.enqueue_notice(notice);
+                }
                 cx.notify();
             }
         });
@@ -660,6 +898,7 @@ fn start_download(app: &mut JanusApp, cx: &mut Context<JanusApp>, automatic: boo
                 .update(cx, |app, cx| {
                     let state = &app.preferences.updates;
                     let active = state.generation == generation
+                        && state.attempt_id == attempt_id
                         && matches!(state.download, Download::Fetching { .. });
                     if active && update_progress_visible(app) {
                         cx.notify();
@@ -696,6 +935,16 @@ fn start_restart(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     if !safe_to_restart(app, cx) {
         if matches!(app.preferences.updates.download, Download::Ready(_)) {
             app.preferences.updates.restart_blocked = true;
+            let en = app.language == AppLanguage::English;
+            app.enqueue_notice(Notice::new(
+                NoticeKind::Warn,
+                word(en, "暂时无法重启", "Restart blocked"),
+                word(
+                    en,
+                    "断开设备、停止任务和 MCP、保存草稿后再重试。",
+                    "Disconnect devices, stop tasks and MCP, and save drafts before retrying.",
+                ),
+            ));
             cx.notify();
         }
         return;
@@ -710,13 +959,18 @@ fn start_restart(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     state.restart_blocked = false;
     state.download_diagnostic = None;
     let generation = state.generation;
+    let attempt_id = state.attempt_id;
+    dismiss_stale_ready(app);
     cx.notify();
     cx.spawn(async move |entity, cx| {
         let outcome = cx.background_spawn(async move { ready.prepare() }).await;
         let _ = entity.update(cx, |app, cx| {
             let safe = safe_to_restart(app, cx);
             let state = &mut app.preferences.updates;
-            if state.generation != generation || !matches!(state.download, Download::Preparing) {
+            if state.generation != generation
+                || state.attempt_id != attempt_id
+                || !matches!(state.download, Download::Preparing)
+            {
                 return;
             }
             // No async work between the second safety check, GO and the quit.
@@ -744,6 +998,28 @@ fn start_restart(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
                     state.download = Download::Failed;
                     state.restart_blocked = true;
                 }
+            }
+            if matches!(state.download, Download::Failed) {
+                let en = app.language == AppLanguage::English;
+                let notice = Notice::new(
+                    if state.restart_blocked {
+                        NoticeKind::Warn
+                    } else {
+                        NoticeKind::Error
+                    },
+                    word(en, "更新准备失败", "Update preparation failed"),
+                    word(
+                        en,
+                        "未重启应用，请在更新页面重试。",
+                        "The app was not restarted. Retry from the update page.",
+                    ),
+                );
+                let notice = if let Some(id) = state.download_diagnostic {
+                    notice.incident(id)
+                } else {
+                    notice
+                };
+                app.enqueue_notice(notice);
             }
             cx.notify();
         });
@@ -837,6 +1113,7 @@ pub(super) fn panel(
                                 .disabled(cancel.requested())
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.preferences.updates.cancel_or_discard();
+                                    dismiss_stale_ready(app);
                                     cx.notify();
                                 })),
                         );
@@ -848,6 +1125,7 @@ pub(super) fn panel(
                                 .outline()
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.preferences.updates.cancel_or_discard();
+                                    dismiss_stale_ready(app);
                                     cx.notify();
                                 })),
                         );
@@ -867,10 +1145,7 @@ pub(super) fn panel(
         Some(Ok(Check::Empty)) => {
             Some(w("此通道暂无发布", "No releases in this channel").to_owned())
         }
-        Some(Err(_)) => Some(with_diagnostic(
-            w("检查更新失败", "Couldn't check for updates"),
-            state.check_diagnostic,
-        )),
+        Some(Err(_)) => None,
         None => None,
     };
     div()
@@ -908,6 +1183,7 @@ pub(super) fn panel(
                 .on_change(cx.listener(|app, enabled: &bool, _, cx| {
                     let channel = app.preferences.applied().update_channel;
                     set_options(&mut app.preferences, channel, *enabled);
+                    option_failure_notice(app);
                     cx.notify();
                 })),
         ))
@@ -922,6 +1198,7 @@ pub(super) fn panel(
                         .disabled(matches!(state.download, Download::Preparing))
                         .on_change(cx.listener(|app, enabled: &bool, _, cx| {
                             set_auto_download(&mut app.preferences, *enabled);
+                            option_failure_notice(app);
                             if app.preferences.applied().auto_download_updates && *enabled {
                                 start_download(app, cx, true);
                             }
@@ -998,7 +1275,7 @@ pub(super) fn panel(
                     }
                     Download::Ready(_) => Some(w("更新已验证","Update verified").to_owned()),
                     Download::Preparing => Some(w("正在准备更新","Preparing update").to_owned()),
-                    Download::Failed => Some(with_diagnostic(w("更新处理失败","Could not prepare update"), state.download_diagnostic)),
+                    Download::Failed => None,
                     _ => None,
                 };
                 status.map(|value| note(t,value).whitespace_normal())
@@ -1024,22 +1301,94 @@ pub(super) fn panel(
                 ),
             )
         }))
-        .when({
-            #[cfg(windows)]
-            { state.save_failed || state.route_save_failed }
-            #[cfg(not(windows))]
-            { state.save_failed }
-        }, |body| {
-            body.child(note(
-                t,
-                w("无法保存更新设置", "Couldn't save update settings"),
-            ))
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CHECK_INTERVAL, Channel, Duration, Instant, Preferences, State, set_options};
+
+    #[test]
+    fn check_notices_are_once_per_automatic_state_but_manual_is_explicit() {
+        use super::{Check, release_feed::FeedError};
+        let mut state = State::default();
+        assert!(
+            state
+                .check_notice(&Ok(Check::Current), true, true)
+                .is_none()
+        );
+        assert!(state.check_notice(&Ok(Check::Empty), true, true).is_none());
+        assert!(
+            state
+                .check_notice(&Ok(Check::Current), false, true)
+                .is_some()
+        );
+        let first = Ok(Check::Available {
+            tag: "v9.0.0".into(),
+            url: String::new(),
+        });
+        assert!(state.check_notice(&first, true, true).is_some());
+        assert!(state.check_notice(&first, true, true).is_none());
+        assert!(state.check_notice(&first, false, true).is_some());
+        let next = Ok(Check::Available {
+            tag: "v9.0.1".into(),
+            url: String::new(),
+        });
+        assert!(state.check_notice(&next, true, true).is_some());
+        assert!(
+            state
+                .check_notice(&Err(FeedError::Network), true, true)
+                .is_some()
+        );
+        assert!(
+            state
+                .check_notice(&Err(FeedError::Http(503)), true, true)
+                .is_none()
+        );
+        assert!(
+            state
+                .check_notice(&Err(FeedError::Network), false, true)
+                .is_some()
+        );
+        assert!(
+            state
+                .check_notice(&Err(FeedError::Timeout), true, true)
+                .is_some()
+        );
+        assert!(
+            state
+                .check_notice(&Err(FeedError::DisabledForDelivery), true, true)
+                .is_none()
+        );
+        assert!(
+            state
+                .check_notice(&Ok(Check::Current), true, true)
+                .is_none()
+        );
+        assert!(
+            state
+                .check_notice(&Err(FeedError::Network), true, true)
+                .is_some()
+        );
+        state.channel_changed();
+        assert!(state.check_notice(&next, true, true).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ready_action_requires_exact_signed_ready_generation_tag_and_attempt() {
+        use super::{Check, exact_ready};
+        let result = Ok(Check::Available {
+            tag: "v9.0.0".into(),
+            url: String::new(),
+        });
+        let current = Some(&result);
+        assert!(exact_ready(true, 4, 8, current, 4, "v9.0.0", 8));
+        assert!(!exact_ready(false, 4, 8, current, 4, "v9.0.0", 8));
+        assert!(!exact_ready(true, 5, 8, current, 4, "v9.0.0", 8));
+        assert!(!exact_ready(true, 4, 9, current, 4, "v9.0.0", 8));
+        assert!(!exact_ready(true, 4, 8, current, 4, "v9.0.1", 8));
+        assert!(!exact_ready(true, 4, 8, None, 4, "v9.0.0", 8));
+    }
 
     #[test]
     fn automatic_network_never_runs_before_current_privacy_acceptance_or_in_fixture() {

@@ -155,11 +155,18 @@ impl JanusApp {
         match params(port.to_owned(), &p) {
             Ok(v) => self.serial_params = v,
             Err(msg) => {
-                self.last_error = Some(msg.into());
+                self.report_operation_error(
+                    crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                    msg,
+                );
                 return;
             }
         }
-        if self.connect_port(port.to_owned()).is_err() {
+        if let Err(error) = self.connect_port(port.to_owned()) {
+            self.report_operation_error(
+                crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                error.to_string(),
+            );
             return;
         }
         let Some(id) = self.live_tab else {
@@ -325,16 +332,22 @@ impl JanusApp {
                 let data = match s.validated_payload(epoch, &value) {
                     Ok(data) => data,
                     Err(e) => {
-                        s.error = e;
+                        self.report_operation_error(
+                            crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                            e,
+                        );
                         return;
                     }
                 };
                 if self.service.send(id, &data).is_err() {
-                    s.error = if self.language == Language::English {
-                        "Write failed; draft preserved"
-                    } else {
-                        "串口写入失败，草稿已保留"
-                    };
+                    self.report_operation_error(
+                        crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                        if self.language == Language::English {
+                            "Write failed; draft preserved"
+                        } else {
+                            "串口写入失败，草稿已保留"
+                        },
+                    );
                     return;
                 }
                 s.remember_sent(&value);
@@ -371,16 +384,22 @@ impl JanusApp {
                 let next = match params(self.live_configs[&id].port_name.clone(), &profile) {
                     Ok(p) => p,
                     Err(msg) => {
-                        s.config_error = msg;
+                        self.report_operation_error(
+                            crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                            msg,
+                        );
                         return;
                     }
                 };
                 let Some(key) = self.service.session_key(id) else {
-                    s.config_error = if self.language == Language::English {
-                        "Disconnected"
-                    } else {
-                        "已断开"
-                    };
+                    self.report_operation_error(
+                        crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                        if self.language == Language::English {
+                            "Disconnected"
+                        } else {
+                            "已断开"
+                        },
+                    );
                     return;
                 };
                 f.repeat = None;
@@ -392,12 +411,11 @@ impl JanusApp {
                         s.config_error = "";
                         f.tools.serial_pending = Some((key, request, profile, next));
                     }
-                    Err(_) => {
-                        s.config_error = if self.language == Language::English {
-                            "Could not apply serial settings"
-                        } else {
-                            "串口参数应用失败"
-                        }
+                    Err(e) => {
+                        self.report_operation_error(
+                            crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                            e.to_string(),
+                        );
                     }
                 }
             }
@@ -557,11 +575,15 @@ impl JanusApp {
                 state.pending = Some((request, command));
                 state.failed = false;
             }
-            Err(_) => {
+            Err(err) => {
                 state.failed = true;
                 if route == crate::Route::Tcp && command.is_none() {
                     state.note_rfc_read_result(Instant::now(), false);
                 }
+                self.report_operation_error(
+                    crate::operation_notice::NoticeScope::Window(window.window_handle()),
+                    err.to_string(),
+                );
             }
         }
     }
@@ -600,12 +622,35 @@ impl JanusApp {
         if let Some((_, _, flow)) = serial {
             f.tools.uart_lines.set_flow(flow);
         }
+        let line_error = match event {
+            TransportEvent::CommandCompleted {
+                request_id,
+                result: Err(error),
+            } if f.tools.uart_lines.owner == Some(key)
+                && f.tools
+                    .uart_lines
+                    .pending
+                    .is_some_and(|(request, _)| request == *request_id) =>
+            {
+                Some(error.display_with_diagnostic())
+            }
+            _ => None,
+        };
         let changed = if serial.is_some_and(|(route, _, _)| route == crate::Route::Tcp) {
             f.tools.uart_lines.observe_rfc(key, event, Instant::now())
         } else {
             f.tools.uart_lines.observe(key, event)
         } && visible;
         let Some((pending, request, _, _)) = &f.tools.serial_pending else {
+            if let Some(message) = line_error {
+                let route = serial
+                    .map(|(route, _, _)| route)
+                    .unwrap_or(crate::Route::Uart);
+                self.report_operation_error(
+                    crate::operation_notice::NoticeScope::Tab(route, id),
+                    message,
+                );
+            }
             return changed;
         };
         if key != *pending {
@@ -635,11 +680,15 @@ impl JanusApp {
                 }
             }
         } else {
-            s.config_error = if self.language == Language::English {
-                "Could not apply serial settings"
-            } else {
-                "串口参数应用失败"
-            };
+            if let TransportEvent::CommandCompleted {
+                result: Err(error), ..
+            } = event
+            {
+                self.report_operation_error(
+                    crate::operation_notice::NoticeScope::Tab(crate::Route::Uart, id),
+                    error.display_with_diagnostic(),
+                );
+            }
         }
         true
     }
@@ -744,9 +793,6 @@ impl JanusApp {
                 form_grid(layout.form_width),
                 cx,
             ));
-        }
-        if let Some(msg) = self.scan_error.as_ref().or(self.last_error.as_ref()) {
-            form = form.child(text(msg.to_owned(), t.danger));
         }
         let label = match (connected, en) {
             (true, true) => "Show session",

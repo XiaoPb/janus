@@ -1,7 +1,8 @@
 //! Indexed plot reads are scheduled from immutable render plans. This module
 //! never does source I/O on the GPUI event/render thread.
 use super::{
-    Chart, Cx, Document, PlotWorkspace, Stats, WindowData, chart_readout_cursor, zoom_preview_range,
+    Chart, Cx, Document, PlotWorkspace, Stats, WindowData, chart_readout_cursor,
+    notify_plot_failure, zoom_preview_range,
 };
 use gpui_kit::AppContext as _;
 use janus_services::indexed_csv::IndexedCsv;
@@ -357,11 +358,21 @@ fn pump(w: &mut PlotWorkspace, tab: usize, cx: &mut Cx<'_>) {
             {
                 return;
             }
+            let error = result.as_ref().err().cloned();
             let accepted = w.indexed_queries.complete(tab, id, &source, key, result);
             if accepted {
                 cx.notify();
             }
             pump(w, tab, cx);
+            if accepted && let Some(error) = error {
+                // Only a completed active query can invalidate this source;
+                // the cache prevents repeated failure notifications at render.
+                notify_plot_failure(
+                    app,
+                    crate::operation_notice::NoticeScope::Tab(crate::Route::Plot, tab as u64),
+                    error,
+                );
+            }
         });
     })
     .detach();

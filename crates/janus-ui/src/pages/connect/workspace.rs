@@ -3268,7 +3268,9 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .child(body)
                 .overflow_y_scrollbar(),
         );
-        if let Some(notice) = s.config_notice() {
+        if !s.hardware
+            && let Some(notice) = s.config_notice()
+        {
             content = content.child(text(tr(en, notice), t.danger));
         }
         content = content.child(
@@ -3398,7 +3400,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 r.summary(en),
                 if r.sync_fault { t.danger } else { t.ink },
             ))
-            .child(text(s.error, t.danger))
+            .children((!s.hardware && !s.error.is_empty()).then(|| text(s.error, t.danger)))
             .child(
                 line()
                     .child(b(
@@ -4583,6 +4585,9 @@ fn terminal(
         None
     };
     if !screen_mode
+        && (!s.hardware
+            || (s.listener() && s.error == Session::PEER_CLOSED)
+            || network::mqtt_empty_send_confirmation(s.error))
         && !s.error.is_empty()
         && s.uart_open_failure() != Some(s.error)
         && s.mqtt_tls_failure() != Some(s.error)
@@ -5134,7 +5139,7 @@ fn connection_landing_card(t: &Tokens) -> Div {
 
 fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let button = if en { "Connect RTT" } else { "连接 RTT" };
-    let (port, busy, error) = ui
+    let (port, busy, _error) = ui
         .network
         .as_ref()
         .map_or((None, true, None), |net| net.rtt_entry(en));
@@ -5146,9 +5151,9 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     let native_hint = (selected == Mode::SeggerNative).then(|| {
         if cfg!(windows) {
             if en {
-                "Installed SEGGER 9.80 • explicit RTT address and channels"
+                "Requires trusted installed SEGGER DLL · explicit RTT address and channels"
             } else {
-                "已安装 SEGGER 9.80 · 指定地址和通道"
+                "需要可信的本机 SEGGER DLL · 指定地址和通道"
             }
         } else if en {
             "Experimental • protected SEGGER 9.80 installation required"
@@ -5223,7 +5228,6 @@ fn rtt_landing(ui: &DeviceWorkspace, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                                 })),
                         )
                 }))
-                .children(error.map(|error| text(error, t.danger)))
                 .children(native_hint.map(|hint| text(hint, t.ink_muted)))
                 .children(driver_hint.map(|hint| {
                     col().gap(px(space::SM)).child(text(hint,t.ink_muted)).child(

@@ -1,7 +1,7 @@
 use super::log_filter::{Logic, Matcher, Mode, Rule};
 use super::{Action, Cx, Fields, Session, attach_terminal_action, col, profile_form, text};
 use crate::{
-    JanusApp,
+    JanusApp, Language,
     components::app_icon::{Icon, IconId},
     ui::{
         Tokens,
@@ -315,7 +315,7 @@ fn open_owned(app: &mut JanusApp, owner: Owner, w: &mut Window, cx: &mut Cx<'_>)
 }
 
 fn control_button(
-    key: impl Into<gpui_kit::ElementId>,
+    key: impl Into<String>,
     label: &'static str,
     active: bool,
     session: &Session,
@@ -323,6 +323,8 @@ fn control_button(
     run: impl Fn(&mut State, &mut Window, &mut Cx<'_>) + 'static,
 ) -> Button {
     let owner = Owner::new(session);
+    let key = key.into();
+    let report_invalid = key == "log-filter-apply";
     let b = Button::new(key)
         .small()
         .h(px(control::TERMINAL))
@@ -338,6 +340,16 @@ fn control_button(
             && f.log_filter.open(owner.epoch)
         {
             run(&mut f.log_filter, w, cx);
+            if report_invalid && f.log_filter.error.is_some() {
+                app.report_operation_error(
+                    crate::operation_notice::NoticeScope::Window(w.window_handle()),
+                    if app.language == Language::English {
+                        "Invalid filter rule"
+                    } else {
+                        "筛选规则无效"
+                    },
+                );
+            }
             cx.notify();
         }
     }))
