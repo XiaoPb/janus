@@ -740,19 +740,190 @@ fn ble_terminal_recording_saves_exact_bytes_text_and_notify_route() {
     }
 }
 
+/// Fixture-only durability wait: the worker may serially flush/sync/publish
+/// several real files. Allow a 3-second interval only while actual writer
+/// progress advances, plus an absolute budget based on the known file count.
+/// A producer that has not actually stopped, failed writer, data gap, stale
+/// counters, or stalled writer must still fail, not be hidden by more waiting.
+struct CsvFinishWait {
+    rows: u64,
+    files: usize,
+    previous: (u64, u64, usize),
+    last_progress: Duration,
+    total: Duration,
+}
+impl CsvFinishWait {
+    fn new(rows: u64, files: usize) -> Self {
+        Self {
+            rows,
+            files,
+            previous: (0, 0, 0),
+            last_progress: Duration::ZERO,
+            total: WAIT * (u32::try_from(files).unwrap() + 2),
+        }
+    }
+    fn observe(
+        &mut self,
+        status: &janus_services::ProtocolCsvStatus,
+        elapsed: Duration,
+    ) -> Result<bool, &'static str> {
+        if status.error.is_some()
+            || status.failure.is_some()
+            || status.first_gap.is_some()
+            || status.publish_failed
+        {
+            return Err("CSV writer reported failure or data loss");
+        }
+        if status.active {
+            return Err("CSV producer has not stopped");
+        }
+        if status.queued != self.rows
+            || status.written > self.rows
+            || status.synced > status.written
+            || status.files.len() > self.files
+        {
+            return Err("CSV row or publication counts are wrong");
+        }
+        let progress = (status.written, status.synced, status.files.len());
+        if progress.0 < self.previous.0
+            || progress.1 < self.previous.1
+            || progress.2 < self.previous.2
+        {
+            return Err("CSV durability progress regressed");
+        }
+        if elapsed >= self.total {
+            return Err("CSV absolute durability deadline expired");
+        }
+        if status.finished {
+            return if progress == (self.rows, self.rows, self.files) {
+                Ok(true)
+            } else {
+                Err("CSV finished without all expected durable publications")
+            };
+        }
+        if progress != self.previous {
+            self.previous = progress;
+            self.last_progress = elapsed;
+        }
+        if elapsed.saturating_sub(self.last_progress) >= WAIT {
+            return Err("CSV made no durability progress");
+        }
+        Ok(false)
+    }
+}
+
 fn await_csv(
     app: &AppService,
     b: janus_services::StreamBinding,
+    label: &str,
+    rows: u64,
+    files: usize,
 ) -> janus_services::ProtocolCsvStatus {
-    let end = Instant::now() + WAIT;
+    let start = Instant::now();
+    let mut wait = CsvFinishWait::new(rows, files);
+    let mut printed = None;
     loop {
-        let status = app.protocol_csv_status(b).unwrap();
-        if status.finished {
-            return status;
+        let status = app
+            .protocol_csv_status(b)
+            .expect("exact binding CSV monitor");
+        let elapsed = start.elapsed();
+        let progress = (
+            status.active,
+            status.queued,
+            status.written,
+            status.synced,
+            status.files.len(),
+            status.finished,
+        );
+        if printed != Some(progress) {
+            eprintln!(
+                "CSV fixture {label}: elapsed_ms={} active={} queued={} written={} synced={} files={} finished={}",
+                elapsed.as_millis(),
+                progress.0,
+                progress.1,
+                progress.2,
+                progress.3,
+                progress.4,
+                progress.5
+            );
+            printed = Some(progress);
         }
-        assert!(Instant::now() < end);
-        thread::sleep(Duration::from_millis(2));
+        match wait.observe(&status, elapsed) {
+            Ok(true) => return status,
+            Ok(false) => thread::sleep(Duration::from_millis(2)),
+            Err(reason) => panic!(
+                "CSV fixture {label} ({reason}) at {}ms: active={} queued={} written={} synced={} files={} finished={} failure={:?} error={:?} gap={:?}",
+                elapsed.as_millis(),
+                status.active,
+                status.queued,
+                status.written,
+                status.synced,
+                status.files.len(),
+                status.finished,
+                status.failure,
+                status.error,
+                status.first_gap
+            ),
+        }
     }
+}
+
+#[test]
+fn csv_fixture_durability_wait_requires_real_progress_and_terminal_success() {
+    use janus_services::ProtocolCsvStatus;
+    let mut status = ProtocolCsvStatus {
+        queued: 5,
+        ..Default::default()
+    };
+    let mut wait = CsvFinishWait::new(5, 5);
+    assert_eq!(wait.observe(&status, Duration::ZERO), Ok(false));
+    // Separate real durability milestones may take more than one 3s budget
+    // overall, but never reset the watchdog on an unchanged poll.
+    status.written = 5;
+    status.synced = 1;
+    status.files.push("1.csv".into());
+    assert_eq!(wait.observe(&status, Duration::from_secs(2)), Ok(false));
+    status.synced = 3;
+    status.files.extend(["2.csv".into(), "3.csv".into()]);
+    assert_eq!(wait.observe(&status, Duration::from_secs(4)), Ok(false));
+    status.synced = 5;
+    status.files.extend(["4.csv".into(), "5.csv".into()]);
+    status.finished = true;
+    assert_eq!(wait.observe(&status, Duration::from_secs(6)), Ok(true));
+
+    let mut stalled = CsvFinishWait::new(1, 1);
+    let mut pending = ProtocolCsvStatus {
+        queued: 1,
+        ..Default::default()
+    };
+    assert_eq!(stalled.observe(&pending, Duration::ZERO), Ok(false));
+    assert_eq!(
+        stalled.observe(&pending, WAIT),
+        Err("CSV made no durability progress")
+    );
+    pending.active = true;
+    assert_eq!(
+        CsvFinishWait::new(1, 1).observe(&pending, Duration::ZERO),
+        Err("CSV producer has not stopped")
+    );
+    pending.active = false;
+    pending.error = Some("fixture I/O failure".into());
+    assert_eq!(
+        CsvFinishWait::new(1, 1).observe(&pending, Duration::ZERO),
+        Err("CSV writer reported failure or data loss")
+    );
+    pending.error = None;
+    pending.finished = true;
+    assert_eq!(
+        CsvFinishWait::new(1, 1).observe(&pending, Duration::ZERO),
+        Err("CSV finished without all expected durable publications")
+    );
+    pending.finished = false;
+    let mut absolute = CsvFinishWait::new(1, 1);
+    assert_eq!(
+        absolute.observe(&pending, absolute.total),
+        Err("CSV absolute durability deadline expired")
+    );
 }
 
 #[test]
@@ -773,7 +944,7 @@ fn protocol_csv_all_functions_is_lazy_and_restart_does_not_backfill() {
     send.send(multi(1, 3, 1, false)).unwrap();
     wait_rows(&mut app, b, 1);
     app.stop_protocol_csv(b).unwrap();
-    let first = await_csv(&app, b);
+    let first = await_csv(&app, b, "restart-first", 1, 1);
     assert_eq!(first.synced, 1);
     assert_eq!(first.files.len(), 1);
     send.send(multi(1, 3, 2, false)).unwrap();
@@ -784,7 +955,7 @@ fn protocol_csv_all_functions_is_lazy_and_restart_does_not_backfill() {
     send.send(multi(1, 3, 3, false)).unwrap();
     wait_rows(&mut app, b, 3);
     app.stop_protocol_csv(b).unwrap();
-    let second = await_csv(&app, b);
+    let second = await_csv(&app, b, "restart-second", 1, 1);
     assert_eq!(second.synced, 1);
     assert_eq!(second.files.len(), 1);
     assert_ne!(first.files, second.files);
@@ -837,8 +1008,8 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
         app.pump();
         thread::yield_now();
     }
-    let sa = await_csv(&app, a);
-    let sb = await_csv(&app, b);
+    let sa = await_csv(&app, a, "session-A", 5, 5);
+    let sb = await_csv(&app, b, "session-B", 1, 1);
     assert_eq!((sa.error, sb.error), (None, None));
     assert_eq!(
         (sa.queued, sa.written, sa.synced, sa.files.len()),

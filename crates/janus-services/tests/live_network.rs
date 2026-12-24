@@ -245,6 +245,71 @@ fn emqx_app_session() {
     );
 }
 
+// A completed TcpStream::connect does not guarantee that the very next
+// nonblocking accept poll sees the socket (observed on macOS). Accumulate
+// exact arrivals, never reconnect or silently drop unexpected/duplicate peers.
+fn wait_for_exact_tcp_peers(
+    expected: &[std::net::SocketAddr],
+    mut poll: impl FnMut() -> Vec<janus_services::TcpAcceptedPeer>,
+) -> Vec<janus_services::TcpAcceptedPeer> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut accepted: Vec<janus_services::TcpAcceptedPeer> = Vec::new();
+    loop {
+        for peer in poll() {
+            assert!(
+                expected.contains(&peer.endpoint),
+                "unexpected accepted peer: {:?}",
+                peer.endpoint
+            );
+            assert!(
+                !accepted
+                    .iter()
+                    .any(|p| p.endpoint == peer.endpoint || p.session == peer.session),
+                "duplicate accepted peer: {:?}",
+                peer
+            );
+            accepted.push(peer);
+        }
+        if accepted.len() == expected.len() {
+            return accepted;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "accepted only {:?}; expected {:?}",
+            accepted,
+            expected
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn tcp_listener_exact_arrival_fixture_handles_empty_and_partial_polls() {
+    use janus_services::{SessionKey, TcpAcceptedPeer};
+    let first = TcpAcceptedPeer {
+        session: SessionKey {
+            session_id: 4,
+            epoch: 1,
+        },
+        endpoint: "127.0.0.1:31001".parse().unwrap(),
+    };
+    let second = TcpAcceptedPeer {
+        session: SessionKey {
+            session_id: 5,
+            epoch: 1,
+        },
+        endpoint: "127.0.0.1:31002".parse().unwrap(),
+    };
+    let mut polls = [vec![], vec![first], vec![], vec![second]].into_iter();
+    let accepted = wait_for_exact_tcp_peers(&[first.endpoint, second.endpoint], || {
+        polls
+            .next()
+            .expect("bounded scripted accept polls exhausted")
+    });
+    assert_eq!(accepted, [first, second]);
+    assert!(polls.next().is_none());
+}
+
 #[test]
 fn tcp_listener_routes_two_peers_and_releases_the_port() {
     use std::{
@@ -263,7 +328,10 @@ fn tcp_listener_routes_two_peers_and_releases_the_port() {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
     }
-    let peers = app.poll_tcp_listener(listener.id).unwrap();
+    let peers = wait_for_exact_tcp_peers(
+        &[first.local_addr().unwrap(), second.local_addr().unwrap()],
+        || app.poll_tcp_listener(listener.id).unwrap(),
+    );
     assert_eq!(peers.len(), 2);
     let find = |stream: &TcpStream| {
         peers
@@ -328,7 +396,11 @@ fn tcp_listener_routes_two_peers_and_releases_the_port() {
         two
     );
     let third = TcpStream::connect(listener.endpoint).unwrap();
-    let replacement = app.poll_tcp_listener(listener.id).unwrap()[0];
+    let replacement = wait_for_exact_tcp_peers(&[third.local_addr().unwrap()], || {
+        app.poll_tcp_listener(listener.id).unwrap()
+    })
+    .pop()
+    .expect("exact replacement peer");
     assert_eq!(replacement.endpoint, third.local_addr().unwrap());
     assert_ne!(replacement.session, one);
     assert_ne!(replacement.session, two);
