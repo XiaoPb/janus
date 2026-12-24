@@ -222,6 +222,46 @@ fn compact_contents(button: Button, glyph: Icon) -> Button {
         .child(glyph.size(px(control::INLINE_ICON)))
 }
 
+pub(super) fn rtt_reset_button(
+    s: &Session,
+    t: &Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> Option<Button> {
+    let link = s.network.as_ref().filter(|_| s.kind == "rtt")?;
+    let enabled = s.online
+        && !s.disconnect_after_flush
+        && link.rtt_reset_capable
+        && link.rtt_reset_ticket.is_none();
+    let label = match (en, link.rtt_reset_ticket.is_some(), link.rtt_reset_capable) {
+        (true, true, _) => "Reset / reconnect in progress",
+        (false, true, _) => "正在复位并重连",
+        (true, false, false) => "Reset unavailable for this connection",
+        (false, false, false) => "当前连接不支持复位",
+        (true, false, true) => "Reset and reconnect",
+        (false, false, true) => "复位并重连",
+    };
+    let (id, epoch) = (s.id, s.epoch);
+    Some(
+        compact_contents(
+            Button::new(format!("terminal-{id}-RttResetReconnect"))
+                .small()
+                .ghost()
+                .p_0()
+                .accessibility_label(label)
+                .tooltip(label),
+            Icon::new(IconId::Retry).text_color(rgb(toggle_ink(t, false, !enabled))),
+        )
+        .disabled(!enabled)
+        .on_click(crate::JanusApp::window_listener(
+            cx,
+            move |app, _, w, cx| {
+                app.request_rtt_reset(id, epoch, w, cx);
+            },
+        )),
+    )
+}
+
 pub(super) fn named_contents(button: Button, glyph: Icon, label: &str) -> Button {
     button
         .w_full()
@@ -721,13 +761,15 @@ pub(super) fn render(
         encoding,
     } = controls(s, f, t, en, ui, false, cx);
     let probe = ui.toolbar_probe.as_ref();
+    let reset = rtt_reset_button(s, t, en, cx);
     if s.screen_visible() {
         let [record, _, clear, _, _, _, connection] = actions;
         return tracked_row(probe)
             .child(encoding)
             .child(clear)
             .child(record)
-            .child(connection);
+            .child(connection)
+            .children(reset);
     }
     let mut encoding = Some(encoding);
     let mut toolbar = div()
@@ -740,7 +782,7 @@ pub(super) fn render(
     // Preserve its Waveform action; the expanded layout has inline parameters.
     let uses_device_sidebar = session_sidebar::supported(s.kind);
     let uart_parameters = s.hardware && s.online && s.kind == "uart";
-    let count = TRACKS + OPTIONS + usize::from(uart_parameters);
+    let count = TRACKS + OPTIONS + usize::from(uart_parameters) + usize::from(reset.is_some());
     let waveform = || {
         let label = if en { "Waveform" } else { "波形" };
         let trigger = Button::new(("terminal-waveform", s.id))
@@ -791,7 +833,8 @@ pub(super) fn render(
                         }
                         .into_iter()
                         .flatten()
-                    })),
+                    }))
+                    .children(reset),
             ),
     );
     if let Some(rx) = s
@@ -847,6 +890,14 @@ pub(super) fn sidebar_groups(
         actions: [record, pause, clear, find, export, _config, connection],
         encoding,
     } = controls(s, f, t, en, ui, true, cx);
+    let reset = rtt_reset_button(s, t, en, cx);
+    let connection = div()
+        .flex()
+        .items_center()
+        .gap(px(space::XS))
+        .w_full()
+        .child(div().flex_1().min_w_0().child(connection))
+        .children(reset);
     if s.screen_visible() {
         let receive = grid.render([
             encoding,
@@ -878,6 +929,95 @@ pub(super) fn sidebar_groups(
     SidebarGroups {
         connection: col().w_full().child(connection),
         receive,
+    }
+}
+
+#[cfg(all(test, feature = "fixture-driver"))]
+#[gpui_kit::test]
+fn rtt_reset_uses_actual_kit_toolbar_and_sidebar(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Render, base::Root, test::TestWindowExt as _};
+    use janus_services::{AppService, ServiceMode, SessionKey};
+    struct Probe {
+        owner: Entity<JanusApp>,
+        expanded: bool,
+    }
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let expanded = self.expanded;
+            self.owner.update(cx, |app, cx| {
+                let ui = &app.devices_ui;
+                let s = &ui.mock.sessions[&4242];
+                let fields = &ui.fields[&4242];
+                let t = Tokens::for_theme(ThemeMode::Light);
+                if expanded {
+                    sidebar_groups(
+                        s,
+                        fields,
+                        &t,
+                        true,
+                        ui,
+                        session_sidebar::ActionGrid::new(320., true),
+                        cx,
+                    )
+                    .connection
+                } else {
+                    render(s, fields, &t, true, ui, cx)
+                }
+            })
+        }
+    }
+    cx.update(|cx| gpui_kit::init(cx));
+    let mut probe_handle = None;
+    let handle = cx.open_window(
+        gpui_kit::size(px(1000.), px(600.)),
+        |w, cx: &mut Context<Root>| {
+            let owner = cx.new(|cx| {
+                JanusApp::new(
+                    w,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            });
+            owner.update(cx, |app, cx| {
+                let mut s = Session::new(4242, "rtt", 0);
+                s.hardware = true;
+                s.epoch = 1;
+                s.online = true;
+                let mut link = super::network::Link::new(
+                    SessionKey {
+                        session_id: 4242,
+                        epoch: 1,
+                    },
+                    "RTT software UI fixture".into(),
+                );
+                link.rtt_reset_capable = true;
+                s.network = Some(link);
+                app.devices_ui.workspace_width = 950.;
+                app.devices_ui.create_fields(&s, w, cx);
+                app.devices_ui.mock.sessions.insert(4242, s);
+            });
+            let probe = cx.new(|_| Probe {
+                owner,
+                expanded: false,
+            });
+            probe_handle = Some(probe.clone());
+            Root::new(probe, w, cx)
+        },
+    );
+    let probe = probe_handle.unwrap();
+    cx.run_until_parked();
+    for expanded in [false, true] {
+        probe.update(cx, |p, cx| {
+            p.expanded = expanded;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, _| {
+            assert!(w.find("terminal-4242-Connection").visible());
+            assert!(w.find("terminal-4242-RttResetReconnect").visible());
+        })
+        .unwrap();
     }
 }
 

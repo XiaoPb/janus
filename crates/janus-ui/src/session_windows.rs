@@ -105,6 +105,26 @@ impl JanusApp {
             .unwrap_or(self.session_windows.primary)
     }
 
+    pub(crate) fn owns_rtt_reset_origin(
+        &self,
+        id: u64,
+        origin: AnyWindowHandle,
+        require_active: bool,
+    ) -> bool {
+        owns_tab_window(
+            self.session_windows
+                .windows
+                .get(&Tab(Route::Rtt, id))
+                .copied(),
+            self.session_windows.primary,
+            origin,
+            !require_active
+                || (self.session_windows.scope.is_none()
+                    && self.route == Route::Rtt
+                    && self.devices_ui.active_tab("rtt") == Some(id)),
+        )
+    }
+
     pub(crate) fn owns_active_tcp_listener_window(&self, id: u64, handle: AnyWindowHandle) -> bool {
         let tab = Tab(Route::Tcp, id);
         let owned = owns_tab_window(
@@ -408,6 +428,9 @@ impl JanusApp {
                         return false;
                     };
                     app.session_windows.windows.remove(&Tab(route, id));
+                    if route == Route::Rtt {
+                        app.cancel_rtt_tab_reset(id);
+                    }
                     if route == Route::Tcp {
                         app.invalidate_tcp_listener_window(id);
                     }

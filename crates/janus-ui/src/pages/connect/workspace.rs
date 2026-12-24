@@ -603,6 +603,8 @@ impl DeviceWorkspace {
                 (session.kind == "rtt"
                     && session.hardware
                     && session.online
+                    && !session.disconnect_after_flush
+                    && link.rtt_reset_ticket.is_none()
                     && session.epoch == key.epoch
                     && service
                         .live_session(key)
@@ -3987,6 +3989,9 @@ fn terminal(
     }
     if decoded.is_some() {
         bar = bar.child(tool(Action::Connection, "断开", !s.online, cx));
+        if !expanded {
+            bar = bar.children(terminal_toolbar::rtt_reset_button(s, t, en, cx));
+        }
     } else if !expanded {
         bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
     }

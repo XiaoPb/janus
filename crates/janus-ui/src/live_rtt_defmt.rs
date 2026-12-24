@@ -9,7 +9,7 @@ const LINE_LIMIT: usize = 1024;
 
 #[derive(Debug)]
 pub(crate) struct Log {
-    table: Table,
+    table: std::sync::Arc<Table>,
     buffered: Vec<u8>,
     rows: VecDeque<String>,
     discarding: bool,
@@ -38,7 +38,16 @@ impl Log {
 
     fn new(table: Table) -> Self {
         Self {
-            table,
+            table: std::sync::Arc::new(table),
+            buffered: Vec::new(),
+            rows: VecDeque::new(),
+            discarding: false,
+        }
+    }
+
+    pub fn fresh(&self) -> Self {
+        Self {
+            table: self.table.clone(),
             buffered: Vec::new(),
             rows: VecDeque::new(),
             discarding: false,

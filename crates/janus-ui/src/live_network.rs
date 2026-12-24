@@ -18,6 +18,7 @@ mod tcp_server;
 mod udp;
 use super::*;
 use crate::{Direction, Route};
+use gpui_kit::AnyWindowHandle;
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -25,6 +26,77 @@ pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
 const RTT_BRIDGE_PORT: u16 = 19021;
+
+fn rtt_reset_outcome_copy(
+    en: bool,
+    reconnected: bool,
+) -> (
+    crate::operation_notice::NoticeKind,
+    &'static str,
+    &'static str,
+) {
+    use crate::operation_notice::NoticeKind;
+    match (en, reconnected) {
+        (true, true) => (
+            NoticeKind::Success,
+            "RTT reconnected",
+            "Reset request acknowledged; RTT reconnected. Firmware restart is not verified.",
+        ),
+        (false, true) => (
+            NoticeKind::Success,
+            "RTT 已重连",
+            "复位请求已完成，RTT 已重连；未自动验证固件重新启动。",
+        ),
+        (true, false) => (
+            NoticeKind::Warn,
+            "RTT reconnection canceled",
+            "Reconnection canceled; reset may have been issued. No retry.",
+        ),
+        (false, false) => (
+            NoticeKind::Warn,
+            "RTT 重连已取消",
+            "重连已取消；复位可能已执行，不会重试。",
+        ),
+    }
+}
+
+fn rtt_reset_outcome_notice(
+    ticket: u64,
+    origin: AnyWindowHandle,
+    en: bool,
+    reconnected: bool,
+) -> crate::operation_notice::Notice {
+    use crate::operation_notice::{Notice, NoticeKey, NoticeScope};
+    let (kind, caption, detail) = rtt_reset_outcome_copy(en, reconnected);
+    Notice::new(kind, caption, detail)
+        .language(en)
+        .scope(NoticeScope::Window(origin))
+        .key(NoticeKey::Unique(format!("rtt-reset-outcome-{ticket}")))
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn rtt_reset_outcome_notice_never_claims_firmware_boot_or_retry() {
+    use crate::operation_notice::NoticeKind;
+    for en in [true, false] {
+        let (kind, caption, detail) = rtt_reset_outcome_copy(en, true);
+        assert_eq!(kind, NoticeKind::Success);
+        assert!(caption.contains("RTT") && detail.contains("RTT"));
+        assert!(if en {
+            detail.contains("request acknowledged") && detail.contains("not verified")
+        } else {
+            detail.contains("复位请求已完成") && detail.contains("未自动验证")
+        });
+        let (kind, caption, detail) = rtt_reset_outcome_copy(en, false);
+        assert_eq!(kind, NoticeKind::Warn);
+        assert!(caption.contains("RTT"));
+        assert!(if en {
+            detail.contains("may have been issued") && detail.contains("No retry")
+        } else {
+            detail.contains("可能已执行") && detail.contains("不会重试")
+        });
+    }
+}
 
 fn rtt_bridge_endpoint(port: &str) -> Result<std::net::SocketAddr, UiNotice> {
     let port = port
@@ -309,6 +381,8 @@ pub(crate) struct Link {
     pub(super) rfc2217: bool,
     pub(super) udp: Option<udp::Applied>,
     pub(super) rtt_bridge: bool,
+    pub(super) rtt_reset_capable: bool,
+    pub(super) rtt_reset_ticket: Option<u64>,
     pub(crate) rtt_read_only: bool,
     pub(super) rtt_channels: Option<janus_services::rtt::Catalog>,
     rtt_selection: Option<rtt::ChannelSelection>,
@@ -739,6 +813,8 @@ impl Link {
             rfc2217: false,
             udp: None,
             rtt_bridge: false,
+            rtt_reset_capable: false,
+            rtt_reset_ticket: None,
             rtt_read_only: false,
             rtt_channels: None,
             rtt_selection: None,
@@ -1648,6 +1724,359 @@ impl JanusApp {
             self.schedule_initial_rtt_scan(cx);
         }
     }
+    // The reset entry point is intentionally UI-only, not a generic terminal action.
+    // Every continuation checks the old session key, ticket and originating window.
+    pub(crate) fn request_rtt_reset(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        use crate::operation_notice::NoticeScope;
+        let origin = w.window_handle();
+        let en = self.language == Language::English;
+        let Some(key) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get(&id)
+            .filter(|s| {
+                s.kind == "rtt"
+                    && s.hardware
+                    && s.online
+                    && s.epoch == epoch
+                    && !s.disconnect_after_flush
+            })
+            .and_then(|s| s.network.as_ref())
+            .filter(|l| l.rtt_reset_capable && l.rtt_reset_ticket.is_none())
+            .map(|l| l.key)
+        else {
+            return;
+        };
+        if self.is_mock() || !self.owns_rtt_reset_origin(id, origin, true) {
+            return;
+        }
+        if self.preferences.mcp_resident.has_rtt_grant(key) {
+            self.report_operation_error(
+                NoticeScope::Window(origin),
+                if en {
+                    "Release the MCP RTT grant before resetting."
+                } else {
+                    "请先释放 MCP RTT 授权。"
+                },
+            );
+            return;
+        }
+        let preview = match self.service.rtt_prepare_reset(key) {
+            Ok(v) => v,
+            Err(e) => {
+                self.report_operation_error(NoticeScope::Window(origin), e.to_string());
+                return;
+            }
+        };
+        let ticket = preview.id;
+        if let Some(link) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get_mut(&id)
+            .and_then(|s| s.network.as_mut())
+        {
+            link.rtt_reset_ticket = Some(ticket);
+        }
+        let detail = if en {
+            format!(
+                "Probe: {}\nChip: {}   Core: {}   RTT: 0x{:08X}\nBackend: probe-rs\nReset interrupts firmware and may affect RAM, other cores and peripherals. No flashing or automatic retry. A new connection tab will be created.",
+                preview.probe_label, preview.chip, preview.core, preview.address
+            )
+        } else {
+            format!(
+                "探针：{}\n芯片：{}   核心：{}   RTT: 0x{:08X}\n后端：probe-rs\n复位将中断固件运行，可能影响内存、其他核心及外设。不烧录、不自动重试，重连后创建新标签页。",
+                preview.probe_label, preview.chip, preview.core, preview.address
+            )
+        };
+        let prompt = w.prompt(
+            crate::gpui::PromptLevel::Warning,
+            if en {
+                "Reset and reconnect?"
+            } else {
+                "复位并重连？"
+            },
+            Some(&detail),
+            if en {
+                &["Cancel", "Reset and reconnect"]
+            } else {
+                &["取消", "复位并重连"]
+            },
+            cx,
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let choice = prompt.await.ok();
+            let confirmed = this
+                .update(cx, |app, cx| {
+                    if choice != Some(1) || !app.rtt_reset_ui_current(key, ticket, origin, true) {
+                        app.clear_rtt_reset_ui(key, ticket, true);
+                        cx.notify();
+                        return false;
+                    }
+                    if app.preferences.mcp_resident.has_rtt_grant(key) {
+                        app.report_operation_error(
+                            NoticeScope::Window(origin),
+                            if en {
+                                "Release the MCP RTT grant before resetting."
+                            } else {
+                                "请先释放 MCP RTT 授权。"
+                            },
+                        );
+                        app.clear_rtt_reset_ui(key, ticket, true);
+                        cx.notify();
+                        return false;
+                    }
+                    if let Err(e) = app.service.rtt_confirm_reset(key, ticket) {
+                        app.report_operation_error(NoticeScope::Window(origin), e.to_string());
+                        app.clear_rtt_reset_ui(key, ticket, true);
+                        cx.notify();
+                        return false;
+                    }
+                    if let Some(s) = app
+                        .devices_ui
+                        .mock
+                        .sessions
+                        .get_mut(&id)
+                        .filter(|s| s.epoch == key.epoch)
+                    {
+                        s.disconnect_after_flush = true;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !confirmed {
+                return;
+            }
+            use janus_services::RttResetStatus as Status;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+                let next = this.update(cx, |app, cx| {
+                    if !app.rtt_reset_ui_current(key, ticket, origin, false)
+                        || app.preferences.mcp_resident.has_rtt_grant(key)
+                    {
+                        app.rtt_reset_outcome_notice(ticket, origin, en, false);
+                        app.clear_rtt_reset_ui(key, ticket, true);
+                        cx.notify();
+                        return (true, None);
+                    }
+                    match app.service.rtt_reset_status(ticket) {
+                        Some(Status::ReadyToReconnect) => {
+                            (false, app.service.rtt_take_reconnect(ticket))
+                        }
+                        Some(Status::Pending | Status::Closing | Status::Reconnecting) => {
+                            (false, None)
+                        }
+                        terminal => {
+                            if terminal == Some(Status::Cancelled) {
+                                app.rtt_reset_outcome_notice(ticket, origin, en, false);
+                            }
+                            if let Some(message) = match terminal {
+                                Some(Status::FailedNotIssued) => Some(if en {
+                                    "Reset was not issued."
+                                } else {
+                                    "未执行复位。"
+                                }),
+                                Some(Status::FailedUnknown) | None => Some(if en {
+                                    "Reset outcome unknown. No automatic reconnect or retry."
+                                } else {
+                                    "复位结果未知。不会自动重连或重试。"
+                                }),
+                                _ => None,
+                            } {
+                                let detail = app.service.rtt_reset_failure_id(ticket).map_or_else(
+                                    || message.to_owned(),
+                                    |incident| format!("{message} [{incident}]"),
+                                );
+                                app.report_operation_error(
+                                    NoticeScope::Tab(Route::Rtt, id),
+                                    detail,
+                                );
+                            }
+                            app.clear_rtt_reset_ui(key, ticket, false);
+                            cx.notify();
+                            (true, None)
+                        }
+                    }
+                });
+                let Ok((done, next)) = next else {
+                    return;
+                };
+                if done {
+                    return;
+                }
+                if let Some(pinned) = next {
+                    let ready = cx
+                        .background_executor()
+                        .spawn(async move { pinned.open() })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if !app.rtt_reset_ui_current(key, ticket, origin, false)
+                            || app.service.rtt_reset_status(ticket) != Some(Status::Reconnecting)
+                        {
+                            app.rtt_reset_outcome_notice(ticket, origin, en, false);
+                            app.clear_rtt_reset_ui(key, ticket, true);
+                            cx.notify();
+                            return;
+                        }
+                        let result = match ready {
+                            Ok(ready) => app.finish_rtt_reconnect(key, ticket, origin, ready),
+                            Err(e) => {
+                                app.service.rtt_fail_reconnect(ticket);
+                                Err(e.to_string())
+                            }
+                        };
+                        match result {
+                            Ok(()) => app.rtt_reset_outcome_notice(ticket, origin, en, true),
+                            Err(message) => app
+                                .report_operation_error(NoticeScope::Tab(Route::Rtt, id), message),
+                        }
+                        app.clear_rtt_reset_ui(key, ticket, false);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn rtt_reset_outcome_notice(
+        &mut self,
+        ticket: u64,
+        origin: AnyWindowHandle,
+        en: bool,
+        reconnected: bool,
+    ) {
+        self.enqueue_notice(rtt_reset_outcome_notice(ticket, origin, en, reconnected));
+    }
+
+    fn rtt_reset_ui_current(
+        &self,
+        key: SessionKey,
+        ticket: u64,
+        origin: AnyWindowHandle,
+        require_active: bool,
+    ) -> bool {
+        self.owns_rtt_reset_origin(key.session_id, origin, require_active)
+            && self
+                .devices_ui
+                .mock
+                .sessions
+                .get(&key.session_id)
+                .is_some_and(|s| {
+                    s.kind == "rtt"
+                        && s.epoch == key.epoch
+                        && (!require_active || s.online)
+                        && s.network.as_ref().is_some_and(|link| {
+                            link.key == key && link.rtt_reset_ticket == Some(ticket)
+                        })
+                })
+    }
+
+    pub(crate) fn cancel_rtt_tab_reset(&mut self, id: u64) {
+        if let Some(ticket) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get(&id)
+            .and_then(|s| s.network.as_ref())
+            .and_then(|link| link.rtt_reset_ticket)
+        {
+            self.service.rtt_cancel_reset(ticket);
+        }
+    }
+
+    fn clear_rtt_reset_ui(&mut self, key: SessionKey, ticket: u64, cancel: bool) {
+        if cancel {
+            self.service.rtt_cancel_reset(ticket);
+        }
+        self.service.rtt_forget_reset(ticket);
+        if let Some(link) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get_mut(&key.session_id)
+            .and_then(|s| s.network.as_mut())
+            .filter(|l| l.key == key && l.rtt_reset_ticket == Some(ticket))
+        {
+            link.rtt_reset_ticket = None;
+        }
+    }
+
+    fn finish_rtt_reconnect(
+        &mut self,
+        old_key: SessionKey,
+        ticket: u64,
+        origin: AnyWindowHandle,
+        ready: janus_services::PreparedRttReconnect,
+    ) -> Result<(), String> {
+        let old = self
+            .devices_ui
+            .mock
+            .sessions
+            .get(&old_key.session_id)
+            .filter(|s| s.epoch == old_key.epoch)
+            .ok_or("Previous RTT session no longer exists")?;
+        let old_link = old
+            .network
+            .as_ref()
+            .filter(|l| l.key == old_key)
+            .ok_or("Previous RTT session no longer exists")?;
+        let profile = old.profile.clone();
+        let read_only = old_link.rtt_read_only;
+        let selection = old_link.rtt_selection.clone();
+        let decoder = old_link.rtt_defmt.as_ref().map(rtt_defmt::Log::fresh);
+        let show_defmt = old_link.show_rtt_defmt;
+        let endpoint = ready.network().endpoint.clone();
+        let channels = ready.network().rtt_channels.clone();
+        let label = channels.as_ref().map_or_else(
+            || format!("RTT {endpoint}"),
+            |catalog| {
+                format!(
+                    "RTT {endpoint} · {}",
+                    rtt::short_rate_summary(&catalog.rate)
+                )
+            },
+        );
+        let key = self
+            .service
+            .rtt_attach_reconnect(ticket, ready)
+            .map_err(|e| e.to_string())?;
+        let mut s = Session::new(key.session_id, "rtt", 0);
+        s.hardware = true;
+        s.epoch = key.epoch;
+        let mut link = Link::new(key, label);
+        link.rtt_bridge = true;
+        link.rtt_reset_capable = self.service.rtt_reset_available(key);
+        link.rtt_channels = channels;
+        link.rtt_selection = selection;
+        link.rtt_read_only = read_only;
+        link.show_rtt_defmt = show_defmt;
+        link.rtt_defmt = decoder;
+        s.network = Some(link);
+        s.configure(profile);
+        s.eol = 0;
+        TerminalStartup::from(self.preferences.applied()).apply(&mut s);
+        self.devices_ui.mock.sessions.insert(key.session_id, s);
+        if origin == self.primary_notice_window()
+            && self.owns_rtt_reset_origin(old_key.session_id, origin, true)
+        {
+            self.devices_ui.select_tab("rtt", Some(key.session_id));
+        }
+        Ok(())
+    }
+
     pub(crate) fn close_network(&mut self, id: u64, close_tab: bool) {
         if self.close_tcp_listener_tab(id, close_tab) {
             return;
@@ -1663,6 +2092,9 @@ impl JanusApp {
             return;
         };
         let Some(link) = &mut s.network else { return };
+        if let Some(ticket) = link.rtt_reset_ticket {
+            self.service.rtt_cancel_reset(ticket);
+        }
         if !s.online {
             if close_tab {
                 self.devices_ui.close_tab(k, id);
@@ -2450,6 +2882,7 @@ impl JanusApp {
                         link.profile_id = profile_id;
                         link.rfc2217 = rfc;
                         link.rtt_bridge = rtt_bridge;
+                        link.rtt_reset_capable = rtt_bridge && app.service.rtt_reset_available(key);
                         link.rtt_channels = rtt_channels;
                         link.rtt_selection = rtt_selection;
                         link.rtt_read_only = rtt_read_only;

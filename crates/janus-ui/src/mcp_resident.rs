@@ -543,6 +543,14 @@ pub(crate) struct Resident {
     storage_failed: bool,
 }
 impl Resident {
+    pub(crate) fn has_rtt_grant(&self, key: janus_services::SessionKey) -> bool {
+        self.clients.iter().any(|client| {
+            client.devices.iter().any(|device| {
+                device.route.binding == Some(key) && matches!(device.route.scope, Scope::Rtt { .. })
+            })
+        })
+    }
+
     #[cfg(windows)]
     pub(crate) fn busy_for_restart(&self) -> bool {
         self.enabled || self.shutdown.is_some() || self.trust_in_progress
