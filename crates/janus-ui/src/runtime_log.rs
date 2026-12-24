@@ -1001,9 +1001,16 @@ fn set_status(log: &Runtime, generation: u64, failed: bool) {
     }
 }
 
-const CATALOG: &str = "diagnostics-v1";
 const RUN_SLOTS: usize = 8;
-const OWNER: &str = "owner";
+
+// New flat, exact namespace. Do not scan/migrate legacy files or catalogs;
+// only these names can ever belong to this writer.
+fn owner_name(slot: usize) -> String {
+    format!("janus-{:02}.owner", slot + 1)
+}
+fn segment_name(slot: usize, index: usize) -> String {
+    format!("janus-{:02}-{:02}.log", slot + 1, index + 1)
+}
 
 // Marker identity and all log segment headers are bounded and exact. A lock
 // distinguishes an active Janus process from a closed run. Foreign/linked
@@ -1088,22 +1095,20 @@ struct Segmented {
 
 impl Segmented {
     fn open(root: &Path) -> io::Result<Self> {
-        let catalog = root.join(CATALOG);
-        let _guard = janus_services::guard_diagnostic_directory(&catalog)?;
+        let _guard = janus_services::guard_diagnostic_directory(root)?;
         // Prefer unused slots. When full, recycle the oldest closed, plain,
         // fully validated slot. Marker mtime orders reuse but grants no trust.
         let mut candidates: Vec<_> = (0..RUN_SLOTS)
             .map(|slot| {
-                let dir = catalog.join(format!("slot-{:02}", slot + 1));
-                let modified = fs::symlink_metadata(dir.join(OWNER))
+                let modified = fs::symlink_metadata(root.join(owner_name(slot)))
                     .ok()
                     .and_then(|m| m.modified().ok());
-                (modified, slot, dir)
+                (modified, slot)
             })
             .collect();
-        candidates.sort_by_key(|(modified, slot, _)| (*modified, *slot));
-        for (_, slot, path) in candidates {
-            if let Ok(output) = Self::open_slot(path, slot) {
+        candidates.sort_by_key(|(modified, slot)| (*modified, *slot));
+        for (_, slot) in candidates {
+            if let Ok(output) = Self::open_slot(root.to_owned(), slot) {
                 return Ok(output);
             }
         }
@@ -1111,15 +1116,30 @@ impl Segmented {
     }
 
     fn open_slot(root: PathBuf, slot: usize) -> io::Result<Self> {
-        let fresh = match fs::create_dir(&root) {
-            Ok(()) => true,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        if slot >= RUN_SLOTS {
+            return Err(slot_error());
+        }
+        let held = janus_services::guard_diagnostic_directory(&root)?;
+        let owner_path = root.join(owner_name(slot));
+        let (mut owner, fresh) = match open_plain(&owner_path, false) {
+            Ok(file) => (file, false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A known conflicting segment cannot cause us to create a
+                // marker beside somebody else's file. create_new below still
+                // protects against races after this non-authorizing preflight.
+                for index in 0..SEGMENTS {
+                    match fs::symlink_metadata(root.join(segment_name(slot, index))) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Ok(_) => return Err(slot_error()),
+                        Err(e) => return Err(e),
+                    }
+                }
+                (open_plain(&owner_path, true)?, true)
+            }
             Err(e) => return Err(e),
         };
-        let held = janus_services::guard_diagnostic_directory(&root)?;
-        let mut owner = open_plain(&root.join(OWNER), fresh)?;
         owner.try_lock().map_err(io::Error::from)?;
-        let prefix = format!("JANUS-DIAGNOSTICS-V1:{}:", slot + 1);
+        let prefix = format!("JANUS-DIAGNOSTICS-FLAT-V1:{}:", slot + 1);
         let mut marker = Vec::new();
         if fresh {
             marker = format!(
@@ -1149,18 +1169,12 @@ impl Segmented {
                 return Err(slot_error());
             }
         }
-        // Check *all* directory entries before any segment truncation.
-        for entry in fs::read_dir(&root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name != OWNER && !(0..SEGMENTS).any(|i| name == format!("{:02}.log", i + 1).as_str())
-            {
-                return Err(slot_error());
-            }
-        }
+        // Validate every exact segment name before modifying any existing
+        // file. Unrelated files (including old Janus files/catalogs) are not
+        // inspected and cannot be reclaimed or deleted by this writer.
         let mut files = Vec::with_capacity(SEGMENTS);
         for index in 0..SEGMENTS {
-            let path = root.join(format!("{:02}.log", index + 1));
+            let path = root.join(segment_name(slot, index));
             match open_plain(&path, false) {
                 Ok(mut file) => {
                     if fresh || file.metadata()?.len() > MAX_BYTES {
@@ -1177,22 +1191,39 @@ impl Segmented {
                 Err(e) => return Err(e),
             }
         }
-        // Every existing segment has been proven to belong to this locked
-        // slot. Keep its already-open, non-link handle; never unlink names.
+        // Claim and initialize all missing slots atomically by create_new
+        // *before* truncating any existing valid log. If a concurrent name
+        // collision or I/O error occurs, no old content has been truncated.
+        // A partially initialized slot remains fail-closed; a valid owner with
+        // missing segments can safely recover those segments on the next run.
         let mut opened = Vec::with_capacity(SEGMENTS);
         for (index, file) in files.into_iter().enumerate() {
-            let mut file = match file {
-                Some(file) => file,
-                None => open_plain(&root.join(format!("{:02}.log", index + 1)), true)?,
+            let (file, existing) = match file {
+                Some(file) => (file, true),
+                None => {
+                    let mut file = open_plain(&root.join(segment_name(slot, index)), true)?;
+                    file.write_all(&marker)?;
+                    file.sync_all()?;
+                    (file, false)
+                }
             };
-            verify_plain(&file)?;
-            file.set_len(0)?;
-            file.rewind()?;
-            file.write_all(&marker)?;
-            // File::write_all alone does not publish Windows directory size
-            // metadata while the writer stays open. Sync every initial marker.
-            file.sync_all()?;
-            opened.push(file);
+            opened.push((file, existing));
+        }
+        for (file, _) in &opened {
+            verify_plain(file)?;
+        }
+        let marker_len = marker.len() as u64;
+        let mut output = Vec::with_capacity(SEGMENTS);
+        for (mut file, existing) in opened {
+            if existing {
+                // The already-verified marker stays intact, even if a reset
+                // fails midway. Only its previous log tail is truncated.
+                verify_plain(&file)?;
+                file.set_len(marker_len)?;
+                file.seek(io::SeekFrom::Start(marker_len))?;
+                file.sync_all()?;
+            }
+            output.push(file);
         }
         // Reuse refreshes mtime without changing the marker used by segments.
         verify_plain(&owner)?;
@@ -1205,7 +1236,7 @@ impl Segmented {
             root,
             slot,
             marker: marker.clone(),
-            files: opened,
+            files: output,
             index: 0,
             bytes: marker.len() as u64,
             limit: MAX_BYTES,
@@ -1213,11 +1244,7 @@ impl Segmented {
     }
 
     fn filename(&self) -> String {
-        format!(
-            "{CATALOG}/slot-{:02}/{:02}.log",
-            self.slot + 1,
-            self.index + 1
-        )
+        segment_name(self.slot, self.index)
     }
 
     fn will_rotate(&self, line: &str) -> bool {
@@ -1240,11 +1267,11 @@ impl Segmented {
             // target owned handles, not newly resolved paths.
             let _guard = janus_services::guard_diagnostic_directory(&self.root)?;
             verify_plain(&self.files[self.index])?;
-            self.files[self.index].set_len(0)?;
-            self.files[self.index].rewind()?;
-            self.files[self.index].write_all(&self.marker)?;
+            let marker_len = self.marker.len() as u64;
+            self.files[self.index].set_len(marker_len)?;
+            self.files[self.index].seek(io::SeekFrom::Start(marker_len))?;
             self.sync_current()?;
-            self.bytes = self.marker.len() as u64;
+            self.bytes = marker_len;
         }
         self.files[self.index].write_all(line.as_bytes())?;
         self.bytes += len;
@@ -1264,13 +1291,16 @@ mod tests {
         #[cfg(not(unix))]
         return std::env::temp_dir();
     }
+    fn is_segment_name(name: &std::ffi::OsStr) -> bool {
+        (0..RUN_SLOTS)
+            .any(|slot| (0..SEGMENTS).any(|index| name == segment_name(slot, index).as_str()))
+    }
     fn log_text(root: &Path) -> String {
-        fs::read_dir(root.join(CATALOG))
+        fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
-            .flat_map(|slot| fs::read_dir(slot.path()).into_iter().flatten().flatten())
-            .filter(|entry| entry.path().extension().is_some_and(|x| x == "log"))
+            .filter(|entry| is_segment_name(&entry.file_name()))
             .filter_map(|entry| fs::read_to_string(entry.path()).ok())
             .collect()
     }
@@ -1857,7 +1887,7 @@ mod tests {
         assert!(!text.contains("SECRET_MARKER_TEST"));
         assert!(!text.contains("second-line"));
         let recent = runtime.recent.lock().unwrap();
-        assert!(recent.filename.starts_with("diagnostics-v1/slot-"));
+        assert!(is_segment_name(recent.filename.as_ref()));
         assert!(
             recent
                 .lines
@@ -1865,6 +1895,54 @@ mod tests {
                 .all(|line| !line.contains("os_code") && !line.contains("driver=missing"))
         );
         drop(recent);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flat_logs_preserve_legacy_and_fresh_slot_collisions() {
+        let root = test_temp().join(format!(
+            "janus-log-flat-{}-{}",
+            std::process::id(),
+            janus_core::time::wall_now().as_nanosecond()
+        ));
+        fs::create_dir_all(root.join("diagnostics-v1/slot-01")).unwrap();
+        let old = root.join("diagnostics-v1/slot-01/01.log");
+        let old_owner = root.join("diagnostics-v1/slot-01/owner");
+        let legacy = root.join("janus-001.log");
+        let collision = root.join("janus-01-04.log");
+        let foreign_owner = root.join("janus-02.owner");
+        for (path, bytes) in [
+            (&old, &b"nested old log"[..]),
+            (&old_owner, &b"old nested owner"[..]),
+            (&legacy, &b"old flat log"[..]),
+            (&collision, &b"foreign exact segment name"[..]),
+            (&foreign_owner, &b"foreign exact marker name"[..]),
+        ] {
+            fs::write(path, bytes).unwrap();
+        }
+        {
+            let mut run = Segmented::open(&root).unwrap();
+            assert_eq!(run.filename(), "janus-03-01.log");
+            run.write("flat fixture\n").unwrap();
+            run.sync_current().unwrap();
+            assert!(
+                fs::read_to_string(root.join("janus-03-01.log"))
+                    .unwrap()
+                    .contains("flat fixture")
+            );
+        }
+        assert!(
+            !root.join("janus-01.owner").exists(),
+            "known collision must not create an orphan marker"
+        );
+        assert_eq!(fs::read(&old).unwrap(), b"nested old log");
+        assert_eq!(fs::read(&old_owner).unwrap(), b"old nested owner");
+        assert_eq!(fs::read(&legacy).unwrap(), b"old flat log");
+        assert_eq!(fs::read(&collision).unwrap(), b"foreign exact segment name");
+        assert_eq!(
+            fs::read(&foreign_owner).unwrap(),
+            b"foreign exact marker name"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1886,12 +1964,15 @@ mod tests {
         assert!(Segmented::open(&root).is_err(), "all slots locked");
         let first = runs.swap_remove(0);
         let first_root = first.root.clone();
+        let first_slot = first.slot;
         drop(first);
-        let foreign = first_root.join("foreign.txt");
+        let foreign = first_root.join(segment_name(first_slot, SEGMENTS - 1));
+        let intact = first_root.join(segment_name(first_slot, 0));
+        let intact_bytes = fs::read(&intact).unwrap();
         fs::write(&foreign, b"do not touch").unwrap();
         assert!(
             Segmented::open(&root).is_err(),
-            "foreign content must block reclaim"
+            "same-slot conflicting segment must block reclaim"
         );
         let second = runs.pop().unwrap();
         let second_slot = second.slot;
@@ -1899,13 +1980,81 @@ mod tests {
         let recycled = Segmented::open(&root).unwrap();
         assert_eq!(recycled.slot, second_slot);
         assert_eq!(fs::read(&foreign).unwrap(), b"do not touch");
+        assert_eq!(fs::read(&intact).unwrap(), intact_bytes);
         assert_eq!(
             fs::read(root.join("older.log")).unwrap(),
             b"old log untouched"
         );
-        assert_eq!(fs::read_dir(root.join(CATALOG)).unwrap().count(), RUN_SLOTS);
+        assert_eq!(
+            fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| is_segment_name(&entry.file_name()))
+                .count(),
+            RUN_SLOTS * SEGMENTS
+        );
         drop(recycled);
         drop(runs);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flat_owned_partial_slot_recovers_only_matching_segments() {
+        let root = test_temp().join(format!(
+            "janus-log-flat-partial-{}-{}",
+            std::process::id(),
+            janus_core::time::wall_now().as_nanosecond()
+        ));
+        let mut run = Segmented::open(&root).unwrap();
+        let slot = run.slot;
+        let marker = run.marker.clone();
+        run.write("prior fixture event\n").unwrap();
+        drop(run);
+        let first = root.join(segment_name(slot, 0));
+        let missing = root.join(segment_name(slot, 1));
+        fs::remove_file(&missing).unwrap();
+        let conflict = root.join(segment_name(slot, SEGMENTS - 1));
+        let original = fs::read(&first).unwrap();
+        fs::write(&conflict, b"foreign file").unwrap();
+        assert!(Segmented::open_slot(root.clone(), slot).is_err());
+        assert_eq!(fs::read(&first).unwrap(), original);
+        assert!(
+            !missing.exists(),
+            "all existing headers validate before creating any missing segment"
+        );
+        assert_eq!(fs::read(&conflict).unwrap(), b"foreign file");
+
+        // Restore only this test-created conflict. An owned slot with one
+        // missing segment can now recover without touching external names.
+        fs::write(&conflict, &marker).unwrap();
+        let recovered = Segmented::open_slot(root.clone(), slot).unwrap();
+        assert_eq!(recovered.slot, slot);
+        for index in 0..SEGMENTS {
+            assert_eq!(
+                fs::read(root.join(segment_name(slot, index))).unwrap(),
+                marker
+            );
+        }
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flat_owned_slot_refuses_hardlink_even_with_matching_header() {
+        let root = test_temp().join(format!(
+            "janus-log-flat-hardlink-{}-{}",
+            std::process::id(),
+            janus_core::time::wall_now().as_nanosecond()
+        ));
+        let run = Segmented::open(&root).unwrap();
+        let slot = run.slot;
+        let target = root.join(segment_name(slot, 0));
+        let marker = run.marker.clone();
+        drop(run);
+        let foreign = root.join("foreign-hardlink.log");
+        fs::hard_link(&target, &foreign).unwrap();
+        assert!(Segmented::open_slot(root.clone(), slot).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), marker);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1932,7 +2081,7 @@ mod tests {
         drop(run);
         let foreign = external.join("foreign.log");
         fs::write(&foreign, &marker).unwrap();
-        let replaced = slot.join("01.log");
+        let replaced = slot.join(segment_name(index, 0));
         fs::remove_file(&replaced).unwrap();
         symlink(&foreign, &replaced).unwrap();
         assert!(Segmented::open_slot(slot, index).is_err());
@@ -2069,11 +2218,10 @@ mod tests {
         fn sizes(root: &Path) -> Vec<u64> {
             // Windows DirEntry metadata is directory enumeration state, not a
             // new open read handle (which may mask stale enumeration fields).
-            fs::read_dir(root.join(CATALOG))
+            fs::read_dir(root)
                 .unwrap()
-                .flat_map(|slot| fs::read_dir(slot.unwrap().path()).unwrap())
                 .map(Result::unwrap)
-                .filter(|entry| entry.path().extension().is_some_and(|e| e == "log"))
+                .filter(|entry| is_segment_name(&entry.file_name()))
                 .map(|entry| entry.metadata().unwrap().len())
                 .collect()
         }
