@@ -406,3 +406,21 @@ The following 25 additional named cases cover write framing, one-time preview ex
 | Modbus RTU/TCP | `write_draft_is_strict_unsigned_and_bounded` | `janus-ui / protocols::modbus` | UI fixture |
 | Modbus RTU/TCP | `write_preview_exact_identity_draft_timeout_and_expiry_are_required` | `janus-ui / protocols::modbus` | UI fixture |
 | Modbus TCP simulator | `simulator_draft_is_loopback_only_and_readonly_by_default` | `janus-ui / protocols::modbus simulator` | UI fixture |
+
+### Agent Modbus permissions, writes and owned simulator (v0.6.8)
+
+| Protocol | Test case | Module | Fixture |
+| --- | --- | --- | --- |
+| Modbus RTU/TCP | `typed_modbus_write_requires_single_local_confirmation_and_owner` | `janus-services / lua_connect` | TCP loopback; exact peer and owner |
+| Modbus RTU/TCP | `typed_owner_is_exclusive_and_guard_checked_under_admission` | `janus-transports / session` | L0 deadline / permit |
+| Modbus RTU/TCP | `owned_simulator_exact_generation_and_no_adoption` | `janus-services / modbus_simulator` | Local memory, no adoption |
+| Modbus RTU/TCP | `owned_simulator_real_loopback_local_gate_and_revoked_worker_without_pump` | `janus-services / modbus_simulator` | Local TCP without UI tick |
+| Modbus RTU/TCP | `owned_simulator_drop_cancel_and_expired_do_not_leave_listener` | `janus-services / modbus_simulator` | Local TCP lease lifecycle |
+| Modbus RTU/TCP | `same_endpoint_restart_rejects_stale_local_actions` | `janus-services / modbus_simulator` | Same-port generation |
+| Modbus RTU/TCP | `schema_one_retains_prior_bits_but_cannot_grant_write_or_simulator` | `janus-ui / MCP store` | Legacy migration |
+| Modbus RTU/TCP | `write_schema_requires_exact_scope_and_function_specific_values` | `janus-ui / MCP typed` | Tool schema / validation |
+| Modbus RTU/TCP | `http_two_owners_typed_modbus_udp_and_exact_revocation` | `janus-ui / MCP typed_fixture` | Actual HTTP local loopback, FC5/6/15/16 |
+| Modbus RTU/TCP | `http_two_owners_typed_modbus_udp_and_exact_wall_expiry_without_render` | `janus-ui / MCP typed_fixture` | Actual HTTP, controlled trust clock |
+| Modbus RTU/TCP | `modbus_write_and_simulator_require_independent_run_grants` | `janus-automation-lua / worker` | Real worker / synthetic host |
+| Modbus RTU/TCP | `typed_worker_hostlink_udp_and_modbus_roundtrip` | `janus-ui / Lua typed_ui` | Opt-in real worker + HostLink + local TCP/UDP |
+| Modbus RTU/TCP | `remote_modbus_review_click_only_submits_after_explicit_confirm` | `janus-ui / remote_modbus_write` | Offscreen actual GPUI button / local TCP |

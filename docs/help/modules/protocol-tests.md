@@ -406,3 +406,21 @@
 | Modbus RTU/TCP | `write_draft_is_strict_unsigned_and_bounded` | `janus-ui / protocols::modbus` | 界面夹具 |
 | Modbus RTU/TCP | `write_preview_exact_identity_draft_timeout_and_expiry_are_required` | `janus-ui / protocols::modbus` | 界面夹具 |
 | Modbus TCP simulator | `simulator_draft_is_loopback_only_and_readonly_by_default` | `janus-ui / protocols::modbus simulator` | 界面夹具 |
+
+### 代理 Modbus 授权、写入和独立模拟器（v0.6.8）
+
+| 协议 | 测试用例 | 模块 | 验证方式 |
+| --- | --- | --- | --- |
+| Modbus RTU/TCP | `typed_modbus_write_requires_single_local_confirmation_and_owner` | `janus-services / lua_connect` | TCP 回环；实际对端与所有者 |
+| Modbus RTU/TCP | `typed_owner_is_exclusive_and_guard_checked_under_admission` | `janus-transports / session` | L0 入队截止与租约 |
+| Modbus RTU/TCP | `owned_simulator_exact_generation_and_no_adoption` | `janus-services / modbus_simulator` | 本地内存，不跨所有者接管 |
+| Modbus RTU/TCP | `owned_simulator_real_loopback_local_gate_and_revoked_worker_without_pump` | `janus-services / modbus_simulator` | 本机 TCP，无 UI tick |
+| Modbus RTU/TCP | `owned_simulator_drop_cancel_and_expired_do_not_leave_listener` | `janus-services / modbus_simulator` | 本机 TCP 租约生命周期 |
+| Modbus RTU/TCP | `same_endpoint_restart_rejects_stale_local_actions` | `janus-services / modbus_simulator` | 同端口代际 |
+| Modbus RTU/TCP | `schema_one_retains_prior_bits_but_cannot_grant_write_or_simulator` | `janus-ui / MCP store` | 旧配置迁移 |
+| Modbus RTU/TCP | `write_schema_requires_exact_scope_and_function_specific_values` | `janus-ui / MCP typed` | 工具契约及参数 |
+| Modbus RTU/TCP | `http_two_owners_typed_modbus_udp_and_exact_revocation` | `janus-ui / MCP typed_fixture` | 真实 HTTP 回环，FC5/6/15/16 |
+| Modbus RTU/TCP | `http_two_owners_typed_modbus_udp_and_exact_wall_expiry_without_render` | `janus-ui / MCP typed_fixture` | 真实 HTTP 与受控信任时钟 |
+| Modbus RTU/TCP | `modbus_write_and_simulator_require_independent_run_grants` | `janus-automation-lua / worker` | 真实 Worker，软件 Host |
+| Modbus RTU/TCP | `typed_worker_hostlink_udp_and_modbus_roundtrip` | `janus-ui / Lua typed_ui` | 显式启用真实 Worker、HostLink、本机 TCP/UDP |
+| Modbus RTU/TCP | `remote_modbus_review_click_only_submits_after_explicit_confirm` | `janus-ui / remote_modbus_write` | 离屏真实 GPUI 按键与本机 TCP |

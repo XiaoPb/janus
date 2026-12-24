@@ -41,6 +41,7 @@ Set the match type and pattern, reply, delay, cooldown, and maximum hit count. V
 For example, use an isolated peer to send `PING` and test a `PONG` reply before enabling the rule on loopback. Do not enable matching reply rules on both ends if they can trigger each other. Only real RX triggers replies. The earliest match end wins; ties are resolved by rule order. A test match sends nothing and does not count toward live statistics.
 
 Lua uses the matching optional Worker. Preview offline first, then review device permissions and destinations before a live run. See the [Lua user guide](../../guides/lua/en/README.md) and [Lua API reference](../../guides/lua/en/api.md) for devices, encodings, APIs, and examples.
+Lua API 1.3 adds independent write-capable Modbus aliases and local simulator control. Each device write still requires local human confirmation in the main shell; scripts cannot confirm themselves.
 
 ![Auto-reply configuration](../images/automation-reply.jpg)
 

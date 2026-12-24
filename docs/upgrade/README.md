@@ -44,3 +44,5 @@ Windows 本地正式程序 v0.1.0-30c0425，本机开发签名有效；不是新
 - [Windows 窗口关闭与 UI Automation 回归检查](windows-uia-close.md)
 
 - [GitHub 发布签名与校验 / GitHub release signatures](release-signatures.md)
+
+- [v0.6.8 · 代理 Modbus 写入与模拟器 / Agent Modbus writes and simulator](47-agent-modbus-write-simulator.md)

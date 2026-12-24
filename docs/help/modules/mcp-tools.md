@@ -73,6 +73,16 @@
 | `modbus_tcp_open` | Modbus 只读独立授权 + 管理连接 | `{host, port}` | 新建专用 TCP 会话配置。 |
 | `modbus_read` | Modbus 只读独立授权 + 读取及发送 | `{device, unit, function, address, quantity, timeout_ms?}` | 提交单次 FC01–04 查询，返回待确认请求 ID。 |
 | `modbus_status` | Modbus 只读独立授权 + 读取及发送 | `{device, request_id}` | 同一请求的终态/匹配布尔值、无符号寄存器或异常码。 |
+| `modbus_rtu_write_open` | Modbus 写入独立授权 + 管理连接 + 收发 | `{port, baud_rate?, data_bits?, parity?, stop_bits?, flow_control?}` | 建立可写专用 RTU 配置。 |
+| `modbus_tcp_write_open` | Modbus 写入独立授权 + 管理连接 + 收发 | `{host, port}` | 建立可写专用 TCP 配置。 |
+| `modbus_prepare_write` | Modbus 写入独立授权 + 管理连接 + 收发 | `{device, unit, function, address, values, timeout_ms?}` | 准备不可变写入票据，等待本机确认。 |
+| `modbus_write_status` | Modbus 写入独立授权 + 管理连接 + 收发 | `{device, ticket}` | 查询该票据及实际匹配状态。 |
+| `modbus_cancel_write` | Modbus 写入独立授权 + 管理连接 + 收发 | `{device, ticket}` | 取消尚未提交的票据。 |
+| `modbus_simulator_start` | Modbus 模拟器独立授权 + 管理连接 | `{unit?, table_size?, port?}` | 启动本机回环内存模拟器，返回句柄。 |
+| `modbus_simulator_status` | Modbus 模拟器独立授权 + 管理连接 | `{simulator}` | 查询当前所属模拟器。 |
+| `modbus_simulator_page` | Modbus 模拟器独立授权 + 管理连接 | `{simulator, table, start, count}` | 按页读取内存表。 |
+| `modbus_simulator_set_local` | Modbus 模拟器独立授权 + 管理连接 | `{simulator, table, address, value}` | 修改单个内存单元，不发送设备命令。 |
+| `modbus_simulator_stop` | Modbus 模拟器独立授权 + 管理连接 | `{simulator}` | 停止自己的模拟器。 |
 | `mqtt_subscribe`、`mqtt_unsubscribe` | 连接 MQTT + 读取主动连接 | `{device}` | 开关 `mqtt_open` 声明的精确 RX 订阅；需要与代理交互时返回 `queued` 编号。 |
 | `mqtt_subscription_status` | 连接 MQTT + 读取主动连接 | `{device, id?}` | 本地 `active`、代理最近确认的 `broker_subscribed` 及 `granted_qos`；按编号查询 `pending`、`completed` 或 `failed`。 |
 | `mqtt_open` | 连接 MQTT | `{host?, port?, version?, ws_path?, profile_name?, rx_topic?, tx_topic?, authenticated?, subscription?}` | 连接中的配置句柄；主机与端口和已保存配置二选一。 |
@@ -156,11 +166,21 @@ UDP 不继承 TCP 权限。仅在全局自定义能力与当前可信客户端�
 
 全局自定义能力和当前可信客户端都需明确启用 Modbus 只读，以及原管理连接、读取和发送权限。独立 `modbus_rtu_open` / `modbus_tcp_open` 建立新会话，不能借用普通串口/TCP、现有 UI Modbus、其他客户端或历史连接。RTU 使用 8 位且无 XON/XOFF 的实际串口；TCP 使用原地址范围约束。按 `profile` 等待 `connection_poll`，用新 device 提交 `modbus_read`（FC01–04；unit 1–247、TCP 另可 255；零基地址；位 1–2000、寄存器 1–125；地址+数量不超 65536；timeout_ms 1–60000、默认1000）。用同一 `request_id` 查询 `modbus_status`，不要把 queued 当成功。匹配结果返回 bool、原始 u16 或标准异常码，不自动解释符号或端序。超时或不确定帧需关闭重连，无自动重试。
 
-专用会话从打开即独占，通用原始发送、协议绑定和自动化不能操作它；旧 TCP/UART 权限也不授予新接口。切换能力、撤销或到期会结束相关客户端自建连接，其他客户端及手动连接不受影响，已提交字节不撤回。写主站仍仅本机 UI 逐笔确认，模拟从站管理也不开放给 MCP。
+专用会话从打开即独占，通用原始发送、协议绑定和自动化不能操作它；旧 TCP/UART 权限也不授予新接口。切换能力、撤销或到期会结束相关客户端自建连接，其他客户端及手动连接不受影响，已提交字节不撤回。可写连接与模拟器管理需另行授权，见下节。
 
 **软件回环示例**：先在本机 Modbus 模拟从站手动启动并配置已知寄存器，检查实际端口；`modbus_tcp_open({"host":"127.0.0.1","port":实际端口})` 后轮询 `connection_poll({"profile":返回编号})`。读取 `modbus_read({"device":返回设备编号,"unit":1,"function":3,"address":0,"quantity":1})` 返回 `{"queued":...}`。使用 `modbus_status({"device":同一编号,"request_id":queued编号})`；匹配回应的 `phase` 为 `matched`，`reply` 如 `{"registers":[4660]}`；布尔结果为 `{"bits":[true]}`，异常是 `{"exception":异常码}`。状态还包括 `transaction_id`、`elapsed_ms`、`reconnect_required`。最后按原 profile 关闭。示例端口和句柄是占位，必须使用实际返回值，不扫描其他设备。
 
 UDP 同样只在隔离回环验证：`udp_open({"mode":"loopback_receive","bind":"127.0.0.1:0"})` 后取得实际 `local`，由受控软件对端发送空包或已知二进制；`udp_read` 返回 `packet`、累计 `overflow`、`oversized`。实际包字段是 `source`、`timestamp_unix_ms`、`length`、`omitted` 以及未省略时的 `hex`；零长度包的 hex 是空字符串，无包则 packet 为 null。固定对端模式的 `udp_send` 返回 `queued`，以 `udp_poll({"device":同一编号,"id":queued编号})` 查 `pending/completed/failed`。收到超时/撤权错误后不能保证旧已提交包未发送，避免自动重试。
+
+### Modbus 专用写主站（本机逐次确认）
+
+全局及当前客户端均需开启「Modbus 写入（逐次确认）」，配合管理连接、读取和发送权限。使用 `modbus_rtu_write_open` 或 `modbus_tcp_write_open` 新建可写专用连接，按返回的 profile 轮询。已有只读连接不可升级，旧授权不隐含写权限。`modbus_prepare_write` 准备单笔 FC5/6/15/16：`values` 为数组，FC5 一个布尔值、FC6 一个 u16、FC15 1–1968 个布尔值、FC16 1–123 个 u16。站号 1–247（TCP 另可 255），零基地址，地址+数量不超65536；超时1–60000ms，默认1000。
+
+返回 `ticket` 与 `status: pending_local_confirmation`，尚未向设备发送。当前活动 Janus 主界面点击「查看」（Review），核对来源（MCP/Lua）、本机会话编号、实际目标（TCP 实际对端数字地址或串口端口）、RTU/TCP、站号、功能码、地址、数量、超时和全部原始值，选择「确认并发送一次」或「拒绝」。不可变票据30秒失效（授权或运行期限可更早），MCP/Lua 均不能自行确认。用原 device 与 ticket 查询 `modbus_write_status`：状态 `pending_local_confirmation`、`cancelled`、`failed` 或 `submitted`；存在实际匹配请求时另有 `matched`、`exception`、`queued`、`transmitted`、`timed_out`、`failed`、`cancelled`、`reconnect_required` 等 phase。精确结果已被后续事务覆盖或无法取得时为 `outcome_unknown`；同一会话的新票据可能替换旧票据。已提交或结果未知均不能证明设备状态。RTU FC5/6 回包可能与本地回显相同。取消只限尚未入队，结果不确定时不可自动重试。撤权、断线阻止后续未提交的写入，已入队字节不能撤回。
+
+### 独立所有权的本机 Modbus TCP 模拟器
+
+全局及当前客户端分别开启「Modbus 本地模拟器」，配合管理连接权限。模拟器为单个有界本机内存服务，不接管其他所有者或真实硬件。启动可选 `unit`（1–247，默认1）、`table_size`（1–4096，默认256）、`port`（0–65535，默认0由系统分配）；使用返回的 simulator 句柄和 endpoint。分页 `start` 为零基地址、`count` 为1–256且不得超出表长。`table` 支持 `coils`、`discrete_inputs`、`holding_registers`、`input_registers`；`set_local` 仅修改内存，位表使用布尔量，寄存器表整数0–65535。网络写默认关闭，只能由本机界面开启；仅回环监听、最多4个连接，不桥接设备。可明确停止；所有者授权到期、撤销时回收，不影响非本所有者的手动或自建会话。本机界面也可停止。模拟数据不保证持久化。
 
 ### 其他连接与统一限制
 

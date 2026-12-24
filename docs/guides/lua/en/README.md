@@ -13,7 +13,7 @@
 
 *Lua editor: check the script and preview it offline before granting access to a live run.*
 
-Dedicated UDP and read-only Modbus are independent, default-off active-connect grants. Configure and check the dedicated alias explicitly; they cannot borrow a manual session or an old UART/TCP grant. Lua network targets are limited to loopback/private addresses. See [API reference](api.md).
+Dedicated UDP, read-only Modbus, confirmed Modbus writes and simulator management use independent, default-off grants. Configure and check the dedicated alias explicitly; they cannot borrow a manual session or an old UART/TCP grant. Lua network targets are limited to loopback/private addresses. See [API reference](api.md).
 
 ## Working rules
 
@@ -82,7 +82,7 @@ See the [Lua API reference](api.md) for precise interfaces and error behavior.
 
 ## Availability and limits
 
-Lua needs a matching optional worker packaged beside the executable. The other automation modes remain available without it. The app verifies worker compatibility before starting the script. This reference documents API 1.2; check `janus.api_version()` in a script.
+Lua needs a matching optional worker packaged beside the executable. The other automation modes remain available without it. The app verifies worker compatibility before starting the script. This reference documents API 1.3; check `janus.api_version()` in a script.
 
 A run allows up to eight devices including the starting device, 256 KiB of source, 16 MiB of VM memory, 100 ms of continuous computation, and a 60-second default overall deadline (10 minutes maximum). The budget is also bounded by the number of IPC calls (10,000), single read/write size (64 KiB), reporting size (256 KiB), and IPC frame size (1 MiB). A long wait cannot extend the overall deadline.
 

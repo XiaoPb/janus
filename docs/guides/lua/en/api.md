@@ -62,7 +62,7 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 
 ### API 1.2: dedicated UDP and read-only Modbus
 
-Select the existing starting device in the Lua page, then explicitly configure and check a dedicated UDP or Modbus read target under the active-connect grants. Both are off by default. The displayed alias freezes its exact configuration; neither a script nor the last RX source can alter it. Dedicated handles cannot use generic send/read, protocol binding, command library or device control. Closing or ending the run retires only owned sessions, never the user's manual connections. Older UART/BLE/TCP/MQTT scripts remain compatible; the host and Worker must both support API 1.2.
+Select the existing starting device in the Lua page, then explicitly configure and check a dedicated UDP or Modbus read target under the active-connect grants. Both are off by default. The displayed alias freezes its exact configuration; neither a script nor the last RX source can alter it. Dedicated handles cannot use generic send/read, protocol binding, command library or device control. Closing or ending the run retires only owned sessions, never the user's manual connections. Older UART/BLE/TCP/MQTT scripts remain compatible; the host and Worker must both use the matching current API 1.3.
 
 | API | Contract |
 |---|---|
@@ -72,7 +72,27 @@ Select the existing starting device in the Lua page, then explicitly configure a
 | `janus.modbus.connect(alias[, opts])` | Open the expressly granted `modbus_tcp:` or `modbus_rtu:` alias as a fresh dedicated session; default open wait 5000ms. |
 | `dev:modbus_read(unit, fn, address, quantity[, timeout_ms])` | Single FC01–04 read. Matched terminal result: `{kind="bits",values={...}}`, `{kind="registers",values={...}}` or `{kind="exception",code=...}`. Default1000ms; read only, no automatic retry. |
 
-RTU uses actual 8-bit binary-transparent framing without software flow control. Frozen TCP and UDP targets are loopback/private/ULA only; Lua gains no public-network permission in this release. Modbus unit 1–247 or TCP 255; zero-based address within 0–65535 including quantity, FC1/2 quantity 1–2000 and FC3/4 quantity 1–125; timeout 1–60000ms limited by remaining run time. Registers are raw u16, not inferred signed or floating-point values. An exception is not read data. Stop and authorize a new connection after timeout or uncertain framing; there is no automatic retry or rebind. Modbus writes and simulator management stay in the local UI. UDP has no broadcast, multicast or automatic reply.
+RTU uses actual 8-bit binary-transparent framing without software flow control. Frozen TCP and UDP targets are loopback/private/ULA only; Lua gains no public-network permission in this release. Modbus unit 1–247 or TCP 255; zero-based address within 0–65535 including quantity, FC1/2 quantity 1–2000 and FC3/4 quantity 1–125; timeout 1–60000ms limited by remaining run time. Registers are raw u16, not inferred signed or floating-point values. An exception is not read data. Stop and authorize a new connection after timeout or uncertain framing; there is no automatic retry or rebind. UDP has no broadcast, multicast or automatic reply.
+
+### API 1.3: confirmed Modbus writes and local simulator
+
+In the active-connect grants choose a separate write-capable `modbus_tcp_write:` or `modbus_rtu_write:` alias, with explicit read and write permission for that alias. Old read aliases remain read-only, and generic device write grants do not authorize typed Modbus writes. TCP destinations retain local/private/ULA restrictions. Each write still needs local confirmation, regardless of script authorization.
+
+| API | Contract |
+|---|---|
+| `janus.modbus.connect(alias[, opts])` | Open a new dedicated write-capable lease using the exact configured write alias. |
+| `dev:modbus_prepare_write(unit, fn, address, values[, timeout_ms])` | Prepare one FC5/6/15/16 operation. Returns a ticket, not a send receipt. |
+| `dev:modbus_write_status(ticket)` | Returns `{phase=...}`; `pending`, `cancelled`, `failed`, `submitted`, `matched`, `exception`, `timed_out` or `outcome_unknown`. |
+| `dev:modbus_cancel_write(ticket)` | Cancel a still-pending ticket; cannot retract an admitted write. |
+| `janus.modbus.simulator.start([unit[, size]])` | With the separate simulator grant, start an owned memory-only TCP server on loopback; return endpoint string. Default unit 1 and size 256, range 1–247 and 1–4096. |
+| `janus.modbus.simulator.status()` | Return the owned simulator's actual endpoint string. |
+| `janus.modbus.simulator.page(table, address, count)` | Return a list of 1–256 memory values within the table range. |
+| `janus.modbus.simulator.set_local(table, address, value)` | Change one owned simulator memory cell; returns true on success. No device write. |
+| `janus.modbus.simulator.stop()` | Stop the owned simulator; returns true on success. |
+
+FC5 expects `{true}` or `{false}`, FC6 a one-element u16 list, FC15 1–1968 booleans, FC16 1–123 u16 values. Unit/address/timeout rules are as above, including address+quantity. In the main Janus window use Review, check every value and the exact destination, and Confirm and send once or Reject. Approval is single-use and expires after 30 seconds or earlier run/permission expiry. The script cannot approve its own request. Poll within the granted run deadline; `submitted` is not `matched`, and even RTU FC5/6 can match local echo. Do not retry an unknown result automatically. Stopping the run or revoking permission blocks unadmitted writes; already queued bytes cannot be recalled.
+
+A simulator grant is independent of read/write aliases. The simulator is an in-memory singleton with up to four clients, not a bridge to real hardware. Its network write switch is initially off and only locally changeable. `table` is one of `coils`, `discrete_inputs`, `holding_registers`, `input_registers`; use a boolean for bit tables and a 0–65535 integer for register tables. Addresses are zero-based. Explicit stop or run end frees the owned simulator. It cannot adopt a manual or another owner's simulator. Older scripts remain compatible with the matching API 1.3 host/Worker pair; older Worker binaries are rejected before passing script or grants.
 
 ## Protocols
 

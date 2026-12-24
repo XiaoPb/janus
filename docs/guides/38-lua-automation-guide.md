@@ -98,9 +98,9 @@ header:hex=00 FF
 - `proto:send_frame(frame[, opts])` 仅用于具备编码能力的协议；`proto:next_frame([opts])` 和 `dev:next_frame([opts])` 读取结构化上报、字段和存在时的 Frame ID；后者使用实际已绑定的解析器。用 `proto:close()` 释放 Lua 侧引用；自建 BLE 会话的实际绑定随 `dev:close()` 或运行结束一起释放。
 - 仅在已有授权范围使用串口线路和流控接口，不能通过脚本扩展设备权限或改变已保存配置。使用设备页配置后可附加已支持的会话。协议命令与帧处理可能受传输、固件和实际协议限制。
 
-API 1.2 新增单独授权的 UDP 完整报文及 Modbus 只读 FC01–04 新建会话；默认关闭、不借用已有 UART/TCP 会话或原始收发权限。具体授权及接口见 [Lua API 参考](lua/zh-CN/api.md)。
+API 1.2 新增单独授权的 UDP 完整报文及 Modbus 只读 FC01–04 新建会话；API 1.3 增加独立授权的可写别名（每笔本机确认）及本机回环内存模拟器；默认关闭、不借用已有 UART/TCP 会话或原始收发权限。具体授权及接口见 [Lua API 参考](lua/zh-CN/api.md)。
 
-代码内可调用 `janus.api_version()` 确认可用接口。1.2 应用与 1.2 Worker 必须成对更新；启动时先校验版本，再发送脚本与授权。旧的 Lua 源码仍可使用，旧 Worker 二进制不能与新宿主混装。独立帮助窗口的布局见[实施计划](../specs/42-lua-help-window.md)。
+代码内可调用 `janus.api_version()` 确认可用接口。1.3 应用与 1.3 Worker 必须成对更新；启动时先校验版本，再发送脚本与授权。旧的 Lua 源码仍可使用，旧 Worker 二进制不能与新宿主混装。独立帮助窗口的布局见[实施计划](../specs/42-lua-help-window.md)。
 
 ## GH3220 BLE 固件版本查询
 
