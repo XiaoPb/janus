@@ -522,7 +522,22 @@ fn websocket_recovery(version: u8) {
     let events = session.take_events().unwrap();
     session.open().unwrap();
     assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
-    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+    let opened = events.recv_timeout(WAIT).unwrap();
+    if opened != Event::Opened {
+        let mut tail = vec![opened];
+        let deadline = std::time::Instant::now() + WAIT;
+        while !matches!(tail.last(), Some(Event::Closed { .. })) {
+            match events.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(event) => tail.push(event),
+                Err(_) => break,
+            }
+        }
+        let peer_failed = peer.join().is_err();
+        panic!(
+            "MQTT {version} WebSocket recovery initial handshake failed: {tail:?}; broker task failed={peer_failed}"
+        );
+    }
     let id = session
         .execute(Control::MqttPublish(
             SendRequest::topic("x", *b"B"),
@@ -546,5 +561,28 @@ fn websocket_recovery(version: u8) {
         })
     );
     session.close().unwrap();
-    peer.join().unwrap();
+    // close() enqueues shutdown. Peer WS Close receipt/join alone does not
+    // prove the old driver (and its process-wide recoverable ClientIdLease)
+    // has retired. Preserve the same client ID in the next MQTT version and
+    // wait for the real L0 terminal event, emitted only after driver return.
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut tail = Vec::new();
+    while !matches!(tail.last(), Some(Event::Closed { .. })) {
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|e| panic!("MQTT {version} close did not retire: {tail:?}: {e}"));
+        tail.push(event);
+    }
+    let peer_finished = peer.join().is_ok();
+    assert_eq!(
+        tail,
+        [
+            Event::Closing,
+            Event::Closed {
+                reason: "closed".into()
+            }
+        ],
+        "MQTT {version} close failure; broker task succeeded={peer_finished}"
+    );
+    assert!(peer_finished, "MQTT {version} broker task failed");
 }

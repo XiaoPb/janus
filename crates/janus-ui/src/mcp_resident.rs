@@ -4261,8 +4261,32 @@ mod tests {
                 .unwrap();
             let peer = TcpStream::connect(listener.endpoint).unwrap();
             let other = TcpStream::connect(listener.endpoint).unwrap();
-            let accepted = service.poll_tcp_listener(listener.id).unwrap();
             let remote = peer.local_addr().unwrap();
+            let expected = [remote, other.local_addr().unwrap()];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut accepted: Vec<janus_services::TcpAcceptedPeer> = Vec::new();
+            // A real completed client connect is not a synchronous accept.
+            // Preserve the two exact peers; no reconnect or ignored arrivals.
+            loop {
+                for arrival in service.poll_tcp_listener(listener.id).unwrap() {
+                    assert!(
+                        expected.contains(&arrival.endpoint),
+                        "unexpected MCP fixture peer"
+                    );
+                    assert!(!accepted.iter().any(|p| p.endpoint == arrival.endpoint || p.session == arrival.session),
+                        "duplicate MCP fixture peer");
+                    accepted.push(arrival);
+                }
+                if accepted.len() == expected.len() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "MCP fixture accepted {accepted:?}; expected {expected:?}"
+                );
+                service.pump();
+                std::thread::yield_now();
+            }
             let key = accepted
                 .iter()
                 .find(|p| p.endpoint == remote)

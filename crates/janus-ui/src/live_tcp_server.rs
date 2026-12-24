@@ -1550,6 +1550,112 @@ fn listener_address_uses_exact_configured_interface() {
     assert!(listener_address("127.0.0.1", "65536").is_none());
 }
 
+// A successful client connect only establishes the socket handshake. On a
+// nonblocking listener the peer may not yet be available to this UI poll.
+#[cfg(test)]
+fn exact_fixture_tcp_peers(
+    peers: &[(SessionKey, SocketAddr)],
+    expected: &[SocketAddr],
+) -> Result<Option<Vec<SessionKey>>, &'static str> {
+    use std::collections::HashSet;
+    let mut keys = HashSet::new();
+    let mut endpoints = HashSet::new();
+    if expected.iter().collect::<HashSet<_>>().len() != expected.len() {
+        return Err("duplicate expected TCP peer endpoint");
+    }
+    for (key, endpoint) in peers {
+        if !expected.contains(endpoint) {
+            return Err("unexpected accepted TCP peer endpoint");
+        }
+        if !keys.insert(*key) || !endpoints.insert(*endpoint) {
+            return Err("duplicate accepted TCP peer identity");
+        }
+    }
+    Ok(expected
+        .iter()
+        .map(|endpoint| {
+            peers
+                .iter()
+                .find(|(_, peer)| peer == endpoint)
+                .map(|(key, _)| *key)
+        })
+        .collect())
+}
+
+#[cfg(test)]
+fn wait_projected_tcp_peers(
+    servers: &mut ServerUi,
+    service: &mut janus_services::AppService,
+    ui: &mut DeviceWorkspace,
+    prefs: &crate::pages::settings::Values,
+    listener: u64,
+    expected: &[SocketAddr],
+) -> Vec<SessionKey> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        servers.poll_listeners(service, ui, prefs);
+        let row = &servers.rows[&listener];
+        assert!(
+            !row.stopped && !row.failed,
+            "listener {listener} stopped before projection"
+        );
+        let matched = exact_fixture_tcp_peers(&row.peers, expected).unwrap_or_else(|error| {
+            panic!(
+                "listener {listener}: {error}; observed {:?}, expected {expected:?}",
+                row.peers
+            )
+        });
+        if let Some(keys) = matched {
+            for key in &keys {
+                assert!(
+                    service
+                        .live_session(*key)
+                        .is_some_and(|live| live.state == janus_services::TransportState::Open),
+                    "accepted peer {key:?} is not open"
+                );
+                assert!(
+                    ui.mock
+                        .sessions
+                        .get(&key.session_id)
+                        .is_some_and(|peer| peer.epoch == key.epoch && peer.hidden_tcp_peer),
+                    "accepted peer {key:?} was not projected exactly once"
+                );
+            }
+            return keys;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "listener {listener}: timed out waiting for exact accepted peers {expected:?}; observed {:?}",
+            row.peers
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn exact_tcp_fixture_peer_match_waits_for_missing_and_rejects_duplicates() {
+    let a = "127.0.0.1:10001".parse().unwrap();
+    let b = "127.0.0.1:10002".parse().unwrap();
+    let c = "127.0.0.1:10003".parse().unwrap();
+    let ka = SessionKey {
+        session_id: 1,
+        epoch: 1,
+    };
+    let kb = SessionKey {
+        session_id: 2,
+        epoch: 1,
+    };
+    assert_eq!(exact_fixture_tcp_peers(&[], &[a, b]), Ok(None));
+    assert_eq!(exact_fixture_tcp_peers(&[(ka, a)], &[a, b]), Ok(None));
+    assert_eq!(
+        exact_fixture_tcp_peers(&[(kb, b), (ka, a)], &[a, b]),
+        Ok(Some(vec![ka, kb]))
+    );
+    assert!(exact_fixture_tcp_peers(&[(ka, a), (kb, c)], &[a, b]).is_err());
+    assert!(exact_fixture_tcp_peers(&[(ka, a), (kb, a)], &[a, b]).is_err());
+    assert!(exact_fixture_tcp_peers(&[(ka, a), (ka, b)], &[a, b]).is_err());
+}
+
 #[test]
 fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     use janus_services::{AppService, ServiceMode};
@@ -1599,9 +1705,14 @@ fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
 
     let inbound = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    assert!(servers.poll_listeners(&mut service, &mut ui, &prefs));
-    let (peer, endpoint) = servers.rows[&id].peers[0];
-    assert_eq!(endpoint, inbound.local_addr().unwrap());
+    let expected = inbound.local_addr().unwrap();
+    let matched =
+        wait_projected_tcp_peers(&mut servers, &mut service, &mut ui, &prefs, id, &[expected]);
+    let [peer] = matched.as_slice() else {
+        panic!("one exact inbound peer")
+    };
+    let peer = *peer;
+    assert_eq!(servers.rows[&id].peers, vec![(peer, expected)]);
     let accepted = &ui.mock.sessions[&peer.session_id];
     assert!(!ui.fields.contains_key(&peer.session_id));
     assert!(accepted.initial_sidebar_open);
@@ -1653,9 +1764,19 @@ fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     assert!(servers.rows[&id].peers.is_empty());
     assert!(service.tcp_listener_status(id).is_none());
     let second_peer = TcpStream::connect_timeout(&second_addr, Duration::from_secs(2)).unwrap();
-    assert!(servers.poll_listeners(&mut service, &mut ui, &prefs));
-    assert_eq!(servers.rows[&second_id].peers.len(), 1);
-    let (fresh, _) = servers.rows[&second_id].peers[0];
+    let expected = second_peer.local_addr().unwrap();
+    let matched = wait_projected_tcp_peers(
+        &mut servers,
+        &mut service,
+        &mut ui,
+        &prefs,
+        second_id,
+        &[expected],
+    );
+    let [fresh] = matched.as_slice() else {
+        panic!("one exact second-listener peer")
+    };
+    assert_eq!(servers.rows[&second_id].peers, vec![(*fresh, expected)]);
     let fresh = &ui.mock.sessions[&fresh.session_id];
     assert!(!fresh.initial_sidebar_open);
     assert_eq!(fresh.effective_encoding(), TerminalEncoding::Utf8);
@@ -1810,17 +1931,13 @@ fn inline_tcp_selection_routes_real_loopback_both_ways_and_rejects_stale_targets
     let tab = server.add_listener(listener, &mut ui).unwrap();
     let mut a = TcpStream::connect(address).unwrap();
     let mut b = TcpStream::connect(address).unwrap();
-    assert!(server.poll_listeners(&mut service, &mut ui, &prefs));
-    let key_for = |stream: &TcpStream| {
-        server.rows[&id]
-            .peers
-            .iter()
-            .find(|(_, address)| *address == stream.local_addr().unwrap())
-            .unwrap()
-            .0
+    let expected = [a.local_addr().unwrap(), b.local_addr().unwrap()];
+    let matched =
+        wait_projected_tcp_peers(&mut server, &mut service, &mut ui, &prefs, id, &expected);
+    let [a_key, b_key] = matched.as_slice() else {
+        panic!("two exact inline peers")
     };
-    let a_key = key_for(&a);
-    let b_key = key_for(&b);
+    let (a_key, b_key) = (*a_key, *b_key);
     assert_ne!(a_key, b_key);
     ui.network = Some(Network {
         tcp_server: server,
