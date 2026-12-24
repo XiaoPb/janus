@@ -17,6 +17,9 @@ const LOW_QUEUE_SIZE: usize = 192;
 const MAX_BYTES: u64 = 1024 * 1024;
 const SEGMENTS: usize = 4;
 const IO_RETRY: Duration = Duration::from_secs(5);
+// Bound ordinary log visibility even when no subsequent event arrives.
+// Keep the existing background-only I/O and leave scheduling headroom.
+const SYNC_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -240,13 +243,43 @@ struct Entry {
 struct Loss {
     queue: [u64; 6],
     io: [u64; 6],
+    // A successful write followed by failed synchronization may be visible
+    // on disk. Do not report it as a definite drop or submit it again.
+    sync_uncertain: [u64; 6],
+    // If a fully written summary's sync failed, carry its counts explicitly
+    // as *previous summary* values, not fresh loss. That previous line may
+    // already exist and must never be repeated as a new count.
+    prior_queue: [u64; 6],
+    prior_io: [u64; 6],
+    prior_sync: [u64; 6],
+    summary_sync_uncertain: u64,
 }
 impl Loss {
     fn lost(&self) -> bool {
-        self.queue.iter().chain(self.io.iter()).any(|n| *n != 0)
+        self.summary_sync_uncertain != 0
+            || self
+                .queue
+                .iter()
+                .chain(self.io.iter())
+                .chain(self.sync_uncertain.iter())
+                .chain(self.prior_queue.iter())
+                .chain(self.prior_io.iter())
+                .chain(self.prior_sync.iter())
+                .any(|n| *n != 0)
     }
     fn severity(self) -> Level {
-        if self.queue[Level::Error as usize] != 0 || self.io[Level::Error as usize] != 0 {
+        let i = Level::Error as usize;
+        if [
+            self.queue[i],
+            self.io[i],
+            self.sync_uncertain[i],
+            self.prior_queue[i],
+            self.prior_io[i],
+            self.prior_sync[i],
+        ]
+        .iter()
+        .any(|n| *n != 0)
+        {
             Level::Error
         } else {
             Level::Warn
@@ -256,7 +289,59 @@ impl Loss {
         for i in 0..6 {
             self.queue[i] = self.queue[i].saturating_add(other.queue[i]);
             self.io[i] = self.io[i].saturating_add(other.io[i]);
+            self.sync_uncertain[i] = self.sync_uncertain[i].saturating_add(other.sync_uncertain[i]);
+            self.prior_queue[i] = self.prior_queue[i].saturating_add(other.prior_queue[i]);
+            self.prior_io[i] = self.prior_io[i].saturating_add(other.prior_io[i]);
+            self.prior_sync[i] = self.prior_sync[i].saturating_add(other.prior_sync[i]);
         }
+        self.summary_sync_uncertain = self
+            .summary_sync_uncertain
+            .saturating_add(other.summary_sync_uncertain);
+    }
+    fn after_uncertain_summary(mut self) -> Self {
+        for i in 0..6 {
+            self.prior_queue[i] = self.prior_queue[i].saturating_add(self.queue[i]);
+            self.prior_io[i] = self.prior_io[i].saturating_add(self.io[i]);
+            self.prior_sync[i] = self.prior_sync[i].saturating_add(self.sync_uncertain[i]);
+        }
+        self.queue = [0; 6];
+        self.io = [0; 6];
+        self.sync_uncertain = [0; 6];
+        self.summary_sync_uncertain = self.summary_sync_uncertain.saturating_add(1);
+        self
+    }
+    fn detail(&self) -> String {
+        use std::fmt::Write as _;
+        let mut detail = String::new();
+        for level in [
+            Level::Error,
+            Level::Warn,
+            Level::Info,
+            Level::Debug,
+            Level::Trace,
+        ] {
+            let label = level.label().to_ascii_lowercase();
+            let i = level as usize;
+            write!(
+                detail,
+                " queue_{label}={} io_{label}={} sync_uncertain_{label}={}",
+                self.queue[i], self.io[i], self.sync_uncertain[i]
+            )
+            .expect("string");
+            if self.summary_sync_uncertain != 0 {
+                write!(detail, " prior_summary_queue_{label}={} prior_summary_io_{label}={} prior_summary_sync_uncertain_{label}={}",
+                    self.prior_queue[i], self.prior_io[i], self.prior_sync[i]).expect("string");
+            }
+        }
+        if self.summary_sync_uncertain != 0 {
+            write!(
+                detail,
+                " summary_sync_uncertain={}",
+                self.summary_sync_uncertain
+            )
+            .expect("string");
+        }
+        detail.trim_start().to_owned()
     }
 }
 
@@ -322,7 +407,7 @@ impl Runtime {
     }
 }
 
-// Only retain successfully written event codes. Never read arbitrary files or include Detail.
+// Only retain successfully synchronized event codes. Never read arbitrary files or include Detail.
 #[derive(Clone, Default)]
 pub(crate) struct Recent {
     generation: u64,
@@ -605,21 +690,115 @@ fn push(log: &Runtime, config: &Config, level: Level, code: &'static str, detail
     log.wake.notify_one();
 }
 
+/// Successful writes awaiting synchronization in the current segment.
+/// The first dirty timestamp is never postponed by later traffic. Only the
+/// last 64 display summaries are retained; counts cover every pending entry.
+#[derive(Default)]
+struct PendingSync {
+    since: Option<Instant>,
+    counts: [u64; 6],
+    recent: std::collections::VecDeque<(String, String)>,
+}
+impl PendingSync {
+    fn record(&mut self, level: Level, filename: String, summary: String) {
+        self.since.get_or_insert_with(Instant::now);
+        self.counts[level as usize] = self.counts[level as usize].saturating_add(1);
+        if self.recent.len() >= 64 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((filename, summary));
+    }
+
+    fn due(&self) -> bool {
+        self.since
+            .is_some_and(|since| since.elapsed() >= SYNC_DELAY)
+    }
+
+    fn wait(&self) -> Duration {
+        self.since
+            .map(|since| SYNC_DELAY.saturating_sub(since.elapsed()))
+            .unwrap_or(Duration::from_millis(100))
+            .min(Duration::from_millis(100))
+    }
+
+    fn flush(
+        &mut self,
+        log: &Runtime,
+        generation: u64,
+        sink: &mut Segmented,
+        synchronize: &mut impl FnMut(&mut Segmented) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.since.is_none() {
+            return Ok(());
+        }
+        synchronize(sink)?;
+        if let Ok(mut recent) = log.recent.lock() {
+            for (filename, summary) in self.recent.drain(..) {
+                recent.record(generation, filename, summary);
+            }
+        }
+        *self = Self::default();
+        Ok(())
+    }
+
+    fn take_uncertain(&mut self) -> Loss {
+        let counts = self.counts;
+        *self = Self::default();
+        Loss {
+            sync_uncertain: counts,
+            ..Loss::default()
+        }
+    }
+}
+
+fn record_loss(log: &Runtime, generation: u64, loss: Loss) {
+    if let Ok(mut q) = log.queues.lock()
+        && q.generation == generation
+    {
+        q.loss.merge(loss);
+    }
+}
+
+fn fail_sink(
+    log: &Runtime,
+    generation: u64,
+    sink: &mut Option<Segmented>,
+    pending: &mut PendingSync,
+    retry: &mut Option<Instant>,
+    retry_delay: Duration,
+) {
+    record_loss(log, generation, pending.take_uncertain());
+    if sink.take().is_some() {
+        set_status(log, generation, true);
+        *retry = Some(Instant::now() + retry_delay);
+    }
+}
+
 fn worker(log: &Runtime) {
     worker_with_retry(log, IO_RETRY);
 }
 
 fn worker_with_retry(log: &Runtime, retry_delay: Duration) {
+    worker_with_sync(log, retry_delay, Segmented::sync_current);
+}
+
+fn worker_with_sync(
+    log: &Runtime,
+    retry_delay: Duration,
+    mut synchronize: impl FnMut(&mut Segmented) -> io::Result<()>,
+) {
     let mut active = None::<u64>;
     let mut sink = None::<Segmented>;
     let mut retry = None::<Instant>;
+    let mut next_summary = None::<Instant>;
+    let mut pending = PendingSync::default();
     loop {
         let (entry, empty) = {
             let mut q = log.queues.lock().expect("runtime log queues");
             if q.empty() && !log.closing.load(Relaxed) {
                 q = log
                     .wake
-                    .wait_timeout(q, Duration::from_millis(100))
+                    .wait_timeout(q, pending.wait())
                     .expect("runtime log queue wake")
                     .0;
             }
@@ -628,9 +807,17 @@ fn worker_with_retry(log: &Runtime, retry_delay: Duration) {
         };
         let config = log.config.lock().expect("runtime log config").clone();
         if active != Some(config.generation) {
+            // A settings/root change never migrates old-generation events
+            // or counters. Finish already-written bytes at the old root
+            // best-effort before releasing its pinned handles.
+            if let (Some(generation), Some(file)) = (active, sink.as_mut()) {
+                let _ = pending.flush(log, generation, file, &mut synchronize);
+            }
+            pending = PendingSync::default();
             active = Some(config.generation);
             sink = None;
             retry = None;
+            next_summary = None;
         }
         let closing = log.closing.load(Relaxed) && empty;
         let Some(path) = config
@@ -648,31 +835,37 @@ fn worker_with_retry(log: &Runtime, retry_delay: Duration) {
             set_status(log, config.generation, attempt.is_err());
             sink = attempt.ok();
             retry = sink.is_none().then(|| Instant::now() + retry_delay);
+            if sink.is_some() {
+                next_summary = None;
+            }
         }
+
         if let Some(entry) =
             entry.filter(|e| e.generation == config.generation && config.level.allows(e.level))
         {
             let local_time = local_timestamp(entry.time, janus_core::time::system_zone());
+            let line = format!(
+                "{}\t{}\t{}\t{}\n",
+                local_time,
+                entry.level.label(),
+                entry.code,
+                entry.detail
+            );
             let result = sink
                 .as_mut()
                 .ok_or_else(|| io::Error::other("sink unavailable"))
                 .and_then(|file| {
-                    file.write(&format!(
-                        "{}\t{}\t{}\t{}\n",
-                        local_time,
-                        entry.level.label(),
-                        entry.code,
-                        entry.detail
-                    ))
-                });
-            if result.is_ok() {
-                if let (Some(file), Ok(mut recent)) = (&sink, log.recent.lock()) {
+                    // Commit the old segment before rotation can recycle it.
+                    if file.will_rotate(&line) {
+                        pending.flush(log, config.generation, file, &mut synchronize)?;
+                    }
+                    file.write(&line)?;
                     let id = match entry.detail {
                         Detail::Diagnostic(incident) => format!(" {}", incident.id),
                         _ => String::new(),
                     };
-                    recent.record(
-                        config.generation,
+                    pending.record(
+                        entry.level,
                         file.filename(),
                         format!(
                             "{} {} {}{}",
@@ -682,75 +875,114 @@ fn worker_with_retry(log: &Runtime, retry_delay: Duration) {
                             id
                         ),
                     );
-                }
-            } else {
-                if let Ok(mut q) = log.queues.lock()
-                    && q.generation == config.generation
-                {
-                    let n = &mut q.loss.io[entry.level as usize];
-                    *n = n.saturating_add(1);
-                }
-                if sink.take().is_some() {
-                    set_status(log, config.generation, true);
-                    retry = Some(Instant::now() + retry_delay);
-                }
-            }
-        }
-        // Flush aggregate losses on idle/recovery/close too. Failed writes
-        // restore this generation's counters; never carry old-root events.
-        if let Some(file) = &mut sink {
-            let loss = {
-                let mut q = log.queues.lock().expect("runtime log queues");
-                if q.generation == config.generation && config.level.allows(q.loss.severity()) {
-                    std::mem::take(&mut q.loss)
-                } else {
-                    Loss::default()
-                }
-            };
-            if loss.lost() {
-                let now = local_timestamp(
-                    janus_core::time::wall_now(),
-                    janus_core::time::system_zone(),
+                    Ok(())
+                });
+            if result.is_err() {
+                // This entry was not completely written. Pending previous
+                // successful writes, if any, have separate uncertain status.
+                let mut loss = Loss::default();
+                loss.io[entry.level as usize] = 1;
+                record_loss(log, config.generation, loss);
+                fail_sink(
+                    log,
+                    config.generation,
+                    &mut sink,
+                    &mut pending,
+                    &mut retry,
+                    retry_delay,
                 );
-                let mut detail = String::new();
-                use std::fmt::Write as _;
-                for level in [
-                    Level::Error,
-                    Level::Warn,
-                    Level::Info,
-                    Level::Debug,
-                    Level::Trace,
-                ] {
-                    write!(
-                        detail,
-                        " queue_{}={} io_{}={}",
-                        level.label().to_ascii_lowercase(),
-                        loss.queue[level as usize],
-                        level.label().to_ascii_lowercase(),
-                        loss.io[level as usize]
-                    )
-                    .expect("string");
-                }
-                if file
-                    .write(&format!(
-                        "{}\t{}\tlog_dropped\t{}\n",
-                        now,
-                        loss.severity().label(),
-                        detail.trim_start()
-                    ))
+            } else if (entry.level <= Level::Warn || pending.due())
+                && let Some(file) = sink.as_mut()
+                && pending
+                    .flush(log, config.generation, file, &mut synchronize)
                     .is_err()
-                {
-                    if let Ok(mut q) = log.queues.lock()
-                        && q.generation == config.generation
-                    {
-                        q.loss.merge(loss);
-                    }
-                    set_status(log, config.generation, true);
-                    sink = None;
-                    retry = Some(Instant::now() + retry_delay);
-                }
+            {
+                // Full entry write completed but flush failed: no retry or
+                // duplicate event, and no successful Recent receipt.
+                fail_sink(
+                    log,
+                    config.generation,
+                    &mut sink,
+                    &mut pending,
+                    &mut retry,
+                    retry_delay,
+                );
             }
         }
+
+        // Idle wake/deadline and normal close also flush ordinary traffic.
+        if (closing || pending.due())
+            && let Some(file) = sink.as_mut()
+            && pending
+                .flush(log, config.generation, file, &mut synchronize)
+                .is_err()
+        {
+            fail_sink(
+                log,
+                config.generation,
+                &mut sink,
+                &mut pending,
+                &mut retry,
+                retry_delay,
+            );
+        }
+
+        // Flush aggregate losses on idle/recovery/close. A summary is a
+        // separate critical record, so confirm pending entries before it.
+        // Under a sustained occupied queue, combine loss counters at most
+        // once per interval instead of synchronizing another summary for
+        // every ordinary event. Idle/recovery/close are still immediate.
+        let loss = if sink.is_some()
+            && (empty || next_summary.is_none_or(|next| Instant::now() >= next))
+        {
+            let mut q = log.queues.lock().expect("runtime log queues");
+            if q.generation == config.generation && config.level.allows(q.loss.severity()) {
+                std::mem::take(&mut q.loss)
+            } else {
+                Loss::default()
+            }
+        } else {
+            Loss::default()
+        };
+        if loss.lost()
+            && let Some(file) = &mut sink
+        {
+            let now = local_timestamp(
+                janus_core::time::wall_now(),
+                janus_core::time::system_zone(),
+            );
+            let line = format!(
+                "{}\t{}\tlog_dropped\t{}\n",
+                now,
+                loss.severity().label(),
+                loss.detail()
+            );
+            let written = pending
+                .flush(log, config.generation, file, &mut synchronize)
+                .and_then(|_| file.write(&line));
+            if written.is_err() {
+                record_loss(log, config.generation, loss);
+                fail_sink(
+                    log,
+                    config.generation,
+                    &mut sink,
+                    &mut pending,
+                    &mut retry,
+                    retry_delay,
+                );
+            } else if synchronize(file).is_err() {
+                record_loss(log, config.generation, loss.after_uncertain_summary());
+                fail_sink(
+                    log,
+                    config.generation,
+                    &mut sink,
+                    &mut pending,
+                    &mut retry,
+                    retry_delay,
+                );
+            }
+        }
+
         if closing {
             break;
         }
@@ -957,6 +1189,9 @@ impl Segmented {
             file.set_len(0)?;
             file.rewind()?;
             file.write_all(&marker)?;
+            // File::write_all alone does not publish Windows directory size
+            // metadata while the writer stays open. Sync every initial marker.
+            file.sync_all()?;
             opened.push(file);
         }
         // Reuse refreshes mtime without changing the marker used by segments.
@@ -985,12 +1220,21 @@ impl Segmented {
         )
     }
 
+    fn will_rotate(&self, line: &str) -> bool {
+        self.bytes.saturating_add(line.len() as u64) > self.limit
+    }
+
+    fn sync_current(&mut self) -> io::Result<()> {
+        self.files[self.index].sync_all()
+    }
+
     fn write(&mut self, line: &str) -> io::Result<()> {
         let len = line.len() as u64;
         if self.marker.len() as u64 + len > self.limit {
             return Err(io::Error::other("diagnostic line exceeds segment limit"));
         }
-        if self.bytes.saturating_add(len) > self.limit {
+        if self.will_rotate(line) {
+            self.sync_current()?;
             self.index = (self.index + 1) % SEGMENTS;
             // Recheck directory guard before recycling a slot. Writes always
             // target owned handles, not newly resolved paths.
@@ -999,6 +1243,7 @@ impl Segmented {
             self.files[self.index].set_len(0)?;
             self.files[self.index].rewind()?;
             self.files[self.index].write_all(&self.marker)?;
+            self.sync_current()?;
             self.bytes = self.marker.len() as u64;
         }
         self.files[self.index].write_all(line.as_bytes())?;
@@ -1693,6 +1938,221 @@ mod tests {
         assert!(Segmented::open_slot(slot, index).is_err());
         assert_eq!(fs::read(&foreign).unwrap(), marker);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_batch_keeps_first_deadline_and_bounds_display_receipts() {
+        let mut pending = PendingSync::default();
+        pending.record(Level::Info, "01.log".into(), "first".into());
+        let first = Instant::now().checked_sub(SYNC_DELAY).unwrap();
+        pending.since = Some(first);
+        for i in 0..80 {
+            pending.record(Level::Debug, "01.log".into(), format!("later-{i}"));
+        }
+        assert_eq!(pending.since, Some(first));
+        assert_eq!(pending.wait(), Duration::ZERO);
+        assert!(pending.due());
+        assert_eq!(pending.recent.len(), 64);
+        let lost = pending.take_uncertain();
+        assert_eq!(lost.sync_uncertain[Level::Info as usize], 1);
+        assert_eq!(lost.sync_uncertain[Level::Debug as usize], 80);
+        assert!(pending.recent.is_empty());
+    }
+
+    #[test]
+    fn failed_sync_reports_uncertain_once_without_resubmitting_and_recovers() {
+        for failures in [1, 2] {
+            let root = test_temp().join(format!(
+                "janus-log-sync-fault-{failures}-{}-{}",
+                std::process::id(),
+                janus_core::time::wall_now().as_nanosecond()
+            ));
+            let runtime = Arc::new(Runtime::new());
+            set_config(&runtime, Some(root.clone()), Level::Trace);
+            let bg = Arc::clone(&runtime);
+            // Exercise the real writer and recovery against an injected
+            // sync error *after* write success; no production fault switch
+            // and no filesystem/permissions manipulation is required.
+            let handle = std::thread::spawn(move || {
+                let mut left = failures;
+                worker_with_sync(&bg, Duration::from_millis(20), |file| {
+                    if left != 0 {
+                        left -= 1;
+                        Err(io::Error::other("fixture sync failure"))
+                    } else {
+                        file.sync_current()
+                    }
+                })
+            });
+            let result = std::panic::catch_unwind(|| {
+                enqueue(
+                    &runtime,
+                    Level::Error,
+                    "uncertain_fixture_entry",
+                    Detail::Static("-"),
+                );
+                let until = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let text = log_text(&root);
+                    let expected = if failures == 1 {
+                        text.lines().any(|line| {
+                            line.contains("log_dropped")
+                                && line.contains(" io_error=0 ")
+                                && line.contains(" sync_uncertain_error=1 ")
+                        })
+                    } else {
+                        text.lines().any(|line| {
+                            line.contains("log_dropped")
+                                && line.contains(" sync_uncertain_error=0 ")
+                                && line.contains(" prior_summary_sync_uncertain_error=1 ")
+                                && line.contains(" summary_sync_uncertain=1")
+                        })
+                    };
+                    if expected && !runtime.failed.load(Relaxed) {
+                        // By design the write may be readable even after a
+                        // failed synchronization; it must not be retried.
+                        assert_eq!(text.matches("\tuncertain_fixture_entry\t").count(), 1);
+                        assert!(
+                            !runtime
+                                .recent
+                                .lock()
+                                .unwrap()
+                                .lines
+                                .iter()
+                                .any(|line| line.contains("uncertain_fixture_entry"))
+                        );
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "sync summary/recovery missing: {text}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+
+                enqueue(
+                    &runtime,
+                    Level::Error,
+                    "confirmed_fixture_entry",
+                    Detail::Static("-"),
+                );
+                let until = Instant::now() + Duration::from_secs(3);
+                while !runtime
+                    .recent
+                    .lock()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("confirmed_fixture_entry"))
+                {
+                    assert!(Instant::now() < until, "post-recovery confirmation missing");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!runtime.failed.load(Relaxed));
+                assert!(log_text(&root).contains("\tconfirmed_fixture_entry\t"));
+            });
+            runtime.closing.store(true, Relaxed);
+            runtime.wake.notify_all();
+            handle.join().unwrap();
+            fs::remove_dir_all(root).unwrap();
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_writer_directory_metadata_matches_critical_event_and_idle_low_batch() {
+        use janus_core::diagnostic::{Domain, Incident, Operation, Reason, Severity};
+
+        fn sizes(root: &Path) -> Vec<u64> {
+            // Windows DirEntry metadata is directory enumeration state, not a
+            // new open read handle (which may mask stale enumeration fields).
+            fs::read_dir(root.join(CATALOG))
+                .unwrap()
+                .flat_map(|slot| fs::read_dir(slot.unwrap().path()).unwrap())
+                .map(Result::unwrap)
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == "log"))
+                .map(|entry| entry.metadata().unwrap().len())
+                .collect()
+        }
+
+        let root = test_temp().join(format!(
+            "janus-log-live-metadata-{}-{}",
+            std::process::id(),
+            janus_core::time::wall_now().as_nanosecond()
+        ));
+        // Keep all writer handles open; even marker-only segments must be
+        // visible to the ordinary file browser without waiting for shutdown.
+        let separate = root.join("markers");
+        {
+            let sink = Segmented::open(&separate).unwrap();
+            assert_eq!(sizes(&separate), vec![sink.marker.len() as u64; SEGMENTS]);
+        }
+
+        let runtime = Arc::new(Runtime::new());
+        let path = root.join("worker");
+        set_config(&runtime, Some(path.clone()), Level::Trace);
+        let bg = Arc::clone(&runtime);
+        let handle = std::thread::spawn(move || worker(&bg));
+        let result = std::panic::catch_unwind(|| {
+            let incident = Incident::new(
+                Domain::Rtt,
+                Operation::ProbeOpen,
+                Reason::Unavailable,
+                Severity::Error,
+            );
+            let id = incident.id.to_string();
+            enqueue(
+                &runtime,
+                Level::Error,
+                "diagnostic",
+                Detail::Diagnostic(incident),
+            );
+            let wait_recent = |needle: &str| {
+                let until = Instant::now() + Duration::from_secs(3);
+                while !runtime
+                    .recent
+                    .lock()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .any(|line| line.contains(needle))
+                {
+                    assert!(
+                        Instant::now() < until,
+                        "live writer never confirmed {needle}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            wait_recent(&id);
+            let first = sizes(&path);
+            assert_eq!(first.len(), SEGMENTS);
+            assert!(first.iter().all(|&len| len > 0));
+            let critical_size = first.iter().sum::<u64>();
+            // Enqueue one low-priority event and no further events: a timer,
+            // not a subsequent Error, must synchronize it while writer lives.
+            enqueue(
+                &runtime,
+                Level::Trace,
+                "idle_visibility",
+                Detail::Static("-"),
+            );
+            wait_recent("idle_visibility");
+            assert!(sizes(&path).iter().sum::<u64>() > critical_size);
+            let text = log_text(&path);
+            assert!(text.contains(&format!("id={id} domain=rtt")));
+            assert!(text.contains("idle_visibility"));
+        });
+        runtime.closing.store(true, Relaxed);
+        runtime.wake.notify_all();
+        handle.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
