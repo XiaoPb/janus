@@ -27,7 +27,14 @@ impl Fixture {
             return failure("Client has no local grants");
         };
         let mask = owner.direct;
-        if matches!(name, "udp_open" | "modbus_tcp_open" | "modbus_rtu_open") {
+        if matches!(
+            name,
+            "udp_open"
+                | "modbus_tcp_open"
+                | "modbus_rtu_open"
+                | "modbus_tcp_write_open"
+                | "modbus_rtu_write_open"
+        ) {
             if !typed::allowed(self.resident.permissions, mask, name) {
                 return failure("Typed capability disabled");
             }
@@ -45,6 +52,33 @@ impl Fixture {
                 group,
                 target,
                 |_| Ok(None),
+            );
+        }
+        if typed::simulator_handles(name) {
+            let Some(remaining) = self
+                .resident
+                .grants
+                .as_ref()
+                .and_then(|g| g.lock().ok()?.trusted_remaining(client))
+            else {
+                return failure("Trust expired");
+            };
+            if !typed::allowed(self.resident.permissions, mask, name) {
+                return failure("Simulator capability disabled");
+            }
+            let owner = self
+                .resident
+                .clients
+                .iter_mut()
+                .find(|c| c.id == client)
+                .unwrap();
+            return typed::simulator_execute(
+                &mut owner.simulator,
+                &mut owner.simulator_generation,
+                &mut self.service,
+                name,
+                args.as_object().unwrap(),
+                Instant::now() + remaining,
             );
         }
         if matches!(
@@ -75,8 +109,12 @@ impl Fixture {
         else {
             return failure("Invalid device");
         };
-        let grants = self.resident.grants.clone().unwrap();
-        let active = || grants.lock().is_ok_and(|auth| auth.is_trusted(client));
+        let active = typed_active_guard(
+            self.resident.grants.clone(),
+            self.resident.binding_cycle.clone(),
+            client,
+            name == "modbus_prepare_write",
+        );
         let owner = self
             .resident
             .clients
@@ -267,6 +305,15 @@ fn denied(response: &Value) -> bool {
 
 #[test]
 fn http_two_owners_typed_modbus_udp_and_exact_revocation() {
+    http_two_owners_typed_modbus_udp_lifecycle(false);
+}
+
+#[test]
+fn http_two_owners_typed_modbus_udp_and_exact_wall_expiry_without_render() {
+    http_two_owners_typed_modbus_udp_lifecycle(true);
+}
+
+fn http_two_owners_typed_modbus_udp_lifecycle(fake_expiry: bool) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -280,6 +327,19 @@ fn http_two_owners_typed_modbus_udp_and_exact_revocation() {
             assert_eq!(auth.authorize(&format!("Bearer {}",token.expose()),now),Decision::FirstUse(id));
             assert!(auth.approve(id,now));
             assert!(auth.is_trusted(id), "fixture invitation not trusted");
+        }
+        // Keep both credentials valid for the actual local HTTP listener, but
+        // make A's exact scheduler expiry earlier than B's in fake-wall mode.
+        // No system clock change; only the background lifecycle receives fake time.
+        let approved=janus_core::time::try_unix_now_ms().unwrap()-1000;
+        let expiry=approved+15*24*60*60*1000;
+        if fake_expiry {
+            let records=auth.records().map(|record|{
+                let mut encoded=serde_json::to_value(record).unwrap();
+                encoded["approved_unix_ms"]=json!(approved+if record.id()==a {0} else {1000});
+                serde_json::from_value(encoded).unwrap()
+            }).collect();
+            auth=LocalAuth::from_records(records,now).unwrap();
         }
         let auth=Arc::new(Mutex::new(auth));
         let listener=Listener::bind(0).await.unwrap();
@@ -300,11 +360,11 @@ fn http_two_owners_typed_modbus_udp_and_exact_revocation() {
             }
         },done));
         let mut resident=Resident::default();
-        resident.permissions=Permissions{udp:true,modbus_read:true,..Level::Advanced.permissions()};
+        resident.permissions=Permissions{udp:true,modbus_read:true,modbus_write:true,modbus_simulator:true,..Level::Advanced.permissions()};
         resident.grants=Some(auth.clone());
         resident.admit_client(a);resident.admit_client(b);
         for owner in &mut resident.clients {
-            owner.direct=Direct::Receive.bit()|Direct::Send.bit()|Direct::Udp.bit()|Direct::ModbusRead.bit()|Direct::Tcp.bit();
+            owner.direct=Direct::Receive.bit()|Direct::Send.bit()|Direct::Udp.bit()|Direct::ModbusRead.bit()|Direct::Tcp.bit()|Direct::ModbusWrite.bit()|Direct::ModbusSimulator.bit();
         }
         let service=janus_services::AppService::with_mode(ServiceMode::Hardware);
         let events=service.subscribe(janus_services::EventFilter::all());
@@ -312,6 +372,87 @@ fn http_two_owners_typed_modbus_udp_and_exact_revocation() {
         let mut c1=HttpClient{addr,token:ta.expose().to_owned(),session:None};
         let mut c2=HttpClient{addr,token:tb.expose().to_owned(),session:None};
         c1.init(&mut fixture,&mut inbox).await;c2.init(&mut fixture,&mut inbox).await;
+        let sim=body(c1.call(&mut fixture,&mut inbox,"modbus_simulator_start",json!({})).await);
+        let sid=sim["simulator"].as_u64().unwrap();
+        assert_eq!(sim["allow_writes"],false);
+        let endpoint:SocketAddr=sim["endpoint"].as_str().unwrap().parse().unwrap();
+        assert!(endpoint.ip().is_loopback());
+        assert!(denied(&c2.call(&mut fixture,&mut inbox,"modbus_simulator_status",json!({"simulator":sid})).await));
+        assert!(denied(&c1.call(&mut fixture,&mut inbox,"modbus_simulator_start",json!({"allow_writes":true})).await));
+        assert!(denied(&c2.call(&mut fixture,&mut inbox,"modbus_simulator_stop",json!({"simulator":sid})).await));
+        let _=body(c1.call(&mut fixture,&mut inbox,"modbus_simulator_set_local",json!({"simulator":sid,"table":"holding_registers","address":0,"value":11})).await);
+        let opened=c1.open(&mut fixture,&mut inbox,"modbus_tcp_write_open",json!({"host":"127.0.0.1","port":endpoint.port()})).await;
+        let wd=opened["device"].as_u64().unwrap();
+        assert!(denied(&c1.call(&mut fixture,&mut inbox,"tcp_send",json!({"device":wd,"hex":"01"})).await));
+        let pending=body(c1.call(&mut fixture,&mut inbox,"modbus_prepare_write",json!({"device":wd,"unit":1,"function":6,"address":0,"values":[22]})).await);
+        let ticket=pending["ticket"].as_u64().unwrap();
+        assert!(denied(&c2.call(&mut fixture,&mut inbox,"modbus_write_status",json!({"device":wd,"ticket":ticket})).await));
+        assert!(denied(&c1.call(&mut fixture,&mut inbox,"modbus_confirm_write",json!({"device":wd,"ticket":ticket})).await));
+        let cells=body(c1.call(&mut fixture,&mut inbox,"modbus_simulator_page",json!({"simulator":sid,"table":"holding_registers","start":0,"count":1})).await);
+        assert_eq!(cells["values"],json!([11]));
+        fixture.service.modbus_simulator_set_network_writes(true).unwrap();
+        // Unrelated client's permission toggle changes the global binding cycle
+        // but cannot cancel A's exact long-lived write approval.
+        fixture.resident.editing=Some(b);
+        fixture.resident.toggle_direct(b,Direct::ModbusWrite);
+        assert!(fixture.service.modbus_remote_pending_writes().iter().any(|p|p.id==ticket));
+        fixture.service.modbus_confirm_remote_write(ticket).unwrap();
+        fixture.resident.toggle_direct(b,Direct::ModbusWrite);
+        let mut matched=false;
+        for _ in 0..100 {
+            let status=body(c1.call(&mut fixture,&mut inbox,"modbus_write_status",json!({"device":wd,"ticket":ticket})).await);
+            if status["phase"]=="matched"{matched=true;break}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(matched);
+        let cells=body(c1.call(&mut fixture,&mut inbox,"modbus_simulator_page",json!({"simulator":sid,"table":"holding_registers","start":0,"count":1})).await);
+        assert_eq!(cells["values"],json!([22]));
+        assert!(fixture.service.modbus_confirm_remote_write(ticket).is_err());
+        let read=body(c1.call(&mut fixture,&mut inbox,"modbus_read",json!({"device":wd,"unit":1,"function":3,"address":0,"quantity":1})).await);
+        let request=read["queued"].as_u64().unwrap();
+        let mut read_matched=false;
+        for _ in 0..100 {
+            let status=body(c1.call(&mut fixture,&mut inbox,"modbus_status",json!({"device":wd,"request_id":request})).await);
+            if status["phase"]=="matched" {read_matched=true;assert_eq!(status["reply"]["registers"],json!([22]));break}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(read_matched);
+        let prior=body(c1.call(&mut fixture,&mut inbox,"modbus_write_status",json!({"device":wd,"ticket":ticket})).await);
+        assert_eq!(prior["status"],"submitted");
+        assert_eq!(prior["phase"],"outcome_unknown");
+
+        // Table-driven FC05, FC0F and FC10 on the same actual TCP connection.
+        // The three fixtures include adjacent sentinel addresses so a partial or
+        // off-by-one update is caught by an exact readback of the whole region.
+        for (fc,table,values,before,after) in [
+            (5,"coils",json!([true]),json!([true,false,true]),json!([true,true,true])),
+            (15,"coils",json!([true,false,true]),json!([true,false,true,false,true]),json!([true,true,false,true,true])),
+            (16,"holding_registers",json!([0,65535,42]),json!([91,11,12,13,92]),json!([91,0,65535,42,92])),
+        ] {
+            let before_values=before.as_array().unwrap();
+            for (offset,value) in before_values.iter().enumerate() {
+                let _=body(c1.call(&mut fixture,&mut inbox,"modbus_simulator_set_local",json!({"simulator":sid,"table":table,"address":10+offset,"value":value})).await);
+            }
+            let prepared=body(c1.call(&mut fixture,&mut inbox,"modbus_prepare_write",json!({"device":wd,"unit":1,"function":fc,"address":11,"values":values})).await);
+            let id=prepared["ticket"].as_u64().unwrap();
+            let cells=body(c1.call(&mut fixture,&mut inbox,"modbus_simulator_page",json!({"simulator":sid,"table":table,"start":10,"count":before_values.len()})).await);
+            assert_eq!(cells["values"],before,"FC{fc} changed memory before confirmation");
+            fixture.service.modbus_confirm_remote_write(id).unwrap();
+            let mut matched=false;
+            for _ in 0..100 {
+                let status=body(c1.call(&mut fixture,&mut inbox,"modbus_write_status",json!({"device":wd,"ticket":id})).await);
+                if status["phase"]=="matched"{matched=true;break}
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(matched,"FC{fc} did not match");
+            let page=body(c1.call(&mut fixture,&mut inbox,"modbus_simulator_page",json!({"simulator":sid,"table":table,"start":10,"count":before_values.len()})).await);
+            assert_eq!(page["values"],after,"FC{fc} wrong exact region");
+            assert!(fixture.service.modbus_confirm_remote_write(id).is_err());
+        }
+        let cancelled=body(c1.call(&mut fixture,&mut inbox,"modbus_prepare_write",json!({"device":wd,"unit":1,"function":6,"address":0,"values":[33]})).await);
+        let cancelled=cancelled["ticket"].as_u64().unwrap();
+        let _=body(c1.call(&mut fixture,&mut inbox,"modbus_cancel_write",json!({"device":wd,"ticket":cancelled})).await);
+        assert!(fixture.service.modbus_confirm_remote_write(cancelled).is_err());
         let udp=UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let opened=c1.open(&mut fixture,&mut inbox,"udp_open",json!({"mode":"fixed_peer","bind":"127.0.0.1:0","peer":udp.local_addr().unwrap().to_string()})).await;
@@ -369,22 +510,38 @@ fn http_two_owners_typed_modbus_udp_and_exact_revocation() {
         assert!(denied(&c2.call(&mut fixture,&mut inbox,"tcp_send",json!({"device":md,"hex":"01"})).await));
 
         let preclaim=StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let pre=c1.open(&mut fixture,&mut inbox,"modbus_tcp_open",json!({"host":"127.0.0.1","port":preclaim.local_addr().unwrap().port()})).await;
+        let pre=c1.open(&mut fixture,&mut inbox,"modbus_tcp_write_open",json!({"host":"127.0.0.1","port":preclaim.local_addr().unwrap().port()})).await;
         let pre_id=pre["device"].as_u64().unwrap();
         let (mut silent,_)=preclaim.accept().unwrap();
         silent.set_nonblocking(true).unwrap();
         let key_a=fixture.resident.clients[0].devices.iter().find(|d|u64::from(d.id)==pre_id).unwrap().route.binding.unwrap();
         let key_b=fixture.resident.clients[1].devices.iter().find(|d|u64::from(d.id)==md).unwrap().route.binding.unwrap();
         assert!(fixture.service.is_typed_lua_session(key_a));
-        auth.lock().unwrap().revoke(a);
-        fixture.resident.expire_pending_connections();
-        assert!(!auth.lock().unwrap().is_trusted(a), "owner A still trusted after revoke");
+        let staged=body(c1.call(&mut fixture,&mut inbox,"modbus_prepare_write",json!({"device":pre_id,"unit":1,"function":6,"address":0,"values":[77]})).await);
+        let staged=staged["ticket"].as_u64().unwrap();
+        assert!(fixture.service.modbus_remote_pending_writes().iter().any(|p|p.id==staged));
+        if fake_expiry {
+            fixture.resident.expire_pending_connections_at(Some(expiry-1));
+            assert!(fixture.service.modbus_remote_pending_writes().iter().any(|p|p.id==staged));
+            fixture.resident.expire_pending_connections_at(Some(expiry));
+            assert!(!auth.lock().unwrap().is_trusted_at(a,Some(expiry)));
+            assert!(auth.lock().unwrap().is_trusted_at(b,Some(expiry)));
+        } else {
+            auth.lock().unwrap().revoke(a);
+            fixture.resident.expire_pending_connections();
+            assert!(!auth.lock().unwrap().is_trusted(a), "owner A still trusted after revoke");
+        }
+        assert!(fixture.service.modbus_confirm_remote_write(staged).is_err(),"retired ticket queued a write");
+        assert!(fixture.service.modbus_remote_pending_writes().iter().all(|p|p.id!=staged));
         let retired = fixture.resident.clients.iter().find(|c| c.id == a).unwrap();
+        assert!(retired.simulator.is_none());
         assert!(retired.profiles.is_empty() && retired.devices.is_empty(), "revoked owner routes remain");
         assert!(!fixture.resident.rpc.has_client_sessions(a), "revoked owner RPC session remains");
         assert!(fixture.service.live_session(key_b).is_some(), "foreign owner lost during revoke");
-        let (status,_,_)=c1.exchange(&mut fixture,&mut inbox,json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"modbus_read","arguments":{"device":pre_id,"unit":1,"function":1,"address":0,"quantity":1}}})).await;
-        assert_eq!(status,401,"revoked owner must not admit a new Modbus read");
+        if !fake_expiry {
+            let (status,_,_)=c1.exchange(&mut fixture,&mut inbox,json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"modbus_read","arguments":{"device":pre_id,"unit":1,"function":1,"address":0,"quantity":1}}})).await;
+            assert_eq!(status,401,"revoked owner must not admit a new Modbus read");
+        }
         // TCP reader shutdown can take its 2-second Windows IO timeout.
         // Match AppService's existing independent close fixture deadline.
         let close_deadline = Instant::now() + Duration::from_secs(5);
@@ -399,8 +556,21 @@ fn http_two_owners_typed_modbus_udp_and_exact_revocation() {
         silent.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(silent.read(&mut [0;1]).unwrap(),0,"preclaim must not emit bytes");
         assert!(denied(&c2.call(&mut fixture,&mut inbox,"modbus_status",json!({"device":pre_id,"request_id":1})).await));
-        let (status,_,_)=c1.exchange(&mut fixture,&mut inbox,json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await;
-        assert_eq!(status,401);
+        if !fake_expiry {
+            let (status,_,_)=c1.exchange(&mut fixture,&mut inbox,json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await;
+            assert_eq!(status,401);
+        }
+        // The simulator worker observes the revoked owner directly. This raw HTTP
+        // fixture has no GPUI background entity tick, so first prove actual
+        // listener shutdown without calling modbus_tick, then run the same
+        // periodic service retirement used by the real GUI/tray scheduler.
+        let sim_until=Instant::now()+Duration::from_secs(2);
+        while std::net::TcpStream::connect_timeout(&endpoint,Duration::from_millis(100)).is_ok() {
+            assert!(Instant::now()<sim_until,"retired simulator still accepting");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fixture.service.modbus_tick(Instant::now());
+        assert!(fixture.service.modbus_simulator_status().is_none());
 
         for function in [1,4] {
             let read=body(c2.call(&mut fixture,&mut inbox,"modbus_read",json!({"device":md,"unit":1,"function":function,"address":0,"quantity":1})).await);

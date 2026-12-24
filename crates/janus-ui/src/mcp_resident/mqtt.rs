@@ -278,13 +278,13 @@ pub(super) fn handles(name: &str) -> bool {
     )
 }
 
-pub(super) fn allows(global: Permissions, mask: u16) -> bool {
+pub(super) fn allows(global: Permissions, mask: u32) -> bool {
     global.connections
         && Direct::route_permissions(mask, global).receive
         && mask & Direct::Mqtt.bit() != 0
 }
 
-pub(super) fn tools(global: Permissions, mask: u16) -> Vec<Value> {
+pub(super) fn tools(global: Permissions, mask: u32) -> Vec<Value> {
     if !allows(global, mask) {
         return Vec::new();
     }

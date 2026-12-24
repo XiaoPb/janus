@@ -12,7 +12,7 @@ use std::{
 
 const FILE: &str = "mcp-resident-v1.json";
 const LIMIT: u64 = 32 * 1024;
-pub(super) const SCHEMA_VERSION: u8 = 1;
+pub(super) const SCHEMA_VERSION: u8 = 2;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
@@ -29,7 +29,7 @@ pub(super) struct Snapshot {
 #[serde(deny_unknown_fields)]
 pub(super) struct Client {
     pub record: TrustRecord,
-    pub direct: u16,
+    pub direct: u32,
 }
 
 impl Default for Snapshot {
@@ -80,13 +80,26 @@ impl Snapshot {
             return Err(invalid());
         }
         let mut result: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if result.schema_version == 0 {
-            result.schema_version = SCHEMA_VERSION;
-            result.permissions.udp = false;
-            result.permissions.modbus_read = false;
-            for client in &mut result.clients {
-                client.direct &= 0x3fff;
+        if matches!(result.schema_version, 0 | 1) {
+            // The original persisted mask was a u16. Do not accept a larger
+            // legacy value now that deserialization can represent new bits.
+            if result.clients.iter().any(|client| client.direct > 0xffff) {
+                return Err(invalid());
             }
+            // The old schema-zero all-bits value was valid. Preserve its
+            // historical migration (only first 14 scopes were defined).
+            if result.schema_version == 0 {
+                result.permissions.udp = false;
+                result.permissions.modbus_read = false;
+                for client in &mut result.clients {
+                    client.direct &= 0x3fff;
+                }
+            }
+            // A prior snapshot never grants either new capability, even if
+            // a newer field appears in a manipulated old version document.
+            result.permissions.modbus_write = false;
+            result.permissions.modbus_simulator = false;
+            result.schema_version = SCHEMA_VERSION;
         }
         result.auth()?;
         Ok(result)
@@ -229,6 +242,58 @@ mod tests {
         assert_eq!(migrated.schema_version, SCHEMA_VERSION);
         assert_eq!(migrated.clients[0].direct, 0x3fff);
         assert!(!migrated.permissions.udp && !migrated.permissions.modbus_read);
+        assert!(!migrated.permissions.modbus_write && !migrated.permissions.modbus_simulator);
+    }
+
+    #[test]
+    fn schema_one_retains_prior_bits_but_cannot_grant_write_or_simulator() {
+        let root = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut auth = LocalAuth::default();
+        let (id, token) = auth.issue(now).unwrap();
+        let header = format!("Bearer {}", token.expose());
+        assert_eq!(auth.authorize(&header, now), Decision::FirstUse(id));
+        assert!(auth.approve(id, now));
+        let record = auth.records().next().unwrap();
+        let path = root.path().join(FILE);
+        let mut old = serde_json::json!({
+            "schema_version":1,
+            "enabled":true,
+            "permissions":{"receive":true,"send":true,"serial_lines":true,"connections":true,
+                "udp":true,"modbus_read":true,"modbus_write":true,"modbus_simulator":true},
+            "clients":[{"record":record,"direct":65535}]
+        });
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (store, mut migrated) = Store::open(root.path().to_path_buf()).unwrap();
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+        assert!(migrated.permissions.udp && migrated.permissions.modbus_read);
+        assert!(!migrated.permissions.modbus_write && !migrated.permissions.modbus_simulator);
+        assert_eq!(migrated.clients[0].direct, 0xffff);
+        assert_eq!(
+            migrated.auth().unwrap().authorize(&header, now),
+            Decision::Trusted(id)
+        );
+        // A deliberate new-version grant can persist independently.
+        migrated.permissions.modbus_write = true;
+        migrated.clients[0].direct |= Direct::ModbusWrite.bit();
+        store.write(&migrated).unwrap();
+        drop(store);
+        let restored = Snapshot::read(root.path()).unwrap();
+        assert!(restored.permissions.modbus_write);
+        assert!(!restored.permissions.modbus_simulator);
+        assert_ne!(restored.clients[0].direct & Direct::ModbusWrite.bit(), 0);
+        assert_eq!(
+            restored.clients[0].direct & Direct::ModbusSimulator.bit(),
+            0
+        );
+        // Both earlier versions had a u16 on disk: out-of-range values fail
+        // closed rather than accidentally introducing new grants via migration.
+        for version in [0, 1] {
+            old["schema_version"] = version.into();
+            old["clients"][0]["direct"] = (0xffff | Direct::ModbusWrite.bit()).into();
+            fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+            assert!(Snapshot::read(root.path()).is_err());
+        }
     }
 
     #[test]

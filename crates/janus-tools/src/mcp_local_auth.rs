@@ -272,6 +272,23 @@ impl LocalAuth {
         })
     }
 
+    /// Remaining duration of this exact current trust record. Callers can pin a
+    /// monotonic resource deadline; renewing trust never extends such a lease.
+    pub fn trusted_remaining(&self, id: ClientId) -> Option<Duration> {
+        let now = unix_ms()?;
+        let record = self
+            .grants
+            .iter()
+            .find(|g| g.id == id && g.state == State::Trusted)?
+            .saved
+            .as_ref()?;
+        let elapsed = now.checked_sub(record.approved_unix_ms)?;
+        TRUST_MILLIS
+            .checked_sub(elapsed)
+            .filter(|n| *n > 0)
+            .map(Duration::from_millis)
+    }
+
     pub fn pending_approval(&self, id: ClientId, now: Instant) -> bool {
         self.approval_ticket(id, now).is_some()
     }

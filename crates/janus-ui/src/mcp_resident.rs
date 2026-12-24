@@ -73,6 +73,7 @@ enum Scope {
     },
     Modbus {
         mode: janus_services::ModbusMode,
+        writable: bool,
     },
     Rtt {
         writable: bool,
@@ -148,6 +149,8 @@ enum Capability {
     Connections,
     Udp,
     ModbusRead,
+    ModbusWrite,
+    ModbusSimulator,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +163,10 @@ struct Permissions {
     udp: bool,
     #[serde(default)]
     modbus_read: bool,
+    #[serde(default)]
+    modbus_write: bool,
+    #[serde(default)]
+    modbus_simulator: bool,
 }
 impl Permissions {
     fn allows(self, tool: &str) -> bool {
@@ -179,6 +186,14 @@ impl Permissions {
             "modbus_read" | "modbus_status" => {
                 self.connections && self.modbus_read && self.receive && self.send
             }
+            "modbus_prepare_write" | "modbus_write_status" | "modbus_cancel_write" => {
+                self.connections && self.modbus_write && self.receive && self.send
+            }
+            "modbus_simulator_start"
+            | "modbus_simulator_status"
+            | "modbus_simulator_page"
+            | "modbus_simulator_set_local"
+            | "modbus_simulator_stop" => self.connections && self.modbus_simulator,
             _ => false,
         }
     }
@@ -190,6 +205,8 @@ impl Permissions {
             Capability::Connections => self.connections,
             Capability::Udp => self.udp,
             Capability::ModbusRead => self.modbus_read,
+            Capability::ModbusWrite => self.modbus_write,
+            Capability::ModbusSimulator => self.modbus_simulator,
         }
     }
     fn set(&mut self, capability: Capability, enabled: bool) {
@@ -200,6 +217,8 @@ impl Permissions {
             Capability::Connections => self.connections = enabled,
             Capability::Udp => self.udp = enabled,
             Capability::ModbusRead => self.modbus_read = enabled,
+            Capability::ModbusWrite => self.modbus_write = enabled,
+            Capability::ModbusSimulator => self.modbus_simulator = enabled,
         }
     }
 }
@@ -227,6 +246,8 @@ impl Level {
             serial_lines: self == Self::Advanced,
             udp: false,
             modbus_read: false,
+            modbus_write: false,
+            modbus_simulator: false,
         }
     }
 
@@ -286,10 +307,12 @@ enum Direct {
     Rtt,
     Udp,
     ModbusRead,
+    ModbusWrite,
+    ModbusSimulator,
 }
 
 impl Direct {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::SerialDiscovery,
         Self::Uart,
         Self::BleDiscovery,
@@ -306,9 +329,11 @@ impl Direct {
         Self::Rtt,
         Self::Udp,
         Self::ModbusRead,
+        Self::ModbusWrite,
+        Self::ModbusSimulator,
     ];
 
-    const fn bit(self) -> u16 {
+    const fn bit(self) -> u32 {
         1 << self as u8
     }
 
@@ -346,15 +371,21 @@ impl Direct {
             (Self::Udp, true) => "UDP datagrams",
             (Self::ModbusRead, false) => "Modbus 只读查询",
             (Self::ModbusRead, true) => "Modbus read-only requests",
+            (Self::ModbusWrite, false) => "Modbus 写入（逐次确认）",
+            (Self::ModbusWrite, true) => "Modbus writes (confirm each)",
+            (Self::ModbusSimulator, false) => "Modbus 本地模拟器",
+            (Self::ModbusSimulator, true) => "Modbus local simulator",
         }
     }
 
-    fn route_permissions(mask: u16, mut global: Permissions) -> Permissions {
+    fn route_permissions(mask: u32, mut global: Permissions) -> Permissions {
         global.receive &= mask & Self::Receive.bit() != 0;
         global.send &= mask & Self::Send.bit() != 0;
         global.serial_lines &= mask & Self::Lines.bit() != 0;
         global.udp &= mask & Self::Udp.bit() != 0;
         global.modbus_read &= mask & Self::ModbusRead.bit() != 0;
+        global.modbus_write &= mask & Self::ModbusWrite.bit() != 0;
+        global.modbus_simulator &= mask & Self::ModbusSimulator.bit() != 0;
         global
     }
 
@@ -369,6 +400,7 @@ impl Direct {
             "rtt_discover" | "rtt_attach" => Self::Rtt,
             "udp_open" => Self::Udp,
             "modbus_rtu_open" | "modbus_tcp_open" => Self::ModbusRead,
+            "modbus_rtu_write_open" | "modbus_tcp_write_open" => Self::ModbusWrite,
             _ => return None,
         })
     }
@@ -400,10 +432,12 @@ struct TrustedClient {
     number: usize,
     devices: Vec<DeviceGrant>,
     profiles: Vec<connection::Profile>,
-    direct: u16,
+    direct: u32,
     scan: Option<DirectScan>,
     inspect: Option<DirectInspect>,
     mqtt_login: Option<Arc<LocalMqttLogin>>,
+    simulator: Option<typed::SimulatorLease>,
+    simulator_generation: u64,
 }
 
 impl TrustedClient {
@@ -431,6 +465,9 @@ impl TrustedClient {
     }
 
     fn retire_special_on_permission_loss(&mut self, before: Permissions, after: Permissions) {
+        if !after.connections || !after.modbus_simulator {
+            self.simulator = None;
+        }
         let mut retired = Vec::new();
         self.profiles.retain(|profile| {
             let stop = match &profile.target {
@@ -440,8 +477,16 @@ impl TrustedClient {
                         || (before.receive && !after.receive)
                         || (config.peer.is_some() && before.send && !after.send)
                 }
-                connection::Target::ModbusUart(_) | connection::Target::ModbusTcp(..) => {
-                    !after.connections || !after.modbus_read || !after.receive || !after.send
+                connection::Target::ModbusUart(_, writable)
+                | connection::Target::ModbusTcp(_, _, _, writable) => {
+                    !after.connections
+                        || (if *writable {
+                            !after.modbus_write
+                        } else {
+                            !after.modbus_read
+                        })
+                        || !after.receive
+                        || !after.send
                 }
                 _ => false,
             };
@@ -567,6 +612,7 @@ impl Resident {
             client.scan = None;
             client.inspect = None;
             client.mqtt_login = None;
+            client.simulator = None;
         }
         self.binding_cycle.fetch_add(1, Ordering::AcqRel);
     }
@@ -626,6 +672,8 @@ impl Resident {
             scan: None,
             inspect: None,
             mqtt_login: None,
+            simulator: None,
+            simulator_generation: 0,
         });
         if self.editing.is_none() {
             self.editing = Some(id);
@@ -800,6 +848,7 @@ impl Resident {
                             || client.scan.is_some()
                             || client.inspect.is_some()
                             || client.mqtt_login.is_some()
+                            || client.simulator.is_some()
                             || self.rpc.has_client_sessions(client.id);
                         active
                             && !auth
@@ -987,7 +1036,7 @@ fn tools(permissions: Permissions) -> Value {
     tools_for(permissions, 0)
 }
 
-fn tools_for(permissions: Permissions, direct: u16) -> Value {
+fn tools_for(permissions: Permissions, direct: u32) -> Value {
     let object = || json!({"type":"object","additionalProperties":false});
     let mut definitions = json!([
         {"name":"uart_status","description":"Read counters for the locally selected live UART session.", "inputSchema":object()},
@@ -1068,7 +1117,7 @@ fn tools_for(permissions: Permissions, direct: u16) -> Value {
     }
     Value::Array(definitions)
 }
-fn direct_tools(mask: u16) -> Vec<Value> {
+fn direct_tools(mask: u32) -> Vec<Value> {
     let string = || json!({"type":"string"});
     let number = |min: u64, max: u64| json!({"type":"integer","minimum":min,"maximum":max});
     let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
@@ -1213,7 +1262,11 @@ fn execute_direct(
     let optional = |key, max| direct_string(args, key, Some(""), max);
     let allow_public = owner.direct & Direct::Public.bit() != 0;
     let target = match method {
-        "udp_open" | "modbus_rtu_open" | "modbus_tcp_open" => {
+        "udp_open"
+        | "modbus_rtu_open"
+        | "modbus_tcp_open"
+        | "modbus_rtu_write_open"
+        | "modbus_tcp_write_open" => {
             if !typed::allowed(resident.permissions, owner.direct, method) {
                 return failure("Typed connection capability disabled");
             }
@@ -1226,7 +1279,7 @@ fn execute_direct(
             {
                 return failure("UDP receive capability disabled");
             }
-            if let connection::Target::ModbusUart(params) = &target {
+            if let connection::Target::ModbusUart(params, _) = &target {
                 if !app
                     .service
                     .scan_serial_checked()
@@ -1845,11 +1898,58 @@ fn select_device(devices: &mut [DeviceGrant], requested: Option<u32>) -> Option<
     }
 }
 
+/// Synchronous operations preserve the resident's existing global dispatch
+/// generation. A write preview lives beyond its call, and must not inherit a
+/// global generation invalidated by unrelated owners. Its additional exact
+/// authority is the private TypedPermit: capability loss, close, renewal,
+/// expiry and listener shutdown drop/retire that owner's profile/job before
+/// final L0 admission. Trust is rechecked here at actual admission as well.
+fn typed_active_guard(
+    grants: Option<Grants>,
+    cycle: Arc<AtomicU64>,
+    client: ClientId,
+    write_preview: bool,
+) -> impl Fn() -> bool + Send + Sync + 'static {
+    let expected = cycle.load(Ordering::Acquire);
+    move || {
+        (write_preview || cycle.load(Ordering::Acquire) == expected)
+            && grants
+                .as_ref()
+                .is_some_and(|g| g.lock().is_ok_and(|auth| auth.is_trusted(client)))
+    }
+}
+
 fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) -> Value {
     if let Some(group) = Direct::tool(method) {
         return execute_direct(app, client, group, method, args);
     }
     let resident = &mut app.preferences.mcp_resident;
+    if typed::simulator_handles(method) {
+        let Some(remaining) = resident
+            .grants
+            .as_ref()
+            .and_then(|g| g.lock().ok()?.trusted_remaining(client))
+        else {
+            return failure("Client trust expired");
+        };
+        let Some(owner) = resident.clients.iter_mut().find(|c| c.id == client) else {
+            return failure("Client has no local grants");
+        };
+        if !typed::allowed(resident.permissions, owner.direct, method) {
+            return failure("Simulator capability disabled");
+        }
+        let Some(args) = args.as_object() else {
+            return failure("Invalid arguments");
+        };
+        return typed::simulator_execute(
+            &mut owner.simulator,
+            &mut owner.simulator_generation,
+            &mut app.service,
+            method,
+            args,
+            Instant::now() + remaining,
+        );
+    }
     if matches!(method, "rtt_status" | "rtt_read" | "rtt_send" | "rtt_poll")
         && !resident.permissions.connections
     {
@@ -1924,15 +2024,12 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
             |target| target.reserve(&mut app.devices_ui),
         );
     }
-    let grants = resident.grants.clone();
-    let cycle = resident.binding_cycle.clone();
-    let expected_cycle = cycle.load(Ordering::Acquire);
-    let active = || {
-        cycle.load(Ordering::Acquire) == expected_cycle
-            && grants
-                .as_ref()
-                .is_some_and(|g| g.lock().is_ok_and(|auth| auth.is_trusted(client)))
-    };
+    let active = typed_active_guard(
+        resident.grants.clone(),
+        resident.binding_cycle.clone(),
+        client,
+        method == "modbus_prepare_write",
+    );
     let Some(client_state) = resident.clients.iter_mut().find(|c| c.id == client) else {
         return failure("Client has no local grants");
     };
@@ -1956,7 +2053,14 @@ fn execute(app: &mut JanusApp, client: ClientId, method: &str, mut args: Value) 
                 if !p.connections
                     || match state.scope {
                         Scope::Udp { .. } => !p.udp || !(p.receive || p.send),
-                        Scope::Modbus { .. } => !p.modbus_read || !p.receive || !p.send,
+                        Scope::Modbus { writable, .. } => {
+                            (if writable {
+                                !p.modbus_write
+                            } else {
+                                !p.modbus_read
+                            }) || !p.receive
+                                || !p.send
+                        }
                         _ => false,
                     }
                 {
@@ -2078,7 +2182,7 @@ fn typed_for_device(
     client: ClientId,
     method: &str,
     args: &serde_json::Map<String, Value>,
-    active: impl Fn() -> bool,
+    active: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Value {
     let Some(job) = profiles.iter().filter_map(|p| p.job.as_ref()).find(|job| {
         job.handle
@@ -2941,6 +3045,16 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             Capability::ModbusRead,
             w("Modbus 只读查询", "Modbus read-only requests"),
         ),
+        (
+            6,
+            Capability::ModbusWrite,
+            w("Modbus 写入（逐次确认）", "Modbus writes (confirm each)"),
+        ),
+        (
+            7,
+            Capability::ModbusSimulator,
+            w("Modbus 本地模拟器", "Modbus local simulator"),
+        ),
     ] {
         capabilities = capabilities.child(
             permission_row(label).child(
@@ -3353,8 +3467,11 @@ mod tests {
             "modbus_tcp_open",
             "modbus_read",
             "modbus_status",
+            "modbus_tcp_write_open",
+            "modbus_prepare_write",
+            "modbus_simulator_start",
         ] {
-            assert!(!has(all, u16::MAX, name));
+            assert!(!has(all, u32::from(u16::MAX), name));
         }
         let custom = Permissions {
             udp: true,
@@ -3383,6 +3500,33 @@ mod tests {
             Direct::ModbusRead.bit() | Direct::Receive.bit(),
             "modbus_read"
         ));
+        let opted = Permissions {
+            modbus_write: true,
+            modbus_simulator: true,
+            ..all
+        };
+        assert!(!has(opted, 0xffff, "modbus_prepare_write"));
+        assert!(!has(opted, 0xffff, "modbus_simulator_start"));
+        assert!(has(
+            opted,
+            Direct::ModbusWrite.bit() | Direct::Send.bit() | Direct::Receive.bit(),
+            "modbus_prepare_write"
+        ));
+        assert!(!has(
+            opted,
+            Direct::ModbusWrite.bit() | Direct::Send.bit(),
+            "modbus_prepare_write"
+        ));
+        assert!(has(
+            opted,
+            Direct::ModbusSimulator.bit(),
+            "modbus_simulator_start"
+        ));
+        assert!(!has(
+            opted,
+            Direct::ModbusWrite.bit(),
+            "modbus_simulator_start"
+        ));
     }
 
     #[test]
@@ -3392,9 +3536,11 @@ mod tests {
             Permissions {
                 udp: true,
                 modbus_read: true,
+                modbus_write: true,
+                modbus_simulator: true,
                 ..Level::Advanced.permissions()
             },
-            u16::MAX,
+            Direct::ALL.into_iter().fold(0, |mask, d| mask | d.bit()),
         );
         let expected: BTreeMap<_, _> = catalog
             .as_array()

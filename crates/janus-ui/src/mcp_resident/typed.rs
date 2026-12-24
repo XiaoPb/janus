@@ -11,31 +11,51 @@ const MAX_DATAGRAMS: usize = 16;
 pub(super) fn handles(method: &str) -> bool {
     matches!(
         method,
-        "udp_status" | "udp_read" | "udp_send" | "udp_poll" | "modbus_read" | "modbus_status"
+        "udp_status"
+            | "udp_read"
+            | "udp_send"
+            | "udp_poll"
+            | "modbus_read"
+            | "modbus_status"
+            | "modbus_prepare_write"
+            | "modbus_write_status"
+            | "modbus_cancel_write"
     )
 }
 
-pub(super) fn allowed(perms: Permissions, mask: u16, method: &str) -> bool {
+pub(super) fn allowed(perms: Permissions, mask: u32, method: &str) -> bool {
     let p = Direct::route_permissions(mask, perms);
     match method {
         "udp_open" => p.connections && p.udp && (p.receive || p.send),
         "modbus_rtu_open" | "modbus_tcp_open" => {
             p.connections && p.modbus_read && p.receive && p.send
         }
+        "modbus_rtu_write_open" | "modbus_tcp_write_open" => {
+            p.connections && p.modbus_write && p.receive && p.send
+        }
         _ => p.allows(method),
     }
 }
 
-pub(super) fn tools(permissions: Permissions, mask: u16) -> Vec<Value> {
+pub(super) fn tools(permissions: Permissions, mask: u32) -> Vec<Value> {
     let number = |min: u64, max: u64| json!({"type":"integer","minimum":min,"maximum":max});
     let string = || json!({"type":"string"});
     let device = || number(1, u32::MAX.into());
     let request = || number(1, 9_007_199_254_740_991);
     let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
-        json!({
+        let mut result = json!({
             "name":name,"description":description,
             "inputSchema":{"type":"object","additionalProperties":false,"required":required,"properties":properties}
-        })
+        });
+        if name == "modbus_prepare_write" {
+            result["inputSchema"]["oneOf"] = json!([
+                {"properties":{"function":{"const":5},"values":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"boolean"}}}},
+                {"properties":{"function":{"const":6},"values":{"type":"array","minItems":1,"maxItems":1,"items":number(0,65535)}}},
+                {"properties":{"function":{"const":15},"values":{"type":"array","minItems":1,"maxItems":1968,"items":{"type":"boolean"}}}},
+                {"properties":{"function":{"const":16},"values":{"type":"array","minItems":1,"maxItems":123,"items":number(0,65535)}}}
+            ]);
+        }
+        result
     };
     [
         tool("udp_open", "Open a dedicated fixed-peer UDP session, or an exact loopback receive-only socket. No dynamic destination.", &["mode","bind"], json!({
@@ -52,11 +72,178 @@ pub(super) fn tools(permissions: Permissions, mask: u16) -> Vec<Value> {
             "stop_bits":number(1,2),"flow_control":{"enum":["none","rts_cts"]}
         })),
         tool("modbus_tcp_open", "Open a dedicated Modbus TCP read-only connection.", &["host","port"], json!({"host":string(),"port":number(1,65535)})),
+        tool("modbus_rtu_write_open", "Open an explicit Modbus RTU write-capable lease; every write requires local operator confirmation.", &["port"], json!({
+            "port":string(),"baud_rate":number(1,4_000_000),"data_bits":{"type":"integer","const":8},"parity":{"enum":["none","even","odd"]},
+            "stop_bits":number(1,2),"flow_control":{"enum":["none","rts_cts"]}
+        })),
+        tool("modbus_tcp_write_open", "Open an explicit Modbus TCP write-capable lease; every write requires local operator confirmation.", &["host","port"], json!({"host":string(),"port":number(1,65535)})),
+        tool("modbus_prepare_write", "Prepare an immutable single Modbus FC5/6/15/16 write for local operator confirmation. No automatic retry or remote confirmation.", &["device","unit","function","address","values"], json!({
+            "device":device(),"unit":{"type":"integer","anyOf":[{"minimum":1,"maximum":247},{"const":255}]},"function":{"enum":[5,6,15,16]},"address":number(0,65535),"values":{"type":"array","minItems":1,"maxItems":1968,"items":{"anyOf":[{"type":"boolean"},number(0,65535)]}},"timeout_ms":number(1,60000)
+        })),
+        tool("modbus_write_status", "Poll the exact write approval ticket; submitted does not mean the device applied it.", &["device","ticket"], json!({"device":device(),"ticket":request()})),
+        tool("modbus_cancel_write", "Cancel an unsubmitted write approval ticket; cannot retract an admitted write.", &["device","ticket"], json!({"device":device(),"ticket":request()})),
+        tool("modbus_simulator_start", "Start an owner-only loopback memory Modbus simulator. Network writes disabled; only local operator can enable.", &[], json!({"unit":number(1,247),"table_size":number(1,4096),"port":number(0,65535)})),
+        tool("modbus_simulator_status", "Get the exact owned simulator status.", &["simulator"], json!({"simulator":request()})),
+        tool("modbus_simulator_page", "Read up to 256 cells in an owned simulator memory table.", &["simulator","table","start","count"], json!({"simulator":request(),"table":{"enum":["coils","discrete_inputs","holding_registers","input_registers"]},"start":number(0,4095),"count":number(1,256)})),
+        tool("modbus_simulator_set_local", "Set one cell in owned simulator memory only; not a device write.", &["simulator","table","address","value"], json!({"simulator":request(),"table":{"enum":["coils","discrete_inputs","holding_registers","input_registers"]},"address":number(0,4095),"value":{"anyOf":[{"type":"boolean"},number(0,65535)]}})),
+        tool("modbus_simulator_stop", "Stop only the exact simulator owned by this client.", &["simulator"], json!({"simulator":request()})),
         tool("modbus_read", "Queue a single function 1–4 read on this dedicated Modbus session. No writes or automatic retry.", &["device","unit","function","address","quantity"], json!({
             "device":device(),"unit":{"type":"integer","anyOf":[{"minimum":1,"maximum":247},{"const":255}],"description":"255 is TCP only"},"function":{"enum":[1,2,3,4]},"address":number(0,65535),"quantity":{"type":"integer","minimum":1,"maximum":2000,"description":"FC1/2: 1-2000 bits; FC3/4: 1-125 registers"},"timeout_ms":number(1,60000)
         })),
         tool("modbus_status", "Poll the exact read request on this dedicated Modbus session.", &["device","request_id"], json!({"device":device(),"request_id":request()})),
     ].into_iter().filter(|t| allowed(permissions, mask, t["name"].as_str().unwrap_or_default())).collect()
+}
+
+pub(super) fn simulator_handles(method: &str) -> bool {
+    matches!(
+        method,
+        "modbus_simulator_start"
+            | "modbus_simulator_status"
+            | "modbus_simulator_page"
+            | "modbus_simulator_set_local"
+            | "modbus_simulator_stop"
+    )
+}
+pub(super) struct SimulatorLease {
+    id: u64,
+    owner: janus_services::ModbusSimulatorOwner,
+}
+impl Drop for SimulatorLease {
+    fn drop(&mut self) {
+        self.owner.revoke();
+    }
+}
+fn simulator_status(id: u64, s: janus_services::ModbusSimulatorStatus) -> Value {
+    output(
+        json!({"simulator":id,"endpoint":s.endpoint.to_string(),"unit":s.config.unit_id,"table_size":s.config.table_size,"allow_writes":s.config.allow_writes,"running":s.stats.running,"active_clients":s.stats.active_clients,"accepted_clients":s.stats.accepted_clients,"rejected_clients":s.stats.rejected_clients,"requests":s.stats.requests,"exceptions":s.stats.exceptions,"writes":s.stats.writes}),
+    )
+}
+pub(super) fn simulator_execute(
+    slot: &mut Option<SimulatorLease>,
+    generation: &mut u64,
+    app: &mut janus_services::AppService,
+    method: &str,
+    args: &Args,
+    deadline: Instant,
+) -> Value {
+    use janus_services::{
+        ModbusSimulatorConfig, ModbusSimulatorOwner, ModbusSimulatorTable as Table,
+        ModbusSimulatorValue as Cell,
+    };
+    let only = |keys: &[&str]| args.keys().all(|k| keys.contains(&k.as_str()));
+    if method == "modbus_simulator_start" {
+        if !only(&["unit", "table_size", "port"]) {
+            return failure("Invalid simulator arguments");
+        }
+        if let Some(existing) = slot.as_ref() {
+            if app.owned_modbus_simulator_status(&existing.owner).is_ok() {
+                return failure("Simulator already started");
+            }
+            *slot = None;
+        }
+        let Some(unit) =
+            direct_number::<u8>(args, "unit", Some(1)).filter(|v| (1..=247).contains(v))
+        else {
+            return failure("Invalid unit");
+        };
+        let Some(table_size) =
+            direct_number::<u16>(args, "table_size", Some(256)).filter(|v| (1..=4096).contains(v))
+        else {
+            return failure("Invalid table size");
+        };
+        let Some(port) = direct_number::<u16>(args, "port", Some(0)) else {
+            return failure("Invalid port");
+        };
+        let Some(id) = generation
+            .checked_add(1)
+            .filter(|id| *id <= 9_007_199_254_740_991)
+        else {
+            return failure("Simulator ID exhausted");
+        };
+        let owner = ModbusSimulatorOwner::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deadline,
+        );
+        let config = ModbusSimulatorConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], port)),
+            unit_id: unit,
+            table_size,
+            allow_writes: false,
+        };
+        return match app.owned_modbus_simulator_start(&owner, config) {
+            Ok(status) => {
+                *generation = id;
+                *slot = Some(SimulatorLease { id, owner });
+                simulator_status(id, status)
+            }
+            Err(_) => failure("Simulator start rejected"),
+        };
+    }
+    let Some(lease) = slot
+        .as_ref()
+        .filter(|l| args.get("simulator").and_then(Value::as_u64) == Some(l.id))
+    else {
+        return failure("Simulator not owned or stale handle");
+    };
+    let table = || {
+        Some(match args.get("table")?.as_str()? {
+            "coils" => Table::Coils,
+            "discrete_inputs" => Table::DiscreteInputs,
+            "holding_registers" => Table::HoldingRegisters,
+            "input_registers" => Table::InputRegisters,
+            _ => return None,
+        })
+    };
+    match method {
+        "modbus_simulator_status" if only(&["simulator"]) => app
+            .owned_modbus_simulator_status(&lease.owner)
+            .map(|s| simulator_status(lease.id, s))
+            .unwrap_or_else(|_| failure("Simulator unavailable")),
+        "modbus_simulator_stop" if only(&["simulator"]) => {
+            match app.owned_modbus_simulator_stop(&lease.owner) {
+                Ok(()) => {
+                    *slot = None;
+                    output(json!({"status":"stopped"}))
+                }
+                Err(_) => failure("Simulator stop rejected"),
+            }
+        }
+        "modbus_simulator_page" if only(&["simulator", "table", "start", "count"]) => {
+            let Some((table, start, count)) = table()
+                .zip(direct_number::<u16>(args, "start", None))
+                .zip(direct_number::<u16>(args, "count", None))
+                .map(|((a, b), c)| (a, b, c))
+            else {
+                return failure("Invalid page");
+            };
+            match app.owned_modbus_simulator_page(&lease.owner, table, start, count) {
+                Ok(values) => output(
+                    json!({"values":values.into_iter().map(|v|match v {Cell::Bit(v)=>json!(v),Cell::Register(v)=>json!(v)}).collect::<Vec<_>>()}),
+                ),
+                Err(_) => failure("Simulator page rejected"),
+            }
+        }
+        "modbus_simulator_set_local" if only(&["simulator", "table", "address", "value"]) => {
+            let Some((table, address)) = table().zip(direct_number::<u16>(args, "address", None))
+            else {
+                return failure("Invalid cell");
+            };
+            let Some(value) = args.get("value").and_then(|v| match table {
+                Table::Coils | Table::DiscreteInputs => v.as_bool().map(Cell::Bit),
+                _ => v
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .map(Cell::Register),
+            }) else {
+                return failure("Invalid value");
+            };
+            match app.owned_modbus_simulator_set_local(&lease.owner, table, address, value) {
+                Ok(()) => output(json!({"status":"updated"})),
+                Err(_) => failure("Simulator cell rejected"),
+            }
+        }
+        _ => failure("Invalid simulator arguments"),
+    }
 }
 
 type Args = serde_json::Map<String, Value>;
@@ -112,7 +299,7 @@ pub(super) fn target(
             config.validate().map_err(|_| "Invalid UDP configuration")?;
             Ok(connection::Target::Udp(config, scope))
         }
-        "modbus_rtu_open"
+        "modbus_rtu_open" | "modbus_rtu_write_open"
             if only(&[
                 "port",
                 "baud_rate",
@@ -131,16 +318,24 @@ pub(super) fn target(
             {
                 return Err("Invalid Modbus RTU serial parameters");
             }
-            Ok(connection::Target::ModbusUart(serial))
+            Ok(connection::Target::ModbusUart(
+                serial,
+                method == "modbus_rtu_write_open",
+            ))
         }
-        "modbus_tcp_open" if only(&["host", "port"]) => {
+        "modbus_tcp_open" | "modbus_tcp_write_open" if only(&["host", "port"]) => {
             let (host, scope) = direct_string(args, "host", None, 253)
                 .and_then(|host| connection::direct_host(host, allow_public))
                 .ok_or("Use a permitted TCP host or address")?;
             let port = direct_number::<u16>(args, "port", None)
                 .filter(|p| *p != 0)
                 .ok_or("Invalid TCP port")?;
-            Ok(connection::Target::ModbusTcp(host, port, scope))
+            Ok(connection::Target::ModbusTcp(
+                host,
+                port,
+                scope,
+                method == "modbus_tcp_write_open",
+            ))
         }
         _ => Err("Invalid typed connection arguments"),
     }
@@ -211,6 +406,45 @@ fn parse_read(args: &Args, mode: Mode) -> Option<(ReadRequest, u64)> {
     Some((request, timeout))
 }
 
+fn parse_write(args: &Args, mode: Mode) -> Option<(janus_services::ModbusWriteRequest, u64)> {
+    use janus_services::{ModbusWriteRequest, ModbusWriteValues::*};
+    if !args.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "unit" | "function" | "address" | "values" | "timeout_ms"
+        )
+    }) {
+        return None;
+    }
+    let values = args.get("values")?.as_array()?;
+    let function = direct_number::<u8>(args, "function", None)?;
+    let register = |v: &Value| u16::try_from(v.as_u64()?).ok();
+    let values = match (function, values.len()) {
+        (5, 1) => SingleCoil(values[0].as_bool()?),
+        (6, 1) => SingleRegister(register(&values[0])?),
+        (15, 1..=1968) => MultipleCoils(
+            values
+                .iter()
+                .map(Value::as_bool)
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        (16, 1..=123) => {
+            MultipleRegisters(values.iter().map(register).collect::<Option<Vec<_>>>()?)
+        }
+        _ => return None,
+    };
+    let request = ModbusWriteRequest {
+        unit: direct_number(args, "unit", None)?,
+        address: direct_number(args, "address", None)?,
+        values,
+    };
+    request.validate(mode).ok()?;
+    Some((
+        request,
+        direct_number(args, "timeout_ms", Some(1000_u64)).filter(|n| (1..=60_000).contains(n))?,
+    ))
+}
+
 pub(super) fn execute(
     state: &mut RouteState,
     job: &connection::Job,
@@ -218,7 +452,7 @@ pub(super) fn execute(
     client: ClientId,
     method: &str,
     args: &Args,
-    active: impl Fn() -> bool,
+    active: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Value {
     if !active()
         || !state.owned
@@ -299,13 +533,76 @@ pub(super) fn execute(
             };
             output(json!({"status":p.state}))
         }
-        (Scope::Modbus { mode }, "modbus_read") => {
+        (Scope::Modbus { mode, .. }, "modbus_read") => {
             let Some((request, timeout)) = parse_read(args, *mode) else {
                 return failure("Invalid Modbus read request");
             };
             match job.modbus_read(app, request, timeout, &active) {
                 Ok(id) => output(json!({"queued":id})),
                 Err(_) => failure("Modbus request rejected"),
+            }
+        }
+        (
+            Scope::Modbus {
+                mode,
+                writable: true,
+            },
+            "modbus_prepare_write",
+        ) => {
+            let Some((request, timeout)) = parse_write(args, *mode) else {
+                return failure("Invalid Modbus write request");
+            };
+            match job.modbus_prepare_write(app, request, timeout, active) {
+                Ok(preview) => {
+                    output(json!({"ticket":preview.id,"status":"pending_local_confirmation"}))
+                }
+                Err(_) => failure("Modbus write preparation rejected"),
+            }
+        }
+        (Scope::Modbus { writable: true, .. }, "modbus_cancel_write") if args.len() == 1 => {
+            let Some(id) = args.get("ticket").and_then(Value::as_u64) else {
+                return failure("Invalid ticket");
+            };
+            match job.modbus_cancel_write(app, id) {
+                Ok(true) => output(json!({"status":"cancelled"})),
+                _ => failure("Ticket not pending or not found"),
+            }
+        }
+        (Scope::Modbus { writable: true, .. }, "modbus_write_status") if args.len() == 1 => {
+            let Some(id) = args.get("ticket").and_then(Value::as_u64) else {
+                return failure("Invalid ticket");
+            };
+            use janus_services::RemoteModbusWriteStatus::*;
+            match job.modbus_write_status(app, id) {
+                Ok(Pending) => output(json!({"status":"pending_local_confirmation"})),
+                Ok(Cancelled) => output(json!({"status":"cancelled"})),
+                Ok(Failed) => output(json!({"status":"failed"})),
+                Ok(Submitted(request_id)) => {
+                    // A queued write is not a success receipt. Require exact wire operation match.
+                    let status = job.modbus_status(app).ok().flatten().filter(|s| {
+                        s.request_id == Some(request_id) && matches!(s.request, Operation::Write(_))
+                    });
+                    let mut result = json!({"status":"submitted","phase":"outcome_unknown"});
+                    if let Some(s) = status {
+                        use janus_services::ModbusPhase::*;
+                        result["phase"] = json!(match s.phase {
+                            Queued => "queued",
+                            Transmitted => "transmitted",
+                            Matched => "matched",
+                            Exception => "exception",
+                            TimedOut => "timed_out",
+                            Failed => "failed",
+                            Cancelled => "cancelled",
+                            ReconnectRequired => "reconnect_required",
+                        });
+                        result["reconnect_required"] = json!(s.reconnect_required);
+                        if let Some(ModbusReply::Exception(code)) = s.reply {
+                            result["exception"] = json!(code)
+                        }
+                    }
+                    output(result)
+                }
+                Err(_) => failure("Ticket not found"),
             }
         }
         (Scope::Modbus { .. }, "modbus_status") if args.len() == 1 => {
@@ -451,6 +748,90 @@ mod tests {
         state.requests[0].state = "failed";
         state.observe(&ack(key, Route::UdpPeer(peer), Boundary::Datagram, &[1, 2]));
         assert_eq!(state.requests[0].state, "failed");
+    }
+    #[test]
+    fn write_schema_requires_exact_scope_and_function_specific_values() {
+        let p = Permissions {
+            modbus_write: true,
+            modbus_simulator: true,
+            ..Level::Advanced.permissions()
+        };
+        let send_receive = Direct::Send.bit() | Direct::Receive.bit();
+        let write = Direct::ModbusWrite.bit();
+        assert!(
+            tools(p, send_receive)
+                .iter()
+                .all(|t| t["name"] != "modbus_prepare_write")
+        );
+        assert!(
+            tools(p, write | Direct::Send.bit())
+                .iter()
+                .all(|t| t["name"] != "modbus_prepare_write")
+        );
+        let schema = tools(p, write | send_receive)
+            .into_iter()
+            .find(|t| t["name"] == "modbus_prepare_write")
+            .unwrap()["inputSchema"]
+            .clone();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["required"],
+            json!(["device", "unit", "function", "address", "values"])
+        );
+        assert!(schema["properties"].get("approved").is_none());
+        let cases = schema["oneOf"].as_array().unwrap();
+        assert_eq!(cases.len(), 4);
+        for (case, (fc, max, kind)) in cases.iter().zip([
+            (5, 1, "boolean"),
+            (6, 1, "integer"),
+            (15, 1968, "boolean"),
+            (16, 123, "integer"),
+        ]) {
+            assert_eq!(case["properties"]["function"]["const"], fc);
+            assert_eq!(case["properties"]["values"]["minItems"], 1);
+            assert_eq!(case["properties"]["values"]["maxItems"], max);
+            assert_eq!(case["properties"]["values"]["items"]["type"], kind);
+        }
+        assert!(
+            tools(p, Direct::ModbusSimulator.bit())
+                .iter()
+                .any(|t| t["name"] == "modbus_simulator_start")
+        );
+        assert!(
+            tools(p, Direct::ModbusSimulator.bit())
+                .iter()
+                .all(|t| t["name"] != "modbus_prepare_write")
+        );
+        assert!(
+            tools(p, write | send_receive)
+                .iter()
+                .all(|t| t["name"] != "modbus_simulator_start")
+        );
+    }
+    #[test]
+    fn write_codec_rejects_noncanonical_or_overflowing_values() {
+        let parse = |v: Value| parse_write(v.as_object().unwrap(), Mode::Rtu);
+        for (function, values) in [
+            (5, json!([true])),
+            (6, json!([65535])),
+            (15, json!([true, false])),
+            (16, json!([0, 65535])),
+        ] {
+            assert!(
+                parse(json!({"unit":1,"function":function,"address":0,"values":values})).is_some()
+            );
+        }
+        for v in [
+            json!({"unit":0,"function":5,"address":0,"values":[true]}),
+            json!({"unit":1,"function":5,"address":0,"values":[1]}),
+            json!({"unit":1,"function":6,"address":0,"values":[true]}),
+            json!({"unit":1,"function":6,"address":0,"values":[65536]}),
+            json!({"unit":1,"function":15,"address":65535,"values":[true,false]}),
+            json!({"unit":1,"function":16,"address":0,"values":[]}),
+            json!({"unit":1,"function":6,"address":0,"values":[0],"approved":true}),
+        ] {
+            assert!(parse(v).is_none())
+        }
     }
     #[test]
     fn udp_targets_are_fixed_or_explicit_loopback_receive_and_modbus_is_read_only() {

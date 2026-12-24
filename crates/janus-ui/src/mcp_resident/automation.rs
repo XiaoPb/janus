@@ -41,7 +41,7 @@ pub(super) fn handles(method: &str) -> bool {
     )
 }
 
-pub(super) fn allows(global: Permissions, mask: u16, method: &str) -> bool {
+pub(super) fn allows(global: Permissions, mask: u32, method: &str) -> bool {
     let scope = Direct::route_permissions(mask, global);
     handles(method)
         && global.connections
@@ -50,7 +50,7 @@ pub(super) fn allows(global: Permissions, mask: u16, method: &str) -> bool {
         && (method != "automation_start_reply" || scope.receive)
 }
 
-pub(super) fn tools(global: Permissions, mask: u16) -> Vec<Value> {
+pub(super) fn tools(global: Permissions, mask: u32) -> Vec<Value> {
     let hex = json!({"type":"string","minLength":2,"maxLength":MAX_BYTES*2});
     let pattern = json!({"type":"string","minLength":1,"maxLength":256});
     let mode = json!({"enum":["text","hex","regex"]});

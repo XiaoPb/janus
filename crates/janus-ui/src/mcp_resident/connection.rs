@@ -12,8 +12,8 @@ pub(super) const MAX_OPEN: usize = 8;
 pub(super) enum Target {
     Uart(ConnectParams),
     Udp(janus_services::UdpConfig, janus_services::DialScope),
-    ModbusUart(ConnectParams),
-    ModbusTcp(String, u16, janus_services::DialScope),
+    ModbusUart(ConnectParams, bool),
+    ModbusTcp(String, u16, janus_services::DialScope, bool),
     #[cfg(test)]
     Tcp(String, u16),
     DirectTcp(String, u16, janus_services::DialScope),
@@ -30,10 +30,11 @@ pub(super) enum Target {
 impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Uart(a), Self::Uart(b)) | (Self::ModbusUart(a), Self::ModbusUart(b)) => a == b,
+            (Self::Uart(a), Self::Uart(b)) => a == b,
+            (Self::ModbusUart(a, aw), Self::ModbusUart(b, bw)) => a == b && aw == bw,
             (Self::Udp(a, sa), Self::Udp(b, sb)) => a == b && sa == sb,
-            (Self::ModbusTcp(ah, ap, ascope), Self::ModbusTcp(bh, bp, bscope)) => {
-                ah == bh && ap == bp && ascope == bscope
+            (Self::ModbusTcp(ah, ap, ascope, aw), Self::ModbusTcp(bh, bp, bscope, bw)) => {
+                ah == bh && ap == bp && ascope == bscope && aw == bw
             }
             #[cfg(test)]
             (Self::Tcp(ah, ap), Self::Tcp(bh, bp)) => ah == bh && ap == bp,
@@ -74,8 +75,16 @@ impl Target {
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "receive only".into())
             ),
-            Self::ModbusUart(p) => format!("Modbus RTU {} / {} bps", p.port_name, p.baud_rate),
-            Self::ModbusTcp(host, port, _) => format!("Modbus TCP {host}:{port}"),
+            Self::ModbusUart(p, writable) => format!(
+                "Modbus RTU {} / {} bps{}",
+                p.port_name,
+                p.baud_rate,
+                if *writable { " / write approval" } else { "" }
+            ),
+            Self::ModbusTcp(host, port, _, writable) => format!(
+                "Modbus TCP {host}:{port}{}",
+                if *writable { " / write approval" } else { "" }
+            ),
             Self::Uart(p) => format!(
                 "{} · {} bps / {}{:?}{} / {}",
                 p.port_name,
@@ -116,13 +125,19 @@ impl Target {
         match self {
             Self::Uart(p) => LuaProfile::serial(p.clone()),
             Self::Udp(config, scope) => LuaProfile::udp(config.clone(), *scope),
-            Self::ModbusUart(p) => LuaProfile::modbus_serial(p.clone()),
-            Self::ModbusTcp(host, port, scope) => {
-                LuaProfile::modbus_tcp(NetworkTarget::TcpScoped {
+            Self::ModbusUart(p, false) => LuaProfile::modbus_serial(p.clone()),
+            Self::ModbusUart(p, true) => LuaProfile::modbus_write_serial(p.clone()),
+            Self::ModbusTcp(host, port, scope, writable) => {
+                let target = NetworkTarget::TcpScoped {
                     host: host.clone(),
                     port: *port,
                     scope: *scope,
-                })
+                };
+                if *writable {
+                    LuaProfile::modbus_write_tcp(target)
+                } else {
+                    LuaProfile::modbus_tcp(target)
+                }
             }
             #[cfg(test)]
             Self::Tcp(host, port) => LuaProfile::network(NetworkTarget::TcpHost {
@@ -157,7 +172,7 @@ impl Target {
         match self {
             Self::Uart(_) => "uart",
             Self::Udp(..) => "udp",
-            Self::ModbusUart(_) | Self::ModbusTcp(..) => "modbus",
+            Self::ModbusUart(..) | Self::ModbusTcp(..) => "modbus",
             Self::DirectTcp(..) | Self::Rfc2217(..) => "tcp",
             #[cfg(test)]
             Self::Tcp(..) => "tcp",
@@ -203,7 +218,7 @@ impl Target {
         matches!(
             self,
             Self::DirectTcp(_, _, janus_services::DialScope::Public)
-                | Self::ModbusTcp(_, _, janus_services::DialScope::Public)
+                | Self::ModbusTcp(_, _, janus_services::DialScope::Public, _)
                 | Self::Udp(_, janus_services::DialScope::Public)
                 | Self::Mqtt(_, _, _, janus_services::DialScope::Public, _)
         )
@@ -349,11 +364,13 @@ impl Job {
                 local: self.runner.udp_local(app, ALIAS)?,
                 peer: config.peer,
             }),
-            Target::ModbusUart(_) => Ok(Scope::Modbus {
+            Target::ModbusUart(_, writable) => Ok(Scope::Modbus {
                 mode: janus_services::ModbusMode::Rtu,
+                writable: *writable,
             }),
-            Target::ModbusTcp(..) => Ok(Scope::Modbus {
+            Target::ModbusTcp(_, _, _, writable) => Ok(Scope::Modbus {
                 mode: janus_services::ModbusMode::Tcp,
+                writable: *writable,
             }),
             Target::DirectTcp(..) | Target::Rfc2217(..) => Ok(Scope::Tcp),
             #[cfg(test)]
@@ -400,6 +417,30 @@ impl Job {
     ) -> Result<janus_services::RequestId, &'static str> {
         self.runner
             .modbus_read_guarded(app, ALIAS, request, timeout_ms, active)
+    }
+    pub(super) fn modbus_prepare_write(
+        &self,
+        app: &mut AppService,
+        request: janus_services::ModbusWriteRequest,
+        timeout_ms: u64,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<janus_services::ModbusWritePreview, &'static str> {
+        self.runner
+            .modbus_prepare_write_for_mcp_guarded(app, ALIAS, request, timeout_ms, active)
+    }
+    pub(super) fn modbus_write_status(
+        &self,
+        app: &mut AppService,
+        id: u64,
+    ) -> Result<janus_services::RemoteModbusWriteStatus, &'static str> {
+        self.runner.modbus_write_status(app, ALIAS, id)
+    }
+    pub(super) fn modbus_cancel_write(
+        &self,
+        app: &mut AppService,
+        id: u64,
+    ) -> Result<bool, &'static str> {
+        self.runner.modbus_cancel_write(app, ALIAS, id)
     }
     pub(super) fn modbus_status(
         &self,

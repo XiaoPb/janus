@@ -35,7 +35,7 @@ pub(super) fn handles(method: &str) -> bool {
     METHODS.contains(&method)
 }
 
-pub(super) fn allows(global: Permissions, mask: u16, method: &str) -> bool {
+pub(super) fn allows(global: Permissions, mask: u32, method: &str) -> bool {
     let scope = Direct::route_permissions(mask, global);
     if !handles(method)
         || !global.connections
@@ -53,7 +53,7 @@ pub(super) fn allows(global: Permissions, mask: u16, method: &str) -> bool {
     true
 }
 
-pub(super) fn tools(global: Permissions, mask: u16) -> Vec<Value> {
+pub(super) fn tools(global: Permissions, mask: u32) -> Vec<Value> {
     let device = json!({"type":"integer","minimum":1});
     let generation = json!({"type":"integer","minimum":0});
     let mut list = Vec::new();
