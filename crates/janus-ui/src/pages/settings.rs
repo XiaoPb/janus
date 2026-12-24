@@ -327,6 +327,41 @@ impl Preferences {
         Ok(())
     }
 
+    pub(crate) fn remember_rtt_reconnect_delay(
+        &mut self,
+        delay_ms: u32,
+    ) -> Result<(), &'static str> {
+        let path = (!self.memory_only).then(storage::location).transpose()?;
+        self.store_rtt_reconnect_delay(delay_ms, path)
+    }
+
+    fn store_rtt_reconnect_delay(
+        &mut self,
+        delay_ms: u32,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<(), &'static str> {
+        if delay_ms > 60000 {
+            return Err("invalid RTT reconnect delay");
+        }
+        if self.state.applied.rtt_reconnect_delay_ms == delay_ms {
+            return Ok(());
+        }
+        let mut next = self.state.applied.clone();
+        next.rtt_reconnect_delay_ms = delay_ms;
+        if let Some(path) = path {
+            let mut store = storage::LocalStore {
+                path,
+                revision: self.revision,
+            };
+            store.save(&next)?;
+            self.revision = store.revision;
+            self.restore_issue = None;
+        }
+        self.state.draft.rtt_reconnect_delay_ms = delay_ms;
+        self.state.applied = next;
+        Ok(())
+    }
+
     pub(crate) fn remember_toolbox_order(&mut self, group: usize, order: Vec<String>) {
         let path = (!self.memory_only).then(storage::location);
         let result = path
@@ -1974,6 +2009,38 @@ mod recovery_tests {
         fs::remove_file(&path).unwrap();
         fs::remove_file(path.with_extension("lock")).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn rtt_delay_quick_save_is_revisioned_and_keeps_other_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences-v1.json");
+        let mut prefs = Preferences::default();
+        prefs.state.draft.size = 20;
+        prefs
+            .store_rtt_reconnect_delay(2345, Some(path.clone()))
+            .unwrap();
+        let saved = storage::read(&path).unwrap().unwrap();
+        assert_eq!(saved.values.rtt_reconnect_delay_ms, 2345);
+        assert_eq!(saved.values.size, Values::default().size);
+        assert_eq!(prefs.state.draft.size, 20);
+        assert_eq!(prefs.state.draft.rtt_reconnect_delay_ms, 2345);
+        assert!(
+            prefs
+                .store_rtt_reconnect_delay(60001, Some(path.clone()))
+                .is_err()
+        );
+        assert_eq!(
+            storage::read(&path)
+                .unwrap()
+                .unwrap()
+                .values
+                .rtt_reconnect_delay_ms,
+            2345
+        );
+        let mut stale = Preferences::default();
+        assert!(stale.store_rtt_reconnect_delay(500, Some(path)).is_err());
+        assert_eq!(stale.applied().rtt_reconnect_delay_ms, 1500);
     }
 
     #[test]

@@ -80,6 +80,89 @@ fn inline_tcp_owner_never_falls_back_to_active_primary() {
     assert!(!owns_tab_window(Some(Some(3)), 1, 2, false));
 }
 
+#[cfg(all(test, feature = "fixture-driver"))]
+#[gpui_kit::test]
+fn rtt_owner_moves_cancel_exact_wait_before_any_reopen(cx: &mut gpui_kit::TestAppContext) {
+    use janus_services::{AppService, RttResetStatus, ServiceMode};
+    struct Probe(Entity<JanusApp>);
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, visual) = cx.add_window_view(|w, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                w,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let app = visual.update(|_, cx| probe.read(cx).0.clone());
+    visual.update(|_, cx| {
+        app.update(cx, |app, _| {
+            let (a, guard_a) = app.fixture_bind_rtt_wait(4101);
+            let (b, guard_b) = app.fixture_bind_rtt_wait(4102);
+            let (c, guard_c) = app.fixture_bind_rtt_wait(4103);
+            for guard in [&guard_a, &guard_b, &guard_c] {
+                assert!(
+                    AppService::fixture_rtt_reconnect_would_open(guard),
+                    "uncancelled fake wait reaches its 60-second deadline"
+                );
+            }
+            // Non-RTT ownership changes are not a reset cancellation authority.
+            app.cancel_session_reset_for_owner_move(Tab(Route::Tcp, 4101));
+            assert_eq!(
+                app.service.rtt_reset_status(a),
+                Some(RttResetStatus::Reconnecting)
+            );
+            // Same pre-map-update hook used by production validated detach and
+            // child-window close/redock. Assert each exact ticket is cancelled
+            // before any owner mapping is moved, not 50ms later in UI polling.
+            app.cancel_session_reset_for_owner_move(Tab(Route::Rtt, 4101));
+            assert_eq!(
+                app.service.rtt_reset_status(a),
+                Some(RttResetStatus::Cancelled)
+            );
+            assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_a));
+            assert_eq!(
+                app.service.rtt_reset_status(b),
+                Some(RttResetStatus::Reconnecting)
+            );
+            assert!(AppService::fixture_rtt_reconnect_would_open(&guard_b));
+            app.session_windows
+                .windows
+                .insert(Tab(Route::Rtt, 4102), None);
+            app.cancel_session_reset_for_owner_move(Tab(Route::Rtt, 4102));
+            assert_eq!(
+                app.service.rtt_reset_status(b),
+                Some(RttResetStatus::Cancelled)
+            );
+            assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_b));
+            app.session_windows.windows.remove(&Tab(Route::Rtt, 4102));
+            assert_eq!(
+                app.service.rtt_reset_status(c),
+                Some(RttResetStatus::Reconnecting)
+            );
+            // Primary close also covers a still-primary RTT ticket (not only
+            // children in the map) and clears pending child owner entries.
+            app.session_windows
+                .windows
+                .insert(Tab(Route::Tcp, 88), None);
+            assert!(app.close_primary_session_windows().is_empty());
+            assert!(app.session_windows.windows.is_empty());
+            assert_eq!(
+                app.service.rtt_reset_status(c),
+                Some(RttResetStatus::Cancelled)
+            );
+            assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_c));
+        })
+    });
+}
+
 impl JanusApp {
     pub(crate) fn window_listener<E: ?Sized>(
         cx: &Cx<'_>,
@@ -404,18 +487,29 @@ impl JanusApp {
         })
     }
 
+    fn cancel_session_reset_for_owner_move(&mut self, Tab(route, id): Tab) {
+        if route == Route::Rtt {
+            self.cancel_rtt_tab_reset(id);
+        }
+    }
+
+    fn close_primary_session_windows(&mut self) -> Vec<AnyWindowHandle> {
+        // Cancel both primary and detached RTT tickets before changing window
+        // ownership. A 60-second reconnect wait must not survive this event.
+        self.cancel_all_rtt_tab_resets();
+        std::mem::take(&mut self.session_windows.windows)
+            .into_values()
+            .flatten()
+            .collect()
+    }
+
     pub(super) fn register_session_windows(window: &Window, cx: &mut Cx<'_>) {
         let primary = window.window_handle();
         let owner = cx.weak_entity();
         cx.on_window_closed(move |cx, id| {
             if id == primary.window_id() {
                 let children = owner
-                    .update(cx, |app, _| {
-                        std::mem::take(&mut app.session_windows.windows)
-                            .into_values()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                    })
+                    .update(cx, |app, _| app.close_primary_session_windows())
                     .unwrap_or_default();
                 for child in children {
                     let _ = child.update(cx, |_, window, _| window.remove_window());
@@ -427,10 +521,8 @@ impl JanusApp {
                     let Some(Tab(route, id)) = app.session_windows.tab(id) else {
                         return false;
                     };
+                    app.cancel_session_reset_for_owner_move(Tab(route, id));
                     app.session_windows.windows.remove(&Tab(route, id));
-                    if route == Route::Rtt {
-                        app.cancel_rtt_tab_reset(id);
-                    }
                     if route == Route::Tcp {
                         app.invalidate_tcp_listener_window(id);
                     }
@@ -528,6 +620,7 @@ impl JanusApp {
         let Some((_, title)) = tabs.items.iter().find(|(candidate, _)| *candidate == id) else {
             return;
         };
+        self.cancel_session_reset_for_owner_move(tab);
         self.session_windows.windows.insert(tab, None);
         if route == Route::Tcp {
             self.invalidate_tcp_listener_window(id);

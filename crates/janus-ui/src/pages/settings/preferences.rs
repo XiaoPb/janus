@@ -180,6 +180,8 @@ pub struct Values {
     pub ble: u16,
     pub tcp: u16,
     pub mqtt: u16,
+    #[serde(default = "default_rtt_reconnect_delay_ms")]
+    pub(crate) rtt_reconnect_delay_ms: u32,
     pub header: bool,
     pub skip: u32,
     pub stats: bool,
@@ -213,6 +215,10 @@ fn enabled() -> bool {
 fn default_encoding(encoding: &TerminalEncoding) -> bool {
     *encoding == TerminalEncoding::default()
 }
+fn default_rtt_reconnect_delay_ms() -> u32 {
+    1500
+}
+
 fn default_bits() -> u8 {
     8
 }
@@ -272,6 +278,7 @@ impl Default for Values {
             ble: 10,
             tcp: 5,
             mqtt: 60,
+            rtt_reconnect_delay_ms: default_rtt_reconnect_delay_ms(),
             header: true,
             skip: 0,
             stats: true,
@@ -381,7 +388,17 @@ impl Values {
                 wrap,
                 scroll
             ),
-            Connection => copy!(baud, data_bits, parity, stop, flow, ble, tcp, mqtt),
+            Connection => copy!(
+                baud,
+                data_bits,
+                parity,
+                stop,
+                flow,
+                ble,
+                tcp,
+                mqtt,
+                rtt_reconnect_delay_ms
+            ),
             Plot => copy!(header, skip, stats, linked, window),
             Storage => copy!(path, lines, mib, raw, text, app_log_level),
             _ => {}
@@ -427,7 +444,8 @@ impl Values {
                     || self.flow >= 3
                     || self.ble == 0
                     || self.tcp == 0
-                    || self.mqtt == 0 =>
+                    || self.mqtt == 0
+                    || self.rtt_reconnect_delay_ms > 60000 =>
             {
                 Err("连接参数无效，请检查速率与超时。")
             }
@@ -810,6 +828,26 @@ mod tests {
             expected.as_path()
         );
         assert!(!valid_directory("data/private"));
+    }
+
+    #[test]
+    fn legacy_rtt_delay_defaults_and_custom_delay_validates() {
+        let mut legacy = serde_json::to_value(Values::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("rtt_reconnect_delay_ms");
+        let mut value: Values = serde_json::from_value(legacy).unwrap();
+        assert_eq!(value.rtt_reconnect_delay_ms, 1500);
+        for delay in [0, 500, 1500, 60000] {
+            value.rtt_reconnect_delay_ms = delay;
+            assert!(value.validate(Connection).is_ok());
+            let roundtrip: Values =
+                serde_json::from_value(serde_json::to_value(&value).unwrap()).unwrap();
+            assert_eq!(roundtrip.rtt_reconnect_delay_ms, delay);
+        }
+        value.rtt_reconnect_delay_ms = 60001;
+        assert!(value.validate(Connection).is_err());
     }
 
     #[test]

@@ -27,6 +27,357 @@ pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
 const RTT_BRIDGE_PORT: u16 = 19021;
 
+fn rtt_reset_choices(
+    en: bool,
+    methods: &[janus_services::RttResetMethod],
+) -> Vec<(&'static str, Option<janus_services::RttResetMethod>)> {
+    use janus_services::RttResetMethod;
+    let mut choices = vec![(if en { "Cancel" } else { "取消" }, None)];
+    if methods.contains(&RttResetMethod::System) {
+        choices.push((
+            if en {
+                "System reset request"
+            } else {
+                "系统复位请求"
+            },
+            Some(RttResetMethod::System),
+        ));
+    }
+    if methods.contains(&RttResetMethod::HardwarePin) {
+        choices.push((
+            if en {
+                "Probe hardware reset request"
+            } else {
+                "探针硬件复位请求"
+            },
+            Some(RttResetMethod::HardwarePin),
+        ));
+    }
+    choices
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn rtt_reset_prompt_choices_are_exact_and_cancel_by_default() {
+    use janus_services::RttResetMethod::{HardwarePin, System};
+    for en in [true, false] {
+        assert_eq!(
+            rtt_reset_choices(en, &[])
+                .iter()
+                .map(|x| x.1)
+                .collect::<Vec<_>>(),
+            vec![None]
+        );
+        assert_eq!(
+            rtt_reset_choices(en, &[System])
+                .iter()
+                .map(|x| x.1)
+                .collect::<Vec<_>>(),
+            vec![None, Some(System)]
+        );
+        assert_eq!(
+            rtt_reset_choices(en, &[HardwarePin])
+                .iter()
+                .map(|x| x.1)
+                .collect::<Vec<_>>(),
+            vec![None, Some(HardwarePin)]
+        );
+        assert_eq!(
+            rtt_reset_choices(en, &[HardwarePin, System, HardwarePin])
+                .iter()
+                .map(|x| x.1)
+                .collect::<Vec<_>>(),
+            vec![None, Some(System), Some(HardwarePin)]
+        );
+    }
+}
+
+const RTT_RECONNECT_DELAY_PRESETS: [u32; 6] = [500, 1000, 1500, 2000, 3000, 5000];
+
+fn parse_rtt_reconnect_delay(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok().filter(|value| *value <= 60000)
+}
+
+type RttResetDecision = (janus_services::RttResetMethod, u32);
+
+fn rtt_reset_dialog(
+    w: &mut Window,
+    cx: &mut Cx<'_>,
+    en: bool,
+    detail: String,
+    methods: &[janus_services::RttResetMethod],
+    initial_delay_ms: u32,
+    tokens: Tokens,
+) -> (
+    futures_channel::oneshot::Receiver<RttResetDecision>,
+    Entity<InputState>,
+) {
+    use gpui_kit::{
+        Anchor,
+        component::{
+            WindowExt as _,
+            menu::{DropdownMenu, PopupMenuItem},
+        },
+    };
+    use std::{cell::RefCell, rc::Rc};
+    let field = cx.new(|cx| InputState::new(w, cx).default_value(initial_delay_ms.to_string()));
+    let dialog_field = field.clone();
+    let origin = w.window_handle();
+    let choices = rtt_reset_choices(en, methods);
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    let decision = Rc::new(RefCell::new(Some(sender)));
+    w.open_dialog(cx, move |dialog, window, _| {
+        let cancel = decision.clone();
+        let content_field = dialog_field.clone();
+        let content_detail = detail.clone();
+        let buttons = choices
+            .iter()
+            .map(|(label, method)| {
+                let method = *method;
+                let completion = decision.clone();
+                let field = dialog_field.clone();
+                let id = match method {
+                    None => "rtt-reset-cancel",
+                    Some(janus_services::RttResetMethod::System) => "rtt-reset-system",
+                    Some(janus_services::RttResetMethod::HardwarePin) => "rtt-reset-hardware",
+                };
+                let button = crate::ui::regular_button(Button::new(id)).label(*label);
+                let button = if method.is_some() {
+                    button.danger()
+                } else {
+                    button.outline()
+                };
+                button.on_click(move |_, w, cx| {
+                    if w.window_handle() != origin || !w.is_window_active() {
+                        return;
+                    }
+                    if let Some(method) = method {
+                        let Some(delay_ms) = parse_rtt_reconnect_delay(&field.read(cx).value())
+                        else {
+                            crate::operation_notice::show(
+                                crate::operation_notice::Notice::new(
+                                    crate::operation_notice::NoticeKind::Error,
+                                    if en {
+                                        "Invalid reconnect delay"
+                                    } else {
+                                        "重连间隔无效"
+                                    },
+                                    if en {
+                                        "Enter a whole number between 0 and 60000 ms."
+                                    } else {
+                                        "请输入 0 到 60000 ms 之间的整数。"
+                                    },
+                                )
+                                .language(en),
+                                tokens,
+                                w,
+                                cx,
+                            );
+                            return;
+                        };
+                        if let Some(sender) = completion.borrow_mut().take() {
+                            let _ = sender.send((method, delay_ms));
+                        }
+                    } else {
+                        completion.borrow_mut().take();
+                    }
+                    w.close_dialog(cx);
+                })
+            })
+            .collect::<Vec<_>>();
+        dialog
+            .title(if en {
+                "Reset and reconnect?"
+            } else {
+                "复位并重连？"
+            })
+            .width(px(620.).min(window.viewport_size().width - px(space::PAGE)))
+            .overlay_closable(false)
+            .close_button(false)
+            .on_cancel(move |_, w, _| {
+                if w.window_handle() == origin {
+                    cancel.borrow_mut().take();
+                }
+                true
+            })
+            .content(move |root, _, _| {
+                let delay = content_field.clone();
+                let menu_input = delay.clone();
+                let label = if en {
+                    "Reconnect delay (ms)"
+                } else {
+                    "重连间隔 (ms)"
+                };
+                let preset = Button::new("rtt-reset-delay-presets")
+                    .ghost()
+                    .xsmall()
+                    .accessibility_label(label)
+                    .child(Icon::new(IconId::Expand).size(px(12.)))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                        let current = parse_rtt_reconnect_delay(&menu_input.read(cx).value());
+                        for value in RTT_RECONNECT_DELAY_PRESETS {
+                            let input = menu_input.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(value.to_string())
+                                    .checked(current == Some(value))
+                                    .on_click(move |_, w, cx| {
+                                        input.update(cx, |input, cx| {
+                                            input.set_value(value.to_string(), w, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    });
+                let field = crate::ui::regular_input(&delay)
+                    .aria_label(label)
+                    .suffix(preset);
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::SM))
+                    .child(text(content_detail.clone(), tokens.ink))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(text(label, tokens.ink_muted))
+                            .child(div().w(px(150.)).child(field)),
+                    )
+                    .child(text(
+                        if en {
+                            "0–60000 ms. Wait starts after the old probe connection is released."
+                        } else {
+                            "0–60000 ms。旧探针连接释放后开始等待。"
+                        },
+                        tokens.ink_muted,
+                    ));
+                root.child(content)
+            })
+            .footer(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(space::SM))
+                    .children(buttons),
+            )
+    });
+    (receiver, field)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn rtt_reconnect_delay_input_accepts_only_bounded_ms() {
+    for (text, expected) in [
+        ("0", Some(0)),
+        (" 1500 ", Some(1500)),
+        ("60000", Some(60000)),
+        ("60001", None),
+        ("", None),
+        ("-1", None),
+        ("1.5", None),
+        ("1e3", None),
+        ("1000ms", None),
+        ("42949672960", None),
+    ] {
+        assert_eq!(parse_rtt_reconnect_delay(text), expected, "{text}");
+    }
+}
+
+#[cfg(all(test, feature = "fixture-driver"))]
+#[gpui_kit::test]
+fn rtt_reset_delay_dialog_requires_valid_actual_kit_confirmation(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{Render, base::Root, test::TestWindowExt as _};
+    use janus_services::{AppService, RttResetMethod, ServiceMode};
+    struct Probe;
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+    cx.update(|cx| gpui_kit::init(cx));
+    let mut app_handle = None;
+    let window = cx.open_window(
+        gpui_kit::size(px(1000.), px(700.)),
+        |w, cx: &mut Context<Root>| {
+            let app = cx.new(|cx| {
+                JanusApp::new(
+                    w,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            });
+            app_handle = Some(app);
+            let probe = cx.new(|_| Probe);
+            Root::new(probe, w, cx)
+        },
+    );
+    let app = app_handle.unwrap();
+    cx.update_window(window.into(), |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let open = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(window.into(), |_, w, cx| {
+            app.update(cx, |app, cx| {
+                rtt_reset_dialog(
+                    w,
+                    cx,
+                    true,
+                    "Software-only dialog fixture".into(),
+                    &[RttResetMethod::System, RttResetMethod::HardwarePin],
+                    1500,
+                    app.ui_tokens(),
+                )
+            })
+        })
+        .unwrap()
+    };
+    let (mut decision, field) = open(cx);
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(field.read(cx).value().as_str(), "1500");
+        field.update(cx, |input, cx| input.set_value("60001", w, cx));
+        w.render_frame(cx);
+        assert!(w.find("rtt-reset-system").visible());
+        assert!(w.find("rtt-reset-hardware").visible());
+        w.click("rtt-reset-system", cx);
+        assert_eq!(
+            decision.try_recv().unwrap(),
+            None,
+            "invalid delay must not resolve confirmation"
+        );
+        field.update(cx, |input, cx| input.set_value("2345", w, cx));
+        w.render_frame(cx);
+        w.click("rtt-reset-hardware", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        decision.try_recv().unwrap(),
+        Some((RttResetMethod::HardwarePin, 2345))
+    );
+    cx.run_until_parked();
+    let (mut cancelled, _) = open(cx);
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("rtt-reset-cancel", cx);
+    })
+    .unwrap();
+    assert!(
+        cancelled.try_recv().is_err(),
+        "cancel does not produce a reset decision"
+    );
+}
+
 fn rtt_reset_outcome_copy(
     en: bool,
     reconnected: bool,
@@ -1768,7 +2119,11 @@ impl JanusApp {
             );
             return;
         }
-        let preview = match self.service.rtt_prepare_reset(key) {
+        let initial_delay_ms = self.preferences.applied().rtt_reconnect_delay_ms;
+        let preview = match self.service.rtt_prepare_reset_with_delay(
+            key,
+            std::time::Duration::from_millis(u64::from(initial_delay_ms)),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 self.report_operation_error(NoticeScope::Window(origin), e.to_string());
@@ -1785,7 +2140,7 @@ impl JanusApp {
         {
             link.rtt_reset_ticket = Some(ticket);
         }
-        let detail = if en {
+        let mut detail = if en {
             format!(
                 "Probe: {}\nChip: {}   Core: {}   RTT: 0x{:08X}\nBackend: probe-rs\nReset interrupts firmware and may affect RAM, other cores and peripherals. No flashing or automatic retry. A new connection tab will be created.",
                 preview.probe_label, preview.chip, preview.core, preview.address
@@ -1796,31 +2151,37 @@ impl JanusApp {
                 preview.probe_label, preview.chip, preview.core, preview.address
             )
         };
-        let prompt = w.prompt(
-            crate::gpui::PromptLevel::Warning,
-            if en {
-                "Reset and reconnect?"
+        if preview
+            .methods
+            .contains(&janus_services::RttResetMethod::HardwarePin)
+        {
+            detail.push_str(if en {
+                "\nHardware reset requires the probe nRESET line to be physically connected, and may affect every device sharing that line. No automatic fallback."
             } else {
-                "复位并重连？"
-            },
-            Some(&detail),
-            if en {
-                &["Cancel", "Reset and reconnect"]
-            } else {
-                &["取消", "复位并重连"]
-            },
+                "\n硬件复位需要探针 nRESET 信号线实际连接，可能影响共用该信号线的所有设备。不会自动切换复位方式。"
+            });
+        }
+        let (prompt, _field) = rtt_reset_dialog(
+            w,
             cx,
+            en,
+            detail,
+            &preview.methods,
+            initial_delay_ms,
+            self.ui_tokens(),
         );
         cx.notify();
         cx.spawn(async move |this, cx| {
             let choice = prompt.await.ok();
             let confirmed = this
                 .update(cx, |app, cx| {
-                    if choice != Some(1) || !app.rtt_reset_ui_current(key, ticket, origin, true) {
+                    let Some((method, delay_ms)) =
+                        choice.filter(|_| app.rtt_reset_ui_current(key, ticket, origin, true))
+                    else {
                         app.clear_rtt_reset_ui(key, ticket, true);
                         cx.notify();
                         return false;
-                    }
+                    };
                     if app.preferences.mcp_resident.has_rtt_grant(key) {
                         app.report_operation_error(
                             NoticeScope::Window(origin),
@@ -1834,11 +2195,18 @@ impl JanusApp {
                         cx.notify();
                         return false;
                     }
-                    if let Err(e) = app.service.rtt_confirm_reset(key, ticket) {
+                    if let Err(e) = app.service.rtt_confirm_reset_for_with_delay(key, ticket, method, std::time::Duration::from_millis(u64::from(delay_ms))) {
                         app.report_operation_error(NoticeScope::Window(origin), e.to_string());
                         app.clear_rtt_reset_ui(key, ticket, true);
                         cx.notify();
                         return false;
+                    }
+                    if app.preferences.remember_rtt_reconnect_delay(delay_ms).is_err() {
+                        use crate::operation_notice::{Notice, NoticeKind};
+                        app.enqueue_notice(Notice::new(NoticeKind::Warn,
+                            if en { "Reconnect delay not saved" } else { "重连间隔未保存" },
+                            if en { "This reset still uses the selected delay; the saved preference was not changed." } else { "本次复位仍使用已选间隔，已保存配置保持不变。" })
+                            .scope(NoticeScope::Window(origin)).language(en));
                     }
                     if let Some(s) = app
                         .devices_ui
@@ -1982,6 +2350,42 @@ impl JanusApp {
                             link.key == key && link.rtt_reset_ticket == Some(ticket)
                         })
                 })
+    }
+
+    #[cfg(all(test, feature = "fixture-driver"))]
+    pub(crate) fn fixture_bind_rtt_wait(
+        &mut self,
+        id: u64,
+    ) -> (u64, Arc<std::sync::atomic::AtomicBool>) {
+        assert!(self.is_mock());
+        let key = SessionKey {
+            session_id: id,
+            epoch: 1,
+        };
+        let (ticket, cancelled) = self.service.fixture_rtt_reconnect_wait(key);
+        let mut session = Session::new(id, "rtt", 0);
+        session.hardware = true;
+        session.epoch = key.epoch;
+        session.online = false;
+        let mut link = Link::new(key, "RTT reconnect wait fixture".into());
+        link.rtt_reset_ticket = Some(ticket);
+        session.network = Some(link);
+        self.devices_ui.mock.sessions.insert(id, session);
+        (ticket, cancelled)
+    }
+
+    pub(crate) fn cancel_all_rtt_tab_resets(&mut self) {
+        let tickets: Vec<_> = self
+            .devices_ui
+            .mock
+            .sessions
+            .values()
+            .filter(|s| s.kind == "rtt")
+            .filter_map(|s| s.network.as_ref().and_then(|link| link.rtt_reset_ticket))
+            .collect();
+        for ticket in tickets {
+            self.service.rtt_cancel_reset(ticket);
+        }
     }
 
     pub(crate) fn cancel_rtt_tab_reset(&mut self, id: u64) {
