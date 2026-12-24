@@ -103,6 +103,39 @@ pub struct ProbeId {
     kind: String,
 }
 impl ProbeId {
+    /// Exact, nonempty serial match for a locally selected probe. Does not
+    /// enumerate hardware, expose the identifier, or confer access.
+    pub fn matches_serial(&self, serial: &str) -> bool {
+        !serial.trim().is_empty() && self.serial.as_deref() == Some(serial)
+    }
+
+    /// Local-only human confirmation label. The opaque witness still binds the
+    /// entire ProbeId; this intentionally cannot identify a probe by suffix.
+    pub fn reset_preview_label(&self) -> String {
+        let suffix = self.serial.as_deref().and_then(|serial| {
+            let bytes = serial.as_bytes();
+            if bytes.len() <= 4 {
+                return None;
+            }
+            let tail = &bytes[bytes.len() - 4..];
+            tail.iter()
+                .all(u8::is_ascii_alphanumeric)
+                .then(|| std::str::from_utf8(tail).ok())
+                .flatten()
+        });
+        let interface = self
+            .interface
+            .map_or_else(|| "--".to_owned(), |mi| format!("{mi:02X}"));
+        format!(
+            "{} {:04X}:{:04X} MI {} / S/N ...{}",
+            self.kind,
+            self.vendor,
+            self.product,
+            interface,
+            suffix.unwrap_or("****")
+        )
+    }
+
     /// A native SEGGER selection needs one exact numeric J-Link USB identity.
     /// Runtime enumeration/driver and Worker ownership still validate it.
     pub fn supports_vendor_native(&self) -> bool {
@@ -701,6 +734,9 @@ trait ChannelIo {
     fn can_write(&self) -> bool;
     fn read(&mut self, buf: &mut [u8]) -> Result<(Route, usize)>;
     fn write(&mut self, buf: &[u8]) -> Result<usize>;
+    fn reset_target_once(&mut self) -> Result<()> {
+        Err(TransportError::Unsupported)
+    }
 }
 
 impl ChannelIo for Native<'_> {
@@ -726,6 +762,9 @@ impl ChannelIo for Native<'_> {
         self.rtt.down_channels()[i]
             .write(&mut self.core, buf)
             .map_err(io_error)
+    }
+    fn reset_target_once(&mut self) -> Result<()> {
+        self.core.reset().map_err(io_error)
     }
 }
 
@@ -804,8 +843,26 @@ fn run(
         let (commands, out) = transfer.take().expect("single RTT connection");
         let up = selected_ups(&catalog.up, config.up, &config.additional_up)?;
         let down = channel_index(&catalog.down, config.down)?;
+        // This path has positively attached through probe-rs. A serial is
+        // required for exact physical-probe identity after releasing the claim.
+        let reconnect = config
+            .probe
+            .serial
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|_| {
+                let mut reconnect = config.clone();
+                reconnect.backend = Backend::ProbeRs;
+                reconnect.allow_vendor_fallback = false;
+                reconnect.location = Location::Address(catalog.address);
+                reconnect
+            });
         let _ = cache.set(catalog);
-        out.opened();
+        if let Some(reconnect) = reconnect {
+            out.opened_rtt_reset_capable(reconnect);
+        } else {
+            out.opened();
+        }
         pump(
             &mut Native {
                 core,
@@ -1754,6 +1811,15 @@ fn pump_inner(
         };
         match command {
             Ok(Some(Command::Close)) | Err(flume::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Some(Command::ResetRtt(id, deadline))) => {
+                if out.begin_rtt_reset(id, deadline) {
+                    // A reset invalidates RTT metadata even if the API reports
+                    // an error. Execute once and terminate old IO immediately.
+                    let result = io.reset_target_once();
+                    out.finish_rtt_reset_call(id, result);
+                }
+                return Ok(());
+            }
             Ok(Some(Command::Send(id, request))) => {
                 if !io.can_write() {
                     out.sent(id, request, Err(TransportError::Unsupported));
@@ -2044,6 +2110,331 @@ mod tests {
             },
         );
         (session, outbound)
+    }
+
+    #[test]
+    fn reset_preview_redacts_full_probe_identity() {
+        let mut probe = ProbeId {
+            vendor: 0x1366,
+            product: 0x1069,
+            interface: Some(4),
+            serial: Some("987654321".into()),
+            kind: "J-Link".into(),
+        };
+        assert_eq!(
+            probe.reset_preview_label(),
+            "J-Link 1366:1069 MI 04 / S/N ...4321"
+        );
+        assert!(!probe.reset_preview_label().contains("987654321"));
+        probe.serial = Some("1234".into());
+        assert!(probe.reset_preview_label().ends_with("...****"));
+        probe.serial = Some("abc私密".into());
+        assert!(probe.reset_preview_label().ends_with("...****"));
+        assert!(!probe.matches_serial("4321"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum ResetFixtureResult {
+        Success,
+        Failure,
+        Panic,
+    }
+
+    struct ResetFixtureIo {
+        calls: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        entered: Option<flume::Sender<()>>,
+        leave: flume::Receiver<()>,
+        result: ResetFixtureResult,
+    }
+    impl Drop for ResetFixtureIo {
+        fn drop(&mut self) {
+            self.calls.lock().push("release");
+        }
+    }
+    impl ChannelIo for ResetFixtureIo {
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn read(&mut self, _: &mut [u8]) -> Result<(Route, usize)> {
+            self.calls.lock().push("read");
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).unwrap();
+                self.leave.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok((Route::Default, 0))
+        }
+        fn write(&mut self, data: &[u8]) -> Result<usize> {
+            self.calls.lock().push("write");
+            Ok(data.len())
+        }
+        fn reset_target_once(&mut self) -> Result<()> {
+            self.calls.lock().push("reset");
+            match self.result {
+                ResetFixtureResult::Success => Ok(()),
+                ResetFixtureResult::Failure => Err(io_error("reset failure after issue")),
+                ResetFixtureResult::Panic => panic!("synthetic reset panic after issue"),
+            }
+        }
+    }
+
+    fn reset_fixture(
+        result: ResetFixtureResult,
+    ) -> (
+        Session,
+        Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        flume::Receiver<()>,
+        flume::Sender<()>,
+    ) {
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let captured = calls.clone();
+        let (entered_tx, entered_rx) = flume::bounded(1);
+        let (leave_tx, leave_rx) = flume::bounded(1);
+        let config = Config {
+            backend: Backend::ProbeRs,
+            probe: ProbeId {
+                vendor: 0x1366,
+                product: 1,
+                serial: Some("synthetic".into()),
+                interface: Some(2),
+                kind: "J-Link".into(),
+            },
+            chip: "TEST_M4".into(),
+            core: 0,
+            speed_khz: 1000,
+            location: Location::Address(0x20000100),
+            up: Some(0),
+            additional_up: vec![2],
+            down: Some(1),
+            allow_vendor_fallback: false,
+        };
+        let session = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                out.opened_rtt_reset_capable(config.clone());
+                pump(
+                    &mut ResetFixtureIo {
+                        calls: captured.clone(),
+                        entered: Some(entered_tx.clone()),
+                        leave: leave_rx.clone(),
+                        result,
+                    },
+                    commands,
+                    out,
+                )
+            },
+        );
+        (session, calls, entered_rx, leave_tx)
+    }
+
+    #[test]
+    fn reset_command_is_one_shot_and_closes_before_receipt_on_success_failure_or_panic() {
+        use crate::session::{Control, RttResetOutcome};
+        for result in [
+            ResetFixtureResult::Success,
+            ResetFixtureResult::Failure,
+            ResetFixtureResult::Panic,
+        ] {
+            let (mut session, calls, entered, leave) = reset_fixture(result);
+            let events = session.take_events().unwrap();
+            session.open().unwrap();
+            let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(next(), Event::Opening);
+            assert_eq!(next(), Event::Opened);
+            entered.recv_timeout(Duration::from_secs(3)).unwrap();
+            let witness = session.rtt_reset_witness().unwrap();
+            let duplicate = session.rtt_reset_witness().unwrap();
+            assert_eq!(witness.reconnect_config().backend, Backend::ProbeRs);
+            assert_eq!(
+                witness.reconnect_config().location,
+                Location::Address(0x20000100)
+            );
+            assert_eq!(witness.reconnect_config().additional_up, vec![2]);
+            assert!(!witness.reconnect_config().allow_vendor_fallback);
+            assert_eq!(
+                calls.lock().as_slice(),
+                ["read"],
+                "ordinary attach does not reset"
+            );
+            let id = session
+                .reset_rtt_if_idle(witness, Instant::now() + Duration::from_secs(3))
+                .unwrap();
+            assert!(!session.rtt_reset_capable());
+            assert!(
+                session
+                    .reset_rtt_if_idle(duplicate, Instant::now() + Duration::from_secs(3))
+                    .is_err()
+            );
+            assert!(session.send(SendRequest::bytes(&b"old"[..])).is_err());
+            assert!(
+                session
+                    .execute(Control::ConfigureSerial(
+                        janus_core::ConnectParams::default()
+                    ))
+                    .is_err()
+            );
+            leave.send(()).unwrap();
+            assert_eq!(next(), Event::Closing);
+            let Event::RttResetFinished {
+                request_id,
+                outcome,
+            } = next()
+            else {
+                panic!("typed reset receipt")
+            };
+            assert_eq!(request_id, id);
+            assert_eq!(
+                calls.lock().as_slice(),
+                ["read", "reset", "release"],
+                "no stale IO after reset, old resource released before receipt"
+            );
+            match result {
+                ResetFixtureResult::Success => assert_eq!(outcome, RttResetOutcome::Confirmed),
+                _ => assert!(matches!(outcome, RttResetOutcome::Unknown(_))),
+            }
+            assert!(matches!(next(), Event::Closed { .. }));
+        }
+    }
+
+    #[test]
+    fn reset_admission_rejects_busy_expired_foreign_and_close_before_issue_is_not_issued() {
+        use crate::session::RttResetOutcome;
+        let (mut session, calls, entered, leave) = reset_fixture(ResetFixtureResult::Success);
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let expiry = Instant::now() + Duration::from_secs(3);
+        let (mut foreign, _, foreign_entered, foreign_leave) =
+            reset_fixture(ResetFixtureResult::Success);
+        let foreign_events = foreign.take_events().unwrap();
+        foreign.open().unwrap();
+        assert_eq!(
+            foreign_events.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Event::Opening
+        );
+        assert_eq!(
+            foreign_events.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Event::Opened
+        );
+        foreign_entered
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(
+            session
+                .reset_rtt_if_idle(foreign.rtt_reset_witness().unwrap(), expiry)
+                .is_err()
+        );
+        foreign.close().unwrap();
+        foreign_leave.send(()).unwrap();
+        assert!(
+            session
+                .reset_rtt_if_idle(session.rtt_reset_witness().unwrap(), Instant::now())
+                .is_err()
+        );
+        // An admitted send cannot be flushed or overtaken by a reset.
+        session.send(SendRequest::bytes(&b"pending"[..])).unwrap();
+        assert!(
+            session
+                .reset_rtt_if_idle(session.rtt_reset_witness().unwrap(), expiry)
+                .is_err()
+        );
+        leave.send(()).unwrap();
+        assert!(matches!(next(), Event::Data { .. }));
+        let id = session
+            .reset_rtt_if_idle(session.rtt_reset_witness().unwrap(), expiry)
+            .unwrap();
+        // Separate deterministic close-before-issue race below: this session
+        // can legitimately issue before close, so do not assert cancellation.
+        assert_eq!(next(), Event::Closing);
+        assert!(
+            matches!(next(),Event::RttResetFinished{request_id,outcome:RttResetOutcome::Confirmed} if request_id==id)
+        );
+        assert!(matches!(next(), Event::Closed { .. }));
+        assert_eq!(calls.lock().iter().filter(|c| **c == "reset").count(), 1);
+
+        let (mut session, calls, entered, leave) = reset_fixture(ResetFixtureResult::Success);
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let id = session
+            .reset_rtt_if_idle(
+                session.rtt_reset_witness().unwrap(),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .unwrap();
+        session.close().unwrap();
+        leave.send(()).unwrap();
+        assert_eq!(next(), Event::Closing);
+        assert_eq!(
+            next(),
+            Event::RttResetFinished {
+                request_id: id,
+                outcome: RttResetOutcome::NotIssued
+            }
+        );
+        assert!(matches!(next(), Event::Closed { .. }));
+        assert_eq!(calls.lock().as_slice(), ["read", "release"]);
+        let (ordinary, _) = fake_session(true);
+        assert!(ordinary.rtt_reset_witness().is_none());
+    }
+
+    #[test]
+    fn reset_witness_does_not_authorize_a_new_open_cycle_or_unissued_deadline() {
+        use crate::session::RttResetOutcome;
+        let (mut session, calls, entered, leave) = reset_fixture(ResetFixtureResult::Success);
+        let events = session.take_events().unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        session.open().unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let stale = session.rtt_reset_witness().unwrap();
+        session.close().unwrap();
+        leave.send(()).unwrap();
+        assert_eq!(next(), Event::Closing);
+        assert!(matches!(next(), Event::Closed { .. }));
+        session.open().unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            session
+                .reset_rtt_if_idle(stale, Instant::now() + Duration::from_secs(3))
+                .is_err()
+        );
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let id = session
+            .reset_rtt_if_idle(session.rtt_reset_witness().unwrap(), deadline)
+            .unwrap();
+        // Driver cannot issue until this real, monotonic deadline has elapsed;
+        // the fixture's barrier fixes ordering without relying on scheduler sleeps.
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::park_timeout(remaining);
+        }
+        leave.send(()).unwrap();
+        assert_eq!(next(), Event::Closing);
+        assert_eq!(
+            next(),
+            Event::RttResetFinished {
+                request_id: id,
+                outcome: RttResetOutcome::NotIssued
+            }
+        );
+        assert!(matches!(next(), Event::Closed { .. }));
+        assert_eq!(
+            calls.lock().as_slice(),
+            ["read", "release", "read", "release"]
+        );
     }
 
     #[test]

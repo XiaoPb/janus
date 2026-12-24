@@ -112,6 +112,12 @@ pub enum Event {
         request_id: RequestId,
         result: Result<()>,
     },
+    /// Local RTT reset receipt emitted only after the old driver has returned
+    /// (and released its claim), immediately before its Closed event.
+    RttResetFinished {
+        request_id: RequestId,
+        outcome: RttResetOutcome,
+    },
     Error(TransportError),
     Closing,
     Closed {
@@ -160,6 +166,8 @@ pub(crate) enum Command {
     ConfigureSerialFraming(RequestId, janus_core::ConnectParams),
     SetSerialLine(RequestId, crate::SerialLineControl),
     ReadSerialLines(RequestId),
+    /// Never exposed through Control, MCP, Lua or generic send APIs.
+    ResetRtt(RequestId, Instant),
     #[cfg(feature = "ble-native")]
     GattWrite(RequestId, SendRequest, crate::ble::WriteMode),
     Close,
@@ -185,8 +193,25 @@ struct Progress {
     // write admission, not only successful byte totals, per open cycle.
     write_admitted: bool,
     typed_owner: Option<Weak<()>>,
+    rtt_reset_config: Option<crate::rtt::Config>,
+    rtt_reset: Option<RttResetPending>,
     rx: u64,
     tx: u64,
+}
+
+/// An SDK-confirmed reset is not evidence that target firmware has booted or
+/// that the previous RTT metadata is valid. A fresh connection must verify it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RttResetOutcome {
+    NotIssued,
+    Confirmed,
+    Unknown(TransportError),
+}
+
+struct RttResetPending {
+    id: RequestId,
+    issued: bool,
+    outcome: Option<RttResetOutcome>,
 }
 
 #[derive(Clone, Copy)]
@@ -227,6 +252,54 @@ impl Output {
         }
         drop(p);
         self.emit(Event::Opened);
+    }
+
+    /// Capability comes from the *actual* successful probe-rs attachment, not
+    /// the requested backend (which may have fallen back). Native/Bridge never
+    /// call this, and anonymous probes cannot supply a stable reconnect target.
+    pub(crate) fn opened_rtt_reset_capable(&self, config: crate::rtt::Config) {
+        let mut p = self.progress.lock();
+        if p.state == State::Opening {
+            p.rtt_reset_config = Some(config);
+            p.state = State::Open;
+        }
+        drop(p);
+        self.emit(Event::Opened);
+    }
+
+    pub(crate) fn begin_rtt_reset(&self, id: RequestId, deadline: Instant) -> bool {
+        let mut p = self.progress.lock();
+        if p.state != State::Open || Instant::now() >= deadline || !p.pending.is_empty() {
+            return false;
+        }
+        let Some(reset) = p
+            .rtt_reset
+            .as_mut()
+            .filter(|reset| reset.id == id && !reset.issued)
+        else {
+            return false;
+        };
+        reset.issued = true;
+        true
+    }
+
+    /// Store, rather than emit, the SDK result: the receipt is published by
+    /// finish only after the driver has dropped its old core/probe and Claim.
+    pub(crate) fn finish_rtt_reset_call(&self, id: RequestId, result: Result<()>) {
+        let mut p = self.progress.lock();
+        if let Some(reset) = p
+            .rtt_reset
+            .as_mut()
+            .filter(|r| r.id == id && r.issued && r.outcome.is_none())
+        {
+            reset.outcome = Some(match result {
+                Ok(()) => RttResetOutcome::Confirmed,
+                Err(error) => RttResetOutcome::Unknown(error.diagnosed(
+                    janus_core::diagnostic::Domain::Rtt,
+                    janus_core::diagnostic::Operation::Reset,
+                )),
+            });
+        }
     }
 
     pub(crate) fn rx(&self, route: Route, payload: Vec<u8>, retain: bool) {
@@ -373,10 +446,15 @@ impl Output {
         }
     }
     fn finish(&self, result: Result<()>) {
-        let (pending, recovering) = {
+        let (pending, recovering, reset) = {
             let mut p = self.progress.lock();
             p.state = State::Closing;
-            (std::mem::take(&mut p.pending), p.mqtt_recovering)
+            p.rtt_reset_config = None;
+            (
+                std::mem::take(&mut p.pending),
+                p.mqtt_recovering,
+                p.rtt_reset.take(),
+            )
         };
         self.emit(Event::Closing);
         for (request_id, op) in pending {
@@ -406,6 +484,38 @@ impl Output {
                 },
             });
         }
+        // A panic or early worker exit after issuance is always unknown. An
+        // SDK confirmation is downgraded if subsequent driver cleanup failed.
+        let result = if let Some(reset) = reset {
+            let outcome = if !reset.issued {
+                RttResetOutcome::NotIssued
+            } else {
+                match (reset.outcome, result.as_ref()) {
+                    (Some(RttResetOutcome::Unknown(error)), _) => RttResetOutcome::Unknown(error),
+                    (Some(RttResetOutcome::Confirmed), Ok(())) => RttResetOutcome::Confirmed,
+                    (_, Err(error)) => RttResetOutcome::Unknown(error.clone().diagnosed(
+                        janus_core::diagnostic::Domain::Rtt,
+                        janus_core::diagnostic::Operation::Reset,
+                    )),
+                    _ => RttResetOutcome::Unknown(
+                        TransportError::Operation("RTT reset outcome unknown".into()).diagnosed(
+                            janus_core::diagnostic::Domain::Rtt,
+                            janus_core::diagnostic::Operation::Reset,
+                        ),
+                    ),
+                }
+            };
+            let issued = reset.issued;
+            self.emit(Event::RttResetFinished {
+                request_id: reset.id,
+                outcome,
+            });
+            // The typed receipt owns an issued failure. Avoid a second generic
+            // error incident for the same operation; retain pre-issue IO errors.
+            if issued { Ok(()) } else { result }
+        } else {
+            result
+        };
         let reason = match result {
             Ok(()) => "closed".to_owned(),
             Err(e) => {
@@ -457,7 +567,93 @@ pub enum IdleCloseOutcome {
     Unavailable,
 }
 
+/// Non-cloneable exact local session/cycle authorization witness. The caller
+/// still owns human confirmation and its deadline; this only seals admission.
+pub struct RttResetWitness {
+    owner: Weak<Mutex<Progress>>,
+    cycle: u64,
+    reconnect: crate::rtt::Config,
+}
+
+impl RttResetWitness {
+    pub fn reconnect_config(&self) -> &crate::rtt::Config {
+        &self.reconnect
+    }
+}
+
 impl Session {
+    pub fn rtt_reset_capable(&self) -> bool {
+        let p = self.output.progress.lock();
+        p.state == State::Open
+            && p.rtt_reset_config.is_some()
+            && p.rtt_reset.is_none()
+            && p.typed_owner.is_none()
+    }
+
+    pub fn rtt_reset_witness(&self) -> Option<RttResetWitness> {
+        let p = self.output.progress.lock();
+        if p.state != State::Open
+            || p.open_cycle == u64::MAX
+            || p.rtt_reset.is_some()
+            || p.typed_owner.is_some()
+        {
+            return None;
+        }
+        Some(RttResetWitness {
+            owner: Arc::downgrade(&self.output.progress),
+            cycle: p.open_cycle,
+            reconnect: p.rtt_reset_config.clone()?,
+        })
+    }
+
+    pub fn reset_rtt_if_idle(
+        &self,
+        witness: RttResetWitness,
+        deadline: Instant,
+    ) -> Result<RequestId> {
+        let progress = &self.output.progress;
+        if !Weak::ptr_eq(&witness.owner, &Arc::downgrade(progress)) {
+            return Err(TransportError::NotOpen);
+        }
+        let mut p = progress.lock();
+        if p.state != State::Open || p.open_cycle == u64::MAX || p.open_cycle != witness.cycle {
+            return Err(TransportError::NotOpen);
+        }
+        if p.rtt_reset_config.is_none() || p.typed_owner.is_some() || p.rtt_reset.is_some() {
+            return Err(TransportError::Unsupported);
+        }
+        if !p.pending.is_empty() || p.mqtt_recovering {
+            return Err(TransportError::Operation(
+                "RTT reset requires an idle command queue".into(),
+            ));
+        }
+        let id = p.next.checked_add(1).ok_or(TransportError::QueueFull)?;
+        if Instant::now() >= deadline {
+            return Err(TransportError::Operation(
+                "RTT reset confirmation expired".into(),
+            ));
+        }
+        self.commands
+            .as_ref()
+            .ok_or(TransportError::NotOpen)?
+            .try_send(Command::ResetRtt(id, deadline))
+            .map_err(|e| {
+                if matches!(e, flume::TrySendError::Full(_)) {
+                    TransportError::QueueFull
+                } else {
+                    TransportError::NotOpen
+                }
+            })?;
+        // All ordinary admissions share this lock. The driver also acquires it
+        // before issuance; it cannot observe the command without this seal.
+        p.next = id;
+        p.rtt_reset = Some(RttResetPending {
+            id,
+            issued: false,
+            outcome: None,
+        });
+        Ok(id)
+    }
     /// A protocol owner may inspect the exact open session before claiming it.
     /// This is not a reservation or send authorization. AppService serializes
     /// admission; a pristine claim rejects even earlier failed writes.
@@ -465,6 +661,7 @@ impl Session {
         let p = self.output.progress.lock();
         p.state == State::Open
             && !p.mqtt_recovering
+            && p.rtt_reset.is_none()
             && p.pending.is_empty()
             && (!pristine || !p.write_admitted)
     }
@@ -492,7 +689,7 @@ impl Session {
         if p.state != State::Open || p.open_cycle == u64::MAX || p.open_cycle != witness.cycle {
             return Stale;
         }
-        if p.mqtt_recovering || !p.pending.is_empty() {
+        if p.mqtt_recovering || p.rtt_reset.is_some() || !p.pending.is_empty() {
             return Busy;
         }
         if !self
@@ -572,6 +769,7 @@ impl Session {
         let mut p = self.output.progress.lock();
         if p.state != State::Open
             || p.write_admitted
+            || p.rtt_reset.is_some()
             || !p.pending.is_empty()
             || p.typed_owner.is_some()
         {
@@ -676,7 +874,7 @@ impl Session {
         make: impl FnOnce(RequestId) -> Command,
     ) -> Result<RequestId> {
         let mut p = self.output.progress.lock();
-        if p.state != State::Open || p.mqtt_recovering {
+        if p.state != State::Open || p.mqtt_recovering || p.rtt_reset.is_some() {
             return Err(TransportError::NotOpen);
         }
         match (&p.typed_owner, owner) {
@@ -785,6 +983,8 @@ impl Transport for Session {
         p.rx = 0;
         p.tx = 0;
         p.write_admitted = false;
+        p.rtt_reset_config = None;
+        p.rtt_reset = None;
         self.commands = Some(tx);
         Ok(())
     }
