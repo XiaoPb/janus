@@ -29,3 +29,7 @@ Windows local software fixtures: precise PnP pure matching (missing/compatible/i
 
 - Windows Debug full workspace: 69 result groups, 1792 passed, 0 failed, 66 ignored (includes one isolated logger child result). Release: 70 groups, 1793 passed, 0 failed, 66 ignored. Both include actual UDP bind-conflict→service→persistent sink, typed RTT fields, reparse/ownership/rotation, helper receipt and protocol queue tests.
 - License tests 5/5; packaging contract tests 19 total, 18 passed / 1 existing native installer opt-in skipped; official CI runs native Windows installer lifecycle separately. Seven workspace crates formatting checked; forty bilingual Wiki pages and thirty-three existing images exported. Physical probe/GR5525 driver, actual Windows update installation error, and non-Windows systems are not claimed locally.
+
+## v0.6.8 layout update
+
+New diagnostic segments now live directly in the unchanged application log folder, `log/app/janus-NN-NN.log` (for example `janus-01-01.log`, with the corresponding per-slot owner lock). The preceding diagnostics-v1 layout is historical: it is not migrated or deleted. Existing legacy logs and unrelated files are left untouched. WARN/ERROR sync immediately, and lower levels batch sync from the first dirty record at approximately 400 ms; failures may leave loss/uncertain persistence accounting.

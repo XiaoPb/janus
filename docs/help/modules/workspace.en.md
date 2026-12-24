@@ -31,6 +31,10 @@ When the main rail is collapsed, hover over a navigation or Settings icon for it
 - **Detached windows:** Drag a detachable tab outside the strip past the drag threshold and release. Horizontal movement inside the strip does not detach it. A detached chart still uses the same charts and data. Close its window to return the tab to the main window, not create a copy. Closing the main window closes the detached windows too.
 - **Sidebars:** Use the main rail button or drag its boundary to collapse or expand it. The device session sidebar is separate. Manual changes do not overwrite defaults; use **Settings → Appearance** to change how the application or a new session opens.
 
+### Operation notifications
+
+Operation failures, warnings, completion messages and application updates use the same bottom-right notification component as TCP. Diagnostic incidents are deduplicated and are not repeatedly emitted while drawing a page. Field validation, persistent connection status, recording/transaction results, safety confirmations and raw device logs remain in their appropriate views. Notifications do not bring a tray-hidden window to the foreground.
+
 ## Common questions
 
 | Symptom | What to do |

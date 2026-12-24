@@ -14,7 +14,7 @@ Open **Settings → About & updates**. Copy the Janus version, commit, and runni
 
 ## Things to know
 
-A GitHub build with the pinned release public key verifies its platform's Minisign-signed checksum manifest and the published package names and digests. Supported Windows x64 ZIP, Setup and MSI deliveries can download a verified package of the same type in the background, then offer Restart to update through Settings. Download completion does not automatically interrupt active device operations. Microsoft Store installations are updated by the Store; macOS, Linux and deliveries without automatic installation use the verified release link for manual updates. A missing or invalid signature or mismatching digest blocks the update. Checks need no GitHub credentials and do not upload device traffic or logs.
+A GitHub build with the pinned release public key verifies its platform's Minisign-signed checksum manifest and the published package names and digests. Supported Windows x64 ZIP, Setup and MSI deliveries can download a verified package of the same type in the background, then offer Restart to update in the bottom-right Update notification and the existing Settings update area. Download completion does not automatically interrupt active device operations. Microsoft Store installations are updated by the Store; macOS, Linux and deliveries without automatic installation use the verified release link for manual updates. A missing or invalid signature or mismatching digest blocks the update. Checks need no GitHub credentials and do not upload device traffic or logs.
 
 ## Check for an update and choose a package
 

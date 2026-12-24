@@ -48,7 +48,7 @@ Windows Setup 和 MSI 首次安装时可以选择安装目录，后续同类型�
 | 本机 AI 接入 | 本机 MCP 按访问等级和独立能力授权；UDP、Modbus 只读、逐次确认写入及本机模拟器分别独立授权，默认关闭。 |
 | 设备工具 | 使用 SMP / MCUmgr 或 Goodix OTA 页面准备升级并核对结果；升级前请确认固件与设备匹配。 |
 
-RTT 支持本地 J-Link 桥接和 USB 探针直连，首次打开默认 USB 自动并自动枚举探针，不会自动连接目标；可自动定位控制块、选择芯片、调试速率及多个 Up 通道，底部区分启用与未启用通道。Windows x64 可在严格限定条件下借助已安装的 J-Link 软件兼容现有 SEGGER 驱动（自动识别标准目录及官方登记的本地自定义安装目录）；可显式选择 probe-rs 或 SEGGER 原厂，Linux/macOS x64/arm64 原厂后端为实验性支持（未做实物验收）。ELF/AXF 选档后直接显示解析出的控制块地址。详见 [RTT 使用说明](docs/help/modules/rtt.md)。目前实际硬件验收为 Windows nRF54L15 DK / J-Link，其他平台及探针按各自驱动要求使用。
+RTT 支持本地 J-Link 桥接和 USB 探针直连，首次打开默认 USB 自动并自动枚举探针，不会自动连接目标；可自动定位控制块、选择芯片、调试速率及多个 Up 通道，底部区分启用与未启用通道。Windows x64 可在严格限定条件下借助已安装的 J-Link 软件兼容现有 SEGGER 驱动（自动识别标准目录及官方登记的本地自定义安装目录，按实际签名和安全能力验证 DLL，不限定固定软件版本）；可显式选择 probe-rs 或 SEGGER 原厂，Linux/macOS x64/arm64 原厂后端为实验性支持（未做实物验收）。ELF/AXF 选档后直接显示解析出的控制块地址。详见 [RTT 使用说明](docs/help/modules/rtt.md)。目前实际硬件验收为 Windows nRF54L15 DK / J-Link，其他平台及探针按各自驱动要求使用。
 
 本地应用诊断记录操作、原因与诊断编号，并对所选 Windows J-Link 接口提供只读驱动检查和配置指南。参见[设置和应用日志](docs/help/modules/settings.md)。
 
