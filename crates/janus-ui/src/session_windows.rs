@@ -81,86 +81,93 @@ fn inline_tcp_owner_never_falls_back_to_active_primary() {
 }
 
 #[cfg(all(test, feature = "fixture-driver"))]
-#[gpui_kit::test]
-fn rtt_owner_moves_cancel_exact_wait_before_any_reopen(cx: &mut gpui_kit::TestAppContext) {
-    use janus_services::{AppService, RttResetStatus, ServiceMode};
-    struct Probe(Entity<JanusApp>);
-    impl Render for Probe {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-        }
-    }
-    cx.update(|cx| gpui_kit::init(cx));
-    let (probe, visual) = cx.add_window_view(|w, cx| {
-        Probe(cx.new(|cx| {
-            JanusApp::new(
-                w,
-                cx,
-                AppService::with_mode(ServiceMode::Mock),
-                crate::pages::settings::Preferences::fixture(),
-            )
-        }))
-    });
-    let app = visual.update(|_, cx| probe.read(cx).0.clone());
-    visual.update(|_, cx| {
-        app.update(cx, |app, _| {
-            let (a, guard_a) = app.fixture_bind_rtt_wait(4101);
-            let (b, guard_b) = app.fixture_bind_rtt_wait(4102);
-            let (c, guard_c) = app.fixture_bind_rtt_wait(4103);
-            for guard in [&guard_a, &guard_b, &guard_c] {
-                assert!(
-                    AppService::fixture_rtt_reconnect_would_open(guard),
-                    "uncancelled fake wait reaches its 60-second deadline"
-                );
+mod rtt_owner_fixture {
+    // GPUI's attribute emits an unqualified #[test]. Do not import the
+    // parent gpui_kit glob's test macro into this fixture's lexical scope.
+    use super::{JanusApp, Route, Tab};
+    use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Render, Window, div};
+
+    #[gpui_kit::test]
+    fn rtt_owner_moves_cancel_exact_wait_before_any_reopen(cx: &mut gpui_kit::TestAppContext) {
+        use janus_services::{AppService, RttResetStatus, ServiceMode};
+        struct Probe(Entity<JanusApp>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
             }
-            // Non-RTT ownership changes are not a reset cancellation authority.
-            app.cancel_session_reset_for_owner_move(Tab(Route::Tcp, 4101));
-            assert_eq!(
-                app.service.rtt_reset_status(a),
-                Some(RttResetStatus::Reconnecting)
-            );
-            // Same pre-map-update hook used by production validated detach and
-            // child-window close/redock. Assert each exact ticket is cancelled
-            // before any owner mapping is moved, not 50ms later in UI polling.
-            app.cancel_session_reset_for_owner_move(Tab(Route::Rtt, 4101));
-            assert_eq!(
-                app.service.rtt_reset_status(a),
-                Some(RttResetStatus::Cancelled)
-            );
-            assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_a));
-            assert_eq!(
-                app.service.rtt_reset_status(b),
-                Some(RttResetStatus::Reconnecting)
-            );
-            assert!(AppService::fixture_rtt_reconnect_would_open(&guard_b));
-            app.session_windows
-                .windows
-                .insert(Tab(Route::Rtt, 4102), None);
-            app.cancel_session_reset_for_owner_move(Tab(Route::Rtt, 4102));
-            assert_eq!(
-                app.service.rtt_reset_status(b),
-                Some(RttResetStatus::Cancelled)
-            );
-            assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_b));
-            app.session_windows.windows.remove(&Tab(Route::Rtt, 4102));
-            assert_eq!(
-                app.service.rtt_reset_status(c),
-                Some(RttResetStatus::Reconnecting)
-            );
-            // Primary close also covers a still-primary RTT ticket (not only
-            // children in the map) and clears pending child owner entries.
-            app.session_windows
-                .windows
-                .insert(Tab(Route::Tcp, 88), None);
-            assert!(app.close_primary_session_windows().is_empty());
-            assert!(app.session_windows.windows.is_empty());
-            assert_eq!(
-                app.service.rtt_reset_status(c),
-                Some(RttResetStatus::Cancelled)
-            );
-            assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_c));
-        })
-    });
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let (probe, visual) = cx.add_window_view(|w, cx| {
+            Probe(cx.new(|cx| {
+                JanusApp::new(
+                    w,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            }))
+        });
+        let app = visual.update(|_, cx| probe.read(cx).0.clone());
+        visual.update(|_, cx| {
+            app.update(cx, |app, _| {
+                let (a, guard_a) = app.fixture_bind_rtt_wait(4101);
+                let (b, guard_b) = app.fixture_bind_rtt_wait(4102);
+                let (c, guard_c) = app.fixture_bind_rtt_wait(4103);
+                for guard in [&guard_a, &guard_b, &guard_c] {
+                    assert!(
+                        AppService::fixture_rtt_reconnect_would_open(guard),
+                        "uncancelled fake wait reaches its 60-second deadline"
+                    );
+                }
+                // Non-RTT ownership changes are not a reset cancellation authority.
+                app.cancel_session_reset_for_owner_move(Tab(Route::Tcp, 4101));
+                assert_eq!(
+                    app.service.rtt_reset_status(a),
+                    Some(RttResetStatus::Reconnecting)
+                );
+                // Same pre-map-update hook used by production validated detach and
+                // child-window close/redock. Assert each exact ticket is cancelled
+                // before any owner mapping is moved, not 50ms later in UI polling.
+                app.cancel_session_reset_for_owner_move(Tab(Route::Rtt, 4101));
+                assert_eq!(
+                    app.service.rtt_reset_status(a),
+                    Some(RttResetStatus::Cancelled)
+                );
+                assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_a));
+                assert_eq!(
+                    app.service.rtt_reset_status(b),
+                    Some(RttResetStatus::Reconnecting)
+                );
+                assert!(AppService::fixture_rtt_reconnect_would_open(&guard_b));
+                app.session_windows
+                    .windows
+                    .insert(Tab(Route::Rtt, 4102), None);
+                app.cancel_session_reset_for_owner_move(Tab(Route::Rtt, 4102));
+                assert_eq!(
+                    app.service.rtt_reset_status(b),
+                    Some(RttResetStatus::Cancelled)
+                );
+                assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_b));
+                app.session_windows.windows.remove(&Tab(Route::Rtt, 4102));
+                assert_eq!(
+                    app.service.rtt_reset_status(c),
+                    Some(RttResetStatus::Reconnecting)
+                );
+                // Primary close also covers a still-primary RTT ticket (not only
+                // children in the map) and clears pending child owner entries.
+                app.session_windows
+                    .windows
+                    .insert(Tab(Route::Tcp, 88), None);
+                assert!(app.close_primary_session_windows().is_empty());
+                assert!(app.session_windows.windows.is_empty());
+                assert_eq!(
+                    app.service.rtt_reset_status(c),
+                    Some(RttResetStatus::Cancelled)
+                );
+                assert!(!AppService::fixture_rtt_reconnect_would_open(&guard_c));
+            })
+        });
+    }
 }
 
 impl JanusApp {
