@@ -69,6 +69,9 @@ impl AppService {
     ) -> Result<(), Error> {
         if let Some(key) = self.session_key(binding.device_id) {
             self.reject_lua_typed(key)?;
+            if self.rtt_reset_admitted_for(key) {
+                return Err(Error::Operation("RTT reset is closing this session".into()));
+            }
         }
         self.require_idle_csv(binding.device_id)?;
         let profile = self.bound_profile(binding)?;
@@ -104,6 +107,9 @@ impl AppService {
     ) -> Result<(), Error> {
         if let Some(key) = self.session_key(binding.device_id) {
             self.reject_lua_typed(key)?;
+            if self.rtt_reset_admitted_for(key) {
+                return Err(Error::Operation("RTT reset is closing this session".into()));
+            }
         }
         self.require_idle_csv(binding.device_id)?;
         if !self

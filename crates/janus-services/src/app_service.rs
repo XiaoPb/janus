@@ -58,6 +58,10 @@ pub use mcp_recording::{
 pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
 mod modbus_read;
 mod modbus_simulator;
+mod rtt_reset;
+pub use rtt_reset::{
+    PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetPreview, RttResetStatus,
+};
 mod protocol;
 pub use modbus_read::{
     ModbusTarget, ModbusWritePreview, RemoteModbusWriteOrigin, RemoteModbusWriteStatus,
@@ -202,6 +206,10 @@ impl PlainStream {
                 request_id,
                 result: Err(error),
             } => (error, Operation::Command, Some(*request_id)),
+            crate::TransportEvent::RttResetFinished {
+                request_id,
+                outcome: janus_transports::session::RttResetOutcome::Unknown(error),
+            } => (error, Operation::Reset, Some(*request_id)),
             _ => return,
         };
         let mut incident = error
@@ -540,6 +548,7 @@ pub struct AppService {
     next_device_id: DeviceId,
     tcp_listeners: network::TcpListeners,
     rfc2217_servers: network::Rfc2217Servers,
+    rtt_resets: rtt_reset::Resets,
     modbus_write_tickets: modbus_read::ModbusWriteTickets,
     modbus_simulator: Option<crate::modbus_simulator::Simulator>,
     modbus_simulator_owner: Option<modbus_simulator::SimulatorOwnerLease>,
@@ -586,6 +595,7 @@ impl AppService {
             next_device_id: 1,
             tcp_listeners: Default::default(),
             rfc2217_servers: Default::default(),
+            rtt_resets: Default::default(),
             modbus_write_tickets: Default::default(),
             modbus_simulator: None,
             modbus_simulator_owner: None,
@@ -825,6 +835,7 @@ impl AppService {
     fn disconnect_at(&mut self, device_id: DeviceId, requested_at: Instant) -> Result<(), Error> {
         if let Some(key) = self.session_key(device_id) {
             self.cancel_modbus_write_for(key);
+            self.cancel_rtt_reset_for(key);
         }
         #[cfg(all(windows, feature = "mcp-local-dev"))]
         self.mcp_capture_transport_lost(device_id);
@@ -1029,7 +1040,7 @@ impl AppService {
     }
 
     pub(crate) fn automation_ready(&self, key: crate::SessionKey) -> bool {
-        if self.lua_typed_session(key) {
+        if self.lua_typed_session(key) || self.rtt_reset_admitted_for(key) {
             return false;
         }
         if let Some(Connection::Hardware { stream, .. }) = self.connections.get(&key.session_id)
@@ -1216,6 +1227,9 @@ impl AppService {
     }
 
     fn handle_device_event(&mut self, device_id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::Transport(key, _, event) = &event {
+            self.observe_rtt_reset(*key, event);
+        }
         #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if let Some((expected_key, binding)) = self
             .recordings
@@ -1435,6 +1449,7 @@ impl AppService {
                 self.automation.disconnected(device_id);
                 self.automation_devices.remove(&device_id);
                 self.connections.remove(&device_id);
+                self.finish_rtt_disconnect(device_id);
                 self.event_bus
                     .publish(AppEvent::Disconnected { device_id, reason });
                 self.event_bus.publish(AppEvent::Status {
@@ -1539,7 +1554,7 @@ impl AppService {
                     .is_some_and(|session| session.state == crate::TransportState::Open)
             })
             .ok_or_else(|| Error::new(ErrorKind::NotConnected, "terminal session is not open"))?;
-        if self.lua_typed_session(key) {
+        if self.lua_typed_session(key) || self.rtt_reset_admitted_for(key) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if !final_path.is_absolute()
@@ -1578,7 +1593,7 @@ impl AppService {
     ) -> std::io::Result<()> {
         if self
             .session_key(id)
-            .is_some_and(|key| self.lua_typed_session(key))
+            .is_some_and(|key| self.lua_typed_session(key) || self.rtt_reset_admitted_for(key))
         {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }

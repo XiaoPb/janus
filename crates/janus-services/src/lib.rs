@@ -4,6 +4,9 @@
 
 mod app_service;
 pub use app_service::{LuaConnections, LuaProfile, LuaTcpListeners, LuaTcpPeer};
+pub use app_service::{
+    PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetPreview, RttResetStatus,
+};
 pub mod automation;
 pub mod lua_protocol;
 pub use janus_tools::automation as automation_plans;

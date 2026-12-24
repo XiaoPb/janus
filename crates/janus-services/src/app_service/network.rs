@@ -92,6 +92,9 @@ pub struct PreparedNetwork {
 }
 
 impl PreparedNetwork {
+    pub(super) fn discard_rtt_reconnect(self, active: Arc<AtomicBool>) {
+        self.handle.discard_rtt_reconnect(active);
+    }
     pub(super) fn seal_typed(&self, owner: &Arc<()>) -> Result<(), Error> {
         self.handle.seal_typed(owner)
     }
@@ -507,6 +510,7 @@ impl AppService {
             return Err(Error::Disconnected(key.session_id));
         }
         self.cancel_modbus_write_for(key);
+        self.cancel_rtt_reset_for(key);
         if let Some(Connection::Hardware { stream, .. }) = self.connections.get_mut(&key.session_id)
         {
             stream
@@ -1081,6 +1085,7 @@ impl AppService {
             && self.modbus_simulator.is_none()
             && self.modbus_pending_write().is_none()
             && !self.automation.any_active()
+            && self.rtt_resets_idle()
     }
     pub(super) fn ensure_serial_not_bridged(&self, path: &str) -> Result<(), Error> {
         if self.rfc2217_servers.servers.is_empty() {

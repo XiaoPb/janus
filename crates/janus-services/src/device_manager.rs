@@ -181,6 +181,41 @@ impl SessionManager {
         self.devices.get(&id).map(|h| h.session.capabilities())
     }
 
+    pub(crate) fn rtt_reset_witness(
+        &self,
+        key: SessionKey,
+    ) -> Option<janus_transports::session::RttResetWitness> {
+        self.devices
+            .get(&key.session_id)
+            .filter(|h| h.key == key)
+            .and_then(|h| h.session.rtt_reset_witness())
+    }
+
+    pub(crate) fn reset_rtt_if_idle(
+        &self,
+        key: SessionKey,
+        witness: janus_transports::session::RttResetWitness,
+        deadline: std::time::Instant,
+    ) -> Result<RequestId, Error> {
+        self.devices
+            .get(&key.session_id)
+            .filter(|h| h.key == key)
+            .ok_or(Error::Disconnected(key.session_id))?
+            .session
+            .reset_rtt_if_idle(witness, deadline)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
+
+    pub(crate) fn cancel_rtt_reset(&self, key: SessionKey) -> Result<(), Error> {
+        self.devices
+            .get(&key.session_id)
+            .filter(|h| h.key == key)
+            .ok_or(Error::Disconnected(key.session_id))?
+            .session
+            .close()
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
+
     pub(crate) fn protocol_admission_idle(&self, key: SessionKey, pristine: bool) -> bool {
         self.devices
             .get(&key.session_id)
@@ -542,6 +577,23 @@ pub(crate) fn report_transport_io(
 }
 
 impl DeviceHandle {
+    pub(crate) fn discard_rtt_reconnect(self, active: Arc<std::sync::atomic::AtomicBool>) {
+        let _ = self.session.close();
+        // Keep the operation live until the actual driver release terminal
+        // event; not merely until the asynchronously closing Session drops.
+        let _ = std::thread::Builder::new()
+            .name("janus-rtt-reconnect-discard".into())
+            .spawn(move || {
+                let mut startup = self.startup;
+                while let Some(event) = startup.pop_front().or_else(|| self.events.recv().ok()) {
+                    if matches!(event, Event::Closed { .. }) {
+                        break;
+                    }
+                }
+                drop(active);
+            });
+    }
+
     pub(crate) fn is_typed_sealed(&self) -> bool {
         self.session.is_typed_sealed()
     }

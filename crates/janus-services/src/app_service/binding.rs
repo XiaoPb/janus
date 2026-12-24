@@ -105,6 +105,12 @@ impl AppService {
         codec: Session,
         protocol: &'static ProtocolDescriptor,
     ) -> Result<StreamBinding, Error> {
+        if self
+            .session_key(expected.device_id)
+            .is_some_and(|key| self.rtt_reset_admitted_for(key))
+        {
+            return Err(Error::Operation("RTT reset is closing this session".into()));
+        }
         self.require_idle_csv(expected.device_id)?;
         self.checked_stream(expected)?;
         if expected.transport == TransportType::Udp
