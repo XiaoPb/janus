@@ -184,11 +184,12 @@ impl SessionManager {
     pub(crate) fn rtt_reset_witness(
         &self,
         key: SessionKey,
+        method: janus_transports::session::RttResetMethod,
     ) -> Option<janus_transports::session::RttResetWitness> {
         self.devices
             .get(&key.session_id)
             .filter(|h| h.key == key)
-            .and_then(|h| h.session.rtt_reset_witness())
+            .and_then(|h| h.session.rtt_reset_witness_for(method))
     }
 
     pub(crate) fn reset_rtt_if_idle(

@@ -134,13 +134,24 @@ impl NetworkTarget {
             }
             _ => Domain::Mqtt,
         };
-        self.open_inner(domain)
+        self.open_inner(domain, None)
+            .map_err(|e| crate::device_manager::report_transport_io(domain, e))
+    }
+
+    pub(super) fn open_rtt_reconnect(
+        config: janus_transports::rtt::Config,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<PreparedNetwork> {
+        let domain = janus_core::diagnostic::Domain::Rtt;
+        Self::RttUsb(config)
+            .open_inner(domain, Some(cancelled))
             .map_err(|e| crate::device_manager::report_transport_io(domain, e))
     }
 
     fn open_inner(
         self,
         diagnostic_domain: janus_core::diagnostic::Domain,
+        reconnect_cancel: Option<Arc<AtomicBool>>,
     ) -> io::Result<PreparedNetwork> {
         let started = Instant::now();
         use crate::automation_plans::DeviceIdentity;
@@ -375,7 +386,12 @@ impl NetworkTarget {
             }
             Self::RttUsb(config) => {
                 let endpoint = config.chip.trim().to_owned();
-                let (session, catalog) = janus_transports::rtt::into_session(config);
+                let (session, catalog) = match reconnect_cancel {
+                    Some(cancelled) => {
+                        janus_transports::rtt::into_reconnect_session(config, cancelled)
+                    }
+                    None => janus_transports::rtt::into_session(config),
+                };
                 rtt_catalog = Some(catalog);
                 (session, TransportType::Rtt, endpoint)
             }

@@ -5,7 +5,8 @@
 mod app_service;
 pub use app_service::{LuaConnections, LuaProfile, LuaTcpListeners, LuaTcpPeer};
 pub use app_service::{
-    PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetPreview, RttResetStatus,
+    PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetMethod, RttResetPreview,
+    RttResetStatus,
 };
 pub mod automation;
 pub mod lua_protocol;

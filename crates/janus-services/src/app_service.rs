@@ -60,7 +60,8 @@ mod modbus_read;
 mod modbus_simulator;
 mod rtt_reset;
 pub use rtt_reset::{
-    PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetPreview, RttResetStatus,
+    PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetMethod, RttResetPreview,
+    RttResetStatus,
 };
 mod protocol;
 pub use modbus_read::{
@@ -208,7 +209,9 @@ impl PlainStream {
             } => (error, Operation::Command, Some(*request_id)),
             crate::TransportEvent::RttResetFinished {
                 request_id,
-                outcome: janus_transports::session::RttResetOutcome::Unknown(error),
+                outcome:
+                    janus_transports::session::RttResetOutcome::Unknown(error)
+                    | janus_transports::session::RttResetOutcome::NotIssuedWithError(error),
             } => (error, Operation::Reset, Some(*request_id)),
             _ => return,
         };
@@ -1227,9 +1230,6 @@ impl AppService {
     }
 
     fn handle_device_event(&mut self, device_id: DeviceId, event: DeviceEvent) {
-        if let DeviceEvent::Transport(key, _, event) = &event {
-            self.observe_rtt_reset(*key, event);
-        }
         #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if let Some((expected_key, binding)) = self
             .recordings
@@ -1317,6 +1317,7 @@ impl AppService {
                     .initialize(session, stream.started);
                 stream.history.transactions.transport(session, &event);
                 stream.diagnose_event(session, &mut event);
+                self.rtt_resets.observe(session, &event);
                 if stream.source == "mqtt" {
                     self.mqtt_views.observe(session, sequence, &event);
                     self.handle_mqtt_event(session, &event);
