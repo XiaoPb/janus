@@ -563,9 +563,26 @@ pub fn vendor_backend_available() -> bool {
         any(target_os = "linux", target_os = "macos"),
         feature = "rtt-vendor-native"
     ))]
-    return !rtt_vendor_unix::profiles().is_empty();
+    return rtt_vendor_unix::backend_supported();
     #[allow(unreachable_code)]
     false
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rtt-vendor-native"
+))]
+#[test]
+fn unix_vendor_availability_matches_actual_loader_architecture_without_installation() {
+    assert_eq!(
+        vendor_backend_available(),
+        cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+    );
+    assert_eq!(
+        vendor_backend_available(),
+        rtt_vendor_unix::backend_supported()
+    );
 }
 
 #[derive(Clone, Debug)]

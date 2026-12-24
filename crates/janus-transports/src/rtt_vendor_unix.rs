@@ -119,8 +119,15 @@ pub(super) fn installed_releases(root: &Path) -> io::Result<Vec<String>> {
     }
     Ok(result.into_iter().map(|(_, name)| name).collect())
 }
+/// Compile-time architecture capability, not a claim that the local vendor
+/// installation or runtime API is present, trusted, or usable. Prepare and the
+/// worker still independently enforce the full dynamic security contract.
+pub(super) const fn backend_supported() -> bool {
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+}
+
 pub(super) fn prepare(expected: Option<[u8; 32]>) -> io::Result<PreparedCandidate> {
-    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+    if !backend_supported() {
         return Err(denied());
     }
     #[cfg(target_os = "linux")]
