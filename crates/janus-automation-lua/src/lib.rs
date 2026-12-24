@@ -29,6 +29,8 @@ pub struct Device {
 pub enum TypedPurpose {
     ModbusTcpRead,
     ModbusRtuRead,
+    ModbusTcpWrite,
+    ModbusRtuWrite,
     UdpReceiveOnly,
     UdpFixedPeer,
 }
@@ -37,6 +39,8 @@ impl TypedPurpose {
         match self {
             Self::ModbusTcpRead => "modbus_tcp",
             Self::ModbusRtuRead => "modbus_rtu",
+            Self::ModbusTcpWrite => "modbus_tcp_write",
+            Self::ModbusRtuWrite => "modbus_rtu_write",
             Self::UdpReceiveOnly | Self::UdpFixedPeer => "udp",
         }
     }
@@ -47,7 +51,15 @@ impl TypedPurpose {
     }
 }
 fn special_transport(transport: &str) -> bool {
-    matches!(transport, "modbus_tcp" | "modbus_rtu" | "udp")
+    matches!(
+        transport,
+        "modbus_tcp"
+            | "modbus_rtu"
+            | "modbus_tcp_write"
+            | "modbus_rtu_write"
+            | "modbus_simulator"
+            | "udp"
+    )
 }
 fn special_alias(alias: &str) -> bool {
     alias
@@ -86,6 +98,7 @@ pub struct Options {
     /// Stable aliases alone authorize an attempt; credentials and addresses stay in the host.
     pub connect_aliases: Vec<String>,
     pub typed_aliases: BTreeMap<String, TypedPurpose>,
+    pub modbus_simulator: bool,
     pub listen_aliases: Vec<String>,
     pub commands: BTreeMap<String, Vec<u8>>,
 }
@@ -103,6 +116,7 @@ impl Default for Options {
             devices: vec![],
             connect_aliases: vec![],
             typed_aliases: BTreeMap::new(),
+            modbus_simulator: false,
             listen_aliases: vec![],
         }
     }
@@ -122,10 +136,12 @@ impl Options {
     fn checked_devices(&self) -> Result<Vec<Device>, String> {
         let mut aliases = std::collections::BTreeSet::new();
         if self.connect_aliases.len() > MAX_PROVISIONED_IDS
-            || self
-                .connect_aliases
-                .iter()
-                .any(|a| a.trim().is_empty() || a.len() > 128 || !aliases.insert(a))
+            || self.connect_aliases.iter().any(|a| {
+                a.trim().is_empty()
+                    || a == "modbus_simulator"
+                    || a.len() > 128
+                    || !aliases.insert(a)
+            })
         {
             return Err("invalid connection aliases".into());
         }
@@ -314,9 +330,9 @@ pub fn get<T: serde::de::DeserializeOwned>(input: &mut impl Read) -> Result<T, S
 }
 // Negotiate before sending source or any device grants. v1.0 expects a tuple
 // (script, options) and therefore rejects this structurally different first frame.
-pub const WORKER_MISMATCH: &str = "Lua worker API 1.2 handshake failed";
-const HELLO: &str = "janus/lua-host/1.2";
-const READY: &str = "janus/lua-worker/1.2";
+pub const WORKER_MISMATCH: &str = "Lua worker API 1.3 handshake failed";
+const HELLO: &str = "janus/lua-host/1.3";
+const READY: &str = "janus/lua-worker/1.3";
 fn negotiate(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
     put(output, &HELLO).map_err(|_| WORKER_MISMATCH.to_owned())?;
     if get::<String>(input).is_ok_and(|reply| reply == READY) {
@@ -575,7 +591,10 @@ fn typed_transport(
         "modbus_read"
             if matches!(
                 purpose,
-                TypedPurpose::ModbusTcpRead | TypedPurpose::ModbusRtuRead
+                TypedPurpose::ModbusTcpRead
+                    | TypedPurpose::ModbusRtuRead
+                    | TypedPurpose::ModbusTcpWrite
+                    | TypedPurpose::ModbusRtuWrite
             ) =>
         {
             if obj.len() != 5 {
@@ -592,7 +611,10 @@ fn typed_transport(
                 _ => return Err("invalid_argument".into()),
             };
             if !(1..=247).contains(&unit)
-                && !(purpose == TypedPurpose::ModbusTcpRead && unit == 255)
+                && !(matches!(
+                    purpose,
+                    TypedPurpose::ModbusTcpRead | TypedPurpose::ModbusTcpWrite
+                ) && unit == 255)
                 || address > 65535
                 || !(1..=limit).contains(&count)
                 || address + count > 65536
@@ -604,6 +626,67 @@ fn typed_transport(
             (
                 if function <= 2 { "bits" } else { "registers" },
                 count as usize,
+            )
+        }
+        "modbus_prepare_write"
+            if matches!(
+                purpose,
+                TypedPurpose::ModbusTcpWrite | TypedPurpose::ModbusRtuWrite
+            ) =>
+        {
+            if obj.len() != 5 {
+                return Err("invalid_argument".into());
+            }
+            let unit = uint("unit")?;
+            let function = uint("function")?;
+            let address = uint("address")?;
+            let timeout = uint("timeout_ms")?;
+            let values = obj
+                .get("values")
+                .and_then(Value::as_array)
+                .ok_or("invalid_argument")?;
+            let limit = match function {
+                5 | 6 => 1,
+                15 => 1968,
+                16 => 123,
+                _ => return Err("invalid_argument".into()),
+            };
+            if (!(1..=247).contains(&unit)
+                && !(unit == 255 && purpose == TypedPurpose::ModbusTcpWrite))
+                || address > 65535
+                || values.is_empty()
+                || values.len() > limit
+                || address + values.len() as u64 > 65536
+                || !(1..=60_000).contains(&timeout)
+                || !values.iter().all(|v| {
+                    if matches!(function, 5 | 15) {
+                        v.is_boolean()
+                    } else {
+                        v.as_u64().is_some_and(|x| x <= 65535)
+                    }
+                })
+            {
+                return Err("invalid_argument".into());
+            }
+            params["timeout_ms"] = Value::from(timeout.min(remaining));
+            ("ticket", 0)
+        }
+        "modbus_write_status" | "modbus_cancel_write"
+            if matches!(
+                purpose,
+                TypedPurpose::ModbusTcpWrite | TypedPurpose::ModbusRtuWrite
+            ) =>
+        {
+            if obj.len() != 1 || uint("ticket")? == 0 {
+                return Err("invalid_argument".into());
+            }
+            (
+                if op == "modbus_write_status" {
+                    "write_status"
+                } else {
+                    "cancel"
+                },
+                0,
             )
         }
         "udp_send" if purpose == TypedPurpose::UdpFixedPeer => {
@@ -636,6 +719,19 @@ fn typed_transport(
     };
     let reply = host.transport(id, op, params)?;
     let valid = match kind {
+        "ticket" => reply.as_u64().is_some_and(|x| x > 0),
+        "cancel" => reply.is_boolean(),
+        "write_status" => {
+            reply
+                .as_object()
+                .is_some_and(|r| match r.get("phase").and_then(Value::as_str) {
+                    Some(
+                        "pending" | "cancelled" | "failed" | "matched" | "exception" | "timed_out"
+                        | "submitted" | "outcome_unknown",
+                    ) => r.len() == 1,
+                    _ => false,
+                })
+        }
         "send" => reply.as_u64() == Some(quantity as u64),
         "datagram" => {
             reply.is_null()
@@ -678,6 +774,79 @@ fn typed_transport(
     valid
         .then_some(Response::Value(reply))
         .ok_or_else(|| "invalid_response".into())
+}
+fn simulator_transport(
+    host: &mut dyn Host,
+    id: &str,
+    op: &str,
+    params: Value,
+) -> Result<Response, String> {
+    let o = params.as_object().ok_or("invalid_argument")?;
+    let uint = |key: &str, max: u64| {
+        o.get(key)
+            .and_then(Value::as_u64)
+            .filter(|x| *x <= max)
+            .ok_or("invalid_argument")
+    };
+    let table = || match o.get("table").and_then(Value::as_str) {
+        Some("coils" | "discrete_inputs") => Ok(true),
+        Some("holding_registers" | "input_registers") => Ok(false),
+        _ => Err("invalid_argument"),
+    };
+    let mut page_bits = None;
+    let count = match op {
+        "simulator_start" if o.len() == 2 => {
+            if uint("unit", 247)? == 0 || uint("size", 4096)? == 0 {
+                return Err("invalid_argument".into());
+            }
+            0
+        }
+        "simulator_status" | "simulator_stop" if o.is_empty() => 0,
+        "simulator_page" if o.len() == 3 => {
+            page_bits = Some(table()?);
+            let address = uint("address", 4095)?;
+            let n = uint("count", 256)?;
+            if n == 0 || address + n > 4096 {
+                return Err("invalid_argument".into());
+            }
+            n
+        }
+        "simulator_set_local" if o.len() == 3 => {
+            let bit = table()?;
+            uint("address", 4095)?;
+            let v = o.get("value").ok_or("invalid_argument")?;
+            if if bit {
+                !v.is_boolean()
+            } else {
+                !v.as_u64().is_some_and(|x| x <= 65535)
+            } {
+                return Err("invalid_argument".into());
+            }
+            0
+        }
+        _ => return Err("invalid_argument".into()),
+    };
+    let reply = host.transport(id, op, params)?;
+    let valid = match op {
+        "simulator_start" | "simulator_status" => reply.as_str().is_some_and(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+        }),
+        "simulator_page" => reply.as_array().is_some_and(|a| {
+            a.len() == count as usize
+                && a.iter().all(|v| match page_bits {
+                    Some(true) => v.is_boolean(),
+                    Some(false) => v.as_u64().is_some_and(|x| x <= 65535),
+                    None => false,
+                })
+        }),
+        _ => reply == Value::Bool(true),
+    };
+    if valid {
+        Ok(Response::Value(reply))
+    } else {
+        Err("invalid_response".into())
+    }
 }
 fn check_deadline_and_stop(deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
     // A blocking bridge may set the stop flag to wake itself at the deadline.
@@ -946,9 +1115,24 @@ fn run_inner(
                 host.device_status(&id)
                     .map(|()| Response::Value(Value::Bool(true)))
             }
+            Request::Transport(id, op, params) if op.starts_with("simulator_") => {
+                if options.check_only || !options.modbus_simulator || id != "modbus_simulator" {
+                    Err("permission_denied".into())
+                } else {
+                    simulator_transport(host, &id, &op, params)
+                }
+            }
             Request::Transport(id, op, params)
                 if !options.check_only
-                    && matches!(op.as_str(), "modbus_read" | "udp_send" | "udp_read") =>
+                    && matches!(
+                        op.as_str(),
+                        "modbus_read"
+                            | "modbus_prepare_write"
+                            | "modbus_write_status"
+                            | "modbus_cancel_write"
+                            | "udp_send"
+                            | "udp_read"
+                    ) =>
             {
                 grant(&devices, &id)?;
                 match owned.typed.get(&id).copied() {
@@ -1187,6 +1371,7 @@ mod tests {
             "janus/lua-worker/1.1",
             "janus/lua-host/1.1",
             "janus/lua-host/1.2",
+            "janus/lua-worker/1.2",
             READY,
         ] {
             let mut input = vec![];

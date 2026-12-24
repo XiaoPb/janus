@@ -15,6 +15,9 @@ pub(super) enum Candidate {
     Udp(janus_services::UdpConfig),
     ModbusTcp(std::net::SocketAddr),
     ModbusRtu(ConnectParams),
+    ModbusTcpWrite(std::net::SocketAddr),
+    ModbusRtuWrite(ConnectParams),
+    ModbusSimulator,
 }
 
 impl Candidate {
@@ -26,6 +29,9 @@ impl Candidate {
             Self::Mqtt(profile, ..) => format!("mqtt:{}", profile.name),
             Self::Listen(addr) => format!("listen:{addr}"),
             Self::Udp(_) => "udp:configured".into(),
+            Self::ModbusSimulator => "modbus_simulator".into(),
+            Self::ModbusTcpWrite(addr) => format!("modbus_tcp_write:{addr}"),
+            Self::ModbusRtuWrite(params) => format!("modbus_rtu_write:{}", params.port_name),
             Self::ModbusTcp(addr) => format!("modbus_tcp:{addr}"),
             Self::ModbusRtu(params) => format!("modbus_rtu:{}", params.port_name),
             Self::Ble(peer, ..) => format!(
@@ -39,6 +45,7 @@ impl Candidate {
     }
     pub(super) fn label(&self) -> String {
         match self {
+            Self::ModbusSimulator => "Modbus TCP simulator (loopback)".into(),
             Self::Uart(p) => format!(
                 "{} / {} / {}{:?}{} / {}",
                 self.alias(),
@@ -48,7 +55,9 @@ impl Candidate {
                 p.stop_bits,
                 p.flow_control.wire_name()
             ),
-            Self::Tcp(..) | Self::Listen(..) | Self::ModbusTcp(..) => self.alias(),
+            Self::Tcp(..) | Self::Listen(..) | Self::ModbusTcp(..) | Self::ModbusTcpWrite(..) => {
+                self.alias()
+            }
             Self::Udp(config) => format!(
                 "{} / bind {} / peer {}",
                 self.alias(),
@@ -58,7 +67,7 @@ impl Candidate {
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "-".into())
             ),
-            Self::ModbusRtu(p) => format!(
+            Self::ModbusRtu(p) | Self::ModbusRtuWrite(p) => format!(
                 "{} / {} / {}{:?}{} / {}",
                 self.alias(),
                 p.baud_rate,
@@ -95,6 +104,8 @@ impl Candidate {
             } else {
                 UdpReceiveOnly
             }),
+            Self::ModbusTcpWrite(_) => Some(ModbusTcpWrite),
+            Self::ModbusRtuWrite(_) => Some(ModbusRtuWrite),
             Self::ModbusTcp(_) => Some(ModbusTcpRead),
             Self::ModbusRtu(_) => Some(ModbusRtuRead),
             _ => None,
@@ -107,6 +118,9 @@ impl Candidate {
             Self::Ble(..) => "ble",
             Self::Mqtt(..) => "mqtt",
             Self::Udp(..) => "udp",
+            Self::ModbusSimulator => "modbus_simulator",
+            Self::ModbusTcpWrite(..) => "modbus_tcp_write",
+            Self::ModbusRtuWrite(..) => "modbus_rtu_write",
             Self::ModbusTcp(..) => "modbus_tcp",
             Self::ModbusRtu(..) => "modbus_rtu",
         }
@@ -123,9 +137,11 @@ impl Candidate {
         match self {
             Self::Uart(params) => LuaProfile::serial(params.clone()),
             Self::Udp(config) => LuaProfile::udp(config.clone(), janus_services::DialScope::Local),
+            Self::ModbusTcpWrite(addr) => LuaProfile::modbus_write_tcp(NetworkTarget::Tcp(*addr)),
+            Self::ModbusRtuWrite(params) => LuaProfile::modbus_write_serial(params.clone()),
             Self::ModbusTcp(addr) => LuaProfile::modbus_tcp(NetworkTarget::Tcp(*addr)),
             Self::ModbusRtu(params) => LuaProfile::modbus_serial(params.clone()),
-            Self::Listen(..) => Err("invalid device grant"),
+            Self::Listen(..) | Self::ModbusSimulator => Err("invalid device grant"),
             Self::Tcp(host, port) => LuaProfile::network(NetworkTarget::TcpHost {
                 host: host.clone(),
                 port: *port,
@@ -203,11 +219,16 @@ pub(super) fn candidates(
         })
         .collect();
     let mut all = all;
+    all.push(Candidate::ModbusSimulator);
     for port in ctx
         .available_ports
         .iter()
         .filter(|p| !ctx.connected_ports.contains(&p.port_name))
     {
+        all.push(Candidate::ModbusRtuWrite(ConnectParams {
+            port_name: port.port_name.clone(),
+            ..ctx.serial_params.clone()
+        }));
         all.push(Candidate::ModbusRtu(ConnectParams {
             port_name: port.port_name.clone(),
             ..ctx.serial_params.clone()
@@ -215,6 +236,7 @@ pub(super) fn candidates(
     }
     if let Some(addr) = typed_ui::modbus_endpoint(typed.0) {
         all.push(Candidate::ModbusTcp(addr));
+        all.push(Candidate::ModbusTcpWrite(addr));
     }
     if let Some(config) = typed_ui::udp_profile(typed.1, typed.2) {
         all.push(Candidate::Udp(config));
@@ -272,6 +294,12 @@ enum Request {
         deadline: Instant,
         handoff: Arc<AtomicU8>,
         reply: mpsc::SyncSender<Result<Connection, String>>,
+    },
+    Simulator {
+        op: String,
+        params: serde_json::Value,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Result<serde_json::Value, String>>,
     },
     Typed {
         id: String,
@@ -453,6 +481,23 @@ impl HostLink {
         // UI worker gets a small settlement window, not a longer wire deadline.
         self.wait(rx, host.min(deadline + Duration::from_millis(50)))
     }
+    pub(super) fn simulator(
+        &self,
+        op: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let deadline = self.deadline.ok_or("disconnected")?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(Request::Simulator {
+                op: op.into(),
+                params,
+                deadline,
+                reply,
+            })
+            .map_err(|_| "busy")?;
+        self.wait(rx, deadline)
+    }
     pub(super) fn close(&self, id: &str) -> Result<(), String> {
         let deadline = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
         let (reply, rx) = mpsc::sync_channel(1);
@@ -479,10 +524,18 @@ pub(super) fn start(
     let mut profiles = Vec::with_capacity(grants.len());
     let mut listen_grants = Vec::new();
     let mut rights = BTreeMap::new();
+    let mut allow_simulator = false;
     for grant in grants {
         let alias = grant.candidate.alias();
         if grant.candidate.requires_read() && !grant.read {
             return Err("permission_denied".into());
+        }
+        if matches!(grant.candidate, Candidate::ModbusSimulator) {
+            if !grant.read || grant.write || allow_simulator {
+                return Err("permission_denied".into());
+            }
+            allow_simulator = true;
+            continue;
         }
         if let Candidate::Listen(addr) = grant.candidate {
             listen_grants.push((alias.clone(), addr));
@@ -502,6 +555,8 @@ pub(super) fn start(
         let mut typed = BTreeMap::<String,typed_ui::TypedConnection>::new();
         let mut open_listeners = BTreeMap::<String, String>::new();
         let mut next = 0_u64;
+        let run_deadline = deadline;
+        let mut simulator_owner=None;
         while let Some(request) = rx.recv().await {
             match request {
                 Request::Listen {
@@ -693,6 +748,13 @@ pub(super) fn start(
                     }
                     let _ = reply.try_send(result.map_err(str::to_owned));
                 }
+                Request::Simulator{op,params,deadline,reply}=>{
+                    let result=this.update(cx,|app,_|{
+                        if !allow_simulator||stopped.load(Ordering::Acquire)||Instant::now()>=deadline{return Err("permission_denied".into());}
+                        typed_ui::simulator_call(&mut app.service,&mut simulator_owner,stopped.clone(),run_deadline,&op,params)
+                    }).map_err(|_|"disconnected".to_owned()).and_then(|r|r);
+                    let _=reply.try_send(result);
+                }
                 Request::Typed{id,call,deadline,reply}=>{
                     let Some(Owned::Connection(alias,_))=opened.get(&id) else{let _=reply.try_send(Err("permission_denied".into()));continue;};
                     let Some(connection)=typed.get_mut(&id) else{let _=reply.try_send(Err("permission_denied".into()));continue;};
@@ -727,6 +789,34 @@ pub(super) fn start(
                                         request=Some(connections.udp_send_guarded(&mut app.service,alias,bytes.clone(),||Instant::now()<deadline&&!stopped.load(Ordering::Acquire))?);
                                     }
                                     Ok(None)
+                                }
+                                typed_ui::Call::ModbusPrepare(req,ms)=>{
+                                    if now>=deadline { return Err("timeout".into()); }
+                                    let active=stopped.clone();
+                                    let preview=connections.modbus_prepare_write_guarded(&mut app.service,alias,req.clone(),*ms,move || Instant::now()<run_deadline&&!active.load(Ordering::Acquire))?;
+                                    Ok(Some(serde_json::Value::from(preview.id)))
+                                }
+                                typed_ui::Call::ModbusWriteStatus(ticket)=>{
+                                    use janus_services::RemoteModbusWriteStatus::*;
+                                    let phase=match connections.modbus_write_status(&mut app.service,alias,*ticket)? {
+                                        Pending=>"pending",
+                                        Cancelled=>"cancelled",
+                                        Failed=>"failed",
+                                        Submitted(rid)=> {
+                                            use janus_services::ModbusPhase as P;
+                                            match connections.modbus_status(&mut app.service,alias)? {
+                                                Some(status) if status.request_id==Some(rid)=> match status.phase {
+                                                    P::Queued|P::Transmitted=>"submitted",P::Matched=>"matched",P::Exception=>"exception",
+                                                    P::TimedOut=>"timed_out",P::Cancelled=>"outcome_unknown",P::ReconnectRequired|P::Failed=>"outcome_unknown"
+                                                },
+                                                _=>"outcome_unknown"
+                                            }
+                                        }
+                                    };
+                                    Ok(Some(serde_json::json!({"phase":phase})))
+                                }
+                                typed_ui::Call::ModbusCancelWrite(ticket)=>{
+                                    Ok(Some(serde_json::Value::Bool(connections.modbus_cancel_write(&mut app.service,alias,*ticket)?)))
                                 }
                                 typed_ui::Call::Modbus(req,ms)=>{
                                     if let Some(rid)=request{
@@ -1034,6 +1124,7 @@ pub(super) fn start(
             }
         }
         let _ = this.update(cx, |app, _| {
+            if let Some(owner)=simulator_owner.take(){owner.revoke();app.service.retire_modbus_simulator(&owner);}
             listeners.shutdown(&mut app.service);
             connections.shutdown(&mut app.service);
         });
@@ -1044,4 +1135,24 @@ pub(super) fn start(
         cancel,
         deadline: None,
     }))
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn modbus_write_and_simulator_aliases_are_distinct() {
+        let addr = "127.0.0.1:12345".parse().unwrap();
+        let read = Candidate::ModbusTcp(addr);
+        let write = Candidate::ModbusTcpWrite(addr);
+        let sim = Candidate::ModbusSimulator;
+        assert_eq!(read.alias(), "modbus_tcp:127.0.0.1:12345");
+        assert_eq!(write.alias(), "modbus_tcp_write:127.0.0.1:12345");
+        assert_ne!(read.purpose(), write.purpose());
+        assert!(!read.same(&write));
+        assert_eq!(sim.alias(), "modbus_simulator");
+        assert_ne!(sim.label(), sim.alias());
+        assert!(sim.purpose().is_none());
+        assert!(sim.profile().is_err());
+    }
 }

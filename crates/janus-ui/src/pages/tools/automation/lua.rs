@@ -179,7 +179,9 @@ impl Editor {
                     ws.lua.grant.opening.retain(|g| {
                         !matches!(
                             g.candidate,
-                            open_ui::Candidate::Udp(_) | open_ui::Candidate::ModbusTcp(_)
+                            open_ui::Candidate::Udp(_)
+                                | open_ui::Candidate::ModbusTcp(_)
+                                | open_ui::Candidate::ModbusTcpWrite(_)
                         )
                     });
                     cx.notify();
@@ -668,6 +670,13 @@ impl Host for Live {
         op: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        if id == "modbus_simulator" && op.starts_with("simulator_") {
+            return self
+                .control
+                .as_ref()
+                .ok_or("disconnected")?
+                .simulator(op, params);
+        }
         if let Some(purpose) = self.typed.get(id).copied() {
             let call = typed_ui::Call::parse(op, params)?;
             if !call.allowed(purpose) {
@@ -675,7 +684,15 @@ impl Host for Live {
             }
             return self.control.as_ref().ok_or("disconnected")?.typed(id, call);
         }
-        if matches!(op, "udp_read" | "udp_send" | "modbus_read") {
+        if matches!(
+            op,
+            "udp_read"
+                | "udp_send"
+                | "modbus_read"
+                | "modbus_prepare_write"
+                | "modbus_write_status"
+                | "modbus_cancel_write"
+        ) {
             return Err("permission_denied".into());
         }
         if matches!(op, "mqtt_subscribe" | "mqtt_unsubscribe") {
@@ -1433,10 +1450,10 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         if rights.routes.as_ref() != Some(&(request.route.clone(), rx.clone()))
             || (!options.read
                 && !options.write
-                && !rights
-                    .opening
-                    .iter()
-                    .any(|g| g.candidate.purpose().is_some()))
+                && !rights.opening.iter().any(|g| {
+                    g.candidate.purpose().is_some()
+                        || matches!(g.candidate, open_ui::Candidate::ModbusSimulator)
+                }))
         {
             return;
         }
@@ -1539,9 +1556,17 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             .collect();
         options.connect_aliases = opening
             .iter()
-            .filter(|grant| !matches!(grant.candidate, open_ui::Candidate::Listen(_)))
+            .filter(|grant| {
+                !matches!(
+                    grant.candidate,
+                    open_ui::Candidate::Listen(_) | open_ui::Candidate::ModbusSimulator
+                )
+            })
             .map(|grant| grant.candidate.alias())
             .collect();
+        options.modbus_simulator = opening.iter().any(|g| {
+            matches!(g.candidate, open_ui::Candidate::ModbusSimulator) && g.read && !g.write
+        });
         options.typed_aliases = opening
             .iter()
             .filter_map(|g| {
@@ -1551,6 +1576,7 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             })
             .collect();
         let candidates_valid = opening.iter().all(|grant| match &grant.candidate {
+            open_ui::Candidate::ModbusSimulator => grant.read && !grant.write,
             open_ui::Candidate::Udp(config) => {
                 typed_ui::udp_profile(
                     &ws.lua.udp_bind.read(cx).value(),
@@ -1559,10 +1585,12 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 .as_ref()
                     == Some(config)
             }
-            open_ui::Candidate::ModbusTcp(addr) => {
+            open_ui::Candidate::ModbusTcp(addr) | open_ui::Candidate::ModbusTcpWrite(addr) => {
                 typed_ui::modbus_endpoint(&ws.lua.modbus_tcp.read(cx).value()) == Some(*addr)
             }
-            open_ui::Candidate::Uart(params) | open_ui::Candidate::ModbusRtu(params) => {
+            open_ui::Candidate::Uart(params)
+            | open_ui::Candidate::ModbusRtu(params)
+            | open_ui::Candidate::ModbusRtuWrite(params) => {
                 let current = janus_services::ConnectParams {
                     port_name: params.port_name.clone(),
                     ..app.serial_params.clone()
@@ -1740,10 +1768,10 @@ pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
         || !e.grant.current(&source, ws.key)
         || !(e.grant.read
             || e.grant.write
-            || e.grant
-                .opening
-                .iter()
-                .any(|g| g.candidate.purpose().is_some()));
+            || e.grant.opening.iter().any(|g| {
+                g.candidate.purpose().is_some()
+                    || matches!(g.candidate, open_ui::Candidate::ModbusSimulator)
+            }));
     regular_button(Button::new("lua-run"))
         .label(tr(en, "运行", "Run"))
         .primary()
@@ -2262,7 +2290,19 @@ fn opening_devices(
             Some(janus_automation_lua::TypedPurpose::UdpReceiveOnly) => {
                 vec![(false, tr(en, "仅接收", "Receive only"))]
             }
+            Some(
+                janus_automation_lua::TypedPurpose::ModbusTcpWrite
+                | janus_automation_lua::TypedPurpose::ModbusRtuWrite,
+            ) => {
+                vec![(
+                    false,
+                    tr(en, "读 / 逐笔确认写", "Read / confirm each write"),
+                )]
+            }
             Some(_) => vec![(false, tr(en, "只读查询", "Read-only queries"))],
+            None if matches!(candidate, open_ui::Candidate::ModbusSimulator) => {
+                vec![(false, tr(en, "管理本地模拟器", "Manage local simulator"))]
+            }
             None => vec![
                 (false, tr(en, "读取", "Read")),
                 (true, tr(en, "写入", "Write")),

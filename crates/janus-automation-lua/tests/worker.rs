@@ -254,7 +254,7 @@ fn default_handle_is_legacy_session_with_independent_text_encoding() {
     test(
         r#"
 local dev = janus.device.current()
-assert(janus.api_version()=="1.2" and dev:get_encoding()=="UTF-8")
+assert(janus.api_version()=="1.3" and dev:get_encoding()=="UTF-8")
 assert(dev:set_encoding("gbk") and dev:get_encoding()=="GBK")
 assert(dev:send_text("中","\r\n"))
 assert(dev:send_text("中",nil,"UTF-8"))
@@ -1444,7 +1444,7 @@ fn typed_profiles_modbus_udp_and_strict_replies() {
     let report = run(
         Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
         r#"
-assert(janus.api_version()=="1.2")
+assert(janus.api_version()=="1.3")
 local current=janus.device.current()
 assert(not current:modbus_read(1,3,0,1))
 local m=assert(janus.modbus.connect("modbus_tcp:test"))
@@ -1488,4 +1488,151 @@ janus.result("ok",true)
     assert_eq!(report.results["ok"], true);
     assert_eq!(host.calls, 12);
     assert_eq!(host.closed.len(), 4);
+}
+#[test]
+fn modbus_write_and_simulator_require_independent_run_grants() {
+    use janus_automation_lua::TypedPurpose;
+    use serde_json::{Value, json};
+    #[derive(Default)]
+    struct H {
+        ops: Vec<String>,
+    }
+    impl Host for H {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("raw send denied")
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("raw read denied")
+        }
+        fn connect(&mut self, alias: &str, _: u64) -> Result<Device, String> {
+            Ok(Device {
+                id: alias.into(),
+                name: alias.into(),
+                transport: alias.split(':').next().unwrap().into(),
+                read: false,
+                write: false,
+            })
+        }
+        fn close_device(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn transport(&mut self, id: &str, op: &str, p: Value) -> Result<Value, String> {
+            self.ops.push(op.into());
+            match op {
+                "modbus_prepare_write" => {
+                    assert_eq!(id, "modbus_tcp_write:x");
+                    assert_eq!(
+                        p,
+                        json!({"unit":1,"function":16,"address":4,"values":[0,65535],"timeout_ms":1000})
+                    );
+                    Ok(json!(42))
+                }
+                "modbus_write_status" => {
+                    assert_eq!(p, json!({"ticket":42}));
+                    Ok(json!({"phase":"pending"}))
+                }
+                "modbus_cancel_write" => Ok(json!(true)),
+                "simulator_start" => {
+                    assert_eq!(id, "modbus_simulator");
+                    assert_eq!(p, json!({"unit":1,"size":256}));
+                    Ok(json!("127.0.0.1:12345"))
+                }
+                "simulator_set_local" => {
+                    assert_eq!(p, json!({"table":"coils","address":0,"value":true}));
+                    Ok(json!(true))
+                }
+                "simulator_page" => match (p["table"].as_str(), p["address"].as_u64()) {
+                    (Some("coils"), Some(0)) => Ok(json!([true])),
+                    (Some("coils"), Some(1)) => Ok(json!([1])),
+                    (Some("holding_registers"), Some(0)) => Ok(json!([65535])),
+                    (Some("holding_registers"), Some(1)) => Ok(json!([false])),
+                    _ => panic!("invalid page reached host"),
+                },
+                "simulator_stop" => Ok(json!(true)),
+                _ => panic!("unexpected {op}"),
+            }
+        }
+    }
+    let worker = Path::new(env!("CARGO_BIN_EXE_janus-automation-lua"));
+    let mut host = H::default();
+    let options = Options {
+        read: true,
+        write: true,
+        connect_aliases: vec!["modbus_tcp:r".into()],
+        typed_aliases: [("modbus_tcp:r".into(), TypedPurpose::ModbusTcpRead)].into(),
+        ..Options::default()
+    };
+    run(
+        worker,
+        r#"
+        local d=assert(janus.modbus.connect("modbus_tcp:r"))
+        assert(not d:modbus_prepare_write(1,6,0,{123}))
+        assert(not janus.modbus.connect("modbus_tcp_write:x"))
+        assert(not janus.modbus.simulator.start())
+    "#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert!(host.ops.is_empty());
+    let options = Options {
+        connect_aliases: vec!["modbus_tcp_write:x".into()],
+        typed_aliases: [("modbus_tcp_write:x".into(), TypedPurpose::ModbusTcpWrite)].into(),
+        modbus_simulator: true,
+        ..Options::default()
+    };
+    run(
+        worker,
+        r#"
+        local d=assert(janus.modbus.connect("modbus_tcp_write:x"))
+        assert(not d:send("raw") and not d:read(1))
+        assert(not d:modbus_prepare_write(1,15,65535,{true,false}))
+        assert(not d:modbus_prepare_write(1,6,0,{65536}))
+        assert(not d:modbus_prepare_write(1,3,0,{1}))
+        local t=assert(d:modbus_prepare_write(1,16,4,{0,65535}))
+        assert(t==42 and d:modbus_write_status(t).phase=="pending")
+        assert(d.modbus_confirm_write==nil)
+        assert(d:modbus_cancel_write(t))
+        local s=janus.modbus.simulator
+        assert(not s.start(0,256) and not s.start(1,4097))
+        assert(s.start()=="127.0.0.1:12345")
+        assert(s.set_local("coils",0,true))
+        assert(s.page("coils",0,1)[1]==true)
+        assert(s.page("holding_registers",0,1)[1]==65535)
+        local bad,why=s.page("coils",1,1)
+        assert(not bad and why=="invalid_response")
+        bad,why=s.page("holding_registers",1,1)
+        assert(not bad and why=="invalid_response")
+        bad,why=s.page("coils",4096,1)
+        assert(not bad and why=="invalid_argument")
+        bad,why=s.page("holding_registers",4095,2)
+        assert(not bad and why=="invalid_argument")
+        bad,why=s.page("coils",0,257)
+        assert(not bad and why=="invalid_argument")
+        bad,why=s.set_local("coils",4096,true)
+        assert(not bad and why=="invalid_argument")
+        assert(s.stop())
+    "#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(
+        host.ops,
+        [
+            "modbus_prepare_write",
+            "modbus_write_status",
+            "modbus_cancel_write",
+            "simulator_start",
+            "simulator_set_local",
+            "simulator_page",
+            "simulator_page",
+            "simulator_page",
+            "simulator_page",
+            "simulator_stop"
+        ]
+    );
 }

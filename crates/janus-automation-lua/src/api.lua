@@ -112,8 +112,8 @@ local function wrap(g,index,alias,owned_peer)
     end
     function dev:modbus_read(unit,fn,address,quantity,timeout_ms)
         if d.closed then return nil,"closed" end
-        if g.transport~="modbus_tcp" and g.transport~="modbus_rtu" then return nil,"permission_denied" end
-        if not unsigned(unit,255) or (unit<1 or unit>247 and not (unit==255 and g.transport=="modbus_tcp")) or
+        if g.transport~="modbus_tcp" and g.transport~="modbus_rtu" and g.transport~="modbus_tcp_write" and g.transport~="modbus_rtu_write" then return nil,"permission_denied" end
+        if not unsigned(unit,255) or (unit<1 or unit>247 and not (unit==255 and (g.transport=="modbus_tcp" or g.transport=="modbus_tcp_write"))) or
            not unsigned(fn,4) or fn<1 or not unsigned(address,65535) or
            not unsigned(quantity,2000) or quantity<1 or quantity>(fn<=2 and 2000 or 125) or address+quantity>65536 then
             return nil,"invalid_argument"
@@ -121,6 +121,32 @@ local function wrap(g,index,alias,owned_peer)
         if timeout_ms==nil then timeout_ms=1000 end
         if not unsigned(timeout_ms,60000) or timeout_ms<1 then return nil,"invalid_argument" end
         return call(g.id,"modbus_read",{unit=unit,["function"]=fn,address=address,quantity=quantity,timeout_ms=timeout_ms})
+    end
+    local function can_prepare()
+        return not d.closed and (g.transport=="modbus_tcp_write" or g.transport=="modbus_rtu_write")
+    end
+    function dev:modbus_prepare_write(unit,fn,address,values,timeout_ms)
+        if not can_prepare() then return nil,"permission_denied" end
+        local limit=({[5]=1,[6]=1,[15]=1968,[16]=123})[fn]
+        timeout_ms=timeout_ms or 1000
+        if not limit or not unsigned(unit,255) or (unit<1 or unit>247 and not(unit==255 and g.transport=="modbus_tcp_write")) or
+           not unsigned(address,65535) or not unsigned(timeout_ms,60000) or timeout_ms==0 or type(values)~="table" or
+           #values<1 or #values>limit or address+#values>65536 then return nil,"invalid_argument" end
+        for _,v in ipairs(values) do
+            if fn==5 or fn==15 then if type(v)~="boolean" then return nil,"invalid_argument" end
+            elseif not unsigned(v,65535) then return nil,"invalid_argument" end
+        end
+        return call(g.id,"modbus_prepare_write",{unit=unit,["function"]=fn,address=address,values=values,timeout_ms=timeout_ms})
+    end
+    function dev:modbus_write_status(ticket)
+        if not can_prepare() then return nil,"permission_denied" end
+        if not unsigned(ticket,9007199254740991) or ticket==0 then return nil,"invalid_argument" end
+        return call(g.id,"modbus_write_status",{ticket=ticket})
+    end
+    function dev:modbus_cancel_write(ticket)
+        if not can_prepare() then return nil,"permission_denied" end
+        if not unsigned(ticket,9007199254740991) or ticket==0 then return nil,"invalid_argument" end
+        return call(g.id,"modbus_cancel_write",{ticket=ticket})
     end
     function dev:udp_send(data,format)
         if d.closed then return nil,"closed" end
@@ -489,10 +515,19 @@ j.ble={connect=typed_connect("ble")}
 j.tcp={connect=typed_connect("tcp")}
 j.modbus={connect=function(alias,opts)
     if type(alias)~="string" then return nil,"invalid_argument" end
+    if alias:sub(1,17)=="modbus_tcp_write:" then return connect_device(alias,opts,"modbus_tcp_write") end
+    if alias:sub(1,17)=="modbus_rtu_write:" then return connect_device(alias,opts,"modbus_rtu_write") end
     if alias:sub(1,11)=="modbus_tcp:" then return connect_device(alias,opts,"modbus_tcp") end
     if alias:sub(1,11)=="modbus_rtu:" then return connect_device(alias,opts,"modbus_rtu") end
     return nil,"transport_mismatch"
 end}
+j.modbus.simulator={
+    start=function(unit,size) return call("modbus_simulator","simulator_start",{unit=unit or 1,size=size or 256}) end,
+    status=function() return call("modbus_simulator","simulator_status",{}) end,
+    page=function(table,address,count) return call("modbus_simulator","simulator_page",{table=table,address=address,count=count}) end,
+    set_local=function(table,address,value) return call("modbus_simulator","simulator_set_local",{table=table,address=address,value=value}) end,
+    stop=function() return call("modbus_simulator","simulator_stop",{}) end
+}
 j.udp={open=typed_connect("udp")}
 -- Listener handles own a distinct scope, and accepted peers are ordinary TCP
 -- devices whose authorizations were selected with the listener profile.
