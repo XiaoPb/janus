@@ -514,7 +514,7 @@ pub(super) fn directory(
                     labels::label(en, CATALOG[6].1),
                     cx,
                 )
-                .outline(),
+                .neutral_outline(),
             ),
         );
     } else {

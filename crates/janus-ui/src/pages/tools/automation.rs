@@ -1167,7 +1167,7 @@ fn publish_editor_failure(app: &mut JanusApp, owner: u64, origin: AnyWindowHandl
 fn action(ws: &Workspace, id: &'static str, label: &'static str, cx: &mut Ctx<'_>) -> Button {
     let owner = ws.owner;
     regular_button(Button::new(format!("auto-{owner}-{id}")))
-        .outline()
+        .neutral_outline()
         .label(label)
         .on_click(cx.listener(move |app, _, w, cx| {
             let Some(ws) = current_editor(app, owner) else {
@@ -1296,7 +1296,7 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
 fn start_button(owner: u64, once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Button {
     let b = regular_button(Button::new(if once { "auto-once" } else { "auto-run" }));
     let b = if once {
-        b.outline().label(tr(en, "发送", "Send"))
+        b.neutral_outline().label(tr(en, "发送", "Send"))
     } else {
         b.primary().label(tr(en, "运行", "Run"))
     };
@@ -1389,7 +1389,7 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
             let paused = s.state == State::Paused;
             buttons = buttons.child(
                 regular_button(Button::new("auto-pause"))
-                    .outline()
+                    .neutral_outline()
                     .label(if paused {
                         tr(en, "继续", "Resume")
                     } else {
@@ -1408,7 +1408,7 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
         }
         buttons = buttons.child(
             regular_button(Button::new("auto-stop"))
-                .outline()
+                .neutral_outline()
                 .label(tr(en, "停止", "Stop"))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.service.automation_stop(key, id, Instant::now());
@@ -1567,7 +1567,7 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
 fn bind_catalog_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
     let owner = ws.owner;
     regular_button(Button::new("auto-bind-catalog"))
-        .outline()
+        .neutral_outline()
         .label(tr(en, "绑定当前设备", "Bind device"))
         .disabled(ws.key.is_none())
         .on_click(cx.listener(move |app, _, w, cx| {
@@ -1648,7 +1648,7 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         let expected_file = local.map(|(file, _)| file.clone());
         let title = div().flex_1().min_w(px(MS)).max_w_full().child(
             regular_button(Button::new(format!("auto-item-{kind}-{i}")))
-                .outline()
+                .neutral_outline()
                 .w_full()
                 .accessibility_label(caption.clone())
                 .tooltip(caption.clone())
@@ -1740,7 +1740,7 @@ fn moves(ws: &Workspace, kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> D
         }
         d = d.child(
             regular_button(Button::new(format!("auto-order-{kind}-{i}-{act}")))
-                .outline()
+                .neutral_outline()
                 .label(label)
                 .on_click(cx.listener(move |app, _, w, cx| {
                     fn apply<T>(v: &mut Vec<T>, i: usize, a: usize) {
@@ -1926,7 +1926,7 @@ fn device_overview(
         let title = if is_current {
             title.primary()
         } else {
-            title.outline()
+            title.neutral_outline()
         };
         let title = title.w_full().on_click(cx.listener(move |app, _, w, cx| {
             if app.service.session_key(key.session_id) == Some(key)
@@ -2019,7 +2019,7 @@ fn compact_overview(
     let current = ws.key;
     let app = cx.weak_entity();
     regular_button(Button::new("auto-active-devices"))
-        .outline()
+        .neutral_outline()
         .label(format!("{} {}", tr(en, "运行中", "Running"), active.len()))
         .disabled(active.is_empty())
         .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
@@ -2097,7 +2097,7 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
                 if ws.section == i {
                     b.primary()
                 } else {
-                    b.outline()
+                    b.neutral_outline()
                 }
                 .on_click(cx.listener(move |app, _, w, cx| select_mode(app, i, w, cx))),
             );
@@ -2132,7 +2132,7 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
         buttons.child(
             regular_button(Button::new("lua-api-help"))
                 .label(tr(en, "Lua API 文档", "Lua API reference"))
-                .outline()
+                .neutral_outline()
                 .on_click(cx.listener(|app, _, window, cx| app.open_help("lua.api", window, cx))),
         )
     } else {
@@ -2594,7 +2594,7 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
         let id = id.clone();
         buttons = buttons.child(
             regular_button(Button::new(format!("auto-device-binding-{k}-{i}-{clear}")))
-                .outline()
+                .neutral_outline()
                 .label(label)
                 .disabled(!clear && ws.key.is_none())
                 .on_click(cx.listener(move |app, _, w, cx| {

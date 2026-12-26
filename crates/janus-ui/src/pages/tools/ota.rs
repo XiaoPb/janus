@@ -619,7 +619,7 @@ fn device(
                 .child(
                     regular_button(Button::new("ota-ble"))
                         .label(tr("扫描与连接", "Scan and connect"))
-                        .outline()
+                        .neutral_outline()
                         .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                             app.goto(crate::Route::Ble);
                             app.select_tab(None);
@@ -629,7 +629,7 @@ fn device(
                 .child(
                     regular_button(Button::new("ota-probe"))
                         .label(tr("读取版本", "Read version"))
-                        .outline()
+                        .neutral_outline()
                         .disabled(d.busy() || selected.is_none())
                         .on_click(cx.listener(move |app, _, w, cx| {
                             start(app, p, true, w.window_handle(), cx)
@@ -803,7 +803,7 @@ fn progress(
                 .child(
                     regular_button(Button::new("ota-cancel"))
                         .ml_auto()
-                        .outline()
+                        .neutral_outline()
                         .label(tr("取消", "Cancel"))
                         .disabled(d.cancelling)
                         .on_click(cx.listener(move |app, _, _, cx| {
@@ -873,7 +873,7 @@ fn history(d: &Draft, p: Protocol, en: bool, t: &Tokens, cx: &mut Context<JanusA
             .child(tr("升级记录", "Upgrade history"))
             .child(
                 regular_button(Button::new("ota-clear"))
-                    .outline()
+                    .neutral_outline()
                     .label(tr("清空", "Clear"))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.toolbox.ota.edit(p).history.clear();
@@ -1021,7 +1021,7 @@ pub(super) fn view(
                         .child(
                             regular_button(Button::new("ota-cancel"))
                                 .label(tr("取消", "Cancel"))
-                                .outline()
+                                .neutral_outline()
                                 .disabled(run.cancel.load(Ordering::Relaxed))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cancel.cancel.store(true, Ordering::Relaxed);
@@ -1040,7 +1040,7 @@ pub(super) fn view(
                 actions().child(
                     regular_button(Button::new("ota-simulate"))
                         .label(tr("模拟升级", "Simulate upgrade"))
-                        .outline()
+                        .neutral_outline()
                         .disabled(ctx.toolbox.ota.running() || !draft.can_rehearse(ctx.mock(), p))
                         .on_click(cx.listener(move |app, _, _, cx| rehearse(app, p, cx))),
                 ),

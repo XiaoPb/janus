@@ -1,4 +1,5 @@
 //! Only the local, active primary window can approve an exact remote Modbus write.
+use crate::ui::NeutralOutline as _;
 use crate::{
     JanusApp,
     pages::protocols::modbus::write_value_lines,
@@ -46,7 +47,7 @@ pub(super) fn banner(
             }))
             .child(
                 regular_button(Button::new("remote-modbus-review"))
-                    .outline()
+                    .neutral_outline()
                     .label(if en { "Review" } else { "查看" })
                     .disabled(app.shell_locked() || app.searching)
                     .on_click(cx.listener(move |app, _, w, cx| {
@@ -173,7 +174,7 @@ fn review(
                     .children(lines.iter().cloned().map(|line| div().py(px(space::XS)).child(line)))))
             })
             .footer(div().flex().flex_wrap().justify_end().gap(px(space::SM))
-                .child(regular_button(Button::new("remote-modbus-reject")).outline()
+                .child(regular_button(Button::new("remote-modbus-reject")).neutral_outline()
                     .label(if en {"Reject"} else {"拒绝"})
                     .on_click(move |_, w, cx| {
                         if w.window_handle() != origin || !w.is_window_active() { return; }

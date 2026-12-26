@@ -895,7 +895,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 },
             ));
         actions = actions.child(if reset {
-            button.outline()
+            button.neutral_outline()
         } else {
             button.primary()
         });
@@ -929,7 +929,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             bar = bar.child(if e.by_function == by_function {
                 button.primary()
             } else {
-                button.outline()
+                button.neutral_outline()
             });
         }
         let mut functions = panel(t).gap(px(space::SM)).child(bar);

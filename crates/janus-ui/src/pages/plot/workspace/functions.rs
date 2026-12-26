@@ -504,7 +504,7 @@ impl JanusApp {
             let blocked = full && self.plot_workspace.function_id(&g).is_none();
             out = out.child(
                 regular_button(Button::new(format!("gh-cross-{i}")))
-                    .outline()
+                    .neutral_outline()
                     .label(label)
                     .disabled(blocked)
                     .tooltip(
@@ -564,7 +564,7 @@ impl JanusApp {
                 .join(" · ");
             out = out.child(
                 regular_button(Button::new(format!("gh-{}-{}", b.device_id, g.function_id)))
-                    .outline()
+                    .neutral_outline()
                     .disabled(blocked)
                     .label(label)
                     .tooltip(tooltip)
@@ -671,7 +671,7 @@ pub(super) fn available(f: &FunctionTab, t: Tokens, en: bool, cx: &mut Cx<'_>) -
                     }
                 },
             )
-            .outline()
+            .neutral_outline()
             .tooltip(column_hint(data, col, en)),
         );
     }

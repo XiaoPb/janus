@@ -457,7 +457,7 @@ impl Form<'_> {
                     let text = format!("{label} · {value}");
                     field.child(
                         regular_button(Button::new(ident))
-                            .outline()
+                            .neutral_outline()
                             .w_full()
                             .tooltip(format!(
                                 "{} · {}",
@@ -591,7 +591,7 @@ impl Form<'_> {
                         cx,
                         move |app, _, window, cx| activate(app, id, binding, r, window, cx),
                     ));
-                actions = actions.child(if enabled { action.outline() } else { action });
+                actions = actions.child(if enabled { action.neutral_outline() } else { action });
             } else {
                 middle = middle.child(self.control(r, c, cx));
             }

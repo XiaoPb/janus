@@ -1095,7 +1095,7 @@ fn render_write(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
         if !d.raw {
             actions = actions.child(
                 regular_button(Button::new("modbus-write-raw"))
-                    .outline()
+                    .neutral_outline()
                     .label(w("切换原始数据", "Switch to Raw"))
                     .disabled(d.claimed || blocked(status.as_ref()))
                     .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
@@ -1122,7 +1122,7 @@ fn render_write(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
         if d.claimed {
             actions = actions.child(
                 regular_button(Button::new("modbus-write-release"))
-                    .outline()
+                    .neutral_outline()
                     .label(w("释放", "Release"))
                     .disabled(blocked(status.as_ref()))
                     .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
@@ -1141,7 +1141,7 @@ fn render_write(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     if let Some(id) = e.pending_write {
         actions = actions.child(
             regular_button(Button::new("modbus-write-cancel"))
-                .outline()
+                .neutral_outline()
                 .label(w("取消预览", "Cancel preview"))
                 .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
                     if context_current(app, window, revision, true)
@@ -1341,7 +1341,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
             card=card.child(hint(w("读取前需先解绑现有解析规则。","Switch to Raw explicitly before reading; this removes the current parser binding."),t));
             actions = actions.child(
                 regular_button(Button::new("modbus-raw"))
-                    .outline()
+                    .neutral_outline()
                     .label(w("切换原始数据", "Switch to Raw"))
                     .disabled(d.claimed || blocked(status.as_ref()))
                     .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
@@ -1362,7 +1362,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
             card=card.child(hint(w("模式已占用当前连接。切换页面不会解除；释放后需重连才能再次占用。","Modbus claims this connection across page changes. Reconnect before claiming again after release."),t));
             actions = actions.child(
                 regular_button(Button::new("modbus-release"))
-                    .outline()
+                    .neutral_outline()
                     .label(w("释放", "Release"))
                     .disabled(blocked(status.as_ref()))
                     .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {

@@ -1,4 +1,5 @@
 //! Pinned tool catalog and independent, movable tool tabs.
+use crate::ui::NeutralOutline as _;
 mod automation;
 mod baud;
 const RESULT_TEXT: f32 = 15.;
@@ -449,7 +450,7 @@ fn go(
 ) -> Button {
     regular_button(Button::new((id, i)))
         .label(label)
-        .outline()
+        .neutral_outline()
         .on_click(cx.listener(move |this, _, window, cx| this.toolbox.open(tool, 0, window, cx)))
 }
 #[inline(never)]
@@ -479,7 +480,7 @@ pub(crate) fn render_record_picker(
             sessions = sessions.child(
                 regular_button(Button::new(format!("record-session-{}-{id}", route.key())))
                     .label(format!("{} · {label}", route.title(app.language)))
-                    .outline()
+                    .neutral_outline()
                     .on_click(JanusApp::window_listener(cx, move |this, _, _, cx| {
                         this.goto(route);
                         this.select_tab(Some(id));
@@ -526,7 +527,7 @@ pub(crate) fn render_record_picker(
 fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
     div().flex().child(
         regular_button(Button::new("record-target"))
-            .outline()
+            .neutral_outline()
             .label(labels::label(en, "前往会话记录"))
             .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                 app.open_record_panel(cx)
@@ -596,7 +597,7 @@ fn progress(en: bool, i: usize, cx: &mut Context<JanusApp>) -> Div {
         row = row.child(
             regular_button(Button::new(("job-action", i * 3 + action)))
                 .label(label)
-                .outline()
+                .neutral_outline()
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let tb = &mut app.toolbox;
                     let result = if action == 0 {
@@ -661,7 +662,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                 actions = actions.child(if i == tb.mode {
                     b.primary()
                 } else {
-                    b.outline()
+                    b.neutral_outline()
                 });
             }
             body = body.child(actions);
@@ -698,7 +699,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                 .child(
                     regular_button(Button::new("clock-reset"))
                         .label(tr("归零"))
-                        .outline()
+                        .neutral_outline()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toolbox.tick = None;
                             this.toolbox.clock = Stopwatch::default();
@@ -737,7 +738,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                     heading = heading.child(
                         regular_button(Button::new(("cancel-job", i)))
                             .label(tr("模拟取消"))
-                            .outline()
+                            .neutral_outline()
                             .disabled(!j.cancellable())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toolbox.sim.status = this.toolbox.jobs.cancel(i).err();
@@ -834,7 +835,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                                 } else {
                                     tr("下一帧")
                                 })
-                                .outline()
+                                .neutral_outline()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toolbox.frame = Some(if done { 0 } else { next });
                                     cx.notify()

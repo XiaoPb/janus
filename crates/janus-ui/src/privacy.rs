@@ -1,3 +1,4 @@
+use crate::ui::NeutralOutline as _;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -383,7 +384,7 @@ impl Render for PrivacyGate {
                                     .justify_end()
                                     .gap(px(space::MD))
                                     .child(
-                                        regular_button(Button::new("privacy-decline").outline())
+                                        regular_button(Button::new("privacy-decline").neutral_outline())
                                             .label(tr("不同意并退出", "Decline and exit"))
                                             .disabled(pending)
                                             .on_click(|_, _, cx| cx.quit()),

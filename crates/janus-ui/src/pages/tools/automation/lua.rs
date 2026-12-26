@@ -1901,7 +1901,7 @@ pub(super) fn view(
         .child(
             regular_button(Button::new("lua-new"))
                 .label(tr("新建", "New"))
-                .outline()
+                .neutral_outline()
                 .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                     if let Some(ws) = current_editor(app, owner) {
                         ws.lua.load(Script::default(), w, cx);
@@ -1911,7 +1911,7 @@ pub(super) fn view(
         .child(
             regular_button(Button::new("lua-save"))
                 .label(tr("保存版本", "Save version"))
-                .outline()
+                .neutral_outline()
                 .disabled(blank)
                 .on_click(cx.listener(move |app, _, w, cx| {
                     if current_editor(app, owner).is_some() {
@@ -1925,7 +1925,7 @@ pub(super) fn view(
         .child(refresh_file_button(ws, en, cx))
         .child(
             regular_button(Button::new("lua-import"))
-                .outline()
+                .neutral_outline()
                 .label(tr("导入", "Import"))
                 .disabled(busy)
                 .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
@@ -1936,7 +1936,7 @@ pub(super) fn view(
         )
         .child(
             regular_button(Button::new("lua-export"))
-                .outline()
+                .neutral_outline()
                 .label(tr("导出", "Export"))
                 .disabled(blank)
                 .on_click(cx.listener(move |app, _, w, cx| {
@@ -1993,7 +1993,7 @@ pub(super) fn view(
         actions = actions.child(
             regular_button(Button::new(id))
                 .label(label)
-                .outline()
+                .neutral_outline()
                 .disabled(busy || blank)
                 .on_click(cx.listener(move |app, _, w, cx| {
                     if current_editor(app, owner).is_some() {
@@ -2006,7 +2006,7 @@ pub(super) fn view(
         actions = actions.child(
             regular_button(Button::new("lua-stop"))
                 .label(tr("停止", "Stop"))
-                .outline()
+                .neutral_outline()
                 .on_click(move |_, _, _| cancel.store(true, Ordering::Release)),
         );
     }

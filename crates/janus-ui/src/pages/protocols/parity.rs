@@ -515,7 +515,7 @@ pub(super) fn route_details(
                         None,
                         cx,
                     )
-                    .outline(),
+                    .neutral_outline(),
                 ),
         )
         .child(
@@ -722,7 +722,7 @@ pub(super) fn example(
     );
     match v {
         Map => {
-            actions = actions.child(publish.outline()).child(test.primary());
+            actions = actions.child(publish.neutral_outline()).child(test.primary());
             let raw = w("原值", "Raw");
             let yes = w("已选择", "Selected");
             let no = w("未选择", "Not selected");
@@ -794,7 +794,7 @@ pub(super) fn example(
         Test | Invalid => {
             let bad = v == Invalid;
             actions = actions
-                .child(go(w("原始诊断", "Raw diagnostics"), "proto-raw", Raw, None, cx).outline())
+                .child(go(w("原始诊断", "Raw diagnostics"), "proto-raw", Raw, None, cx).neutral_outline())
                 .child(if bad {
                     go(
                         w("切换到正常帧", "Show valid frame"),
@@ -805,7 +805,7 @@ pub(super) fn example(
                     )
                     .primary()
                 } else {
-                    invalid.outline()
+                    invalid.neutral_outline()
                 });
             let first = if bad { BAD } else { NORMAL };
             let frames = [first, SECOND].map(check_frame);
@@ -879,7 +879,7 @@ pub(super) fn example(
                         .child(sample_row(t, &frames[0]))
                         .child(sample_row(t, &frames[1])),
                 );
-            let mut links = row().flex_wrap().child(map.outline());
+            let mut links = row().flex_wrap().child(map.neutral_outline());
             if valid {
                 links = links.child(publish.primary());
             }
@@ -889,7 +889,7 @@ pub(super) fn example(
             let sources = p.plot_sources();
             let demo = if let Some(source) = uart_demo(&sources).cloned() {
                 regular_button(Button::new("proto-raw-source"))
-                    .outline()
+                    .neutral_outline()
                     .label(w("串口模拟源", "UART mock source"))
                     .on_click(crate::JanusApp::window_listener(
                         cx,
@@ -904,14 +904,14 @@ pub(super) fn example(
                     ))
             } else {
                 regular_button(Button::new("proto-raw-source"))
-                    .outline()
+                    .neutral_outline()
                     .disabled(true)
                     .label(w("串口模拟源未绑定", "UART mock unbound"))
             };
             actions = actions
                 .child(
                     regular_button(Button::new("proto-raw-uart"))
-                        .outline()
+                        .neutral_outline()
                         .label(w("返回串口工作区", "UART workspace"))
                         .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
                             // Preserve the current UART tab and the protocol preview.
@@ -928,7 +928,7 @@ pub(super) fn example(
                         None,
                         cx,
                     )
-                    .outline(),
+                    .neutral_outline(),
                 );
             let mut history = panel(t)
                 .gap(px(space::XS))
@@ -997,7 +997,7 @@ pub(super) fn example(
                     None,
                     cx,
                 )
-                .outline()
+                .neutral_outline()
             } else {
                 go(
                     w("查看回退方案", "Review rollback"),
@@ -1006,7 +1006,7 @@ pub(super) fn example(
                     None,
                     cx,
                 )
-                .outline()
+                .neutral_outline()
             });
             actions = actions.child(
                 regular_button(Button::new("protocol-no-commit"))
@@ -1086,8 +1086,8 @@ pub(super) fn example(
                 .child(
                     row()
                         .flex_wrap()
-                        .child(map.outline())
-                        .child(test.outline())
+                        .child(map.neutral_outline())
+                        .child(test.neutral_outline())
 
                 );
         }

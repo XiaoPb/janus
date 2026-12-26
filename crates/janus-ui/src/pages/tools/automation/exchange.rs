@@ -312,7 +312,7 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             }
             row = row.child(
                 regular_button(Button::new(("auto-merge", id)))
-                    .outline()
+                    .neutral_outline()
                     .label(label)
                     .on_click(cx.listener(move |app, _, w, cx| {
                         let Some(ws) = current_editor(app, owner) else {
@@ -337,7 +337,7 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     } else {
         row.child(
             regular_button(Button::new("auto-import"))
-                .outline()
+                .neutral_outline()
                 .label(tr(en, "导入", "Import"))
                 .disabled(ws.file.is_none())
                 .on_click(cx.listener(move |app, _, w, cx| {
@@ -356,7 +356,7 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         )
         .child(
             regular_button(Button::new("auto-export"))
-                .outline()
+                .neutral_outline()
                 .label(tr(en, "导出", "Export"))
                 .disabled(ws.file.is_none())
                 .on_click(cx.listener(move |app, _, w, cx| {

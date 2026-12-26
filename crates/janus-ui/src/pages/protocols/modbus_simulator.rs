@@ -250,7 +250,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
         let toggle = if e.allow_writes {
             toggle.primary()
         } else {
-            toggle.outline()
+            toggle.neutral_outline()
         };
         card = card.child(
             row()
@@ -307,7 +307,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
             ))
             .child(
                 regular_button(Button::new("modbus-simulator-stop"))
-                    .outline()
+                    .neutral_outline()
                     .label(w("停止", "Stop"))
                     .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
                         stop(app, window, cx, revision, generation);
@@ -326,7 +326,7 @@ pub(super) fn render(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> D
                 ))
                 .child(
                     regular_button(Button::new("modbus-simulator-owned-write-toggle"))
-                        .outline()
+                        .neutral_outline()
                         .label(if allow {
                             w("禁止客户端写入", "Disable client writes")
                         } else {

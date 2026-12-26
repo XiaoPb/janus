@@ -513,7 +513,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
             .flex_wrap()
             .child(
                 regular_button(Button::new(format!("open-bound-{id}")))
-                    .outline()
+                    .neutral_outline()
                     .label(name)
                     .on_click(crate::JanusApp::window_listener(
                         cx,

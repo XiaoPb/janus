@@ -749,7 +749,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         .child(
             regular_button(Button::new("replay-close"))
                 .label(w("关闭", "Close"))
-                .outline()
+                .neutral_outline()
                 .disabled(s.summary.is_none() && !s.busy)
                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                     app.toolbox.replay.close();
@@ -760,7 +760,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         header = header.child(
             regular_button(Button::new("replay-cancel"))
                 .label(w("取消", "Cancel"))
-                .outline()
+                .neutral_outline()
                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                     app.toolbox.replay.cancel_pending();
                     cx.notify();
@@ -827,7 +827,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         return body.child(
             regular_button(Button::new("replay-prefix"))
                 .label(w("仅查看可恢复前缀", "View recoverable prefix"))
-                .outline()
+                .neutral_outline()
                 .disabled(s.busy)
                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                     app.toolbox.replay.accepted = true;
@@ -857,7 +857,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         .child(
             regular_button(Button::new("replay-step"))
                 .label(w("下一帧", "Next frame"))
-                .outline()
+                .neutral_outline()
                 .disabled(!ready || s.playing || s.next >= summary.frames)
                 .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
                     let i = app.toolbox.replay.next;
@@ -867,7 +867,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         .child(
             regular_button(Button::new("replay-rewind"))
                 .label(w("回到开头", "Rewind"))
-                .outline()
+                .neutral_outline()
                 .disabled(!ready || s.playing)
                 .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
                     seek(app, Seek::Frame(0), w.window_handle(), cx)
@@ -884,7 +884,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         controls = controls.child(if i == s.speed {
             b.primary()
         } else {
-            b.outline()
+            b.neutral_outline()
         });
     }
     body = body.child(controls);
@@ -905,7 +905,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
             tools = tools.child(
                 regular_button(Button::new(("replay-seek", usize::from(time))))
                     .label(label)
-                    .outline()
+                    .neutral_outline()
                     .disabled(!ready || s.playing)
                     .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                         let value = app
@@ -926,7 +926,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         tools = tools.child(
             regular_button(Button::new("replay-mark"))
                 .label(w("添加书签", "Bookmark"))
-                .outline()
+                .neutral_outline()
                 .disabled(s.next == 0 || s.busy || s.mark.len() >= 32)
                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                     let r = &mut app.toolbox.replay;
@@ -945,7 +945,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
             marks = marks.child(
                 regular_button(Button::new(("replay-mark-jump", n as usize)))
                     .label(format!("#{}", n + 1))
-                    .outline()
+                    .neutral_outline()
                     .disabled(!ready || s.playing)
                     .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                         seek(app, Seek::Frame(n), w.window_handle(), cx)
@@ -965,7 +965,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
         filters = filters.child(if i == s.direction {
             b.primary()
         } else {
-            b.outline()
+            b.neutral_outline()
         });
     }
     if let Some(channel) = &s.channel {
@@ -990,7 +990,7 @@ pub(super) fn view(s: &Workspace, t: &Tokens, en: bool, cx: &mut Context<JanusAp
                 "replay-export-jsonl"
             }))
             .label(format!("{} {label}", w("导出", "Export")))
-            .outline()
+            .neutral_outline()
             .disabled(s.busy || !s.accepted || s.playing)
             .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                 export(app, format, w.window_handle(), cx)

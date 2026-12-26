@@ -1,4 +1,5 @@
 //! Explicitly isolated fixture editor and live protocol workspace.
+use crate::ui::NeutralOutline as _;
 use crate::ui::{
     design::{control, space},
     regular_button, regular_input,
@@ -475,7 +476,7 @@ pub fn render(
         let button = regular_button(Button::new(id)).label(title);
         let button = match edit {
             Edit::Apply => button.primary(),
-            Edit::Rollback => button.outline(),
+            Edit::Rollback => button.neutral_outline(),
             Edit::Clear => button.ghost(),
         };
         actions = actions.child(button.disabled(disabled || waiting).on_click(cx.listener(

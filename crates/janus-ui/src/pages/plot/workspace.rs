@@ -1,4 +1,5 @@
 //! GPUI adapter for bounded CSV previews and deterministic decoded mock samples.
+use crate::ui::NeutralOutline as _;
 use super::export::{
     Snapshot, Y_TICK_COUNT, YProjection, project, project_windows, y_axes, y_axes_from_bounds,
 };
@@ -2937,7 +2938,7 @@ fn choose_sources(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> An
                             w.pane.entry = SourcePage::Protocol;
                         },
                     )
-                    .outline(),
+                    .neutral_outline(),
                 ),
             ),
         ));
@@ -3161,7 +3162,7 @@ fn csv_file_button(en: bool, reselect: bool, cx: &mut Cx<'_>) -> Button {
     let button = button(id, title, cx, move |w, window, cx| {
         w.choose_csv(en, window, cx)
     });
-    if reselect { button } else { button.outline() }
+    if reselect { button } else { button.neutral_outline() }
 }
 
 fn csv_source_label(en: bool) -> &'static str {
@@ -3350,7 +3351,7 @@ fn csv_options(
                             .collect();
                         choices::single_in(
                             regular_button(
-                                Button::new("csv-segment-picker").outline().label(if en {
+                                Button::new("csv-segment-picker").neutral_outline().label(if en {
                                     "Select segment"
                                 } else {
                                     "选择分段"

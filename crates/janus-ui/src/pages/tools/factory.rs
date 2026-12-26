@@ -418,7 +418,7 @@ pub(super) fn view(
     let choose = |key, label, which| {
         regular_button(Button::new(key))
             .label(label)
-            .outline()
+            .neutral_outline()
             .disabled(blocked)
             .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
                 pick(app, which, window, cx)
@@ -443,7 +443,7 @@ pub(super) fn view(
         .child(
             regular_button(Button::new("factory-bundled"))
                 .label(word(en, "内置合成夹具", "Built-in Synthetic Fixture"))
-                .outline()
+                .neutral_outline()
                 .disabled(blocked)
                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                     if app.route == crate::Route::Tools && app.toolbox.active == Factory {
@@ -469,7 +469,7 @@ pub(super) fn view(
         .child(if page.active.is_some() {
             regular_button(Button::new("factory-cancel"))
                 .label(word(en, "取消", "Cancel"))
-                .outline()
+                .neutral_outline()
                 .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
                     if app.route == crate::Route::Tools && app.toolbox.active == Factory {
                         app.toolbox.factory.cancel();

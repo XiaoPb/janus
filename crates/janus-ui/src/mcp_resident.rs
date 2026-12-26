@@ -1,3 +1,4 @@
+use crate::ui::NeutralOutline as _;
 use crate::{JanusApp, Language, ServiceMode, ui::design::space, ui::regular_button};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::{
@@ -2874,7 +2875,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             row().child(access).child(
                 controls()
                     .child(
-                        regular_button(Button::new("resident-mcp-help").outline())
+                        regular_button(Button::new("resident-mcp-help").neutral_outline())
                             .label(w("使用说明", "User guide"))
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.open_help("mcp-tools", window, cx)
@@ -2938,7 +2939,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     }
     let setup = w("交给 AI 配置", "Configure with AI");
     root = root.child(card(None, row().child(setup).child(
-        regular_button(Button::new("resident-mcp-copy-instructions").outline())
+        regular_button(Button::new("resident-mcp-copy-instructions").neutral_outline())
             .label(w("复制指令", "Copy instructions"))
             .on_click(cx.listener(move |_, _, _, cx| {
                 let prompt = if en {
@@ -3016,7 +3017,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
         controls()
             .child(templates)
             .child(
-                regular_button(Button::new("resident-mcp-copy-endpoint").outline())
+                regular_button(Button::new("resident-mcp-copy-endpoint").neutral_outline())
                     .label(w("复制地址", "Copy endpoint"))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(format!(
@@ -3058,7 +3059,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             regular_button(if level == Some(preset) {
                 button.primary()
             } else {
-                button.outline()
+                button.neutral_outline()
             })
             .label(preset.label(en))
             .on_click(cx.listener(move |app, _, _, cx| {
@@ -3153,7 +3154,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
             regular_button(if s.editing == Some(id) {
                 tab.primary()
             } else {
-                tab.outline()
+                tab.neutral_outline()
             })
             .label(format!("{} {}", w("客户端", "Client"), client.number))
             .on_click(cx.listener(move |app, _, _, cx| {
@@ -3171,7 +3172,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
     };
     root = root.child(
         controls().child(
-            regular_button(Button::new("resident-mcp-revoke-client").outline())
+            regular_button(Button::new("resident-mcp-revoke-client").neutral_outline())
                 .label(w("撤销此客户端令牌", "Revoke this client token"))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let state = &mut app.preferences.mcp_resident;
@@ -3236,7 +3237,7 @@ pub(crate) fn panel(context: &crate::pages::PageContext<'_>, cx: &mut Context<Ja
                 .is_some_and(|c| c.mqtt_login.is_some());
             direct_controls = direct_controls.child(
                 div().w_full().flex().justify_end().py(px(space::XS)).child(
-                    regular_button(Button::new("resident-mcp-mqtt-login").outline())
+                    regular_button(Button::new("resident-mcp-mqtt-login").neutral_outline())
                         .label(if granted {
                             w("撤销 MQTT 凭据", "Revoke MQTT credentials")
                         } else {
