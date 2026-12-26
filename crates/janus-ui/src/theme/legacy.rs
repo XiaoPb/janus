@@ -163,6 +163,153 @@ fn component_config(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "fixture-driver")]
+    #[gpui_kit::test]
+    fn glass_submenu_keeps_all_visible_levels_disjoint(cx: &mut gpui_kit::TestAppContext) {
+        use crate::ui::cascade_menu::{Cascade, Menu};
+        use gpui_kit::{
+            AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, base::Root,
+            component::button::Button, div, point, px, size, test::TestWindowExt as _,
+        };
+        use std::cell::Cell;
+        struct Host {
+            right: bool,
+            clicked: Rc<Cell<usize>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicked = self.clicked.clone();
+                let slot = div().absolute().bottom(px(crate::ui::design::space::PAGE));
+                let slot = if self.right {
+                    slot.right(px(crate::ui::design::space::PAGE))
+                } else {
+                    slot.left(px(crate::ui::design::space::PAGE))
+                };
+                div().size_full().child(slot.child(Cascade::new(
+                    "fixture",
+                    Button::new("automation").label("Menu"),
+                    move |_| {
+                        let clicked = clicked.clone();
+                        Menu::default().submenu("AT commands", |menu| {
+                            menu.submenu("EC25", |menu| {
+                                menu.submenu("AT", |menu| {
+                                    menu.label("AT")
+                                        .separator()
+                                        .action("Send once", move |_, _| {
+                                            clicked.set(clicked.get() + 1)
+                                        })
+                                })
+                            })
+                        })
+                    },
+                )))
+            }
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        for (right, mode, t) in [
+            (true, JanusThemeMode::Light, Tokens::LIGHT),
+            (false, JanusThemeMode::Dark, Tokens::DARK),
+        ] {
+            cx.update(|cx| {
+                apply_family(
+                    cx,
+                    mode,
+                    t,
+                    14,
+                    ".SystemUIFont",
+                    ControlSurfaces::new(true, true, 100),
+                )
+            });
+            let clicked = Rc::new(Cell::new(0));
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let host = cx.new(|_| Host {
+                    right,
+                    clicked: clicked.clone(),
+                });
+                Root::new(host, window, cx)
+            });
+            cx.simulate_resize(size(px(1000.), px(520.)));
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.click("automation", cx);
+            });
+            cx.run_until_parked();
+            for depth in 1..=4 {
+                let mut bounds = cx.update(|w, cx| {
+                    w.render_frame(cx);
+                    w.find_all("popup-menu")
+                        .into_iter()
+                        .map(|e| e.bounds())
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(bounds.len(), depth, "{bounds:?}");
+                bounds.sort_by_key(|b| b.left());
+                for a in &bounds {
+                    assert!(a.left() >= px(0.) && a.right() <= px(1000.), "{bounds:?}");
+                }
+                for pair in bounds.windows(2) {
+                    assert!(
+                        pair[0].right() <= pair[1].left(),
+                        "overlapping level {depth}: {bounds:?}"
+                    );
+                }
+                let last = if right { bounds.first() } else { bounds.last() }.unwrap();
+                cx.simulate_mouse_move(
+                    point(last.center().x, last.top() + px(14.)),
+                    None,
+                    Default::default(),
+                );
+                cx.run_until_parked();
+            }
+            assert_eq!(clicked.get(), 0);
+            cx.simulate_resize(size(px(340.), px(520.)));
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                let panels = w.find_all("popup-menu");
+                assert_eq!(panels.len(), 1);
+                assert!(panels[0].bounds().right() <= px(340.));
+                w.click("cascade-back", cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert!(w.find_all("popup-menu").is_empty());
+                w.click("automation", cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("down enter enter enter");
+            assert_eq!(clicked.get(), 0);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(clicked.get(), 1);
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert!(w.find_all("popup-menu").is_empty());
+                w.click("automation", cx);
+            });
+            cx.run_until_parked();
+            for depth in 0..=3 {
+                let panel = cx.update(|w, cx| {
+                    w.render_frame(cx);
+                    let panels = w.find_all("popup-menu");
+                    assert_eq!(panels.len(), 1);
+                    panels[0].bounds()
+                });
+                // At this width every level replaces its parent. The last
+                // level also has a non-interactive preview before the action.
+                let y = panel.bottom() - px(16.);
+                cx.simulate_click(point(panel.center().x, y), Default::default());
+                cx.run_until_parked();
+                assert_eq!(clicked.get(), if depth == 3 { 2 } else { 1 });
+            }
+        }
+    }
+
     #[test]
     fn visible_artwork_transmits_through_neutral_buttons_and_popovers() {
         for (mode, base) in [

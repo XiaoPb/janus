@@ -2579,10 +2579,7 @@ fn automation_target_title(
     }
 }
 fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    use gpui_kit::{
-        Anchor,
-        component::menu::{DropdownMenu, PopupMenuItem},
-    };
+    use crate::ui::cascade_menu::{Cascade, Menu};
     let (id, epoch) = (s.id, s.epoch);
     let name = move |zh, english| if en { english } else { zh };
     let label = name("自动化", "Automation");
@@ -2599,7 +2596,11 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
             .tooltip(label)
             .child(glyph.size(px(control::INLINE_ICON)))
     };
-    b.dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, w, cx| {
+    if !s.online {
+        return b.into_any_element();
+    }
+    Cascade::new(format!("automation-menu-{id}-{epoch}"), b, move |cx| {
+        let mut menu = Menu::default();
         let Some(model) = app.upgrade() else {
             return menu;
         };
@@ -2607,7 +2608,7 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
         let items = model.automation_items(id, epoch, cx);
         let lua_available = model.automation_lua_available();
         let saved = quick_panel::saved_actions(model, id, epoch, &items, cx);
-        menu = quick_panel::add_catalog(menu, (id, epoch), en, w, cx, app.clone());
+        menu = quick_panel::add_catalog(menu, (id, epoch), en, cx, app.clone());
         let categories = [
             name("定时发送", "Timer"),
             name("命令与序列", "Commands & sequences"),
@@ -2625,11 +2626,10 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
                 .collect();
             let weak = app.clone();
             let saved = saved.clone();
-            menu = menu.submenu(category, w, cx, move |mut list, _, _| {
+            menu = menu.submenu(category, move |mut list| {
                 if category_items.is_empty() {
                     return list.label(name("暂无已保存项目", "No saved items"));
                 }
-                list = list.max_h(px(control::FORM * 8.)).scrollable(true);
                 for (_, item_id, display) in &category_items {
                     let weak = weak.clone();
                     let item_id = item_id.clone();
@@ -2639,7 +2639,7 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
                     } else {
                         display.clone()
                     };
-                    list = list.item(PopupMenuItem::new(display).on_click(move |_, w, cx| {
+                    list = list.action(display, move |w, cx| {
                         let _ = weak.update(cx, |app, cx| {
                             app.with_session_window(w, cx, |app, w, cx| {
                                 if let Some(intent) = intent.as_ref() {
@@ -2649,22 +2649,21 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
                                 }
                             });
                         });
-                    }));
+                    });
                 }
                 list
             });
         }
         let weak = app.clone();
-        menu.separator().item(
-            PopupMenuItem::new(name("添加或管理自动化", "Add or manage automation")).on_click(
-                move |_, w, cx| {
-                    let _ = weak.update(cx, |app, cx| {
-                        app.with_session_window(w, cx, |app, w, cx| {
-                            app.open_automation(id, epoch, w, cx)
-                        });
+        menu.separator().action(
+            name("添加或管理自动化", "Add or manage automation"),
+            move |w, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    app.with_session_window(w, cx, |app, w, cx| {
+                        app.open_automation(id, epoch, w, cx)
                     });
-                },
-            ),
+                });
+            },
         )
     })
     .into_any_element()

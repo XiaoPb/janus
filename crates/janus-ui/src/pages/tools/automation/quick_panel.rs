@@ -194,14 +194,12 @@ fn click(intent: &Intent, app: &mut JanusApp, cx: &mut Cx<'_>) {
 }
 
 pub(super) fn add_catalog(
-    menu: gpui_kit::component::menu::PopupMenu,
+    menu: crate::ui::cascade_menu::Menu,
     (id, epoch): (u64, u64),
     en: bool,
-    w: &mut Window,
-    cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
+    cx: &gpui_kit::App,
     app: gpui_kit::WeakEntity<JanusApp>,
-) -> gpui_kit::component::menu::PopupMenu {
-    use gpui_kit::component::menu::PopupMenuItem;
+) -> crate::ui::cascade_menu::Menu {
     let Some(handle) = app.upgrade() else {
         return menu;
     };
@@ -215,13 +213,12 @@ pub(super) fn add_catalog(
         return menu;
     }
     let send = if en { "Send once" } else { "发送一次" };
-    menu.submenu(label, w, cx, move |mut vendors, w, cx| {
+    menu.submenu(label, move |mut vendors| {
         for (pack, (label, _)) in PACKS.iter().enumerate() {
             let routes = routes.clone();
             let scope = scope.clone();
             let app = app.clone();
-            vendors = vendors.submenu(*label, w, cx, move |mut commands, w, cx| {
-                commands = commands.max_h(px(control::FORM * 8.)).scrollable(true);
+            vendors = vendors.submenu(*label, move |mut commands| {
                 for (command, cmd) in catalog(pack).unwrap_or_default().iter().enumerate() {
                     let Some(bytes) = compiled(pack, command) else {
                         continue;
@@ -230,7 +227,7 @@ pub(super) fn add_catalog(
                     let build = {
                         let scope = scope.clone();
                         let app = app.clone();
-                        move |route: Wire, title: String| {
+                        move |route: Wire| {
                             let app = app.clone();
                             let intent = Intent {
                                 scope: scope.clone(),
@@ -239,17 +236,17 @@ pub(super) fn add_catalog(
                                 command,
                                 payload: payload.clone(),
                             };
-                            PopupMenuItem::new(title).on_click(move |_, _, cx| {
+                            move |_: &mut Window, cx: &mut gpui_kit::App| {
                                 let _ = app.update(cx, |app, cx| click(&intent, app, cx));
-                            })
+                            }
                         }
                     };
                     let options = routes.clone();
                     let preview = format!("{}{}", cmd.body, if pack < 2 { " ␍␊" } else { " ␍" });
-                    commands = commands.submenu(cmd.name.clone(), w, cx, move |mut list, _, _| {
+                    commands = commands.submenu(cmd.name.clone(), move |mut list| {
                         list = list.label(preview.clone()).separator();
                         for (route, title) in &options {
-                            list = list.item(build(route.clone(), format!("{send} · {title}")));
+                            list = list.action(format!("{send} · {title}"), build(route.clone()));
                         }
                         list
                     });

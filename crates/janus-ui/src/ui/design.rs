@@ -136,3 +136,11 @@ pub(crate) mod shell {
     pub const DEFAULT_WINDOW_HEIGHT: f32 = 720.;
     pub const LEGACY_WINDOW_HEADER_HEIGHT: f32 = 40.;
 }
+
+/// Room for the toolbar categories, device names, command descriptions and
+/// route labels. The viewport constrains the whole strip before it is anchored.
+pub(crate) mod cascade {
+    use super::control;
+    pub const WIDTHS: [f32; 4] = [168., 200., 304., 224.];
+    pub const HEIGHT: f32 = control::FORM * 8.;
+}
