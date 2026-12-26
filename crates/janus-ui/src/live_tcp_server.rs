@@ -794,10 +794,16 @@ impl JanusApp {
                 .items_center()
                 .flex_shrink_0()
                 .min_h(px(control::FORM))
-                .px(px(space::SM))
+                .px(px(space::SM - space::HAIRLINE))
                 .gap(px(space::SM))
-                .rounded(crate::ui::design::corner::MD)
-                .focus_visible(move |s| s.bg(rgb(t.surface_hover)))
+                .rounded(crate::theme::glass::radius(
+                    crate::ui::design::corner::LG,
+                    crate::ui::design::glass::CONTROL_RADIUS,
+                ))
+                .border_1()
+                .border_color(gpui_kit::rgba(0))
+                .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
+                .child(crate::ui::list_style::highlight(current).hoverable(!busy))
                 .on_key_down(JanusApp::window_listener(
                     cx,
                     move |app, ev: &KeyDownEvent, w, cx| {
@@ -829,25 +835,12 @@ impl JanusApp {
             if !busy {
                 item = item
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.surface_hover)))
                     .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                         app.select_tcp_entry_mode(mode, w, cx);
                     }));
             }
             if current {
-                item = item
-                    .bg(rgb(t.surface_hover))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(space::XXS))
-                            .top(px(space::SM))
-                            .bottom(px(space::SM))
-                            .w(px(space::XXS))
-                            .rounded(crate::ui::design::corner::FULL)
-                            .bg(rgb(t.accent)),
-                    );
+                item = item.font_weight(gpui_kit::FontWeight::SEMIBOLD);
             }
             modes = modes.child(item);
         }

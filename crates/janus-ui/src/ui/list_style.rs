@@ -120,12 +120,21 @@ pub(crate) struct Highlight {
     selected: bool,
     secondary: bool,
     native: bool,
+    hoverable: bool,
 }
 pub(crate) fn highlight(selected: bool) -> Highlight {
     Highlight {
         selected,
         secondary: false,
         native: false,
+        hoverable: true,
+    }
+}
+
+impl Highlight {
+    pub(crate) fn hoverable(mut self, value: bool) -> Self {
+        self.hoverable = value;
+        self
     }
 }
 
@@ -142,7 +151,7 @@ impl RenderOnce for Highlight {
                     let now = cx.background_executor().now();
                     let target = if self.selected {
                         [0., 1.]
-                    } else if hit.is_hovered(w) {
+                    } else if self.hoverable && hit.is_hovered(w) {
                         [1., 0.]
                     } else {
                         [0., 0.]

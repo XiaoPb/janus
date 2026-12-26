@@ -10,7 +10,7 @@
 
 use super::profiles::Profile;
 use gpui_kit::{
-    App, ClickEvent, Div, ElementId, IntoElement, ParentElement, Styled, Window,
+    App, ClickEvent, Div, ElementId, ParentElement, Styled, Window, component::Selectable as _,
     component::button::Button, component::label::Label, div, px, rgb,
 };
 use janus_core::SerialFlowControl;
@@ -66,7 +66,7 @@ impl OptionRow {
         self
     }
 
-    /// Renders the row; the selected choice sits on the soft accent surface.
+    /// Keep the selected appearance and accessibility state on the button.
     fn render(self, tokens: &Tokens) -> Div {
         let mut row = div()
             .flex()
@@ -87,24 +87,14 @@ impl OptionRow {
             .label(text)
             .compact()
             .on_click(on_pick);
-            row = row.child(if index == self.selected {
-                div()
-                    .flex()
-                    .items_center()
-                    .rounded(crate::ui::design::corner::MD)
-                    .px(px(space::XS))
-                    .bg(rgb(tokens.accent_soft))
-                    .text_color(rgb(tokens.accent))
-                    .child(button)
-                    .into_any_element()
-            } else {
+            let selected = index == self.selected;
+            row = row.child(
                 div()
                     .flex()
                     .items_center()
                     .px(px(space::XS))
-                    .child(button)
-                    .into_any_element()
-            });
+                    .child(button.selected(selected).toggled(selected)),
+            );
         }
         row
     }

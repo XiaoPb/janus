@@ -440,11 +440,13 @@ impl JanusApp {
                                     .text_sm()
                                     .relative()
                                     .child(crate::ui::list_style::highlight(current))
-                                    .text_color(rgb(if current { t.accent } else { t.ink }))
+                                    .text_color(rgb(t.ink))
                                     .child(Icon::new(icon).size(px(shell::CAPTION_ICON)))
                                     .child(div().flex_1().truncate().child(name))
                                     .children(current.then(|| {
-                                        Icon::new(IconId::Right).size(px(control::INLINE_ICON))
+                                        Icon::new(IconId::Right)
+                                            .size(px(control::INLINE_ICON))
+                                            .text_color(rgb(t.accent))
                                     }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.activate_search_result(
