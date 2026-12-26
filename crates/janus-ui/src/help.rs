@@ -13,7 +13,6 @@ use gpui_kit::{
         Disableable as _,
         button::{Button, ButtonVariants as _},
         input::{InputEvent, InputState},
-        list::ListItem,
         popover::Popover,
         text::{MarkdownExtensions, TextView, TextViewState},
         tree::{Tree, TreeEvent, TreeItem, TreeState},
@@ -466,7 +465,7 @@ impl HelpView {
                     cx.stop_propagation();
                 }
             })
-            .child(Tree::new(tree, move |_, entry, _, _, _| {
+            .child(Tree::new(tree, move |_, entry, selected, _, cx| {
                 let item = entry.item();
                 let id = item.id.clone();
                 let is_folder = entry.is_folder();
@@ -485,7 +484,7 @@ impl HelpView {
                 let indent = space::SM * entry.depth() as f32;
                 let weak = owner.clone();
                 let active = !is_folder && id.as_ref() == current;
-                let row = ListItem::new(id.clone())
+                let row = crate::ui::list_style::native_item(id.clone(), selected, cx)
                     .accessibility_label(item.label.clone())
                     .child(
                         div()
@@ -566,7 +565,9 @@ impl HelpView {
             let active = target == *selected;
             let weak = owner.clone();
             rows = rows.child(
-                ListItem::new(format!("heading-{}", anchor.id))
+                gpui_kit::component::list::ListItem::new(format!("heading-{}", anchor.id))
+                    .rounded(crate::ui::design::corner::LG)
+                    .child(crate::ui::list_style::native_mark(active))
                     .selected(active)
                     .accessibility_label(heading.clone())
                     .child(

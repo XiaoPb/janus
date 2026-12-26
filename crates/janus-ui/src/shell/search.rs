@@ -438,18 +438,9 @@ impl JanusApp {
                                     .gap(crate::ui::design::text_space::MD)
                                     .px(crate::ui::design::text_space::MD)
                                     .text_sm()
-                                    .rounded(crate::ui::design::corner::MD)
-                                    .bg(crate::theme::glass::fill(
-                                        t,
-                                        if current { t.accent_soft } else { t.overlay() },
-                                        if current {
-                                            crate::theme::glass::Layer::Input
-                                        } else {
-                                            crate::theme::glass::Layer::Workspace
-                                        },
-                                    ))
+                                    .relative()
+                                    .child(crate::ui::list_style::highlight(current))
                                     .text_color(rgb(if current { t.accent } else { t.ink }))
-                                    .hover(move |s| s.bg(rgb(t.surface_hover)))
                                     .child(Icon::new(icon).size(px(shell::CAPTION_ICON)))
                                     .child(div().flex_1().truncate().child(name))
                                     .children(current.then(|| {

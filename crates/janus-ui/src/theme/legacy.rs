@@ -46,6 +46,7 @@ pub(crate) fn apply_family(
     family: &str,
     surfaces: ControlSurfaces,
 ) {
+    crate::ui::list_style::install(cx, t, surfaces.list);
     let mut config = component_config(mode, t, size, surfaces);
     config.font_family = Some(family.to_owned().into());
     Theme::update(cx, |theme| theme.apply_config(&Rc::new(config)));
@@ -100,6 +101,9 @@ fn component_config(
     paint!(success_ink => success_foreground, button_success_foreground);
     paint!(mix_rgb(t.ok, success_anchor, 10) => button_success_hover);
     paint!(mix_rgb(t.ok, success_anchor, 20) => button_success_active);
+    // Tree and Select construct native items after page composition.
+    c.list_hover = Some(surfaces.list.kit_hover(t));
+    c.list_active = Some(surfaces.list.kit_active(t));
     // Kit Select, PopupMenu and Popover all use the popover token. Preserve
     // the original palette RGB and semantic states; never dim whole widgets.
     if surfaces.artwork && (surfaces.glass || surfaces.percent > 0) {
@@ -449,13 +453,20 @@ mod tests {
                     &*theme.light_theme
                 })
                 .unwrap();
+                // Check the raw accent independently of the Kit alpha clamp.
+                assert_eq!(
+                    cfg["colors"]["list.active.background"],
+                    format!("#{:06x}22", t.accent)
+                );
+                assert!((theme.list_active.a - 34. / 255.).abs() < 0.01);
+                assert!(theme.list_hover.a < theme.list_active.a);
                 for (slot, color) in [
                     ("background", t.background),
                     ("border", t.line),
                     ("primary.background", t.accent),
                     ("primary.foreground", t.accent_ink),
                     ("ring", t.accent),
-                    ("list.active.background", t.accent_soft),
+                    ("selection.background", t.accent_soft),
                     ("muted.foreground", t.ink_muted),
                 ] {
                     assert_eq!(cfg["colors"][slot], format!("#{color:06x}"), "{slot}");

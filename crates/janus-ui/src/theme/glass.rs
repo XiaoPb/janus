@@ -49,6 +49,7 @@ pub(crate) enum Layer {
 /// Pure, comparable input to the global component theme cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControlSurfaces {
+    pub(crate) list: crate::ui::list_style::Profile,
     pub(crate) artwork: bool,
     pub(crate) glass: bool,
     pub(crate) percent: u8,
@@ -60,6 +61,7 @@ impl ControlSurfaces {
             return Self::default();
         }
         Self {
+            list: Default::default(),
             artwork,
             glass,
             percent: percent.min(100),

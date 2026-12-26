@@ -1339,7 +1339,7 @@ struct ServerList {
 }
 
 impl ListDelegate for ServerList {
-    type Item = ListItem;
+    type Item = Row;
 
     fn items_count(&self, _: usize, _: &gpui_kit::App) -> usize {
         self.rows.len()
@@ -1367,7 +1367,7 @@ impl ListDelegate for ServerList {
         ix: IndexPath,
         _: &mut Window,
         _: &mut Context<ListState<Self>>,
-    ) -> Option<ListItem> {
+    ) -> Option<Row> {
         let row = self.rows.get(ix.row)?;
         let t = self.tokens?;
         let icon = match row.id {
@@ -1452,7 +1452,7 @@ impl ListDelegate for ServerList {
             ServerId::Client(key) => ("client", key.session_id),
         };
         Some(
-            ListItem::new(stable_id)
+            Row::new(stable_id)
                 .h(px(SERVER_ROW_HEIGHT))
                 .px_0()
                 .py(px(space::XXS))
@@ -1467,7 +1467,6 @@ impl ListDelegate for ServerList {
                         .border_1()
                         .border_color(rgb(t.line))
                         .rounded(crate::ui::design::corner::LG)
-                        .bg(rgb(t.background))
                         .child(
                             Icon::new(icon)
                                 .size(px(control::INLINE_ICON))

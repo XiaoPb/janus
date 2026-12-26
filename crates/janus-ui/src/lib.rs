@@ -1005,16 +1005,19 @@ impl JanusApp {
     fn sync_visual_theme(&mut self, cx: &mut Context<Self>) {
         let visual = self.preferences.appearance_for(self.route);
         self.theme = resolve_theme(visual.theme_mode(), self.system_theme);
+        let mut surfaces = theme::glass::ControlSurfaces::new(
+            self.preferences.has_artwork(self.route),
+            self.preferences.glass_active(self.route),
+            visual.component_transparency,
+        );
+        surfaces.list =
+            ui::list_style::Profile::new(visual.material, visual.contrast, surfaces.glass);
         let style = (
             self.theme,
             self.ui_tokens(),
             self.visual_font_size(),
             self.preferences.interface_family(self.route).to_owned(),
-            theme::glass::ControlSurfaces::new(
-                self.preferences.has_artwork(self.route),
-                self.preferences.glass_active(self.route),
-                visual.component_transparency,
-            ),
+            surfaces,
         );
         // Applying a kit theme triggers a redraw. Never reapply an unchanged palette.
         if self.kit_style.as_ref() != Some(&style) {

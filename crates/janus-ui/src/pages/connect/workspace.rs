@@ -2421,20 +2421,9 @@ fn landing(
                     } else {
                         space::SM
                     })))
-                    .rounded(crate::ui::design::corner::MD)
-                    .bg(crate::theme::glass::fill(
-                        *t,
-                        if l.selected == i {
-                            t.accent_soft
-                        } else {
-                            t.surface
-                        },
-                        if l.selected == i {
-                            crate::theme::glass::Layer::Input
-                        } else {
-                            crate::theme::glass::Layer::Preview
-                        },
-                    ))
+                    .id(("device-target", i))
+                    .relative()
+                    .child(crate::ui::list_style::highlight(l.selected == i))
                     .child(
                         Icon::new(icon)
                             .size(px(control::INLINE_ICON))

@@ -144,3 +144,13 @@ pub(crate) mod cascade {
     pub const WIDTHS: [f32; 4] = [168., 200., 304., 224.];
     pub const HEIGHT: f32 = control::FORM * 8.;
 }
+
+/// Inset the selection mark without reserving space in a virtual row.
+pub(crate) mod list {
+    use super::space;
+    // Preserve Kit ListItem's rem-based horizontal and vertical padding.
+    pub const INSET_X: gpui_kit::Rems = gpui_kit::rems(0.75);
+    pub const INSET_Y: gpui_kit::Rems = gpui_kit::rems(0.25);
+    pub const MARK_WIDTH: f32 = space::XXS + space::HAIRLINE;
+    pub const FADE: std::time::Duration = std::time::Duration::from_millis(140);
+}

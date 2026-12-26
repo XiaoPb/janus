@@ -1,5 +1,6 @@
 //! Real data adapters for the same discovery cards, session tabs and terminal as R6.
 //! Only explicit actions initiate I/O. A submitted request is not a wire event.
+use crate::ui::NeutralOutline as _;
 #[path = "live_ble_terminal.rs"]
 mod ble_terminal;
 #[path = "network_history.rs"]
@@ -149,7 +150,7 @@ fn rtt_reset_dialog(
                 let button = if method.is_some() {
                     button.danger()
                 } else {
-                    button.outline()
+                    button.neutral_outline()
                 };
                 button.on_click(move |_, w, cx| {
                     if w.window_handle() != origin || !w.is_window_active() {
@@ -761,13 +762,14 @@ pub(crate) struct Link {
     gh: Option<janus_services::GhStats>,
 }
 
+use crate::ui::list_style::Row;
 use gpui_kit::component::{
     IndexPath,
-    list::{List, ListDelegate, ListEvent, ListItem, ListState},
+    list::{List, ListDelegate, ListEvent, ListState},
 };
 struct Nearby(Vec<(String, String, String)>);
 impl ListDelegate for Nearby {
-    type Item = ListItem;
+    type Item = Row;
     fn items_count(&self, _: usize, _: &gpui_kit::App) -> usize {
         self.0.len()
     }
@@ -792,10 +794,10 @@ impl ListDelegate for Nearby {
         ix: IndexPath,
         _: &mut Window,
         _: &mut Context<ListState<Self>>,
-    ) -> Option<ListItem> {
+    ) -> Option<Row> {
         let (name, mac, rssi) = self.0.get(ix.row)?;
         Some(
-            ListItem::new(ix.row).h(px(BLE_RESULT_HEIGHT)).child(
+            Row::new(ix.row).h(px(BLE_RESULT_HEIGHT)).child(
                 col()
                     .min_w_0()
                     .gap_0()
@@ -812,6 +814,99 @@ impl ListDelegate for Nearby {
         )
     }
 }
+#[cfg(all(test, feature = "fixture-driver"))]
+#[gpui_kit::test]
+fn nearby_row_feedback_tracks_kit_selection(cx: &mut gpui_kit::TestAppContext) {
+    use crate::ui::{design::list, list_style};
+    use gpui_kit::{AppContext as _, Focusable as _, Render, test::TestWindowExt as _};
+    struct Host(Entity<ListState<Nearby>>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(List::new(&self.0).size_full())
+        }
+    }
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (host, cx) = cx.add_window_view(|w, cx| {
+        let rows = (0..8)
+            .map(|i| {
+                (
+                    format!("Sensor {i}"),
+                    format!("0A:01:02:03:04:{i:02X}"),
+                    "-54 dBm".to_owned(),
+                )
+            })
+            .collect();
+        Host(cx.new(|cx| {
+            ListState::new(Nearby(rows), w, cx)
+                .searchable(false)
+                .selectable(true)
+        }))
+    });
+    for t in [Tokens::LIGHT, Tokens::DARK] {
+        for index in 0..crate::theme::material::PICKER.len() {
+            let (first, second) = cx.update(|w, cx| {
+                list_style::install(cx, t, list_style::Profile::new(index, false, true));
+                let state = host.read(cx).0.clone();
+                state.update(cx, |list, cx| {
+                    list.set_selected_index(None, w, cx);
+                    cx.notify();
+                });
+                state.read(cx).focus_handle(cx).focus(w, cx);
+                w.render_frame(cx);
+                let a = w.find(0usize).bounds();
+                let b = w.find(1usize).bounds();
+                assert_eq!(a.size.height, px(BLE_RESULT_HEIGHT));
+                (a.center(), b.center())
+            });
+            cx.simulate_mouse_move(first, None, Default::default());
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert_eq!(host.read(cx).0.read(cx).selected_index(), None);
+                assert!(
+                    w.painted_quads().iter().any(|q| {
+                        q.bounds.size.height.0 == BLE_RESULT_HEIGHT * w.scale_factor()
+                            && q.bounds.center().y.0 == f32::from(first.y) * w.scale_factor()
+                            && q.corner_radii.top_left.0 > 0.
+                    }),
+                    "rounded hover is missing for material {index}"
+                );
+            });
+            cx.simulate_click(first, Default::default());
+            cx.simulate_mouse_move(second, None, Default::default());
+            let verify = |expected: usize, w: &mut Window, cx: &mut gpui_kit::App| {
+                w.render_frame(cx);
+                assert_eq!(
+                    host.read(cx).0.read(cx).selected_index().unwrap().row,
+                    expected
+                );
+                let mark: gpui_kit::Background = rgb(t.accent).into();
+                let mut markers = w
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| {
+                        q.background == mark
+                            && q.bounds.size.width.0 == list::MARK_WIDTH * w.scale_factor()
+                    })
+                    .collect::<Vec<_>>();
+                // GPUI can split one rounded quad into masked strips with the same bounds.
+                markers.sort_by_key(|q| q.bounds.top().0.to_bits());
+                markers.dedup_by_key(|q| q.bounds);
+                assert_eq!(markers.len(), 1);
+                assert_eq!(
+                    markers[0].bounds.center().y.0,
+                    f32::from(w.find(expected).bounds().center().y) * w.scale_factor()
+                );
+            };
+            cx.update(|w, cx| verify(0, w, cx));
+            cx.simulate_keystrokes("down");
+            cx.update(|w, cx| verify(1, w, cx));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scan {
     id: u64,
