@@ -756,6 +756,43 @@ impl JanusApp {
 mod tests {
     use super::*;
     #[::core::prelude::v1::test]
+    fn toast_caption_survives_opposite_backing_at_maximum_transparency() {
+        use crate::ui::{composite, contrast, mix_rgb};
+        let material = crate::theme::glass::Glass {
+            enabled: true,
+            rim: 100,
+            component_transparency: 100,
+            ..Default::default()
+        };
+        let mut prefs = crate::pages::settings::Values::default();
+        for base in [Tokens::LIGHT, Tokens::DARK, Tokens::DARK_GRAY] {
+            for swatch in 0..10 {
+                prefs.accent = swatch;
+                let t = base.with_appearance(prefs.manual_accent_rgb(), false);
+                let alpha =
+                    crate::theme::glass::ControlSurfaces::new(true, true, 100).popup_alpha();
+                for kind in [
+                    NoticeKind::Info,
+                    NoticeKind::Update,
+                    NoticeKind::Success,
+                    NoticeKind::Warn,
+                    NoticeKind::Error,
+                ] {
+                    let fg = kind.caption_color(t, &material);
+                    for backing in [0, 0xffffff] {
+                        for bg in [
+                            composite(backing, t.surface, 247),
+                            composite(backing, mix_rgb(t.surface, t.accent_soft, 20), alpha),
+                        ] {
+                            assert!(contrast(fg, bg) >= 4.5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn same_operation_is_once_but_independent_failures_survive_and_queue_is_bounded() {
         let mut q = NoticeQueue::default();
         let notice =

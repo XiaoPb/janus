@@ -340,6 +340,33 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn selected_text_and_marker_keep_contrast_for_all_presets() {
+        use crate::ui::{composite, contrast};
+        let mut prefs = crate::pages::settings::Values::default();
+        for index in 0..PICKER.len() {
+            for high in [false, true] {
+                let profile = Profile::new(index, high, true);
+                let (start, end) = profile.stops(true);
+                for base in [Tokens::LIGHT, Tokens::DARK, Tokens::DARK_GRAY] {
+                    for swatch in 0..10 {
+                        prefs.accent = swatch;
+                        let t = base.with_appearance(prefs.manual_accent_rgb(), high);
+                        for alpha in [start, end] {
+                            let bg = if profile.material == Material::Solid {
+                                mix_rgb(t.surface, t.accent, (u32::from(alpha) * 100 + 127) / 255)
+                            } else {
+                                composite(t.surface, t.accent, alpha)
+                            };
+                            assert!(contrast(t.ink, bg) >= if high { 7. } else { 4.5 });
+                            assert!(contrast(t.accent, bg) >= 3.);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn row_feedback_retargets_without_flashing_and_stops() {
         let now = Instant::now();
         let mut fade = Fade::new(now, [0., 0.]);
