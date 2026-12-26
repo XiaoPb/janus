@@ -239,6 +239,11 @@ pub(crate) fn regular_input(
         gpui_kit::component::input::Input::new(state),
         px(design::control::FORM),
     );
+    input_surface(input)
+}
+
+/// Preserve each editor's sizing, semantics and native focus handling.
+pub(crate) fn input_surface<E: Styled>(input: E) -> E {
     crate::theme::glass::control::field(input, crate::theme::glass::input_fill())
 }
 

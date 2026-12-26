@@ -5773,7 +5773,7 @@ fn render_chart(
                         cx.notify();
                     }))
                     .child(Styled::h(
-                        Input::new(&w.pane.offset)
+                        crate::ui::input_surface(Input::new(&w.pane.offset))
                             .aria_label(description.clone())
                             .with_size(Size::XSmall)
                             .text_center(),

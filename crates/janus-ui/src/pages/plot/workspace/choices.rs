@@ -169,6 +169,7 @@ fn parse_number(raw: &str, range: (f64, f64), integer: bool) -> Option<f64> {
 
 #[derive(IntoElement)]
 struct NumericAuto {
+    fill: Option<gpui_kit::Rgba>,
     key: String,
     name: String,
     value: f64,
@@ -266,7 +267,7 @@ impl RenderOnce for NumericAuto {
                 menu
             });
         div().flex_none().w(px(NUMERIC_FIELD_WIDTH)).child(
-            Input::new(&input)
+            crate::theme::glass::control::field(Input::new(&input), self.fill)
                 .aria_label(self.name)
                 .with_size(Size::Small)
                 .h(px(TOOLBAR_HEIGHT))
@@ -303,6 +304,7 @@ pub(super) fn height(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     NumericAuto {
+        fill: crate::theme::glass::input_fill(),
         key: format!("plot-{tab}-{target:?}-height"),
         name: if en {
             format!("Chart {} height", c.number)
@@ -355,6 +357,7 @@ pub(super) fn frequency(d: &Document, w: &PlotWorkspace, en: bool, cx: &mut Cx<'
     let tab = w.pane.active;
     let (value, enabled) = frequency_value(d);
     NumericAuto {
+        fill: crate::theme::glass::input_fill(),
         key: format!("plot-{tab}-frequency"),
         name: if en { "Sample rate" } else { "频率" }.into(),
         value,

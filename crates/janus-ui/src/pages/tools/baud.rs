@@ -68,7 +68,7 @@ pub(super) fn view(
                     .gap(px(space::XS))
                     .child(note(t, labels[i]))
                     .child(
-                        NumberInput::new(&fields[i])
+                        crate::ui::input_surface(NumberInput::new(&fields[i]))
                             .h(px(control::FORM))
                             .accessibility_label(labels[i])
                             .stepper(false),

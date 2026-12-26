@@ -2050,14 +2050,14 @@ pub(super) fn view(
         .child(file_row)
         .child(controls)
         .child(
-            Textarea::new(&e.source)
+            crate::ui::input_surface(Textarea::new(&e.source))
                 .aria_label("Lua")
                 .w_full()
                 .h(px(control::FORM * 6.)),
         )
         .child(tr("预览输入", "Preview input"))
         .child(
-            Textarea::new(&e.sample)
+            crate::ui::input_surface(Textarea::new(&e.sample))
                 .aria_label(tr("预览输入", "Preview input"))
                 .w_full()
                 .h(px(control::FORM * 2.)),
@@ -2066,7 +2066,7 @@ pub(super) fn view(
         .child(binding)
         .child(tr("参数", "Parameters"))
         .child(
-            Textarea::new(&e.parameters)
+            crate::ui::input_surface(Textarea::new(&e.parameters))
                 .aria_label(tr("参数", "Parameters"))
                 .w_full()
                 .h(px(control::FORM * 2.)),

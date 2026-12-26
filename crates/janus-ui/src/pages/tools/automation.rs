@@ -1059,7 +1059,7 @@ fn field(ws: &Workspace, i: usize, label: &'static str) -> Div {
     let d = col().flex_1().min_w(px(MS)).child(label);
     if matches!(i, INTERVAL | COUNT | TIME | COOL | LIMIT) {
         d.child(
-            NumberInput::new(&ws.f[i])
+            crate::ui::input_surface(NumberInput::new(&ws.f[i]))
                 .h(px(control::FORM))
                 .accessibility_label(label)
                 .stepper(false),
@@ -2204,7 +2204,7 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             ],
         ))
         .child(
-            gpui_kit::component::input::Textarea::new(&ws.body)
+            crate::ui::input_surface(gpui_kit::component::input::Textarea::new(&ws.body))
                 .aria_label(tr(en, "发送内容", "Payload"))
                 .min_h(px(control::FORM * 2.))
                 .w_full(),
