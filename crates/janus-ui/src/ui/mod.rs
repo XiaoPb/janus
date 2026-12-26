@@ -577,6 +577,17 @@ fn contrasting_ink(background: u32) -> u32 {
     }
 }
 
+/// Source-over for an 8-bit sRGB fill on an opaque surface.
+pub(crate) fn composite(base: u32, fill: u32, alpha: u8) -> u32 {
+    let a = u32::from(alpha);
+    let channel = |shift: u32| {
+        let bg = (base >> shift) & 255;
+        let fg = (fill >> shift) & 255;
+        ((bg * (255 - a) + fg * a + 127) / 255) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
 pub(crate) fn mix_rgb(a: u32, b: u32, weight: u32) -> u32 {
     let channel = |shift: u32| -> u32 {
         let (a, b) = ((a >> shift) & 255_u32, (b >> shift) & 255_u32);

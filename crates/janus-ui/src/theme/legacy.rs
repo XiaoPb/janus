@@ -52,6 +52,21 @@ pub(crate) fn apply_family(
     Theme::update(cx, |theme| theme.apply_config(&Rc::new(config)));
 }
 
+// Resolve once per theme change. Test the actual painted edge, including
+// the darker/lighter end of the neutral hover wash.
+fn glass_border_alpha(t: Tokens) -> u8 {
+    (138..=255)
+        .find(|&alpha| {
+            [t.surface, t.background, t.surface_hover]
+                .into_iter()
+                .all(|base| {
+                    let edge = crate::ui::composite(base, t.control_border(), alpha);
+                    crate::ui::contrast(edge, base) >= 3.
+                })
+        })
+        .unwrap_or(255)
+}
+
 fn component_config(
     mode: JanusThemeMode,
     t: Tokens,
@@ -119,7 +134,7 @@ fn component_config(
             config.radius = Some(radius);
             config.radius_lg = Some(radius.max(config.radius_lg.unwrap_or_default()));
             if let Some(input) = &c.input {
-                c.input = Some(translucent(input, 138));
+                c.input = Some(translucent(input, glass_border_alpha(t)));
             }
         }
         if surfaces.glass {
@@ -343,7 +358,14 @@ mod tests {
                                 theme.tokens.button.background,
                                 gpui_kit::Background::from(theme.button)
                             );
-                            assert!((theme.input.a - 138. / 255.).abs() < 0.01);
+                            let alpha = (theme.input.a * 255.).round() as u8;
+                            for base in [t.surface, t.background, t.surface_hover] {
+                                let edge = crate::ui::composite(base, t.control_border(), alpha);
+                                assert!(
+                                    crate::ui::contrast(edge, base) >= 3.,
+                                    "{edge:06x} on {base:06x}"
+                                );
+                            }
                         } else {
                             assert_eq!(theme.radius, old.radius);
                             assert_eq!(theme.input, old.input);
