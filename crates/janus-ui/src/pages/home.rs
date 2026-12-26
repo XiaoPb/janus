@@ -45,6 +45,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let glass = app.preferences.glass_style(Route::Home, t);
     use crate::theme::glass::{self, Layer};
     let hover = glass::hover_fill(t);
+    let focus = glass::fill(t, t.accent_soft, Layer::Dialog);
     let tile_radius = glass::radius(crate::ui::design::corner::LG, optics::TILE_RADIUS);
     let area = super::workspace_width(app, window);
     let wide = area >= WIDE_AREA;
@@ -114,7 +115,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .text_sm()
             .text_color(rgb(t.accent))
             .hover(move |s| s.bg(hover))
-            .focus(move |s| s.bg(rgb(t.accent_soft)))
+            .focus(move |s| s.bg(focus).text_color(rgb(t.ink)))
             .child(example)
             .on_click(cx.listener(move |this, _, _, cx| open_example(this, cx)))
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
@@ -349,7 +350,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .bg(rgb(t.line)),
             )
             .hover(move |s| s.bg(hover))
-            .focus(move |s| s.bg(rgb(t.accent_soft)))
+            .focus(move |s| s.bg(focus).text_color(rgb(t.ink)))
             .child(
                 Icon::new(glyph)
                     .size(px(ROUTE_ICON))

@@ -161,7 +161,7 @@ pub(super) fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
 fn cells<'a>(items: impl IntoIterator<Item = &'a str>, header: bool, t: Tokens) -> Div {
     let mut r = row().px(px(space::SM)).py(px(t.density.padding(space::SM)));
     r = if header {
-        r.bg(rgb(t.surface_hover))
+        r.bg(crate::theme::glass::secondary_fill(t))
             .rounded(crate::ui::design::corner::MD)
             .text_color(rgb(t.ink_muted))
     } else {
@@ -611,7 +611,7 @@ fn rx_history_row(t: Tokens, cells: [&str; 5], valid: Option<bool>) -> Div {
         r = r
             .py(px(space::XS))
             .rounded(crate::ui::design::corner::MD)
-            .bg(rgb(t.surface_hover))
+            .bg(crate::theme::glass::secondary_fill(t))
             .text_color(rgb(t.ink_muted));
     }
     r.child(plain(number.to_owned()).w(px(INDEX_WIDTH)).flex_shrink_0())
@@ -843,7 +843,7 @@ pub(super) fn example(
             let mut headers = row()
                 .px(px(space::SM))
                 .py(px(space::XS))
-                .bg(rgb(t.surface_hover))
+                .bg(crate::theme::glass::secondary_fill(t))
                 .rounded(crate::ui::design::corner::MD)
                 .child(plain("Unix ms").w(px(FIELD_LABEL_WIDTH)).flex_shrink_0());
             for key in [

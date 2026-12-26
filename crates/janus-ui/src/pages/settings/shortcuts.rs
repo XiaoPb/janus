@@ -74,7 +74,7 @@ pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
                             .px(px(space::SM))
                             .py(px(space::XS))
                             .rounded(crate::ui::design::corner::MD)
-                            .bg(rgb(t.surface_hover))
+                            .bg(crate::theme::glass::secondary_fill(*t))
                             .border_1()
                             .border_color(rgb(t.line))
                             .text_size(gpui_kit::rems(12. / 14.))

@@ -146,6 +146,12 @@ pub(crate) fn fill(t: Tokens, base: u32, layer: Layer) -> Rgba {
     let alpha = (glass.fill(t, layer).a * 255.).round() as u32;
     rgba((base << 8) | alpha)
 }
+/// Secondary blocks need enough separation for captions without covering the
+/// entire parent panel. Retain the original fill on opaque surfaces.
+pub(crate) fn secondary_fill(t: Tokens) -> Rgba {
+    fill(t, t.surface_hover, Layer::Input)
+}
+
 pub(crate) fn reduced_motion(window: &gpui_kit::Window) -> bool {
     motion::reduced(window.window_handle().window_id())
 }

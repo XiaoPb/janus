@@ -176,7 +176,7 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
         .flex_col()
         .items_center()
         .rounded(crate::ui::design::corner::MD)
-        .bg(rgb(t.surface_hover))
+        .bg(crate::theme::glass::secondary_fill(t))
         .p(px(space::LG))
         .gap(px(space::SM));
     if let Some(source) = current.cloned() {

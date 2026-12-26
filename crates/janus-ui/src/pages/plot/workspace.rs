@@ -3079,8 +3079,8 @@ fn raw_table(
                 .h(px(CSV_ROW_HEIGHT))
                 .px(px(space::SM))
                 .text_sm()
-                .text_color(rgb(t.accent))
-                .bg(rgb(t.accent_soft))
+                .text_color(rgb(t.ink))
+                .bg(crate::theme::glass::fill(t, t.accent_soft, crate::theme::glass::Layer::Dialog))
                 .child(div().w(px(CSV_PREVIEW_KEY_WIDTH)).child(if en {
                     "Auto names"
                 } else {
