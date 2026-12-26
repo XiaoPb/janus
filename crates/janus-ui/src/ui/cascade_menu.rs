@@ -366,7 +366,7 @@ impl State {
                             .rounded(px(space::SM))
                             .when(selected, |d| {
                                 d.bg(cx.theme().tokens.accent.background)
-                                    .text_color(cx.theme().accent_foreground)
+                                    .text_color(cx.theme().popover_foreground)
                             })
                             .when(!matches!(entry, Entry::Label), |d| {
                                 d.role(Role::MenuItem)

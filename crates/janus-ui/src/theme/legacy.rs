@@ -67,6 +67,17 @@ fn glass_border_alpha(t: Tokens) -> u8 {
         .unwrap_or(255)
 }
 
+// Kit paints disabled labels with half of muted.foreground. Keep the
+// separate tab and table caption roles unchanged.
+fn muted_for_controls(t: Tokens) -> u32 {
+    (0..=20)
+        .map(|step| mix_rgb(t.ink_muted, t.ink, step * 5))
+        .find(|&color| {
+            crate::ui::contrast(crate::ui::composite(t.surface, color, 127), t.surface) >= 3.
+        })
+        .unwrap_or(t.ink)
+}
+
 fn component_config(
     mode: JanusThemeMode,
     t: Tokens,
@@ -94,7 +105,8 @@ fn component_config(
         paint!(t.chrome() => title_bar, sidebar, tab_bar, tab, status_bar, table_head);
         paint!(t.line => secondary_active);
     }
-    paint!(t.ink_muted => muted_foreground, tab_foreground, table_head_foreground);
+    paint!(t.ink_muted => tab_foreground, table_head_foreground);
+    paint!(muted_for_controls(t) => muted_foreground);
     paint!(t.line => border, sidebar_border, title_bar_border, status_bar_border, table_row_border, chart_grid);
     paint!(t.control_border() => input);
     paint!(t.accent => primary, button_primary, accent_foreground, ring, caret, link, tab_active_foreground, sidebar_accent_foreground, sidebar_primary, list_active_border, table_active_border);
@@ -489,7 +501,7 @@ mod tests {
                     ("primary.foreground", t.accent_ink),
                     ("ring", t.accent),
                     ("selection.background", t.accent_soft),
-                    ("muted.foreground", t.ink_muted),
+                    ("muted.foreground", muted_for_controls(t)),
                 ] {
                     assert_eq!(cfg["colors"][slot], format!("#{color:06x}"), "{slot}");
                 }

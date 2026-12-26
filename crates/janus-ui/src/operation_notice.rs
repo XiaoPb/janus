@@ -43,6 +43,36 @@ impl NoticeKind {
     fn important(self) -> bool {
         matches!(self, Self::Warn | Self::Error)
     }
+    fn caption_color(self, t: Tokens, material: &crate::theme::glass::Glass) -> u32 {
+        let preferred = self.color(t);
+        let base = if material.enabled {
+            // Bound both gradient stops against the worst backing for this palette.
+            let panel = crate::ui::mix_rgb(
+                t.surface,
+                t.accent_soft,
+                u32::from(material.rim.min(100)) / 5,
+            );
+            let backing = if crate::ui::luminance(t.ink) > 0.5 {
+                0xffffff
+            } else {
+                0
+            };
+            let alpha = crate::theme::glass::ControlSurfaces::new(
+                true,
+                true,
+                material.component_transparency,
+            )
+            .popup_alpha();
+            crate::ui::composite(backing, panel, alpha)
+        } else {
+            t.background
+        };
+        (0..=20)
+            .map(|step| crate::ui::mix_rgb(preferred, t.ink, step * 5))
+            .find(|&candidate| crate::ui::contrast(candidate, base) >= 4.5)
+            .unwrap_or(t.ink)
+    }
+
     fn color(self, t: Tokens) -> u32 {
         match self {
             Self::Info | Self::Update => t.accent,
@@ -466,7 +496,6 @@ fn show_inner(
         group_window(window, cx, t, en, owner, notice.weight);
         return ShowResult::Grouped;
     }
-    let color = notice.kind.color(t);
     let sticky = notice.sticky();
     let kind = notice.kind;
     let caption = notice.caption;
@@ -476,6 +505,7 @@ fn show_inner(
         || copied.chars().count() > 160
         || terminal_incident(&detail).is_some();
     let material = crate::theme::glass::Glass::overlay(window);
+    let color = notice.kind.caption_color(t, &material);
     let header = if material.enabled {
         rgba(0)
     } else {

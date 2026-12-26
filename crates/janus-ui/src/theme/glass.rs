@@ -71,7 +71,8 @@ impl ControlSurfaces {
     /// Keep menu contents legible even above unrelated foreground controls.
     /// Only the fill is translucent: selected rows, glyphs, focus and outlines are not.
     pub(crate) fn popup_alpha(self) -> u8 {
-        self.alpha((216, 192), 210)
+        // Reserve contrast for secondary labels even above opposite-tone text.
+        self.alpha((238, 226), 224)
     }
     pub(crate) fn button_alpha(self) -> u8 {
         self.alpha((56, 32), 138)
@@ -698,7 +699,7 @@ mod tests {
         assert_ne!(glass, reset);
         assert_eq!(glass.button_alpha(), 56);
         assert_eq!(glass.button_hover_alpha(), 85);
-        assert_eq!(glass.popup_alpha(), 216);
+        assert_eq!(glass.popup_alpha(), 238);
         assert!(ControlSurfaces::new(true, true, 100).button_alpha() < glass.button_alpha());
         let a = ControlSurfaces::new(true, false, 65);
         assert_ne!(a, reset);
