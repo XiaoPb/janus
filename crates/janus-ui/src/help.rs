@@ -12,7 +12,7 @@ use gpui_kit::{
     component::{
         Disableable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         list::ListItem,
         popover::Popover,
         text::{MarkdownExtensions, TextView, TextViewState},
@@ -660,12 +660,25 @@ impl Render for HelpView {
             f32::from(window.viewport_size().width),
             !page.anchors.is_empty(),
         );
-        let back = regular_button(Button::new("help-back"))
+        let glass = self
+            .owner
+            .read_with(cx, |app, _| {
+                app.preferences.glass_style_at(
+                    crate::Route::Settings,
+                    tokens,
+                    [tokens.status_surface(); 2],
+                )
+            })
+            .unwrap_or_default();
+        let toolbar_button =
+            |id: &'static str| glass.scope(tokens, 0, || regular_button(Button::new(id)));
+        let search = glass.scope(tokens, 0, || crate::ui::regular_input(&self.input));
+        let back = toolbar_button("help-back")
             .label(word(en, "返回", "Back"))
             .ghost()
             .disabled(self.back.is_empty())
             .on_click(cx.listener(|this, _, _, cx| this.history(true, cx)));
-        let forward = regular_button(Button::new("help-forward"))
+        let forward = toolbar_button("help-forward")
             .label(word(en, "前进", "Forward"))
             .ghost()
             .disabled(self.forward.is_empty())
@@ -680,7 +693,7 @@ impl Render for HelpView {
             .gap(px(space::SM))
             .child(back)
             .child(forward)
-            .child(div().flex_1().min_w_0().child(Input::new(&self.input)));
+            .child(div().flex_1().min_w_0().child(search));
         if !show_nav {
             let tree = self.tree.clone();
             let popup_owner = owner.clone();
@@ -704,7 +717,7 @@ impl Render for HelpView {
                         });
                     })
                     .trigger(
-                        regular_button(Button::new("help-navigation-trigger"))
+                        toolbar_button("help-navigation-trigger")
                             .label(word(en, "导航", "Navigation"))
                             .ghost(),
                     )
@@ -739,7 +752,7 @@ impl Render for HelpView {
                         });
                     })
                     .trigger(
-                        regular_button(Button::new("help-contents-trigger"))
+                        toolbar_button("help-contents-trigger")
                             .label(word(en, "目录", "On this page"))
                             .ghost(),
                     )
@@ -867,16 +880,6 @@ impl Render for HelpView {
                     .child(div().text_sm().child(shot.alt.get(en).to_owned())),
             )
         });
-        let glass = self
-            .owner
-            .read_with(cx, |app, _| {
-                app.preferences.glass_style_at(
-                    crate::Route::Settings,
-                    tokens,
-                    [tokens.status_surface(); 2],
-                )
-            })
-            .unwrap_or_default();
         let caption = self
             .owner
             .update(cx, |app, cx| {
@@ -885,7 +888,7 @@ impl Render for HelpView {
                     app,
                     word(en, "帮助", "Help").into(),
                     tokens,
-                    glass.has_wallpaper(),
+                    &glass,
                     window,
                     cx,
                 )

@@ -1177,7 +1177,7 @@ impl Render for SessionView {
                         app,
                         title,
                         t,
-                        glass.has_wallpaper(),
+                        &glass,
                         window,
                         cx,
                     );

@@ -13,6 +13,7 @@ use crate::{
         design::{control as metrics, shell, space},
     },
 };
+use crate::{theme::glass, ui::design::glass as optics};
 use gpui_kit::{
     base::Disableable,
     component::{
@@ -77,14 +78,105 @@ fn child_caption_metrics(width: Pixels, show_window_buttons: bool) -> (Pixels, P
     )
 }
 
+fn quick_action(id: &'static str, label: &'static str, glyph: IconId) -> Button {
+    Button::new(id)
+        .ghost()
+        .w(px(metrics::FORM))
+        .h(px(metrics::FORM))
+        .p_0()
+        .rounded(optics::ICON_RADIUS)
+        .accessibility_label(label)
+        .tooltip(label)
+        .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)))
+}
+
+// Keep the caption slot independent of the circular surface. Kit puts button
+// children inside a padded label, so paint the lens outside that label.
+fn quick_slot(width: Pixels, button: Button, t: Tokens, locked: bool) -> Div {
+    div()
+        .occlude()
+        .w(width)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .relative()
+                .size(px(metrics::FORM))
+                .when(!locked, |slot| {
+                    slot.children(glass::control::lens(t, optics::ICON_RADIUS))
+                })
+                .child(button),
+        )
+}
+
+// The platform owns the entire rectangular hit target, including the top
+// screen edge when maximized. Only the visual surface is inscribed in a disc.
+fn caption_button(
+    id: &'static str,
+    label: &'static str,
+    glyph: IconId,
+    area: WindowControlArea,
+    t: Tokens,
+) -> Stateful<Div> {
+    let icon = Icon::new(glyph).size(px(metrics::INLINE_ICON));
+    let slot = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .occlude()
+        .w(px(shell::CAPTION_BUTTON_WIDTH))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center();
+    let close = area == WindowControlArea::Close;
+    if !glass::active() {
+        return slot
+            .hover(move |s| {
+                if close {
+                    s.bg(rgb(t.danger)).text_color(rgb(t.on_danger()))
+                } else {
+                    s.bg(rgb(t.surface_hover))
+                }
+            })
+            .child(icon);
+    }
+    let hover = glass::hover_fill(t);
+    slot.group(id).child(
+        div()
+            .relative()
+            .size(px(metrics::FORM))
+            .rounded(optics::ICON_RADIUS)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.shell_item_fill(false))
+            .group_hover(id, move |s| {
+                if close {
+                    s.bg(rgb(t.danger)).text_color(rgb(t.on_danger()))
+                } else {
+                    s.bg(hover).text_color(rgb(t.accent))
+                }
+            })
+            .children(glass::control::lens(t, optics::ICON_RADIUS))
+            .child(icon),
+    )
+}
+
 pub(crate) fn render_child(
     app: &JanusApp,
     title: SharedString,
     t: Tokens,
-    has_wallpaper: bool,
+    material: &glass::Glass,
     window: &Window,
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
+    crate::theme::glass::motion::set_reduced(
+        window.window_handle().window_id(),
+        app.preferences.applied().reduce,
+    );
     let en = app.language == Language::English;
     let word = move |zh: &'static str, eng: &'static str| if en { eng } else { zh };
     let accessible_title = title.clone();
@@ -103,23 +195,15 @@ pub(crate) fn render_child(
     let brand_space = width - control_width - px(2. * space::MD);
     let show_logo = brand_space >= px(BRAND_LOGO);
     let show_wordmark = brand_space >= px(BRAND_LOGO + BRAND_GAP + shell::BRAND_WORDMARK_WIDTH);
-    let quick = |id: &'static str, name: &'static str, glyph| {
-        Button::new(id)
-            .ghost()
-            .w(quick_width)
-            .accessibility_label(name)
-            .tooltip(name)
-            .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)))
-    };
     let language = next_language(app.language);
-    let language_button = quick(
+    let language_button = quick_action(
         "child-header-language",
         word("切换到英语", "Switch to Simplified Chinese"),
         IconId::Language,
     )
     .on_click(cx.listener(move |app, _, _, cx| app.set_language_choice(language, cx)));
     let (mode, glyph) = theme_toggle(app.theme);
-    let theme_button = quick(
+    let theme_button = quick_action(
         "child-header-appearance",
         if mode == ThemeMode::Dark {
             word("切换为深色", "Switch to dark mode")
@@ -130,24 +214,8 @@ pub(crate) fn render_child(
     )
     .on_click(cx.listener(move |app, _, _, cx| app.set_theme_mode(mode, cx)));
     let window_button = |id: &'static str, label: &'static str, glyph, area: WindowControlArea| {
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .occlude()
-            .w(px(shell::CAPTION_BUTTON_WIDTH))
-            .h_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(move |s| {
-                if area == WindowControlArea::Close {
-                    s.bg(rgb(t.danger)).text_color(rgb(t.on_danger()))
-                } else {
-                    s.bg(rgb(t.surface_hover))
-                }
-            })
+        material
+            .scope(t, 0, || caption_button(id, label, glyph, area, t))
             .when(cfg!(target_os = "windows"), |button| {
                 button.window_control_area(area)
             })
@@ -162,7 +230,6 @@ pub(crate) fn render_child(
                     }
                 })
             })
-            .child(Icon::new(glyph).size(px(metrics::INLINE_ICON)))
     };
     let maximized = window.is_maximized();
     observe_child_caption(div())
@@ -171,7 +238,7 @@ pub(crate) fn render_child(
         .w_full()
         .h(px(TITLE_ROW))
         .flex_shrink_0()
-        .bg(if has_wallpaper {
+        .bg(if material.has_wallpaper() {
             rgba(0)
         } else {
             rgb(t.status_surface())
@@ -244,8 +311,8 @@ pub(crate) fn render_child(
                 .h_full()
                 .flex()
                 .items_center()
-                .child(div().occlude().w(quick_width).child(language_button))
-                .child(div().occlude().w(quick_width).child(theme_button))
+                .child(material.scope(t, 0, || quick_slot(quick_width, language_button, t, false)))
+                .child(material.scope(t, 0, || quick_slot(quick_width, theme_button, t, false)))
                 .when(show_window_buttons, |controls| {
                     controls
                         .child(window_button(
@@ -383,6 +450,7 @@ fn control(
     t: Tokens,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let hover = glass::hover_fill(t);
     let mut e = div()
         .id(id)
         .h(px(TAB_HEIGHT))
@@ -392,7 +460,10 @@ fn control(
         .justify_center()
         .px(crate::ui::design::text_space::SM)
         .gap(crate::ui::design::text_space::SM)
-        .rounded(crate::ui::design::corner::MD)
+        .rounded(glass::radius(
+            crate::ui::design::corner::MD,
+            optics::ICON_RADIUS,
+        ))
         .text_sm()
         .tab_index(0)
         .role(Role::Button)
@@ -400,9 +471,10 @@ fn control(
         .cursor_pointer()
         .text_color(rgb(if selected { t.accent } else { t.ink }))
         .bg(t.shell_item_fill(selected))
-        .hover(move |s| s.bg(rgb(t.surface_hover)))
+        .hover(move |s| s.bg(hover))
         .focus(move |s| s.border_2().border_color(rgb(t.accent)))
         .on_click(click)
+        .children(glass::control::lens(t, optics::ICON_RADIUS))
         .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)));
     if show_text {
         e = e
@@ -415,6 +487,10 @@ fn control(
 }
 
 pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
+    crate::theme::glass::motion::set_reduced(
+        window.window_handle().window_id(),
+        app.preferences.appearance_for(app.route).reduce,
+    );
     let compact = app.rail.compact;
     let rail_width = app.rail.width();
     let caption_width = caption_width(rail_width, compact);
@@ -445,6 +521,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .tab_stop(!locked)
         .aria_expanded(!compact)
         .w(px(TAB_HEIGHT))
+        .rounded(px(TAB_HEIGHT / 2.))
         .when(!compact, |button| {
             button
                 .absolute()
@@ -454,24 +531,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .into_any_element()
     };
     let controls = |id: &'static str, name: &'static str, glyph, area| {
-        div()
-            .id(id)
-            .aria_label(name)
-            .occlude()
-            .window_control_area(area)
-            .w(px(shell::CAPTION_BUTTON_WIDTH))
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(move |s| {
-                if id == "window-close" {
-                    s.bg(rgb(t.danger)).text_color(rgb(t.on_danger()))
-                } else {
-                    s.bg(rgb(t.surface_hover))
-                }
-            })
-            .child(Icon::new(glyph).size(px(metrics::INLINE_ICON)))
+        caption_button(id, name, glyph, area, t).window_control_area(area)
     };
     let maximized = window.is_maximized();
     // Own the whole toggle in row one, including its half beyond the seam.
@@ -497,15 +557,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .when(!compact, |brand| {
             observed(app.layout_probe.as_ref(), brand, 1, Part::Toggle).child(toggle())
         });
-    let quick_button = |id: &'static str, label: &'static str, glyph| {
-        Button::new(id)
-            .ghost()
-            .w(px(shell::CAPTION_QUICK_WIDTH))
-            .accessibility_label(label)
-            .tooltip(label)
-            .disabled(locked)
-            .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)))
-    };
+    let quick_button = |id, label, glyph| quick_action(id, label, glyph).disabled(locked);
     let language = next_language(app.language);
     let language_button = quick_button(
         "header-language",
@@ -531,57 +583,55 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     // GPUI picks the first registered control in the mouse hit chain. Occlude
     // the caption under each button (including quick switches), not under the
     // brand or spacers. A closing modal must not expose a drag target either.
-    let row = observe_header(app.layout_probe.as_ref())
-        .relative()
-        .w_full()
-        .h(px(TITLE_ROW))
-        .flex()
-        .items_center()
-        .when(!locked, |row| {
-            row.window_control_area(WindowControlArea::Drag)
-        })
-        .child(brand)
-        .child(app.search_title_input(window, cx))
-        .child(
-            div()
-                .ml_auto()
-                .flex()
-                .items_center()
-                .h_full()
-                .flex_shrink_0()
-                .children(quick_actions.into_iter().map(|button| {
-                    div()
-                        .occlude()
-                        .w(px(shell::CAPTION_QUICK_WIDTH))
-                        .child(button)
-                }))
-                .child(controls(
-                    "window-min",
-                    word("最小化", "Minimize"),
-                    IconId::WindowMinimize,
-                    WindowControlArea::Min,
-                ))
-                .child(controls(
-                    "window-max",
-                    if maximized {
-                        word("还原", "Restore")
-                    } else {
-                        word("最大化", "Maximize")
-                    },
-                    if maximized {
-                        IconId::WindowRestore
-                    } else {
-                        IconId::WindowMaximize
-                    },
-                    WindowControlArea::Max,
-                ))
-                .child(controls(
-                    "window-close",
-                    word("关闭", "Close"),
-                    IconId::Close,
-                    WindowControlArea::Close,
-                )),
-        );
+    let row =
+        observe_header(app.layout_probe.as_ref())
+            .relative()
+            .w_full()
+            .h(px(TITLE_ROW))
+            .flex()
+            .items_center()
+            .when(!locked, |row| {
+                row.window_control_area(WindowControlArea::Drag)
+            })
+            .child(brand)
+            .child(app.search_title_input(window, cx))
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .flex_shrink_0()
+                    .children(quick_actions.into_iter().map(|button| {
+                        quick_slot(px(shell::CAPTION_QUICK_WIDTH), button, t, locked)
+                    }))
+                    .child(controls(
+                        "window-min",
+                        word("最小化", "Minimize"),
+                        IconId::WindowMinimize,
+                        WindowControlArea::Min,
+                    ))
+                    .child(controls(
+                        "window-max",
+                        if maximized {
+                            word("还原", "Restore")
+                        } else {
+                            word("最大化", "Maximize")
+                        },
+                        if maximized {
+                            IconId::WindowRestore
+                        } else {
+                            IconId::WindowMaximize
+                        },
+                        WindowControlArea::Max,
+                    ))
+                    .child(controls(
+                        "window-close",
+                        word("关闭", "Close"),
+                        IconId::Close,
+                        WindowControlArea::Close,
+                    )),
+            );
 
     let tabs = app.tabs();
     let route = app.route;
@@ -608,7 +658,10 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .pl(px(space::INSET))
             .pr(px(space::XS))
             .gap(px(space::SM))
-            .rounded(px(shell::GROUP_CAP_RADIUS))
+            .rounded(glass::radius(
+                px(shell::GROUP_CAP_RADIUS),
+                optics::TAB_RADIUS,
+            ))
             .border_2()
             .border_color(rgba(0))
             .text_sm()
@@ -663,14 +716,14 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .child(Icon::new(glyph).size(px(metrics::INLINE_ICON)))
             .child(div().min_w_0().flex_1().truncate().child(title.clone()))
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx));
-        sidebar::navigation_tile(group.clone(), selected, t)
+        sidebar::navigation_tile(group.clone(), selected, t, false)
             .group(group.clone())
             .flex_shrink_0()
             .w(px(tab_width))
             .flex()
             .items_center()
             .h(px(TAB_HEIGHT))
-            .rounded(px(shell::TAB_RADIUS))
+            .rounded(glass::radius(px(shell::TAB_RADIUS), optics::TAB_RADIUS))
             // Preserve the former outline inset without painting a frame.
             .p(px(space::HAIRLINE))
             .text_color(rgb(if selected && crate::theme::glass::active() {
@@ -691,7 +744,10 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(shell::TAB_DISMISS_RADIUS))
+                        .rounded(glass::radius(
+                            px(shell::TAB_DISMISS_RADIUS),
+                            optics::CONTROL_RADIUS,
+                        ))
                         .border_2()
                         .border_color(rgba(0))
                         .tab_index(0)
@@ -752,6 +808,13 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             };
             tile(Some(*id), tabs.label(*id, title), glyph)
         }));
+    let selection = sidebar::selection_layer(t, false);
+    // Expanded Home lives in this row. Paint the rail lens before both Home
+    // and the list below it so that no reflection obscures the Home glyph.
+    let rail_selection = (!compact)
+        .then(|| sidebar::selection_layer(t, true))
+        .flatten();
+    let pinned_index = 1 + usize::from(selection.is_some()) + usize::from(rail_selection.is_some());
     let mut body = div()
         .w_full()
         .flex_shrink_0()
@@ -759,7 +822,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .flex_col()
         .child(row)
         .child(
-            observed(app.layout_probe.as_ref(), div(), 1, Part::Pinned)
+            observed(app.layout_probe.as_ref(), div(), pinned_index, Part::Pinned)
                 .id("module-tabs")
                 .role(Role::TabList)
                 .aria_label(route.title(app.language))
@@ -769,6 +832,8 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .items_center()
                 .gap(px(space::XS))
                 .relative()
+                .children(rail_selection)
+                .children(selection)
                 .child(
                     observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
                         .flex_shrink_0()

@@ -82,7 +82,7 @@ impl Render for DetachedView {
                             app,
                             title,
                             t,
-                            glass.has_wallpaper(),
+                            &glass,
                             window,
                             cx,
                         ))
