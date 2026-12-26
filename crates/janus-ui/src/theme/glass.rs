@@ -72,7 +72,7 @@ impl ControlSurfaces {
     /// Only the fill is translucent: selected rows, glyphs, focus and outlines are not.
     pub(crate) fn popup_alpha(self) -> u8 {
         // Reserve contrast for secondary labels even above opposite-tone text.
-        self.alpha((238, 226), 224)
+        self.alpha((238, 226), 228)
     }
     pub(crate) fn button_alpha(self) -> u8 {
         self.alpha((56, 32), 138)

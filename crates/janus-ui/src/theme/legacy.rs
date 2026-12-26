@@ -342,6 +342,41 @@ mod tests {
     }
 
     #[test]
+    fn disabled_controls_and_popup_labels_keep_contrast() {
+        use crate::ui::{composite, contrast};
+        for (mode, t) in [
+            (JanusThemeMode::Light, Tokens::LIGHT),
+            (JanusThemeMode::Dark, Tokens::DARK),
+            (JanusThemeMode::Dark, Tokens::DARK_GRAY),
+        ] {
+            for glass in [false, true] {
+                for percent in [0, 50, 100] {
+                    let cfg =
+                        component_config(mode, t, 14, ControlSurfaces::new(true, glass, percent));
+                    let parse =
+                        |s: &str| u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap();
+                    let muted = parse(cfg.colors.muted_foreground.as_ref().unwrap());
+                    assert!(contrast(composite(t.surface, muted, 127), t.surface) >= 3.);
+                    let popup = cfg.colors.popover.as_ref().unwrap();
+                    let (color, alpha) = if popup.len() == 9 {
+                        (parse(popup) >> 8, parse(popup) as u8)
+                    } else {
+                        (parse(popup), 255)
+                    };
+                    for backing in [0, 0xffffff] {
+                        let panel = composite(backing, color, alpha);
+                        assert!(
+                            contrast(muted, panel) >= 4.5,
+                            "{muted:06x} on {panel:06x}, glass={glass}, transparency={percent}"
+                        );
+                        assert!(contrast(t.ink, panel) >= 4.5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn visible_artwork_transmits_through_neutral_buttons_and_popovers() {
         for (mode, base) in [
             (JanusThemeMode::Light, Tokens::LIGHT),
