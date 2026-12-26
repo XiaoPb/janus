@@ -39,7 +39,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
             } else {
                 word(en, "MCP · 离线只读演示", "MCP · Offline read-only demo")
             })
-            .outline()
+            .neutral_outline()
             .on_click(cx.listener(|app, _, _, cx| {
                 let p = &mut app.preferences.sharing;
                 p.open = !p.open;
@@ -67,7 +67,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
                 .child(
                     regular_button(Button::new("mcp-test"))
                         .label(word(en, "模拟只读查询", "Test read-only query"))
-                        .outline()
+                        .neutral_outline()
                         .on_click(cx.listener(|app, _, _, cx| {
                             let p = &mut app.preferences.sharing;
                             p.shown = p.active(Instant::now());
@@ -77,7 +77,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
                 .child(
                     regular_button(Button::new("mcp-revoke"))
                         .label(word(en, "撤销", "Revoke"))
-                        .outline()
+                        .neutral_outline()
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.preferences.sharing.revoke();
                             cx.notify();
@@ -125,7 +125,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
                 .child(
                     regular_button(Button::new("mcp-grant"))
                         .label(word(en, "模拟授权此包", "Simulate grant"))
-                        .outline()
+                        .neutral_outline()
                         .on_click(cx.listener(|app, _, _, cx| {
                             let p = &mut app.preferences.sharing;
                             let now = Instant::now();

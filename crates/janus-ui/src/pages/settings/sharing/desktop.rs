@@ -118,7 +118,7 @@ fn factory_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Di
             regular_button(Button::new(id))
                 .label(label)
                 .when(allow, |button| button.primary())
-                .when(!allow, |button| button.outline())
+                .when(!allow, |button| button.neutral_outline())
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if window.is_window_active()
                         && app.route == Route::Settings
@@ -170,7 +170,7 @@ fn capture_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Di
             let button = if allowed {
                 button.primary()
             } else {
-                button.outline()
+                button.neutral_outline()
             };
             button.on_click(cx.listener(move |app, _, window, cx| {
                 if !allowed || window.is_window_active() {
@@ -225,7 +225,7 @@ fn rehearsal_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> 
             let button = if allow {
                 button.primary()
             } else {
-                button.outline()
+                button.neutral_outline()
             };
             button.on_click(cx.listener(move |app, _, window, cx| {
                 if window.is_window_active() {
@@ -275,7 +275,7 @@ fn gh_link_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Op
         .child(
             regular_button(Button::new("mcp-gh-link-deny"))
                 .label(l("拒绝", "Deny"))
-                .outline()
+                .neutral_outline()
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.respond_local_mcp_gh_link(generation, serial, false);
                     cx.notify();
@@ -479,7 +479,7 @@ pub(in crate::pages::settings) fn panel(
                 } else {
                     l("显示邀请码", "Show Invitation")
                 })
-                .outline()
+                .neutral_outline()
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if window.is_window_active() {
                         app.preferences.mcp_local.reveal(generation, Instant::now());
@@ -592,7 +592,7 @@ pub(in crate::pages::settings) fn panel(
                         .child(
                             regular_button(Button::new("mcp-close-deny"))
                                 .label(l("拒绝", "Deny"))
-                                .outline()
+                                .neutral_outline()
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     if window.is_window_active() {
                                         app.respond_local_mcp_uart_close(generation, false);
@@ -630,7 +630,7 @@ pub(in crate::pages::settings) fn panel(
                         .child(
                             regular_button(Button::new("mcp-open-deny"))
                                 .label(l("拒绝", "Deny"))
-                                .outline()
+                                .neutral_outline()
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.respond_local_mcp_uart_open(generation, false, window);
                                     cx.notify();
@@ -683,7 +683,7 @@ pub(in crate::pages::settings) fn panel(
                     .child(
                         regular_button(Button::new("mcp-local-dismiss"))
                             .label(l("拒绝", "Deny"))
-                            .outline()
+                            .neutral_outline()
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.respond_local_mcp(generation, ticket, false);
                                 cx.notify();
@@ -712,7 +712,7 @@ pub(in crate::pages::settings) fn panel(
             } else {
                 l("取消配对", "Cancel Pairing")
             })
-            .outline()
+            .neutral_outline()
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.stop_local_mcp(generation);
                 cx.notify();

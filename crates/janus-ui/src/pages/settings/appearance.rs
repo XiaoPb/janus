@@ -260,7 +260,7 @@ pub(super) fn entry(
             .into_any_element();
     }
     regular_button(Button::new(("appearance-edit", i)))
-        .outline()
+        .neutral_outline()
         .w(width)
         .label(label.clone())
         .when(i == 3, |button| {

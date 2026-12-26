@@ -1,4 +1,5 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
+use crate::ui::NeutralOutline as _;
 mod appearance;
 /// Settings-specific layout; shared form controls keep the same frame as other pages.
 mod metrics {
@@ -553,7 +554,7 @@ fn change(
 ) -> Button {
     regular_button(Button::new(id))
         .label(label)
-        .outline()
+        .neutral_outline()
         .on_click(cx.listener(move |this, _, _, cx| {
             let state = &mut this.preferences.state;
             f(&mut state.draft);
@@ -1321,7 +1322,7 @@ pub fn render(
                         regular_button(Button::new("path"))
                             .label(w("选择", "Choose"))
                             .accessibility_label(w("选择存储根目录", "Choose storage root"))
-                            .outline()
+                            .neutral_outline()
                             .disabled(prefs.storage_picker_pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 choose_storage_root(this, window, cx)
@@ -1364,7 +1365,7 @@ pub fn render(
                     value = value.child(
                         regular_button(Button::new(format!("open-{id}")))
                             .label(label)
-                            .outline()
+                            .neutral_outline()
                             .disabled(path.is_none() || state.applied.path != v.path)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let Some(path) = path.clone() else { return };
@@ -1614,7 +1615,7 @@ pub fn render(
                     .child(
                         regular_button(Button::new("discard"))
                             .label(l("prefs_discard_changes"))
-                            .outline()
+                            .neutral_outline()
                             .disabled(!dirty && !loading)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let p = &mut this.preferences;
@@ -1632,7 +1633,7 @@ pub fn render(
                     .child(
                         regular_button(Button::new("apply"))
                             .label(w("仅本次应用", "Apply for this run"))
-                            .outline()
+                            .neutral_outline()
                             .disabled(loading || !dirty || result.is_err())
                             .on_click(cx.listener(|this, _, _, cx| apply(this, cx, false))),
                     )

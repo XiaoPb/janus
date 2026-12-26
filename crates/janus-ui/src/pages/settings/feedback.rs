@@ -144,13 +144,13 @@ fn actions(
         )
         .child(
             regular_button(Button::new("feedback-idea"))
-                .outline()
+                .neutral_outline()
                 .label(w("在 GitHub 上提建议", "Suggest a feature on GitHub"))
                 .on_click(cx.listener(|_, _, _, cx| cx.open_url(IDEA))),
         )
         .child(
             regular_button(Button::new("copy-diagnostics"))
-                .outline()
+                .neutral_outline()
                 .label(w("复制反馈内容", "Copy feedback"))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
@@ -160,14 +160,14 @@ fn actions(
         )
         .child(
             regular_button(Button::new("feedback-save"))
-                .outline()
+                .neutral_outline()
                 .label(w("保存为文本文件", "Save as text"))
                 .disabled(p.feedback.saving)
                 .on_click(cx.listener(move |app, _, _, cx| save(app, text.clone(), en, cx))),
         )
         .child(
             regular_button(Button::new("feedback-logs"))
-                .outline()
+                .neutral_outline()
                 .label(w("显示日志文件", "Show log files"))
                 .disabled(logs.is_none())
                 .on_click(cx.listener(move |_, _, window, cx| {
@@ -241,7 +241,7 @@ pub(super) fn panel(
         .child(div().flex_1())
         .child(
             regular_button(Button::new("feedback-refresh"))
-                .outline()
+                .neutral_outline()
                 .label(w("刷新", "Refresh"))
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.preferences.feedback.log.take();
@@ -290,7 +290,7 @@ pub(super) fn panel(
                 ))
                 .child(
                     regular_button(Button::new("feedback-email"))
-                        .outline()
+                        .neutral_outline()
                         .label(w("复制", "Copy"))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(EMAIL.to_owned()));

@@ -5,26 +5,46 @@ use crate::ui::design::{shell, space};
 use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
 use gpui_kit::{prelude::FluentBuilder, *};
 
+pub(super) fn selection_layer(t: Tokens, vertical: bool) -> Option<Div> {
+    crate::theme::glass::motion::selection_layer(t, vertical)
+}
+
 /// Share one borderless selection paint across rail and tab strip.
 /// Keyboard focus belongs to the focusable target, not to its selection.
 pub(super) fn navigation_tile(
-    id: impl Into<ElementId>,
+    id: impl Into<SharedString>,
     selected: bool,
     t: Tokens,
+    vertical: bool,
 ) -> Stateful<Div> {
+    let id = id.into();
     let glass = crate::theme::glass::active();
-    let tile = div().id(id).bg(if glass && selected {
+    let strength = crate::theme::glass::strength();
+    let moving = selected && strength > 0.;
+    let tile = div().id(id.clone()).bg(if moving {
+        rgba(0)
+    } else if glass && selected {
         rgba((t.accent_soft << 8) | 124)
     } else {
         t.shell_item_fill(selected)
     });
-    let tile = if glass && selected {
-        tile.border_1()
-            .border_color(rgba((t.accent << 8) | 145))
-            .hover(move |s| s.bg(rgba((t.accent_soft << 8) | 170)))
+    let tile = if moving {
+        tile.relative()
+            .child(crate::theme::glass::motion::selection_target(
+                vertical,
+                id.to_string(),
+            ))
+    } else if glass && selected {
+        tile.hover(move |s| s.bg(rgba((t.accent_soft << 8) | 170)))
     } else {
         tile
     };
+    let radius = if vertical {
+        crate::ui::design::glass::NAV_RADIUS
+    } else {
+        crate::ui::design::glass::TAB_RADIUS
+    };
+    let tile = tile.children(crate::theme::glass::control_light(t, radius));
     if selected {
         tile
     } else {
@@ -42,7 +62,7 @@ pub(super) fn navigation_tile(
 #[::core::prelude::v1::test]
 fn navigation_selection_has_no_resting_outline() {
     for selected in [false, true] {
-        let mut tile = navigation_tile("navigation", selected, Tokens::LIGHT);
+        let mut tile = navigation_tile("navigation", selected, Tokens::LIGHT, true);
         let style = tile.style();
         assert!(style.border_color.is_none());
         let widths = &style.border_widths;
@@ -121,7 +141,7 @@ pub fn item(
     } else {
         glyph.into_any_element()
     };
-    let mut el = navigation_tile(route.key(), active, t)
+    let mut el = navigation_tile(route.key(), active, t, true)
         .w_full()
         .relative()
         .h(px(if route == Route::Home && !compact {
@@ -133,7 +153,11 @@ pub fn item(
         .flex()
         .items_center()
         .gap(px(RAIL_PAD))
-        .rounded(crate::ui::design::corner::MD)
+        .rounded(if crate::theme::glass::active() {
+            crate::ui::design::glass::NAV_RADIUS
+        } else {
+            crate::ui::design::corner::MD
+        })
         .text_size(px(app.rail.label_size()))
         .font_weight(FontWeight::NORMAL)
         .whitespace_nowrap()
@@ -192,7 +216,10 @@ pub fn item(
         }))
         .child(glyph);
     if active {
-        el = el.font_weight(FontWeight::SEMIBOLD).child(
+        el = el.font_weight(FontWeight::SEMIBOLD);
+    }
+    if active && !crate::theme::glass::active() {
+        el = el.child(
             div()
                 .absolute()
                 .left_0()
@@ -227,6 +254,98 @@ mod hover_tests {
         AppContext as _, Background, Context, Entity, IntoElement, ParentElement, Render, Styled,
         VisualTestContext, Window, div, point, px,
     };
+    #[gpui_kit::test]
+    fn glass_selection_paints_once_and_keeps_the_original_click_targets(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::{theme::glass::Glass, ui::Tokens};
+        use gpui_kit::StatefulInteractiveElement;
+        struct Pair {
+            selected: usize,
+            clicks: usize,
+        }
+        impl Render for Pair {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let t = Tokens::LIGHT;
+                Glass {
+                    enabled: true,
+                    rim: 75,
+                    ..Default::default()
+                }
+                .scope(t, 1, || {
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .w(px(COMPACT_WIDTH))
+                        .children(super::selection_layer(t, true))
+                        .children(["one", "two", "three", "four"].into_iter().enumerate().map(
+                            |(i, id)| {
+                                super::navigation_tile(id, self.selected == i, t, true)
+                                    .h(px(shell::RAIL_ITEM_HEIGHT))
+                                    .w_full()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected = i;
+                                        this.clicks += 1;
+                                        cx.notify();
+                                    }))
+                            },
+                        ))
+                })
+            }
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let (pair, cx) = cx.add_window_view(|_, _| Pair {
+            selected: 0,
+            clicks: 0,
+        });
+        let center = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tint = crate::theme::glass::fusion::reflection(Tokens::LIGHT);
+                let quads = window.painted_quads();
+                let mut lenses = quads.iter().filter(|q| {
+                    q.background == tint && q.content_mask.bounds.contains(&q.bounds.center())
+                });
+                let lens = lenses.next().expect("selection reflection");
+                assert!(lenses.next().is_none());
+                lens.bounds.center().y.0 / window.scale_factor() / shell::RAIL_ITEM_HEIGHT
+            })
+        };
+        assert!((center(cx) - 0.5).abs() < 0.05);
+        for (i, target) in [3, 0].into_iter().enumerate() {
+            // The return trip also covers Windows with system animations off.
+            cx.update(|_, cx| cx.set_reduce_motion(i == 1));
+            let y = target as f32 + 0.5;
+            let at = point(px(COMPACT_WIDTH / 2.), px(shell::RAIL_ITEM_HEIGHT * y));
+            cx.simulate_mouse_move(at, None, Default::default());
+            cx.simulate_click(at, Default::default());
+            let start = center(cx);
+            cx.update(|_, cx| {
+                assert_eq!(pair.read(cx).selected, target);
+                assert_eq!(pair.read(cx).clicks, i + 1);
+            });
+            assert!((start - y).abs() > 2.);
+            cx.executor()
+                .advance_clock(crate::ui::design::glass::TRAVEL / 2);
+            let mid = center(cx);
+            assert!((1.0..3.0).contains(&mid), "midpoint {mid}");
+            cx.executor()
+                .advance_clock(crate::ui::design::glass::TRAVEL);
+            assert!((center(cx) - y).abs() < 0.05);
+        }
+        cx.update(|w, cx| {
+            cx.set_reduce_motion(false);
+            crate::theme::glass::motion::set_reduced(w.window_handle().window_id(), true);
+        });
+        cx.simulate_click(
+            point(px(COMPACT_WIDTH / 2.), px(shell::RAIL_ITEM_HEIGHT * 2.5)),
+            Default::default(),
+        );
+        assert!((center(cx) - 2.5).abs() < 0.05);
+        cx.update(|w, _| crate::theme::glass::close_window(w.window_handle().window_id()));
+    }
+
     #[gpui_kit::test]
     fn collapsed_navigation_shows_a_real_hover_popup(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::component::theme::ActiveTheme;
@@ -350,6 +469,7 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
         .h_full()
         .flex_shrink_0()
         .flex()
+        .when(compact, |s| s.children(selection_layer(t, true)))
         .child(
             div()
                 .flex_1()

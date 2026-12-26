@@ -6,6 +6,7 @@ use crate::components::{
 };
 use crate::privacy::show_policy;
 use crate::ui::grid::{Columns, Grid};
+use crate::{theme::glass, ui::design::glass as optics};
 mod rail_metrics {
     pub const MIN_WIDTH: f32 = 184.;
     pub const BODY_MIN_WIDTH: f32 = 520.;
@@ -107,7 +108,13 @@ pub(super) fn rail(
     let handles = prefs
         .category_focus
         .get_or_init(|| std::array::from_fn(|_| cx.focus_handle()));
+    let hover = glass::hover_fill(t);
+    let radius = glass::radius(crate::ui::design::corner::MD, optics::NAV_RADIUS);
+    let selection = glass::motion::settings_layer(t);
+    let liquid = selection.is_some();
     let mut nav = div()
+        .relative()
+        .children(selection)
         .flex()
         .flex_col()
         .gap(px(space::XXS))
@@ -119,7 +126,10 @@ pub(super) fn rail(
             t.background,
             crate::theme::glass::Layer::Preview,
         ))
-        .rounded(crate::ui::design::corner::MD);
+        .rounded(glass::radius(
+            crate::ui::design::corner::MD,
+            optics::GROUP_RADIUS,
+        ));
     for (i, section) in SECTIONS.into_iter().enumerate() {
         let selected = section == state.section;
         let title = if section == About {
@@ -139,7 +149,11 @@ pub(super) fn rail(
             .when(!compact, |s| s.px(px(space::MD)))
             .border_1()
             .border_color(rgba(0))
-            .rounded(crate::ui::design::corner::MD)
+            .rounded(radius)
+            .when(selected, |item| {
+                item.children(glass::motion::settings_target(i))
+            })
+            .children(glass::control_light(t, radius))
             .text_size(gpui_kit::rems(13. / 14.))
             .role(Role::Tab)
             .aria_selected(selected)
@@ -148,7 +162,7 @@ pub(super) fn rail(
             .tab_index(0)
             .tab_stop(selected)
             .cursor_pointer()
-            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .hover(move |s| s.bg(hover))
             .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
             .on_click(cx.listener(move |app, _, _, cx| select(app, section, cx)))
             .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
@@ -179,7 +193,9 @@ pub(super) fn rail(
                 s.child(div().min_w_0().truncate().child(title))
             })
             .tooltip(move |w, cx| Tooltip::new(title).build(w, cx));
-        if selected {
+        if selected && liquid {
+            item = item.font_weight(FontWeight::SEMIBOLD);
+        } else if selected {
             item = item
                 .bg(rgb(t.surface_hover))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -209,6 +225,10 @@ pub(super) fn rail(
     }
     nav
 }
+fn group_inner_radius() -> Pixels {
+    glass::radius(crate::ui::design::corner::LG, optics::GROUP_RADIUS) - px(space::HAIRLINE)
+}
+
 pub(super) fn group(t: &Tokens) -> Div {
     div()
         .flex()
@@ -409,6 +429,8 @@ fn mode_step(i: usize, key: &str) -> Option<(usize, isize)> {
 #[inline(never)]
 fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
     let selected = v.theme == i;
+    let hover = glass::hover_fill(t);
+    let radius = glass::radius(crate::ui::design::corner::MD, optics::TILE_RADIUS);
     let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
         app.preferences.state.draft.theme = i;
         app.preferences.state.note = None;
@@ -419,7 +441,8 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
         .flex_none()
         .size(px(preview_metrics::TILE))
         .justify_center()
-        .rounded(crate::ui::design::corner::MD)
+        .rounded(radius)
+        .children(glass::control::lens(t, radius))
         .p(px(space::XS))
         .gap(px(space::XS))
         .flex()
@@ -432,7 +455,7 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
         .cursor_pointer()
         .tab_index(0)
         .focus(move |s| s.border_color(rgb(t.ink)))
-        .hover(move |s| s.bg(rgb(t.surface_hover)))
+        .hover(move |s| s.bg(hover))
         .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
         .on_key_down(cx.listener(move |app, e: &KeyDownEvent, window, cx| {
             if active_key(e) {
@@ -1229,9 +1252,8 @@ pub(super) fn about(
     let w = |z, e| word(locale == "en", z, e);
     let l = |k| labels(locale, k);
     let focus = p.diagnostic_focus.get_or_init(|| cx.focus_handle()).clone();
-    let license = regular_button(Button::new("license"))
+    let license = crate::ui::neutral_button(Button::new("license"))
         .label(l("prefs_apache_2_0_view_license"))
-        .outline()
         .on_click(cx.listener(|app, _, _, cx| {
             app.preferences.license = !app.preferences.license;
             cx.notify()
@@ -1269,16 +1291,14 @@ pub(super) fn about(
                         .gap(px(space::SM))
                         .child(license)
                         .child(
-                            regular_button(Button::new("open-privacy-policy"))
-                                .outline()
+                            crate::ui::neutral_button(Button::new("open-privacy-policy"))
                                 .label(w("隐私说明", "Privacy policy"))
                                 .on_click(move |_, window, cx| {
                                     show_policy(locale == "en", window, cx)
                                 }),
                         )
                         .child(
-                            regular_button(Button::new("copy-version"))
-                                .outline()
+                            crate::ui::neutral_button(Button::new("copy-version"))
                                 .label(if p.version_copied {
                                     w("已请求复制版本", "Copy requested")
                                 } else {
@@ -1309,8 +1329,8 @@ pub(super) fn about(
                 w("更新", "Updates"),
                 p.update_info,
             )
-            .rounded_tl(crate::ui::design::corner::LG - px(space::HAIRLINE))
-            .rounded_tr(crate::ui::design::corner::LG - px(space::HAIRLINE))
+            .rounded_tl(group_inner_radius())
+            .rounded_tr(group_inner_radius())
             .on_click(cx.listener(|app, _, _, cx| {
                 app.preferences.update_info = !app.preferences.update_info;
                 cx.notify()
@@ -1327,9 +1347,8 @@ pub(super) fn about(
             IconId::Info,
             w("帮助", "Help"),
             "",
-            regular_button(Button::new("open-janus-help"))
+            crate::ui::neutral_button(Button::new("open-janus-help"))
                 .label(w("打开帮助", "Open help"))
-                .outline()
                 .on_click(cx.listener(|app, _, window, cx| app.open_help("home", window, cx))),
         ))
         .child(field(
@@ -1340,9 +1359,8 @@ pub(super) fn about(
                 "重新打开主页，保留当前会话和配置。",
                 "Open Home without closing sessions.",
             ),
-            regular_button(Button::new("home"))
+            crate::ui::neutral_button(Button::new("home"))
                 .label(w("重新打开", "Reopen"))
-                .outline()
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.goto(Route::Home);
                     cx.notify()
@@ -1357,8 +1375,8 @@ pub(super) fn about(
                 p.summary,
             )
             .when(!p.summary, |row| {
-                row.rounded_bl(crate::ui::design::corner::LG - px(space::HAIRLINE))
-                    .rounded_br(crate::ui::design::corner::LG - px(space::HAIRLINE))
+                row.rounded_bl(group_inner_radius())
+                    .rounded_br(group_inner_radius())
             })
             .track_focus(&focus)
             .on_click(cx.listener(move |app, _, window, cx| {
@@ -1496,11 +1514,11 @@ pub(super) fn third_party_card(
             title,
             p.component_info,
         )
-        .rounded_tl(crate::ui::design::corner::LG - px(space::HAIRLINE))
-        .rounded_tr(crate::ui::design::corner::LG - px(space::HAIRLINE))
+        .rounded_tl(group_inner_radius())
+        .rounded_tr(group_inner_radius())
         .when(!p.component_info, |row| {
-            row.rounded_bl(crate::ui::design::corner::LG - px(space::HAIRLINE))
-                .rounded_br(crate::ui::design::corner::LG - px(space::HAIRLINE))
+            row.rounded_bl(group_inner_radius())
+                .rounded_br(group_inner_radius())
         })
         .on_click(cx.listener(|app, _, _, cx| {
             let prefs = &mut app.preferences;
@@ -1534,8 +1552,8 @@ pub(super) fn third_party_card(
                             .min_h(px(control::FORM + space::SM))
                             .px(px(space::MD + space::SM))
                             .when(index + 1 == libraries.len() && !expanded, |row| {
-                                row.rounded_bl(crate::ui::design::corner::LG - px(space::HAIRLINE))
-                                    .rounded_br(crate::ui::design::corner::LG - px(space::HAIRLINE))
+                                row.rounded_bl(group_inner_radius())
+                                    .rounded_br(group_inner_radius())
                             })
                             .accessibility_label(format!(
                                 "{} · {} · {}",
@@ -1681,9 +1699,8 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
                 "在数据与存储中查看或更改默认目录。",
                 "View or change defaults in Data and storage.",
             ),
-            regular_button(Button::new("about-data"))
+            crate::ui::neutral_button(Button::new("about-data"))
                 .label(l("prefs_view_recording_folder"))
-                .outline()
                 .on_click(cx.listener(|app, _, _, cx| select(app, Storage, cx))),
         ))
         .child(field(
@@ -1715,10 +1732,9 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
 }
 
 fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
-    regular_button(Button::new(("size-step", inc as usize)))
+    crate::ui::neutral_button(Button::new(("size-step", inc as usize)))
         .min_w(px(control::FORM))
         .label(if inc { "+" } else { "−" })
-        .outline()
         .on_click(cx.listener(move |app, _, _, cx| {
             let p = &mut app.preferences;
             p.edits.clear(0);

@@ -498,6 +498,12 @@ fn change_filter(app: &mut JanusApp, sigma: u8, mix: u8, cx: &mut Context<JanusA
 }
 fn preset_gallery(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let selected = p.state.draft.artwork.as_ref();
+    use crate::{
+        theme::glass,
+        ui::design::{corner, glass as optics},
+    };
+    let radius = glass::radius(corner::MD, optics::TILE_RADIUS);
+    let hover = glass::hover_fill(t);
     let mut gallery = div().flex().flex_wrap().gap(px(space::SM)).w_full();
     // Wrap whole pairs, so the grid is either four columns or two-by-two.
     for first in [0, 2] {
@@ -517,7 +523,8 @@ fn preset_gallery(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusAp
                     .min_w_0()
                     .gap(px(space::XXS))
                     .p(px(space::XS))
-                    .rounded(crate::ui::design::corner::MD)
+                    .rounded(radius)
+                    .children(glass::control::lens(t, radius))
                     .border_2()
                     .border_color(rgb(if active { t.accent } else { t.line }))
                     .role(Role::RadioButton)
@@ -525,14 +532,14 @@ fn preset_gallery(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusAp
                     .aria_label(title)
                     .tab_index(0)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.surface_hover)))
+                    .hover(move |s| s.bg(hover))
                     .focus(move |s| s.border_color(rgb(t.ink)))
                     .child(
                         img(preset.preview())
                             .object_fit(ObjectFit::Cover)
                             .w_full()
                             .h(px(72.))
-                            .rounded(crate::ui::design::corner::SM),
+                            .rounded(glass::radius(corner::SM, corner::LG)),
                     )
                     .child(
                         div()
@@ -641,14 +648,14 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
         .gap(px(space::SM))
         .child(
             regular_button(Button::new("art-open"))
-                .outline()
+                .neutral_outline()
                 .label(w("浏览", "Browse"))
                 .disabled(p.artwork.pending)
                 .on_click(cx.listener(|app, _, _, cx| choose(app, cx))),
         );
     controls = controls.child(
         regular_button(Button::new("art-default"))
-            .outline()
+            .neutral_outline()
             .label(w("恢复默认图", "Restore default image"))
             .disabled(p.artwork.pending || s == Some(&explicit_default_selection()))
             .on_click(cx.listener(|app, _, _, cx| restore_default(app, cx))),
@@ -656,7 +663,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
     if s.is_some() || p.artwork.pending {
         controls = controls.child(
             regular_button(Button::new("art-clear"))
-                .outline()
+                .neutral_outline()
                 .label(w("清除", "Clear"))
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.preferences.artwork.cancel();
@@ -781,7 +788,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
                 } else {
                     "art-blur-minus"
                 }))
-                .outline()
+                .neutral_outline()
                 .label(if up { "+" } else { "−" })
                 .disabled(p.artwork.pending || if up { blur >= 48 } else { blur <= 4 })
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -803,7 +810,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
                 } else {
                     "art-mix-minus"
                 }))
-                .outline()
+                .neutral_outline()
                 .label(if up { "+" } else { "−" })
                 .disabled(p.artwork.pending || if up { mix >= 100 } else { mix == 0 })
                 .on_click(cx.listener(move |app, _, _, cx| {

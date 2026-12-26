@@ -1060,7 +1060,7 @@ pub(super) fn panel(
     };
     let check = regular_button(Button::new("update-check"))
         .label(check_label)
-        .outline()
+        .neutral_outline()
         .disabled(!state.can_check())
         .on_click(cx.listener(|app, _, _, cx| start_check(app, cx, false)));
     let mut actions = div()
@@ -1077,7 +1077,7 @@ pub(super) fn panel(
             actions = actions.child(
                 regular_button(Button::new("update-release"))
                     .label(w("查看发布", "View release"))
-                    .outline()
+                    .neutral_outline()
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             );
             #[cfg(windows)]
@@ -1098,7 +1098,7 @@ pub(super) fn panel(
                                         release_feed::Kind::Msi => "MSI",
                                     }
                                 ))
-                                .outline()
+                                .neutral_outline()
                                 .disabled(!state.can_download())
                                 .on_click(
                                     cx.listener(|app, _, _, cx| start_download(app, cx, false)),
@@ -1109,7 +1109,7 @@ pub(super) fn panel(
                         actions = actions.child(
                             regular_button(Button::new("update-cancel-download"))
                                 .label(w("取消下载", "Cancel download"))
-                                .outline()
+                                .neutral_outline()
                                 .disabled(cancel.requested())
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.preferences.updates.cancel_or_discard();
@@ -1122,7 +1122,7 @@ pub(super) fn panel(
                         actions = actions.child(
                             regular_button(Button::new("update-discard"))
                                 .label(w("取消更新", "Discard update"))
-                                .outline()
+                                .neutral_outline()
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.preferences.updates.cancel_or_discard();
                                     dismiss_stale_ready(app);
@@ -1132,7 +1132,7 @@ pub(super) fn panel(
                         actions = actions.child(
                             regular_button(Button::new("update-restart"))
                                 .label(w("重启更新", "Restart to update"))
-                                .outline()
+                                .neutral_outline()
                                 .on_click(cx.listener(|app, _, _, cx| start_restart(app, cx))),
                         );
                     }

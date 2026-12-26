@@ -1,4 +1,4 @@
-use crate::ui::design::{control, space};
+use crate::ui::design::{control, glass as optics, space};
 use crate::ui::grid::{Columns, Grid};
 const SHORTCUT_MIN_EN: f32 = 158.;
 const SHORTCUT_MIN_ZH: f32 = 142.;
@@ -43,7 +43,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let en = app.language == Language::English;
     let t = app.ui_tokens();
     let glass = app.preferences.glass_style(Route::Home, t);
-    use crate::theme::glass::Layer;
+    use crate::theme::glass::{self, Layer};
+    let hover = glass::hover_fill(t);
+    let tile_radius = glass::radius(crate::ui::design::corner::LG, optics::TILE_RADIUS);
     let area = super::workspace_width(app, window);
     let wide = area >= WIDE_AREA;
     let roomy = area >= ROOMY_AREA;
@@ -68,7 +70,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
             .when(glass.translucent(), |el| {
-                glass.decorate(el, t, Layer::Panel, crate::ui::design::corner::LG)
+                glass.decorate(el, t, Layer::Panel, optics::PANEL_RADIUS)
             })
             .p(px(space::LG))
             .flex()
@@ -111,7 +113,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .py(px(space::XS))
             .text_sm()
             .text_color(rgb(t.accent))
-            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .hover(move |s| s.bg(hover))
             .focus(move |s| s.bg(rgb(t.accent_soft)))
             .child(example)
             .on_click(cx.listener(move |this, _, _, cx| open_example(this, cx)))
@@ -146,7 +148,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
         .when(glass.translucent(), |el| {
-            glass.decorate(el, t, Layer::Panel, crate::ui::design::corner::LG)
+            glass.decorate(el, t, Layer::Panel, optics::PANEL_RADIUS)
         })
         .p(px(welcome_pad))
         .child(title);
@@ -212,6 +214,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             row = row.child(
                 div()
                     .id(("welcome", route as usize))
+                    .children(glass::control::lens(t, tile_radius))
                     .role(Role::Button)
                     .min_w_0()
                     .flex_shrink_0()
@@ -221,7 +224,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     } else {
                         SHORTCUT_HEIGHT
                     }))
-                    .rounded(crate::ui::design::corner::LG)
+                    .rounded(tile_radius)
                     .bg(crate::theme::glass::fill(
                         t,
                         t.background,
@@ -243,7 +246,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .cursor_pointer()
                     .aria_label(accessible)
                     .tab_index(0)
-                    .hover(move |s| s.bg(rgb(t.surface_hover)))
+                    .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
                     .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                         if matches!(e.keystroke.key.as_str(), "enter" | "space") {
@@ -288,7 +291,10 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .when(app.preferences.has_artwork(Route::Home), |el| {
             glass
                 .style(el.bg(rgb(t.surface)), t, Layer::Panel)
-                .rounded(crate::ui::design::corner::LG)
+                .rounded(glass::radius(
+                    crate::ui::design::corner::LG,
+                    optics::GROUP_RADIUS,
+                ))
                 .p(px(space::SM))
         })
         .flex_shrink_0();
@@ -342,7 +348,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .h(px(space::HAIRLINE))
                     .bg(rgb(t.line)),
             )
-            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .hover(move |s| s.bg(hover))
             .focus(move |s| s.bg(rgb(t.accent_soft)))
             .child(
                 Icon::new(glyph)
