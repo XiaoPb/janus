@@ -475,15 +475,26 @@ fn show_inner(
     let copy_needed = matches!(notice.key.as_ref(), Some(NoticeKey::Incident(_)))
         || copied.chars().count() > 160
         || terminal_incident(&detail).is_some();
+    let material = crate::theme::glass::Glass::overlay(window);
+    let header = if material.enabled {
+        rgba(0)
+    } else {
+        rgb(t.background)
+    };
     let mut toast = Notification::new()
         .id1::<OperationToast>(id)
         .delivery(NotificationDelivery::InApp)
         .placement(Anchor::BottomRight)
         .autohide(false)
-        .p(px(0.))
+        .p_0()
         .border_color(rgb(t.line))
-        .bg(rgb(t.surface))
-        .rounded(corner::LG)
+        .bg(crate::theme::glass::control::overlay_fill(t, &material))
+        .rounded(if material.enabled {
+            crate::ui::design::glass::GROUP_RADIUS
+        } else {
+            corner::LG
+        })
+        .overflow_hidden()
         .content(move |_, _, _| {
             let region = LiveRegion::new(("operation-notice-detail", id), detail.clone());
             div()
@@ -503,7 +514,7 @@ fn show_inner(
                         .py(px(space::SM))
                         .border_b_1()
                         .border_color(rgb(t.line))
-                        .bg(rgb(t.background))
+                        .bg(header)
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(color))
@@ -512,7 +523,7 @@ fn show_inner(
                 .child(
                     div()
                         .id(("operation-notice-scroll", id))
-                        .max_h(px(240.))
+                        .max_h(px(crate::ui::design::shell::NOTICE_BODY_MAX))
                         .overflow_y_scroll()
                         .child(
                             if matches!(kind, NoticeKind::Error | NoticeKind::Warn) {
@@ -544,7 +555,10 @@ fn show_inner(
         toast = toast.action(move |_, _, _| {
             let owner = owner.clone();
             let action = action.clone();
-            regular_button(Button::new(format!("operation-notice-action-{id}")))
+            material
+                .scope(t, 0, || {
+                    regular_button(Button::new(format!("operation-notice-action-{id}")))
+                })
                 .label(label)
                 .primary()
                 .on_click(move |_, window, cx| {
@@ -566,7 +580,10 @@ fn show_inner(
         let label = if en { "Copy" } else { "复制" };
         toast = toast.action(move |_, _, _| {
             let copied = copied.clone();
-            regular_button(Button::new(format!("operation-notice-copy-{id}")))
+            material
+                .scope(t, 0, || {
+                    regular_button(Button::new(format!("operation-notice-copy-{id}")))
+                })
                 .label(label)
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
@@ -876,8 +893,17 @@ fn notice_fixture(cx: &mut gpui_kit::TestAppContext) {
         Root::new(probe, w, cx)
     });
     let owner = owner.unwrap();
-    cx.update_window(handle.into(), |_, w, _| w.activate_window())
-        .unwrap();
+    cx.update_window(handle.into(), |_, w, _| {
+        crate::theme::glass::Glass {
+            enabled: true,
+            component_transparency: 100,
+            rim: 60,
+            ..Default::default()
+        }
+        .retire_disabled(w);
+        w.activate_window()
+    })
+    .unwrap();
     let first = NoticeKey::Unique("fixture-first".into());
     cx.update_window(handle.into(), |_, _, cx| {
         owner.update(cx, |app, cx| {
@@ -1038,6 +1064,7 @@ fn notice_fixture(cx: &mut gpui_kit::TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(6));
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
+        crate::theme::glass::close_window(w.window_handle().window_id());
         assert!(
             !cx.global_mut::<WindowGroups>()
                 .0

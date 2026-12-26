@@ -108,6 +108,9 @@ pub(crate) mod shell {
     pub const MAIN_CAPTION_CONTROLS_WIDTH: f32 =
         MAIN_CAPTION_QUICK_COUNT as f32 * CAPTION_QUICK_WIDTH + 3. * CAPTION_BUTTON_WIDTH;
     pub const CAPTION_ICON: f32 = 17.;
+    // Allow three localized close actions on one line. Cap long notices before scrolling.
+    pub const CLOSE_DIALOG_WIDTH: f32 = 480.;
+    pub const NOTICE_BODY_MAX: f32 = 240.;
     pub const SEARCH_DIALOG_WIDTH: f32 = 464.;
     pub const SEARCH_VISIBLE_ROWS: f32 = 9.;
     pub const SEARCH_ROW_HEIGHT: f32 = control::FORM;
