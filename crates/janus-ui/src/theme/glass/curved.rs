@@ -171,6 +171,39 @@ fn sample(data: &[u8], w: u32, h: u32, x: f32, y: f32) -> [f32; 4] {
         top * (1. - v) + bottom * v
     })
 }
+/// Roll the surface normal from grazing to flat, then project the refracted
+/// ray through the bevel. Both the depth and sample offsets are device pixels.
+fn lens_shift(u: f32, band: f32) -> f32 {
+    const AIR_TO_GLASS: f32 = 1. / 1.5;
+    const DEPTH_TO_BAND: f32 = 2.8;
+    let t = 1. - u;
+    // Keep a broader refracting shoulder without raising the peak displacement
+    // or introducing a crease where the curve joins the flat face.
+    let sin_i = (t * t * (3. - 2. * t + u * u)).min(1.);
+    let sin_r = AIR_TO_GLASS * sin_i;
+    let cos_i = (1. - sin_i * sin_i).max(0.).sqrt();
+    let cos_r = (1. - sin_r * sin_r).sqrt();
+    // tan(incidence - refraction), without evaluating angles at each pixel.
+    let slope = (sin_i * cos_r - cos_i * sin_r) / (cos_i * cos_r + sin_i * sin_r);
+    DEPTH_TO_BAND * band * slope
+}
+
+/// Bias the existing four-tap footprint along the outward normal. Opposite
+/// blue/red weights give a subpixel split with no extra texture fetches.
+fn disperse(taps: [[f32; 4]; 4], n: [f32; 2], bend: f32) -> [f32; 4] {
+    let [tl, tr, bl, br] = taps;
+    let mut bgra = std::array::from_fn(|i| (tl[i] + tr[i] + bl[i] + br[i]) * 0.25);
+    // Limit chroma at sharp transitions and suppress it across alpha cutouts.
+    let opacity = tl[3].min(tr[3]).min(bl[3]).min(br[3]) / 255.;
+    for (i, sign) in [(0, 1.), (2, -1.)] {
+        let dx = (tr[i] - tl[i]) + (br[i] - bl[i]);
+        let dy = (bl[i] - tl[i]) + (br[i] - tr[i]);
+        let offset = (0.07 * (n[0] * dx + n[1] * dy)).clamp(-10., 10.);
+        bgra[i] += sign * offset * bend * opacity;
+    }
+    bgra
+}
+
 fn build(key: Key, source: &RenderImage) -> Vec<Tile> {
     let dpi = f32::from_bits(key.dpi);
     let [ox, oy, w, h] = key.rect;
@@ -240,9 +273,9 @@ fn build(key: Key, source: &RenderImage) -> Vec<Tile> {
                         continue;
                     }
                     let u = (inward / band).clamp(0., 1.);
-                    let fade = (1. - u).powf(1.3);
-                    let orientation = 0.45 + 0.55 * n[1].abs().powf(1.6);
-                    let shift = (11. + 9. * n[1].abs()) * dpi * fade;
+                    let fade = (1. - u) * (1. - u) * (1. + 2. * u);
+                    let orientation = 0.62 + 0.38 * n[1].abs().powf(1.6);
+                    let shift = lens_shift(u, band);
                     let sx = (ox as f32 + p[0] + n[0] * shift - bx) * scale_x - 0.5;
                     let sy = (oy as f32 + p[1] + n[1] * shift - by) * scale_y - 0.5;
                     // Sample the same tinted/frosted image that is actually seen.
@@ -255,11 +288,8 @@ fn build(key: Key, source: &RenderImage) -> Vec<Tile> {
                         sample(data, sw, sh, sx - dx, sy + dy),
                         sample(data, sw, sh, sx + dx, sy + dy),
                     ];
-                    let s: [f32; 4] =
-                        std::array::from_fn(|i| taps.iter().map(|v| v[i]).sum::<f32>() * 0.25);
-                    let narrow_reflect =
-                        (0.08 + 0.16 * orientation) * (-inward / (0.75 * dpi)).exp();
-                    let alpha = coverage * fade * (0.62 + 0.38 * orientation) * 0.9;
+                    let s = disperse(taps, n, fade);
+                    let alpha = coverage * fade * (0.72 + 0.28 * orientation);
                     let parent = key.recipe.rgb_at(
                         s,
                         [
@@ -276,11 +306,14 @@ fn build(key: Key, source: &RenderImage) -> Vec<Tile> {
                         (0.0722 * parent[0] + 0.7152 * parent[1] + 0.2126 * parent[2]) / 255.;
                     let facing = (0.5 - 0.35 * n[1] - 0.15 * n[0]).clamp(0., 1.);
                     let shoulder = (1. - u).powf(1.7) * orientation;
-                    let shade =
-                        shoulder * (0.04 + 0.24 * parent_luma) * (0.45 + 0.55 * (1. - facing));
-                    let reflect = (narrow_reflect
+                    let shade = shoulder * (0.04 + 0.29 * parent_luma) * (1. - 0.78 * facing);
+                    let glint = (0.10 + 0.30 * facing) * orientation * (-4. * u).exp();
+                    // A broad internal reflection peaks behind the outer lip.
+                    let internal = 4. * u * (1. - u) * (0.18 - 0.12 * facing);
+                    let reflect = (glint
+                        + internal * (1. - parent_luma)
                         + shoulder * (0.10 + 0.12 * facing) * (1. - parent_luma))
-                        .min(0.45);
+                        .min(0.56);
                     let out = std::array::from_fn(|i| {
                         if i == 3 {
                             (alpha * 255.).round() as u8
@@ -458,6 +491,33 @@ pub(super) fn overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lens_tapers_to_flat_and_scales_with_bevel_depth() {
+        let outer = lens_shift(0., 8.);
+        assert!(outer > 20. && outer < 26.);
+        assert!(lens_shift(0.5, 8.) < outer * 0.25);
+        assert_eq!(lens_shift(1., 8.), 0.);
+        for step in 1..=100 {
+            let u = step as f32 / 100.;
+            let shift = lens_shift(u, 8.);
+            assert!(shift < lens_shift((step - 1) as f32 / 100., 8.));
+            assert_eq!(lens_shift(u, 16.), 2. * shift);
+        }
+    }
+    #[test]
+    fn dispersion_tracks_normal_and_preserves_uniform_or_transparent_texels() {
+        let a = [0., 0., 0., 255.];
+        let b = [255.; 4];
+        let taps = [a, b, a, b];
+        let right = disperse(taps, [1., 0.], 1.);
+        let left = disperse(taps, [-1., 0.], 1.);
+        assert_eq!(right, [137.5, 127.5, 117.5, 255.]);
+        assert_eq!(left, [117.5, 127.5, 137.5, 255.]);
+        assert_eq!(disperse(taps, [0., 1.], 1.), disperse(taps, [1., 0.], 0.));
+        assert_eq!(disperse([b; 4], [0., 1.], 1.), b);
+        let cutout = [[0.; 4], b, [0.; 4], b];
+        assert_eq!(disperse(cutout, [1., 0.], 1.), [127.5; 4]);
+    }
     #[test]
     fn recipe_composes_actual_parent_bgra_and_transparency() {
         let mut r = Recipe::new([0x102030; 2], 1.);

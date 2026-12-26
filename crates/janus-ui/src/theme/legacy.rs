@@ -102,23 +102,58 @@ fn component_config(
     paint!(mix_rgb(t.ok, success_anchor, 20) => button_success_active);
     // Kit Select, PopupMenu and Popover all use the popover token. Preserve
     // the original palette RGB and semantic states; never dim whole widgets.
-    if surfaces.artwork && surfaces.percent > 0 {
+    if surfaces.artwork && (surfaces.glass || surfaces.percent > 0) {
         let translucent = |color: &gpui_kit::SharedString, alpha: u8| {
             let color = color.trim_start_matches('#');
             debug_assert_eq!(color.len(), 6);
             format!("#{color}{alpha:02x}").into()
         };
-        if let Some(base) = &c.popover {
+        if surfaces.glass {
+            // Kit renders Select after the page construction scope has ended.
+            // Its trigger and popup use the same cached material as buttons.
+            let radius = f32::from(crate::ui::design::glass::CONTROL_RADIUS) as usize;
+            config.radius = Some(radius);
+            config.radius_lg = Some(radius.max(config.radius_lg.unwrap_or_default()));
+            if let Some(input) = &c.input {
+                c.input = Some(translucent(input, 138));
+            }
+        }
+        if surfaces.glass {
+            // Kit menus and nested submenus read the resolved popover color.
+            // Use an accent-tinted wash and reserve the gradient for the
+            // highlighted row, which reads the full accent background token.
+            let panel = mix_rgb(t.surface, t.accent_soft, 24);
+            c.popover = Some(format!("#{panel:06x}{:02x}", surfaces.popup_alpha()).into());
+            let edge = mix_rgb(t.accent_soft, t.surface, 40);
+            c.accent = Some(
+                format!(
+                    "linear-gradient(150deg, #{:06x}ed, #{edge:06x}ad)",
+                    t.accent_soft
+                )
+                .into(),
+            );
+        } else if let Some(base) = &c.popover {
             c.popover = Some(translucent(base, surfaces.popup_alpha()));
         }
+        // Keep state changes in Kit. Only the neutral fill gets the light-to-tint
+        // wash, leaving semantic variants, outlines and focus rings independent.
+        let wash = |base: &gpui_kit::SharedString, alpha: u8| -> gpui_kit::SharedString {
+            let start = translucent(base, alpha);
+            if !surfaces.glass {
+                return start;
+            }
+            let end = mix_rgb(t.surface, t.accent_soft, 24);
+            let fade = alpha * 2 / 3;
+            format!("linear-gradient(155deg, {start}, #{end:06x}{fade:02x})").into()
+        };
         if let Some(base) = &c.button {
-            c.button = Some(translucent(base, surfaces.button_alpha()));
+            c.button = Some(wash(base, surfaces.button_alpha()));
         }
         if let Some(base) = &c.button_hover {
-            c.button_hover = Some(translucent(base, surfaces.button_hover_alpha()));
+            c.button_hover = Some(wash(base, surfaces.button_hover_alpha()));
         }
         if let Some(base) = c.button_secondary.as_ref().or(c.secondary.as_ref()) {
-            c.button_secondary = Some(translucent(base, surfaces.button_alpha()));
+            c.button_secondary = Some(wash(base, surfaces.button_alpha()));
         }
     }
     config
@@ -147,6 +182,21 @@ mod tests {
                     for (artwork, percent) in [(false, 65), (true, 0), (true, 65), (true, 100)] {
                         let p = ControlSurfaces::new(artwork && !contrast, glass, percent);
                         let theme = get(p);
+                        if p.glass {
+                            assert_eq!(theme.radius, crate::ui::design::glass::CONTROL_RADIUS);
+                            assert_ne!(
+                                theme.tokens.accent.background,
+                                gpui_kit::Background::from(theme.accent)
+                            );
+                            assert_ne!(
+                                theme.tokens.button.background,
+                                gpui_kit::Background::from(theme.button)
+                            );
+                            assert!((theme.input.a - 138. / 255.).abs() < 0.01);
+                        } else {
+                            assert_eq!(theme.radius, old.radius);
+                            assert_eq!(theme.input, old.input);
+                        }
                         if !p.artwork {
                             assert_eq!(theme.button, old.button);
                             assert_eq!(theme.button_secondary, old.button_secondary);

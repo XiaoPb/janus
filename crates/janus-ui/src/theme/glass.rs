@@ -9,7 +9,11 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+pub(crate) mod control;
 mod curved;
+pub(crate) mod fusion;
+mod lighting;
+pub(crate) mod motion;
 pub(crate) use curved::Recipe;
 
 /// Source is the existing decoded application-local image, never a screen capture.
@@ -52,7 +56,7 @@ pub(crate) struct ControlSurfaces {
 
 impl ControlSurfaces {
     pub(crate) fn new(artwork: bool, glass: bool, percent: u8) -> Self {
-        if !artwork || percent == 0 {
+        if !artwork || (!glass && percent == 0) {
             return Self::default();
         }
         Self {
@@ -65,19 +69,24 @@ impl ControlSurfaces {
     /// Keep menu contents legible even above unrelated foreground controls.
     /// Only the fill is translucent: selected rows, glyphs, focus and outlines are not.
     pub(crate) fn popup_alpha(self) -> u8 {
-        self.alpha(if self.glass { 204 } else { 210 })
+        self.alpha((216, 192), 210)
     }
     pub(crate) fn button_alpha(self) -> u8 {
-        self.alpha(if self.glass { 96 } else { 138 })
+        self.alpha((56, 32), 138)
     }
     pub(crate) fn button_hover_alpha(self) -> u8 {
-        self.alpha(if self.glass { 140 } else { 172 })
+        self.alpha((85, 54), 172)
     }
-    fn alpha(self, floor: u32) -> u8 {
+    fn alpha(self, glass: (u32, u32), ordinary_floor: u32) -> u8 {
         if !self.artwork {
             return 255;
         }
-        (255 - ((255 - floor) * u32::from(self.percent.min(100)) + 50) / 100) as u8
+        let (start, floor) = if self.glass {
+            glass
+        } else {
+            (255, ordinary_floor)
+        };
+        (start - ((start - floor) * u32::from(self.percent.min(100)) + 50) / 100) as u8
     }
 }
 
@@ -88,6 +97,9 @@ struct Scope {
     next: usize,
 }
 thread_local! {
+    // Kit constructs notifications and dialogs after the route scope exits.
+    // Keep only scalar settings, never a second reference to the artwork.
+    static OVERLAYS: RefCell<std::collections::HashMap<gpui_kit::WindowId, Glass>> = RefCell::default();
     static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
 }
 struct RestoreScope(Option<Scope>);
@@ -96,6 +108,7 @@ impl Drop for RestoreScope {
         SCOPE.with_borrow_mut(|slot| *slot = self.0.take());
     }
 }
+pub(crate) const INPUT_ORDINARY_FLOOR: u8 = 138;
 const MAX_SCOPE_CURVES: usize = 32;
 fn next_scoped_slot() -> Option<usize> {
     SCOPE.with_borrow_mut(|scope| {
@@ -131,8 +144,55 @@ pub(crate) fn fill(t: Tokens, base: u32, layer: Layer) -> Rgba {
     let alpha = (glass.fill(t, layer).a * 255.).round() as u32;
     rgba((base << 8) | alpha)
 }
+pub(crate) fn reduced_motion(window: &gpui_kit::Window) -> bool {
+    motion::reduced(window.window_handle().window_id())
+}
+
 pub(crate) fn active() -> bool {
-    scoped_glass().enabled
+    SCOPE.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.glass.enabled))
+}
+
+pub(crate) fn radius(ordinary: Pixels, glass: Pixels) -> Pixels {
+    if active() { glass } else { ordinary }
+}
+
+/// Capture at construction: hover styles run after the material scope exits.
+pub(crate) fn hover_fill(t: Tokens) -> Rgba {
+    if active() {
+        rgba((t.surface_hover << 8) | 72)
+    } else {
+        rgb(t.surface_hover)
+    }
+}
+pub(crate) fn strength() -> f32 {
+    SCOPE.with_borrow(|scope| {
+        scope
+            .as_ref()
+            .filter(|s| s.glass.enabled)
+            .map_or(0., |s| f32::from(s.glass.rim.min(100)) / 100.)
+    })
+}
+
+/// Decorative child only. Keep the original control's hitbox and focus ring.
+pub(crate) fn control_light(t: Tokens, radius: Pixels) -> Option<Div> {
+    let amount = strength();
+    (amount > 0.).then(|| lighting::overlay(t, radius, amount, true))
+}
+
+pub(crate) fn pressed_shadow() -> Option<BoxShadow> {
+    let amount = strength();
+    if amount <= 0. {
+        return None;
+    }
+    SCOPE.with_borrow(|scope| {
+        let t = scope.as_ref()?.tokens;
+        let tint = rgba((Glass::highlight(t) << 8) | (amount * 105.).round() as u32);
+        Some(
+            BoxShadow::new(px(0.), px(crate::ui::design::space::HAIRLINE), tint.into())
+                .blur_radius(crate::ui::design::corner::MD)
+                .inset(),
+        )
+    })
 }
 pub(crate) fn input_fill() -> Option<Rgba> {
     SCOPE.with_borrow(|s| {
@@ -143,7 +203,10 @@ pub(crate) fn input_fill() -> Option<Rgba> {
     })
 }
 pub(crate) fn close_window(id: gpui_kit::WindowId) {
+    OVERLAYS.with_borrow_mut(|m| m.remove(&id));
     curved::close_window(id);
+    motion::close_window(id);
+    lighting::close_window(id);
 }
 impl Glass {
     pub(crate) fn for_session(mut self) -> Self {
@@ -360,9 +423,35 @@ impl Glass {
                 ),
         )
     }
+    pub(crate) fn overlay(window: &gpui_kit::Window) -> Self {
+        OVERLAYS.with_borrow(|m| {
+            m.get(&window.window_handle().window_id())
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
     pub(crate) fn retire_disabled(&self, window: &mut gpui_kit::Window) {
+        let id = window.window_handle().window_id();
+        OVERLAYS.with_borrow_mut(|m| {
+            if self.enabled {
+                m.insert(
+                    id,
+                    Self {
+                        refraction: None,
+                        enabled: true,
+                        component_transparency: self.component_transparency,
+                        rim: self.rim,
+                    },
+                );
+            } else {
+                m.remove(&id);
+            }
+        });
         if !self.enabled || self.rim == 0 {
             curved::clear_disabled(window);
+            motion::close_window(id);
+            lighting::close_window(id);
         }
     }
     /// Scope exists only while constructing this window's page tree. Nested
@@ -398,11 +487,11 @@ impl Glass {
     }
     pub(crate) fn fill(&self, t: Tokens, layer: Layer) -> Rgba {
         let (base, alpha) = match layer {
-            Layer::Workspace => (t.status_surface(), 32),
-            Layer::Panel => (t.surface, 82),
-            Layer::Log => (t.background, 108),
-            Layer::Input => (t.surface, 138),
-            Layer::Preview => (t.background, 116),
+            Layer::Workspace => (t.status_surface(), 10),
+            Layer::Panel => (t.surface, 38),
+            Layer::Log => (t.background, 67),
+            Layer::Input => (t.surface, 84),
+            Layer::Preview => (t.background, 48),
             Layer::Dialog => (t.surface, 220),
             Layer::Chart => (t.surface, 210),
             Layer::Terminal => {
@@ -419,10 +508,10 @@ impl Glass {
         };
         let (glass_floor, ordinary_floor) = match layer {
             Layer::Workspace => (0, 32),
-            Layer::Panel => (44, 82),
-            Layer::Log => (65, 108),
-            Layer::Input => (96, 138),
-            Layer::Preview => (75, 116),
+            Layer::Panel => (16, 82),
+            Layer::Log => (43, 108),
+            Layer::Input => (59, u32::from(INPUT_ORDINARY_FLOOR)),
+            Layer::Preview => (23, 116),
             Layer::Dialog => (190, 220),
             Layer::Chart => (175, 210),
             // Never reduce the existing contrast-protected terminal alpha.
@@ -438,7 +527,7 @@ impl Glass {
         }
     }
     fn edge(&self, t: Tokens) -> Rgba {
-        rgba((t.line << 8) | (if self.rim == 0 { 78 } else { 100 }))
+        rgba((t.line << 8) | (if self.rim == 0 { 78 } else { 48 }))
     }
     fn shadows(&self, t: Tokens, layer: Layer) -> Vec<BoxShadow> {
         if !self.enabled || self.rim == 0 {
@@ -472,16 +561,20 @@ impl Glass {
         if !self.enabled {
             return self.style(el, t, layer);
         }
-        let radius = if layer == Layer::Panel {
-            radius.max(px(16.))
-        } else {
-            radius
-        };
+        let radius = Self::surface_radius(layer, radius);
         if let Some(slot) = next_scoped_slot() {
             return self.decorate_curved(el, t, layer, radius, slot);
         }
         // Deterministic budget fallback: still a translucent surface, no task.
         self.style(el, t, layer).rounded(radius)
+    }
+    fn surface_radius(layer: Layer, requested: Pixels) -> Pixels {
+        use crate::ui::design::glass;
+        match layer {
+            Layer::Panel => requested.max(glass::GROUP_RADIUS),
+            Layer::Dialog => requested.max(glass::PANEL_RADIUS),
+            _ => requested,
+        }
     }
     /// Stable explicit slots are used by the toolbox and independent window chrome.
     pub(crate) fn decorate_curved<E: Styled + ParentElement>(
@@ -495,6 +588,7 @@ impl Glass {
         if !self.enabled {
             return self.style(el, t, layer);
         }
+        let radius = Self::surface_radius(layer, radius);
         let mut element = self.style(el, t, layer).relative().rounded(radius);
         if self.rim > 0
             && let Some(source) = self.rim_source(t, layer)
@@ -507,6 +601,9 @@ impl Glass {
                 Self::highlight(t),
                 strength,
             ));
+            if matches!(layer, Layer::Panel | Layer::Dialog) {
+                element = element.child(lighting::overlay(t, radius, strength, false));
+            }
         }
         element
     }
@@ -559,10 +656,42 @@ impl Glass {
 mod tests {
     use super::*;
     #[test]
+    fn interactive_optics_require_active_material_and_nonzero_rim() {
+        for t in [Tokens::LIGHT, Tokens::DARK] {
+            for (enabled, rim, expected) in [
+                (false, 90, 0.),
+                (true, 0, 0.),
+                (true, 50, 0.5),
+                (true, 255, 1.),
+            ] {
+                Glass {
+                    enabled,
+                    rim,
+                    ..Default::default()
+                }
+                .scope(t, 1, || {
+                    assert_eq!(strength(), expected);
+                    assert_eq!(
+                        control_light(t, crate::ui::design::corner::MD).is_some(),
+                        expected > 0.
+                    );
+                    assert_eq!(pressed_shadow().is_some_and(|s| s.inset), expected > 0.);
+                });
+                assert_eq!(strength(), 0.);
+            }
+        }
+    }
+    #[test]
     fn control_surface_cache_key_tracks_only_effective_changes() {
         let reset = ControlSurfaces::default();
         assert_eq!(ControlSurfaces::new(false, true, 65), reset);
-        assert_eq!(ControlSurfaces::new(true, true, 0), reset);
+        assert_eq!(ControlSurfaces::new(true, false, 0), reset);
+        let glass = ControlSurfaces::new(true, true, 0);
+        assert_ne!(glass, reset);
+        assert_eq!(glass.button_alpha(), 56);
+        assert_eq!(glass.button_hover_alpha(), 85);
+        assert_eq!(glass.popup_alpha(), 216);
+        assert!(ControlSurfaces::new(true, true, 100).button_alpha() < glass.button_alpha());
         let a = ControlSurfaces::new(true, false, 65);
         assert_ne!(a, reset);
         assert_eq!(a, ControlSurfaces::new(true, false, 65));

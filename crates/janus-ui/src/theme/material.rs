@@ -381,16 +381,17 @@ impl Resolution {
 // never an implicit wash derived from button colours.
 pub(crate) fn glass_stops(t: &crate::ui::Tokens, opacity: u8) -> [u32; 2] {
     use crate::ui::mix_rgb;
-    // Both endpoints are blends of already budgeted opaque frame surfaces.
-    // Keep a small neutral glint even with zero tint or frame == paper.
+    // Reserve more contrast for the wallpaper. A mid-grey frame consumes the
+    // same contrast budget as the image, so a lower tint mix alone would just
+    // lower the safe image opacity. Keep the user's frame hue at the far stop.
     let glint = if t.ink == crate::ui::Tokens::LIGHT.ink {
         0xffffff
     } else {
         0
     };
     [
-        mix_rgb(t.surface, glint, 25 + u32::from(opacity.min(100)) / 5),
-        mix_rgb(t.surface, t.background, 70),
+        mix_rgb(t.surface, glint, 80 + u32::from(opacity.min(100)) / 5),
+        mix_rgb(t.background, glint, 60),
     ]
 }
 

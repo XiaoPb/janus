@@ -123,9 +123,9 @@ pub struct ArtworkImages {
 }
 
 const GLASS_MAX_EDGE: u32 = 1920;
-pub const DEFAULT_BLUR: u8 = 8;
+pub const DEFAULT_BLUR: u8 = 4;
 pub const DEFAULT_RIM: u8 = 50;
-pub const DEFAULT_MIX: u8 = 50;
+pub const DEFAULT_MIX: u8 = 20;
 
 fn frost(pixels: &image::RgbaImage, sigma: u8) -> image::RgbaImage {
     let (w, h) = pixels.dimensions();
@@ -393,11 +393,13 @@ mod tests {
                 [255, 255, 255, 255]
             })
         });
-        for (dark, t, expected_span) in [
-            (false, crate::ui::Tokens::LIGHT, 127),
-            (true, crate::ui::Tokens::DARK, 128),
+        for (dark, t, mix, expected_span) in [
+            (false, crate::ui::Tokens::LIGHT, 50, 127),
+            (true, crate::ui::Tokens::DARK, 50, 128),
+            (false, crate::ui::Tokens::LIGHT, DEFAULT_MIX, 204),
+            (true, crate::ui::Tokens::DARK, DEFAULT_MIX, 204),
         ] {
-            let texture = toned(image.clone(), dark, DEFAULT_MIX);
+            let texture = toned(image.clone(), dark, mix);
             let span = texture.get_pixel(1, 0).0[0] - texture.get_pixel(0, 0).0[0];
             assert_eq!(span, expected_span);
             let stops = crate::theme::material::glass_stops(&t, 100);
@@ -414,6 +416,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn new_glass_keeps_more_wallpaper_after_contrast_protection() {
+        use crate::ui::{Tokens, mix_rgb};
+        let pixels = image::RgbaImage::from_fn(2, 1, |x, _| {
+            let c = x as u8 * 255;
+            image::Rgba([c, c, c, 255])
+        });
+        for (dark, t) in [(false, Tokens::LIGHT), (true, Tokens::DARK)] {
+            let old = [
+                mix_rgb(t.surface, if dark { 0 } else { 0xffffff }, 45),
+                mix_rgb(t.surface, t.background, 70),
+            ];
+            let current = crate::theme::material::glass_stops(&t, 100);
+            let visible_span = |mix, stops| {
+                let texture = toned(pixels.clone(), dark, mix);
+                let span = texture.get_pixel(1, 0)[0] - texture.get_pixel(0, 0)[0];
+                f32::from(span) * glass_opacity(100, t, stops, rgb_bounds(&texture))
+            };
+            assert!(visible_span(DEFAULT_MIX, current) > visible_span(50, old));
         }
     }
     #[test]

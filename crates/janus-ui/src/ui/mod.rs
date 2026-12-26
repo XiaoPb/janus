@@ -18,7 +18,31 @@ pub(crate) fn regular_button(
     button: gpui_kit::component::button::Button,
 ) -> gpui_kit::component::button::Button {
     use gpui_kit::component::{Sizable as _, Size};
-    button.with_size(Size::Medium).h(px(design::control::FORM))
+    let button = button.with_size(Size::Medium).h(px(design::control::FORM));
+    crate::theme::glass::control::button(button)
+}
+
+/// The default Kit outline reads the opaque input background in light mode.
+/// Only neutral actions opt into this substitution. Semantic outlines keep
+/// their own variant, focus, disabled and hover behavior.
+pub(crate) trait NeutralOutline {
+    fn neutral_outline(self) -> Self;
+}
+
+impl NeutralOutline for gpui_kit::component::button::Button {
+    fn neutral_outline(self) -> Self {
+        if crate::theme::glass::active() {
+            self
+        } else {
+            self.outline()
+        }
+    }
+}
+
+pub(crate) fn neutral_button(
+    button: gpui_kit::component::button::Button,
+) -> gpui_kit::component::button::Button {
+    regular_button(button).neutral_outline()
 }
 
 /// Extend the existing full-row background to the inner border of its padded
@@ -202,11 +226,7 @@ fn full_bleed_geometry_keeps_child_locations_and_scroll_viewport_height(
 
 /// GPUI Select retains its delegate, keyboard navigation and native popup.
 pub(crate) fn select_surface<E: Styled>(select: E, fill: Option<gpui_kit::Rgba>) -> E {
-    if let Some(fill) = fill {
-        select.bg(fill)
-    } else {
-        select
-    }
+    crate::theme::glass::control::select(select, fill)
 }
 
 pub(crate) fn regular_input(
@@ -217,11 +237,7 @@ pub(crate) fn regular_input(
         gpui_kit::component::input::Input::new(state),
         px(design::control::FORM),
     );
-    if let Some(fill) = crate::theme::glass::input_fill() {
-        input.bg(fill)
-    } else {
-        input
-    }
+    crate::theme::glass::control::field(input, crate::theme::glass::input_fill())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

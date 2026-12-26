@@ -28,6 +28,28 @@ pub(crate) mod space {
     pub const PAGE: f32 = 32.;
 }
 
+/// Optical travel times and the maximum radius of a pointer reflection on
+/// large panels. Small controls clamp the reflection to their inscribed disc.
+pub(crate) mod glass {
+    use super::space;
+    use gpui_kit::{Pixels, px};
+
+    // The wider bevel needs room at the corners. The hitbox and control
+    // heights stay unchanged; icons and tabs round at half their height.
+    pub const PANEL_RADIUS: Pixels = px(space::XXL);
+    pub const GROUP_RADIUS: Pixels = px(space::XL);
+    pub const NAV_RADIUS: Pixels = px(space::LG);
+    pub const TAB_RADIUS: Pixels = px(space::LG);
+    pub const TILE_RADIUS: Pixels = px(space::LG);
+    pub const CONTROL_RADIUS: Pixels = px(space::MD);
+    pub const ICON_RADIUS: Pixels = px(space::LG);
+    pub const TRAVEL: std::time::Duration = std::time::Duration::from_millis(390);
+    pub const FADE_S: f32 = 0.135;
+    pub const RELEASE_S: f32 = 0.28;
+    pub const PRESS_S: f32 = 0.075;
+    pub const FOCUS_RADIUS: f32 = 54.;
+}
+
 /// Text-led layouts use the same spacing scale; text and line height still scale.
 pub(crate) mod text_space {
     use super::space;
