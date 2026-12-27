@@ -42,6 +42,7 @@ pub struct Window<'a> {
     skip: usize,
     continuous: bool,
     data: Vec<Vec<Cell>>,
+    gh3220_mask: Option<u32>,
     recent: VecDeque<(u32, Option<u64>)>,
     frames: usize,
     duplicates: usize,
@@ -80,6 +81,7 @@ impl<'a> Window<'a> {
             skip,
             continuous: config.is_continuous.unwrap_or(noise),
             data: vec![vec![]; channels],
+            gh3220_mask: None,
             recent: VecDeque::new(),
             frames: 0,
             duplicates: 0,
@@ -123,6 +125,12 @@ impl<'a> Window<'a> {
                 (s.frame_cnt, s.timestamp, cells)
             }
             (Chip::Gh3220, StructuredEvent::GhSample(s)) if s.function_id == 0 => {
+                // Field indices are ordinals within the channel mask. Equal
+                // channel counts alone do not preserve sample identity.
+                let mask = s.header.channel_mask;
+                if *self.gh3220_mask.get_or_insert(mask) != mask {
+                    return Err("GH3220 channel mask changed during measurement".into());
+                }
                 let mut cells = vec![Cell::default(); n];
                 for (key, &value) in s.fields.iter().map(|(k, v)| (k, v)) {
                     let Some((kind, index)) = key.strip_suffix(']').and_then(|s| s.split_once('['))
@@ -403,6 +411,34 @@ tests:
             }
             assert_eq!(w.finish().unwrap().channels[0].value, expected);
         }
+    }
+    #[test]
+    fn gh3220_rejects_remapped_channels_but_allows_agc_and_other_functions() {
+        let p = profile(Chip::Gh3220);
+        let frame = |function, mask, id, x, agc| {
+            janus_protocols::gh3220::encode_command(
+                0x0b,
+                &[
+                    function, 4, 0, 0, 0, mask, 0, 10, id, 0, x, 0, 0, 1, agc, 1, 0, 0,
+                ],
+            )
+            .unwrap()
+        };
+        let pair = |mask| {
+            [
+                frame(0, 1, 1, 129, 12),
+                frame(1, 4, 1, 145, 21),
+                frame(0, mask, 2, 130, 46),
+            ]
+            .concat()
+        };
+        let r = analyze_rx(&p, Item::Lpctr, pair(1).as_slice()).unwrap();
+        assert_eq!((r.frames, r.gaps), (2, 0));
+        assert_eq!(r.channels[0].value, Some(5.2734375));
+        assert_eq!(
+            analyze_rx(&p, Item::Lpctr, pair(2).as_slice()).unwrap_err(),
+            "GH3220 channel mask changed during measurement"
+        );
     }
     #[test]
     fn raw_0b_function_zero_window_calibration_and_truncation() {
