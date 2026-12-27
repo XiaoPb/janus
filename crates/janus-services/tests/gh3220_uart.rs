@@ -191,7 +191,10 @@ fn extra() -> Vec<Vector> {
             cmd: MptResult,
             op: 0x81,
             tx: &[0],
-            rx: &[3, 1, 10, 12],
+            rx: &[
+                3, 24, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 9, 0, 10, 0, 11, 0, 12, 0,
+                13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0, 19, 0, 20, 0, 21, 0, 22, 0, 23, 0, 24, 0,
+            ],
         },
         Vector {
             cmd: MptStop,
@@ -506,11 +509,11 @@ fn gh3220_pair() {
             app.pump();
             let status = app.typed_status(binding).unwrap();
             assert_eq!(request, status.request_id);
-            if matches!(v.op, 0x26 | 0x82) && status.phase == TypedPhase::SentWithoutReply {
+            if v.op == 0x26 && status.phase == TypedPhase::SentWithoutReply {
                 break;
             }
             if status.phase == TypedPhase::Matched {
-                assert!(!matches!(v.op, 0x26 | 0x82));
+                assert_ne!(v.op, 0x26);
                 assert_eq!(
                     status.value.as_deref(),
                     Some(if v.op == 3 { &v.rx[4..] } else { v.rx })

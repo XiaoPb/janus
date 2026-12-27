@@ -87,6 +87,7 @@ pub(super) enum Response {
     Read { addr: u16, count: u8 },
     EchoOnly,
     Status,
+    MptAck,
     Data(Vec<u8>),
     Result,
     Running,
@@ -100,7 +101,25 @@ impl ReplyMatcher {
         matches!(self.operation, Some(Response::Data(_)))
     }
     pub fn is_status(&self) -> bool {
-        matches!(self.operation, Some(Response::Status))
+        matches!(self.operation, Some(Response::Status | Response::MptAck))
+    }
+    /// A same-opcode MPT error belongs to this transaction, not the next one.
+    pub fn invalid_mpt_reply(&self, message: &BinaryMessage, item: Option<u8>) -> bool {
+        let BinaryMessage::UProtocol { cmd, payload } = message else {
+            return false;
+        };
+        if *cmd != self.op {
+            return false;
+        }
+        match &self.operation {
+            Some(response @ (Response::MptAck | Response::Running | Response::Result)) => {
+                response.decode(self.op, message).is_none()
+                    || (matches!(response, Response::Result)
+                        && payload.first() != Some(&0xff)
+                        && payload.first().copied() != item)
+            }
+            _ => false,
+        }
     }
 }
 impl Response {
@@ -121,13 +140,16 @@ impl Response {
                 values
             }
             (Self::Status, [0 | 1 | 0xff]) => p,
+            (Self::MptAck, [_]) => p,
             (Self::Data(data), _) if data == p => p,
-            (Self::Result, [0..=5 | 0xff, n, values @ ..])
-                if values.len() == usize::from(*n) * 2 =>
+            (Self::Result, [0xff, 0]) => p,
+            (Self::Result, [id @ 0..=5, n, values @ ..])
+                if *n == [1, 16, 4, 24, 24, 24][usize::from(*id)]
+                    && values.len() == usize::from(*n) * 2 =>
             {
                 p
             }
-            (Self::Running, [0..=5 | 0xff, 0 | 1]) => p,
+            (Self::Running, [0..=5, 0 | 1] | [0xff, 0]) => p,
             _ => return None,
         };
         Some(DecodedReply {
@@ -205,11 +227,7 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
         }
         MptEnter => Request::mpt_work_mode(mpt::WORK_MODE_ENTER),
         MptExit => Request::mpt_work_mode(mpt::WORK_MODE_EXIT),
-        MptStart { item: 0 } => {
-            response = Response::EchoOnly;
-            Request::mpt_set_item(0)
-        }
-        MptStart { item: item @ 1..=5 } => Request::mpt_set_item(item),
+        MptStart { item: item @ 0..=5 } => Request::mpt_set_item(item),
         MptResult => {
             response = Response::Result;
             Request::mpt_get_result()
@@ -218,12 +236,12 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
             response = Response::Running;
             Request::mpt_get_status()
         }
-        MptStop => {
-            response = Response::EchoOnly;
-            Request::mpt_stop_item()
-        }
+        MptStop => Request::mpt_stop_item(),
         _ => return Err("invalid GH3220 command parameters".into()),
     };
+    if matches!(cmd, MptEnter | MptExit | MptStart { .. } | MptStop) {
+        response = Response::MptAck;
+    }
     Ok(TypedRequest {
         bytes: gh3220::encode_command(req.cmd, &req.payload).map_err(|_| "invalid payload")?,
         matcher: ReplyMatcher {
@@ -233,7 +251,11 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
             rpc: None,
             operation: Some(response),
         },
-        timeout_ms: 2000,
+        timeout_ms: match cmd {
+            MptStart { .. } => 10000,
+            MptStatus | MptResult => 1000,
+            _ => 2000,
+        },
     })
 }
 
@@ -351,6 +373,39 @@ mod tests {
         assert!(preview_gh3220(&p, &EcgCascade { op: 2, value: 1 }).is_err());
     }
     #[test]
+    fn mpt_receipts_and_results_follow_item_contract() {
+        for (cmd, timeout) in [(MptStart { item: 0 }, 10000), (MptStop, 2000)] {
+            let req = run(cmd);
+            assert!(req.matcher.expects_reply(), "{:?} requires ACK", req.bytes);
+            assert_eq!(req.timeout_ms, timeout);
+            assert_eq!(
+                req.matcher
+                    .matches(&msg(req.bytes[2], &[42]))
+                    .unwrap()
+                    .value,
+                [42]
+            );
+        }
+        assert!(
+            run(MptStatus)
+                .matcher
+                .matches(&msg(0x83, &[255, 1]))
+                .is_none()
+        );
+        let result = run(MptResult);
+        for (item, n) in [1, 16, 4, 24, 24, 24].into_iter().enumerate() {
+            let mut payload = vec![item as u8, n];
+            payload.resize(2 + 2 * usize::from(n), 0);
+            assert!(result.matcher.matches(&msg(0x81, &payload)).is_some());
+            assert!(
+                result
+                    .matcher
+                    .matches(&msg(0x81, &[item as u8, 0]))
+                    .is_none()
+            );
+        }
+    }
+    #[test]
     fn mode_and_sampling_formats_are_distinct() {
         assert_eq!(run(MptEnter).bytes, [170, 17, 16, 1, 7, 196]);
         assert_eq!(run(MptExit).bytes, [170, 17, 16, 1, 3, 216]);
@@ -373,11 +428,6 @@ mod tests {
             .bytes[4..9],
             &[1, 66, 0, 0, 0]
         );
-        for c in [MptStop, MptStart { item: 0 }] {
-            let req = run(c);
-            assert!(!req.matcher.expects_reply());
-            assert!(req.matcher.matches(&msg(req.bytes[2], &[0])).is_none());
-        }
         let m = run(MptStart { item: 3 });
         for status in [0, 1, 255] {
             assert_eq!(
@@ -385,14 +435,14 @@ mod tests {
                 [status]
             );
         }
-        assert!(m.matcher.matches(&msg(0x80, &[3])).is_none());
+        assert_eq!(m.matcher.matches(&msg(0x80, &[3])).unwrap().value, [3]);
         let e = run(PackageTest { data: vec![12, 45] });
         assert!(e.matcher.is_echo_measurement());
         assert!(e.matcher.matches(&msg(5, &[2, 12, 45])).is_none());
         assert!(e.matcher.matches(&msg(5, &[12, 45])).is_none());
         assert!(e.matcher.matches(&msg(5, &[2, 12])).is_some());
         let f = run(MptResult);
-        assert!(f.matcher.matches(&msg(0x81, &[3, 1, 10, 12])).is_some());
+        assert!(f.matcher.matches(&msg(0x81, &[3, 1, 10, 12])).is_none());
         assert!(f.matcher.matches(&msg(0x81, &[3, 2, 10, 12])).is_none());
     }
 }

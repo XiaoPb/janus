@@ -131,6 +131,8 @@ struct Pending {
     sampling_change: Option<Option<u32>>,
     mode_change: Option<(u8, u32)>,
     factory_change: Option<bool>,
+    factory_start: Option<u8>,
+    factory_stop: bool,
     rpc_config_change: Option<Option<usize>>,
     request: TypedRequest,
     status: TypedStatus,
@@ -216,6 +218,7 @@ pub(in crate::app_service) struct Transactions {
     gh3220_running: Option<u32>,
     gh3220_mode: Option<(u8, u32)>,
     factory_active: bool,
+    factory_item: Option<u8>,
     factory_ready: Option<Instant>,
     rpc_config_count: Option<usize>,
     rpc_config_uncertain: bool,
@@ -235,6 +238,7 @@ impl Transactions {
         self.gh3220_running = None;
         self.gh3220_mode = None;
         self.factory_active = false;
+        self.factory_item = None;
         self.factory_ready = None;
         // Rebind invalidates the local workflow, not the device's partially
         // loaded transfer. Require a fresh connection if it may still be open.
@@ -387,6 +391,15 @@ impl Transactions {
             p.finish_at(TypedPhase::TimedOut, observed_at);
             return;
         }
+        if let BinaryMessage::UProtocol { payload, .. } = message
+            && p.request
+                .matcher
+                .invalid_mpt_reply(message, self.factory_item)
+        {
+            p.status.value = Some(payload.clone());
+            p.finish_at(TypedPhase::Rejected, observed_at);
+            return;
+        }
         if let Some(value) = p.request.matcher.rejection(message) {
             self.rpc_config_uncertain |= p.rpc_config_change.is_some();
             p.status.value = Some(value);
@@ -414,6 +427,11 @@ impl Transactions {
                 }
                 if let Some(next) = p.sampling_change {
                     self.gh3220_running = next;
+                }
+                if p.factory_stop || p.factory_change.is_some() {
+                    self.factory_item = None;
+                } else if let Some(item) = p.factory_start {
+                    self.factory_item = Some(item);
                 }
                 if let Some(active) = p.factory_change {
                     self.factory_active = active;
@@ -507,6 +525,9 @@ impl AppService {
                 }
                 .into(),
             ));
+        }
+        if matches!(command, MptResult) && tx.factory_item.is_none() {
+            return Err(denied());
         }
         if matches!(command, MptEnter | ChipCtrl { .. }) && tx.gh3220_running.is_some() {
             return Err(Error::InvalidConfiguration("stop sampling first".into()));
@@ -738,6 +759,11 @@ impl AppService {
                 }
                 _ => None,
             },
+            factory_start: match ticket.gh3220 {
+                Some(Gh3220Command::MptStart { item }) => Some(item),
+                _ => None,
+            },
+            factory_stop: matches!(ticket.gh3220, Some(Gh3220Command::MptStop)),
             factory_change: match &ticket.gh3220 {
                 Some(Gh3220Command::MptEnter) => Some(true),
                 Some(Gh3220Command::MptExit) => Some(false),
@@ -755,15 +781,14 @@ impl AppService {
         });
         let request = self.checked_stream(b)?.protocol_request(bytes);
         let sent = self.devices.send_request(ticket.session, request);
-        let p = self
-            .checked_stream(b)?
-            .history
-            .transactions
-            .pending
-            .as_mut()
-            .ok_or_else(denied)?;
+        let tx = &mut self.checked_stream(b)?.history.transactions;
+        let p = tx.pending.as_mut().ok_or_else(denied)?;
         match sent {
             Ok(id) => {
+                // A rejected new attempt cannot inherit the preceding item's result.
+                if p.factory_start.is_some() {
+                    tx.factory_item = None;
+                }
                 p.status.request_id = id;
                 Ok(id)
             }
@@ -1171,6 +1196,80 @@ mod protocol_transaction {
         });
         assert_eq!(app.typed_status(b).unwrap().value, Some(vec![42]));
         assert_eq!(app.devices_stats(b.device_id).unwrap().1, 6);
+    }
+    #[test]
+    fn mpt_missing_receipts_remain_pending_until_deadline() {
+        for (cmd, timeout) in [
+            (Gh3220Command::MptStart { item: 0 }, 10000),
+            (Gh3220Command::MptStop, 2000),
+        ] {
+            let (mut app, b, mut peer) = connect("gh-uprotocol");
+            app.checked_stream(b)
+                .unwrap()
+                .history
+                .transactions
+                .factory_active = true;
+            let ticket = app.prepare_gh3220(b, &cmd).unwrap();
+            let mut bytes = vec![0; ticket.bytes().len()];
+            app.submit_typed(ticket).unwrap();
+            peer.read_exact(&mut bytes).unwrap();
+            wait(&mut app, |app| {
+                app.typed_status(b).unwrap().phase == TypedPhase::Transmitted
+            });
+            let tx = &mut app.checked_stream(b).unwrap().history.transactions;
+            let p = tx.pending.as_ref().unwrap();
+            let end = p.started + Duration::from_millis(timeout);
+            assert_eq!(
+                p.status_at(end - Duration::from_millis(1)).phase,
+                TypedPhase::Transmitted
+            );
+            assert_eq!(p.status_at(end).phase, TypedPhase::TimedOut);
+            assert!(tx.busy());
+        }
+    }
+    #[test]
+    fn mpt_only_acknowledged_items_own_results() {
+        use Gh3220Command::*;
+        use TypedPhase::{Matched, Rejected};
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        for (cmd, op, payload, phase, owned) in [
+            (MptEnter, 16, vec![0], Matched, false),
+            (MptStart { item: 0 }, 128, vec![42], Rejected, false),
+            (MptStart { item: 0 }, 128, vec![0], Matched, true),
+            (MptStatus, 131, vec![255, 1], Rejected, true),
+            (
+                MptResult,
+                129,
+                vec![2, 4, 1, 0, 2, 0, 3, 0, 4, 0],
+                Rejected,
+                true,
+            ),
+            (MptResult, 129, vec![0, 1, 1, 0], Matched, true),
+            (MptStart { item: 2 }, 128, vec![1], Rejected, false),
+            (MptStart { item: 2 }, 128, vec![0], Matched, true),
+            (MptStop, 130, vec![7], Rejected, true),
+            (MptStop, 130, vec![0], Matched, false),
+        ] {
+            let history = &mut app.checked_stream(b).unwrap().history;
+            history.last_command = None;
+            history.transactions.factory_ready = None;
+            let ticket = app.prepare_gh3220(b, &cmd).unwrap();
+            assert!(ticket.expects_reply());
+            let mut bytes = vec![0; ticket.bytes().len()];
+            app.submit_typed(ticket).unwrap();
+            peer.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes[2], op);
+            peer.write_all(&janus_protocols::gh3220::encode_command(op, &payload).unwrap())
+                .unwrap();
+            wait(&mut app, |app| app.typed_status(b).unwrap().phase == phase);
+            assert_eq!(app.typed_status(b).unwrap().value, Some(payload));
+            app.checked_stream(b)
+                .unwrap()
+                .history
+                .transactions
+                .factory_ready = None;
+            assert_eq!(app.prepare_gh3220(b, &MptResult).is_ok(), owned);
+        }
     }
     #[test]
     fn mode_ack_replaces_registration_and_clears_opened_functions_only_on_success() {

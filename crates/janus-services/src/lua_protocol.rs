@@ -242,8 +242,7 @@ macro_rules! commands {
                 _=>return Err("unsupported_command".into())
             };
             let op=match id {
-                "gh3220.reg_write"|"gh3220.ecg_cascade"|"gh3220.mpt_stop"=>"send",
-                "gh3220.mpt_start"=>"item=0:send;otherwise:request",
+                "gh3220.reg_write"|"gh3220.ecg_cascade"=>"send",
                 _=>"request"
             };
             Ok((names,op))
@@ -716,6 +715,9 @@ mod tests {
 
     #[test]
     fn declared_commands_reference_real_executable_capabilities() {
+        for id in ["gh3220.mpt_start", "gh3220.mpt_stop"] {
+            assert_eq!(signature(id).unwrap().1, "request");
+        }
         for (id, count) in [("gh-uprotocol", 22), ("gh-rpc", 10)] {
             let all = commands(id, &json!({})).unwrap();
             for denied in [
