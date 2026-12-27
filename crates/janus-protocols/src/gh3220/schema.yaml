@@ -443,7 +443,7 @@ pages:
         note_en: "Requires exclusive factory access."
         controls:
           - {id: "item", widget: "read_only", label: "项目编号", label_en: "Item ID", bind: "item", format: "u8"}
-          - {id: "running", widget: "read_only", label: "运行中", label_en: "Running", bind: "running", format: "bool"}
+          - {id: "running", widget: "read_only", label: "状态", label_en: "Status", bind: "running", format: "bool"}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
   - id: "factory_tools"
     title: "产测流程"
