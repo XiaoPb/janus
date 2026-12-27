@@ -1,0 +1,9 @@
+{
+  "protocol": "gh-rpc",
+  "regs": [[4660, 22136]],
+  "replies": [
+    ["download_config", [25, 2, 25, 1]],
+    ["GH3X_RegsListWriteCmd", [25, 2, 25, 2]],
+    ["download_config", [25, 2, 25, 3]]
+  ]
+}
