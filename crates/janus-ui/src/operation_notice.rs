@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        WindowExt,
+        ActiveTheme as _, WindowExt,
         button::{Button, ButtonVariants as _},
         live_region::LiveRegion,
         notification::{Notification, NotificationDelivery},
@@ -504,28 +504,53 @@ fn show_inner(
     let copy_needed = matches!(notice.key.as_ref(), Some(NoticeKey::Incident(_)))
         || copied.chars().count() > 160
         || terminal_incident(&detail).is_some();
-    let material = crate::theme::glass::Glass::overlay(window);
-    let color = notice.kind.caption_color(t, &material);
-    let header = if material.enabled {
-        rgba(0)
-    } else {
-        rgb(t.background)
+    // Queued notices belong to an app. Direct window notices (for example
+    // RTT validation) have no owner and use the current Kit palette instead.
+    let source = owner.clone();
+    let palette = move |cx: &App| {
+        if let Some(app) = source.as_ref().and_then(|weak| weak.upgrade()) {
+            return app.read(cx).ui_tokens();
+        }
+        let theme = cx.theme();
+        let mut tokens = if !theme.is_dark() {
+            Tokens::LIGHT
+        } else if theme.colors.list == Hsla::from(rgb(Tokens::DARK_GRAY.surface)) {
+            Tokens::DARK_GRAY
+        } else {
+            Tokens::DARK
+        };
+        tokens.accent = u32::from(theme.primary.to_rgb()) >> 8;
+        tokens.accent_soft = u32::from(theme.selection.to_rgb()) >> 8;
+        tokens.line = u32::from(theme.border.to_rgb()) >> 8;
+        tokens
     };
+    let content_palette = palette.clone();
     let mut toast = Notification::new()
         .id1::<OperationToast>(id)
         .delivery(NotificationDelivery::InApp)
         .placement(Anchor::BottomRight)
         .autohide(false)
-        .p_0()
-        .border_color(rgb(t.line))
-        .bg(crate::theme::glass::control::overlay_fill(t, &material))
-        .rounded(if material.enabled {
-            crate::ui::design::glass::GROUP_RADIUS
-        } else {
-            corner::LG
-        })
-        .overflow_hidden()
-        .content(move |_, _, _| {
+        .content(move |toast, window, cx| {
+            let t = content_palette(cx);
+            let material = crate::theme::glass::Glass::overlay(window);
+            let color = kind.caption_color(t, &material);
+            let header = if material.enabled {
+                rgba(0)
+            } else {
+                rgb(t.background)
+            };
+            // Kit invokes the content builder before applying the outer style.
+            // Keep the same entity, scroll position, action and expiry timer.
+            *toast.style() = StyleRefinement::default()
+                .p_0()
+                .border_color(rgb(t.line))
+                .bg(crate::theme::glass::control::overlay_fill(t, &material))
+                .rounded(if material.enabled {
+                    crate::ui::design::glass::GROUP_RADIUS
+                } else {
+                    corner::LG
+                })
+                .overflow_hidden();
             let region = LiveRegion::new(("operation-notice-detail", id), detail.clone());
             div()
                 .id(("operation-notice", id))
@@ -582,11 +607,11 @@ fn show_inner(
             (NoticeAction::RestartUpdate { .. }, true) => "Restart to update",
             (NoticeAction::RestartUpdate { .. }, false) => "重启更新",
         };
-        toast = toast.action(move |_, _, _| {
+        toast = toast.action(move |_, window, cx| {
             let owner = owner.clone();
             let action = action.clone();
-            material
-                .scope(t, 0, || {
+            crate::theme::glass::Glass::overlay(window)
+                .scope(palette(cx), 0, || {
                     regular_button(Button::new(format!("operation-notice-action-{id}")))
                 })
                 .label(label)
@@ -608,10 +633,10 @@ fn show_inner(
         });
     } else if copy_needed {
         let label = if en { "Copy" } else { "复制" };
-        toast = toast.action(move |_, _, _| {
+        toast = toast.action(move |_, window, cx| {
             let copied = copied.clone();
-            material
-                .scope(t, 0, || {
+            crate::theme::glass::Glass::overlay(window)
+                .scope(palette(cx), 0, || {
                     regular_button(Button::new(format!("operation-notice-copy-{id}")))
                 })
                 .label(label)
@@ -1010,6 +1035,34 @@ fn notice_fixture(cx: &mut gpui_kit::TestAppContext) {
         );
     })
     .unwrap();
+    // Keep the existing toast alive across both theme transitions. A new
+    // notification would break its dedup key, action identity and deadline.
+    let original = cx
+        .update_window(handle.into(), |_, w, cx| w.notifications(cx)[0].clone())
+        .unwrap();
+    for mode in [
+        janus_services::ThemeMode::Dark,
+        janus_services::ThemeMode::Light,
+    ] {
+        cx.update_window(handle.into(), |_, _, cx| {
+            owner.update(cx, |app, cx| app.set_theme_mode(mode, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let visible = w.notifications(cx);
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].entity_id(), original.entity_id());
+            let t = owner.read(cx).ui_tokens();
+            let material = crate::theme::glass::Glass::overlay(w);
+            let expected = crate::theme::glass::control::overlay_fill(t, &material);
+            original.update(cx, |toast, _| {
+                assert_eq!(toast.style().background, Some(expected.into()));
+            });
+        })
+        .unwrap();
+    }
     cx.executor().advance_clock(Duration::from_secs(4));
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
