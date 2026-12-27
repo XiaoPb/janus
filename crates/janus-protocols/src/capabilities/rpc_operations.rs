@@ -116,7 +116,13 @@ impl RpcResponse {
         if !self.cmd.is_call() {
             return (self.control(m) == Some(2)).then(|| DecodedReply { value: vec![] });
         }
-        let params = gh_rpc::unpack(self.params(m)?).ok()?;
+        let wire = self.params(m)?;
+        // The firmware emits a bare same-key FIN before measurement data is
+        // available. A zero-length array and a missing response are distinct.
+        if matches!(self.cmd, FactoryGet { .. }) && wire.is_empty() {
+            return Some(DecodedReply { value: Vec::new() });
+        }
+        let params = gh_rpc::unpack(wire).ok()?;
         let [p] = params.as_slice() else { return None };
         if !p.array {
             return None;
@@ -313,6 +319,54 @@ mod tests {
         assert_eq!(f.invoke, invoke);
         assert!(req.matcher.matches(&BinaryMessage::Rpc(f)).is_none());
         req.matcher
+    }
+    #[test]
+    fn factory_empty_fin_is_no_data_not_a_missing_response() {
+        use crate::session::{Session, SessionRegistry, StructuredEvent};
+        let wire = [
+            0xaa, 0x11, 0x0b, 0x9e, 9, 0x46, 0x5f, 0x47, 0x65, 0x74, 0x4d, 0x6f, 0x64, 0x65, 0xf1,
+        ];
+        let Session::Structured(mut decoder) = SessionRegistry::open("gh-rpc", 1, None).unwrap()
+        else {
+            panic!()
+        };
+        let events = decoder.feed(&wire);
+        let [StructuredEvent::Reply(reply)] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        for mode in [4, 8, 16, 32] {
+            let matcher = run(FactoryGet { mode }).matcher;
+            assert_eq!(matcher.matches(reply).map(|r| r.value), Some(Vec::new()));
+            assert_eq!(
+                matcher
+                    .matches(&incoming(c::KEY_F_GET_MODE, &[0x65, 1, 0, 0]))
+                    .unwrap()
+                    .value,
+                [0, 0]
+            );
+            for (key, bytes) in [
+                (c::KEY_GH3X_REGS_READ_CMD, &[][..]),
+                (c::KEY_F_GET_MODE, &[0x65, 0]),
+                (c::KEY_F_GET_MODE, &[0x65, 1, 0]),
+            ] {
+                let f = RpcFrame::command(key.as_bytes(), None, None, bytes).unwrap();
+                assert!(matcher.matches(&BinaryMessage::Rpc(f)).is_none());
+            }
+        }
+        assert!(
+            run(RegRead { addr: 0, count: 1 })
+                .matcher
+                .matches(reply)
+                .is_none()
+        );
+        let mut corrupt = wire;
+        corrupt[14] ^= 1;
+        assert!(
+            !decoder
+                .feed(&corrupt)
+                .iter()
+                .any(|e| matches!(e, StructuredEvent::Reply(_)))
+        );
     }
     #[test]
     fn factory_stop_preview_is_not_a_normal_switch() {
