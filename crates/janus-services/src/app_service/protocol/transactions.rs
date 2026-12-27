@@ -215,10 +215,11 @@ pub(in crate::app_service) struct Transactions {
     invoke: u8,
     pending: Option<Pending>,
     blocked: bool,
-    gh3220_running: Option<u32>,
+    sampling_mask: Option<u32>,
     gh3220_mode: Option<(u8, u32)>,
     factory_active: bool,
     pub(in crate::app_service) factory_reserved: bool,
+    pub(in crate::app_service) factory_rpc_internal: bool,
     factory_item: Option<u8>,
     factory_ready: Option<Instant>,
     rpc_config_count: Option<usize>,
@@ -233,10 +234,13 @@ fn denied() -> Error {
     )
 }
 impl Transactions {
+    pub(in crate::app_service) fn rpc_budget(&self) -> usize {
+        usize::from(u8::MAX - self.invoke)
+    }
     pub(super) fn reset(&mut self) {
         self.cancel();
         self.pending = None;
-        self.gh3220_running = None;
+        self.sampling_mask = None;
         self.gh3220_mode = None;
         self.factory_active = false;
         self.factory_item = None;
@@ -308,7 +312,7 @@ impl Transactions {
             || self.rpc_config_uncertain
             || self.rpc_config_count.is_some()
             || self.factory_active
-            || self.gh3220_running.is_some()
+            || self.sampling_mask.is_some()
             || self.pending.as_ref().is_some_and(|p| {
                 (p.live() || self.blocked)
                     && (p.rpc_config_change.is_some()
@@ -427,10 +431,10 @@ impl Transactions {
                 // both opened and target masks on a successful 0x10.
                 if let Some(mode) = p.mode_change {
                     self.gh3220_mode = Some(mode);
-                    self.gh3220_running = None;
+                    self.sampling_mask = None;
                 }
                 if let Some(next) = p.sampling_change {
-                    self.gh3220_running = next;
+                    self.sampling_mask = next;
                 }
                 if p.factory_stop || p.factory_change.is_some() {
                     self.factory_item = None;
@@ -494,7 +498,7 @@ impl AppService {
         self.protocol_history(binding)
             .ok()?
             .transactions
-            .gh3220_running
+            .sampling_mask
     }
 
     pub fn gh3220_factory_active(&self, binding: StreamBinding) -> bool {
@@ -533,7 +537,7 @@ impl AppService {
         if matches!(command, MptResult) && tx.factory_item.is_none() {
             return Err(denied());
         }
-        if matches!(command, MptEnter | ChipCtrl { .. }) && tx.gh3220_running.is_some() {
+        if matches!(command, MptEnter | ChipCtrl { .. }) && tx.sampling_mask.is_some() {
             return Err(Error::InvalidConfiguration("stop sampling first".into()));
         }
         // Devices can be sampling before the host connects. The device
@@ -584,6 +588,14 @@ impl AppService {
     ) -> Result<Option<Option<usize>>, Error> {
         use GhRpcCommand::*;
         let tx = &self.protocol_history(binding)?.transactions;
+        if matches!(command, StopAll) && !tx.factory_rpc_internal
+            || matches!(command, WorkMode { mode } if !matches!(mode, 0 | 2) || tx.sampling_mask.is_some())
+        {
+            return Err(denied());
+        }
+        if matches!(command, WorkMode { .. }) {
+            self.require_idle_csv(binding.device_id)?;
+        }
         if tx.rpc_config_uncertain {
             return Err(Error::InvalidConfiguration(
                 "configuration transfer did not finish; reconnect the device".into(),
@@ -756,12 +768,21 @@ impl AppService {
             },
             sampling_change: match ticket.gh3220 {
                 Some(Gh3220Command::Start { mask, .. }) => {
-                    Some(Some(tx.gh3220_running.unwrap_or_default() | mask))
+                    Some(Some(tx.sampling_mask.unwrap_or_default() | mask))
                 }
                 Some(Gh3220Command::Stop { mask }) => {
-                    Some(tx.gh3220_running.map(|m| m & !mask).filter(|&m| m != 0))
+                    Some(tx.sampling_mask.map(|m| m & !mask).filter(|&m| m != 0))
                 }
-                _ => None,
+                _ => match &ticket.gh_rpc {
+                    Some(GhRpcCommand::Switch { mask, on: true }) => {
+                        Some(Some(tx.sampling_mask.unwrap_or_default() | *mask))
+                    }
+                    Some(GhRpcCommand::Switch { mask, on: false }) => {
+                        Some(tx.sampling_mask.map(|m| m & !*mask).filter(|&m| m != 0))
+                    }
+                    // A zero-mask STOP ACK does not establish that TEST1 stopped.
+                    _ => None,
+                },
             },
             factory_start: match ticket.gh3220 {
                 Some(Gh3220Command::MptStart { item }) => Some(item),
@@ -1238,6 +1259,8 @@ mod protocol_transaction {
         let (mut app, b, mut peer) = connect("gh-uprotocol");
         for (cmd, op, payload, phase, owned) in [
             (MptEnter, 16, vec![0], Matched, false),
+            (MptStatus, 131, vec![255, 0], Matched, false),
+            (MptStop, 130, vec![1], Rejected, false),
             (MptStart { item: 0 }, 128, vec![42], Rejected, false),
             (MptStart { item: 0 }, 128, vec![0], Matched, true),
             (MptStatus, 131, vec![255, 1], Rejected, true),
@@ -1442,6 +1465,41 @@ mod protocol_transaction {
         assert_eq!(app.devices_stats(next.device_id).unwrap().1, 0);
     }
 
+    #[test]
+    fn factory_rpc_controls_are_rechecked_at_submission() {
+        use GhRpcCommand::*;
+        let (mut app, b, _peer) = connect("gh-rpc");
+        assert!(app.prepare_gh_rpc(b, &StopAll).is_err());
+        assert!(app.prepare_gh_rpc(b, &WorkMode { mode: 1 }).is_err());
+        let tx = &mut app.checked_stream(b).unwrap().history.transactions;
+        tx.factory_rpc_internal = true;
+        let ticket = app.prepare_gh_rpc(b, &StopAll).unwrap();
+        app.checked_stream(b)
+            .unwrap()
+            .history
+            .transactions
+            .factory_rpc_internal = false;
+        assert!(app.submit_typed(ticket).is_err());
+        let ticket = app.prepare_gh_rpc(b, &WorkMode { mode: 2 }).unwrap();
+        app.checked_stream(b)
+            .unwrap()
+            .history
+            .transactions
+            .sampling_mask = Some(64);
+        assert!(app.submit_typed(ticket).is_err());
+        assert!(app.prepare_gh_rpc(b, &WorkMode { mode: 0 }).is_err());
+        assert!(
+            app.prepare_gh_rpc(
+                b,
+                &Switch {
+                    mask: 64,
+                    on: false
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(app.devices_stats(b.device_id).unwrap().1, 0);
+    }
     #[test]
     fn rpc_config_reserves_completion_and_quarantines_an_interrupted_begin() {
         let (mut app, b, _peer) = connect("gh-rpc");
