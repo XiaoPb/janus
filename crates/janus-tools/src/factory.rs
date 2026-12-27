@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod profile;
+
 pub const SCHEMA_VERSION: u16 = 1;
 pub const MAX_CHANNELS: usize = 64;
 pub const MAX_INPUT_BYTES: usize = 128 * 1024;
@@ -86,7 +88,12 @@ impl Threshold {
         }
     }
     fn accepts(self, raw: u16) -> bool {
-        let value = f64::from(raw);
+        self.evaluate(f64::from(raw))
+    }
+    fn evaluate(self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
         match self {
             Self::Lt(v) => value < v,
             Self::Le(v) => value <= v,

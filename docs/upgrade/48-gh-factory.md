@@ -304,3 +304,19 @@ cargo test --locked -p janus-protocols --example factory_replay
 - 修改前在生产编码器运行 mpt_receipts_and_results_follow_item_contract，初始化帧 AA 11 80 01 00 78 的等待应答断言失败。修复后同一用例通过。服务层使用本机 TCP 回环与生产事务，测试拒绝、错项、停止后失效和无回包。超时边界通过指定观察时间验证，未真实等待 10 秒。
 - GH3036 的 ProtocolRecord.rpc 保存原始解码样本，包含可选功能 ID、u32 帧号、原始时间、槽配置、算法、标志和 AGC 字对。版本和代际随 StreamBinding 保留。历史按向量实际分配容量计费，共享样本不改旧波形列序或 CSV。此处没有接入在线收集器或仪表盘。
 - Windows 本地协议库 117 项、服务库 297 项、离线回放 6 项通过。服务库另有 1 项忽略。串口测试 1 项通过，2 项需要显式选择端口，未执行。旧版串口记录不能替代本轮验收。未使用实体设备、未测试其他桌面平台。
+
+## YAML 预检与离线通道判定
+
+指定一份本地配置和期望芯片。此命令不扫描目录、不写设备，也不读取 INI。以下命令中的 $config 指向存放配置的目录。
+
+```powershell
+cargo run --locked -q -p janus-tools --example factory_check -- gh3036 "$config/factory_config_GH3036.yaml"
+cargo run --locked -q -p janus-tools --example factory_check -- gh3220 "$config/factory_config_GH3220.yaml"
+Get-Content -Raw crates/janus-protocols/examples/fixtures/mpt.json |
+  cargo run --locked -q -p janus-protocols --example factory_replay |
+  cargo run --locked -q -p janus-tools --example factory_check -- gh3220 "$config/factory_config_GH3220.yaml" --replay
+```
+
+- 单文件上限 128 KiB。预检输出项目、版本、文件 SHA-256、路径选择、步骤、计算参数及每通道实际规则。拒绝重复键、未知字段、错误型号、越界通道、非法阈值和未覆盖的通道。GH3220 MCU 固件字数固定，App 要求显式禁用 UID。GH3036 走探测路径，fg_over_limit 列出超过当前 FG 返回能力的测项。
+- --replay 只接收完整、未取消的 GH3220 MCU 离线结果。先校验全部项目及字数，再按首个匹配规则判定。stop 在首个失败处停止判定，continue 保留失败并继续。进程成功仅表示完成分析，需查看 thresholds_met、evaluated、planned 和 rows。UID 每个字按高字节在前输出。输入未做来源认证，禁止用作生产放行。
+- 使用 ComBridge config/factory 中的两份 YAML 实测，各解析 6 项。GH3036 的 LPCTR、LPLCTR 各要求 32 通道，超过当前 FG 的 20 字上限。GH3220 的合成回放在第 3 项底噪触发 stop，输出 3/6 和 false，符合该文件阈值。此处只验证参考配置和合成数据，未确认配置适用于具体设备。
