@@ -98,7 +98,7 @@ flowchart TD
 |FG|factory_get|F_GetMode|同 FS，返回 1–20 个 u16，数量仍需按测项复核|
 |独立查询|link_status|get_chip_link_status|kind 为 0，返回 0 匹配、1 不匹配|
 
-未开放的参考命令为 B 位域写、P 低功耗、M 工作模式、TS 时间戳、TM 带偏移时间。B/P/M 有底层编码，TS/TM 仅有目录项。bit_list 未开放。G、Event、F、FW 为接收方向。S 的零掩码全停当前不可用。
+未开放的参考命令为 B 位域写、P 低功耗、M 工作模式、TS 时间戳、TM 带偏移时间。B/P/M 有底层编码，TS/TM 仅有目录项。bit_list 未开放。G、Event、F、FW 为接收方向。M 2 与 S 的零掩码全停可离线回放，未开放在线产测发送。
 
 ### GH3220 · gh-uprotocol
 
@@ -492,6 +492,8 @@ flowchart TD
 ```
 
 [服务状态机](../../crates/janus-services/src/factory_mpt.rs) 由[任务管理器](../../crates/janus-services/src/app_service/factory_jobs.rs)按会话、代际、路由和任务号调度。测试通过本机 TCP 回环连接 Janus 事务层，执行初始化、UID、底噪、环境确认、LPLCTR 和退出。另用指定观察时间覆盖超时、UID 重试、取消与迟到回复。双连接测试验证同设备写入和重绑受限，另一设备独立推进。两项最小任务逐帧核对 10、80、83、81、80、83、81、10，没有配置下载。
+
+六项正常路径另用 `cargo test --locked -p janus-services --lib full_mcu_run_is_command_only` 逐帧比对 AppService 的实际 TCP 输出。对端每次立即返回空闲和已发布结果，共 20 笔，依次为 10 进入、六组 80/83/81、10 退出。确认第 5 项完成后只接受一次环境确认，六项结果字数依次为 1、16、4、24、24、24，退出后没有额外字节。出现忙、未发布、重试或取消时命令数会变化。全程不需要寄存器文件。
 
 复核 ComBridge 的四份 GH3220 测试 INI 时使用了切换为 App 且关闭 UID 的临时 YAML。底噪、PPG Noise、LPCTR、LPLCTR 分别取到 48、107、96、90 对，拆批为 48、50+50+7、50+46、50+40。GH3036 仅使用合成 Register_List 验证。本轮未向硬件发送配置。
 

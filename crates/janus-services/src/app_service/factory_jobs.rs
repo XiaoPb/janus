@@ -260,6 +260,74 @@ tests:
         assert!(!app.factory_busy())
     }
     #[test]
+    fn full_mcu_run_is_command_only_through_environment_and_exit() {
+        let yaml = [
+            PLAN,
+            br#"
+  base_noise: {enabled: true, mode: 4, global_threshold: {value: 2}}
+  ppg_noise: {enabled: true, mode: 8, global_threshold: {value: 2}}
+  lpctr: {enabled: true, mode: 16, global_threshold: {value: 2}}
+  lplctr: {enabled: true, mode: 32, global_threshold: {value: 2}}
+"#,
+        ]
+        .concat();
+        let mut app = AppService::new();
+        let (binding, mut peer) = connect(&mut app);
+        let owner = app.start_factory_mcu(binding, &yaml).unwrap();
+        assert!(!app.confirm_factory_environment(&owner));
+        let worker = thread::spawn(move || {
+            let mut exchange = |op, arg, reply: &[u8]| {
+                let mut frame = [0; 6];
+                peer.read_exact(&mut frame).unwrap();
+                assert_eq!(
+                    frame.to_vec(),
+                    janus_protocols::gh3220::encode_command(op, &[arg]).unwrap()
+                );
+                peer.write_all(&janus_protocols::gh3220::encode_command(op, reply).unwrap())
+                    .unwrap();
+            };
+            exchange(0x10, 7, &[0]);
+            for (item, n) in [1u8, 16, 4, 24, 24, 24].into_iter().enumerate() {
+                exchange(0x80, item as u8, &[0]);
+                exchange(0x83, 0, &[0xff, 0]);
+                let mut result = vec![item as u8, n];
+                result.extend([1, 0].repeat(n.into()));
+                exchange(0x81, 0, &result);
+            }
+            exchange(0x10, 3, &[0]);
+            peer
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut gates = 0;
+        while app.factory_run(&owner).unwrap().phase() != Phase::Finished {
+            assert!(Instant::now() < until);
+            app.pump();
+            let run = app.factory_run(&owner).unwrap();
+            if run.phase() == Phase::Environment {
+                assert_eq!(run.rows().len(), 5);
+                assert!(app.confirm_factory_environment(&owner));
+                assert!(!app.confirm_factory_environment(&owner));
+                gates += 1;
+            }
+            thread::sleep(Duration::from_millis(3));
+        }
+        let mut peer = worker.join().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let run = app.factory_run(&owner).unwrap();
+        assert_eq!(gates, 1);
+        assert_eq!(
+            run.rows().iter().map(|r| r.words.len()).collect::<Vec<_>>(),
+            [1, 16, 4, 24, 24, 24]
+        );
+        assert_eq!(run.recovery(), Recovery::Confirmed);
+        assert_eq!(run.fault(), None);
+        assert!(app.automation_ready(owner.session));
+    }
+    #[test]
     fn mcu_sends_only_mpt_commands_and_releases_after_exit() {
         let mut app = AppService::new();
         let (binding, mut peer) = connect(&mut app);
