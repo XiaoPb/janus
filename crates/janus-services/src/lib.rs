@@ -3,7 +3,7 @@
 //! [`AppService`] owns live state. [`AppFacade`] exposes isolated protocol previews.
 
 mod app_service;
-pub use app_service::dashboard;
+pub use app_service::{FactoryTask, dashboard};
 pub use app_service::{LuaConnections, LuaProfile, LuaTcpListeners, LuaTcpPeer};
 pub use app_service::{
     PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetMethod, RttResetPreview,
@@ -22,6 +22,7 @@ mod lua_transport;
 pub use lua_transport::LuaMqttRxSubscription;
 pub mod factory_files;
 pub mod factory_mpt;
+pub mod factory_rpc;
 mod modbus_simulator;
 pub mod mqtt;
 mod plot_pipeline;

@@ -69,6 +69,9 @@ impl AppService {
     ) -> Result<(), Error> {
         if let Some(key) = self.session_key(binding.device_id) {
             self.reject_lua_typed(key)?;
+            if self.factory_jobs.owns(key) {
+                return Err(Error::Operation("factory session reserved".into()));
+            }
             if self.rtt_reset_admitted_for(key) {
                 return Err(Error::Operation("RTT reset is closing this session".into()));
             }

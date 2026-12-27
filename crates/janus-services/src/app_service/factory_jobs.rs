@@ -4,11 +4,71 @@ use crate::{
     SessionKey,
     factory_mpt::{Owner, Phase, Recovery, Run},
 };
+use crate::{
+    factory::registers::Table,
+    factory_mpt::{Fault, Row},
+    factory_rpc,
+};
 use std::collections::VecDeque;
+
+pub enum FactoryTask {
+    Mpt(Run),
+    Rpc(factory_rpc::Run),
+}
+impl FactoryTask {
+    pub fn phase(&self) -> Phase {
+        match self {
+            Self::Mpt(r) => r.phase(),
+            Self::Rpc(r) => r.ui_phase(),
+        }
+    }
+    pub fn recovery(&self) -> Recovery {
+        match self {
+            Self::Mpt(r) => r.recovery(),
+            Self::Rpc(r) => r.recovery(),
+        }
+    }
+    pub fn fault(&self) -> Option<Fault> {
+        match self {
+            Self::Mpt(r) => r.fault(),
+            Self::Rpc(r) => r.fault(),
+        }
+    }
+    pub fn rows(&self) -> &[Row] {
+        match self {
+            Self::Mpt(r) => r.rows(),
+            Self::Rpc(r) => r.rows(),
+        }
+    }
+    pub fn engineering_report(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Mpt(r) => r.engineering_report(),
+            Self::Rpc(r) => r.engineering_report(),
+        }
+    }
+    fn disconnect(&mut self, o: &Owner, now: u64) {
+        match self {
+            Self::Mpt(r) => r.disconnect(o, now),
+            Self::Rpc(r) => r.disconnect(o, now),
+        }
+    }
+    fn cancel(&mut self, o: &Owner, now: u64) {
+        match self {
+            Self::Mpt(r) => r.cancel(o, now),
+            Self::Rpc(r) => r.cancel(o, now),
+        }
+    }
+    fn confirm(&mut self, o: &Owner, now: u64) -> bool {
+        match self {
+            Self::Mpt(r) => r.confirm(o, now),
+            Self::Rpc(r) => r.confirm(o, now),
+        }
+    }
+}
 
 struct Job {
     owner: Owner,
-    run: Run,
+    run: FactoryTask,
     started: Instant,
 }
 impl Job {
@@ -51,9 +111,30 @@ impl AppService {
         binding: StreamBinding,
         yaml: &[u8],
     ) -> Result<Owner, Error> {
+        self.reserve_factory(binding, yaml, None)
+    }
+    pub fn start_factory_rpc(
+        &mut self,
+        binding: StreamBinding,
+        yaml: &[u8],
+        tables: &[Table],
+    ) -> Result<Owner, Error> {
+        self.reserve_factory(binding, yaml, Some(tables))
+    }
+    fn reserve_factory(
+        &mut self,
+        binding: StreamBinding,
+        yaml: &[u8],
+        rpc: Option<&[Table]>,
+    ) -> Result<Owner, Error> {
         let busy = || Error::Operation("factory session unavailable".into());
         let session = self.session_key(binding.device_id).ok_or_else(busy)?;
-        if !self.can_prepare_gh3220(binding)
+        let compatible = if rpc.is_some() {
+            self.can_prepare_gh_rpc(binding)
+        } else {
+            self.can_prepare_gh3220(binding)
+        };
+        if !compatible
             || !self.automation_ready(session)
             || self.automation.active(session)
             || self.lua_owns_session(session)
@@ -69,10 +150,60 @@ impl AppService {
             route: self.protocol_route(binding)?,
             run_id,
         };
-        let run = Run::new(owner.clone(), yaml).map_err(Error::InvalidConfiguration)?;
-        // Check the production profile and the previous mode's settling guard
-        // before reserving. No command is submitted during preflight.
-        self.prepare_gh3220(binding, &crate::Gh3220Command::MptEnter)?;
+        self.require_idle_csv(binding.device_id)?;
+        let run = if let Some(tables) = rpc {
+            let run = factory_rpc::Run::new(owner.clone(), yaml, tables)
+                .map_err(Error::InvalidConfiguration)?;
+            let profile = self.bound_profile(binding)?;
+            // Validate the whole command set and invoke budget before M2, even
+            // on a custom binding that omits later capabilities.
+            use crate::GhRpcCommand::*;
+            for cmd in [
+                WorkMode { mode: 2 },
+                StopAll,
+                FactorySet { mode: 1 },
+                FactoryGet { mode: 1 },
+                WorkMode { mode: 0 },
+            ] {
+                janus_protocols::capabilities::preview_gh_rpc(&profile, &cmd, 1)
+                    .map_err(Error::InvalidConfiguration)?;
+            }
+            for table in tables {
+                for cmd in [
+                    DownloadBegin,
+                    DownloadEnd,
+                    Switch { mask: 64, on: true },
+                    Switch {
+                        mask: 64,
+                        on: false,
+                    },
+                ]
+                .into_iter()
+                .chain(table.batches().map(|batch| RegList {
+                    regs: batch.to_vec(),
+                })) {
+                    janus_protocols::capabilities::preview_gh_rpc(&profile, &cmd, 1)
+                        .map_err(Error::InvalidConfiguration)?;
+                }
+            }
+            if self
+                .checked_stream(binding)?
+                .history
+                .transactions
+                .rpc_budget()
+                < run.required_invokes()
+            {
+                return Err(Error::Operation(
+                    "insufficient RPC invokes; reconnect".into(),
+                ));
+            }
+            self.prepare_gh_rpc(binding, &WorkMode { mode: 2 })?;
+            FactoryTask::Rpc(run)
+        } else {
+            let run = Run::new(owner.clone(), yaml).map_err(Error::InvalidConfiguration)?;
+            self.prepare_gh3220(binding, &crate::Gh3220Command::MptEnter)?;
+            FactoryTask::Mpt(run)
+        };
         let h = &mut self.checked_stream(binding)?.history;
         if h.transactions.blocks_reset()
             || h.transactions.busy()
@@ -94,6 +225,18 @@ impl AppService {
         Ok(owner)
     }
     pub fn factory_run(&self, owner: &Owner) -> Option<&Run> {
+        match self.factory_task(owner)? {
+            FactoryTask::Mpt(r) => Some(r),
+            _ => None,
+        }
+    }
+    pub fn factory_rpc_run(&self, owner: &Owner) -> Option<&factory_rpc::Run> {
+        match self.factory_task(owner)? {
+            FactoryTask::Rpc(r) => Some(r),
+            _ => None,
+        }
+    }
+    pub fn factory_task(&self, owner: &Owner) -> Option<&FactoryTask> {
         self.factory_jobs
             .active
             .get(&owner.session)
@@ -144,32 +287,31 @@ impl AppService {
             let owner = &job.owner;
             let b = owner.binding;
             if self.session_key(b.device_id) != Some(key)
-                || !self.can_prepare_gh3220(b)
+                || !(self.can_prepare_gh3220(b) || self.can_prepare_gh_rpc(b))
                 || self.protocol_route(b).ok().as_ref() != Some(&owner.route)
             {
                 job.run.disconnect(owner, job.elapsed())
             } else {
-                if let Some(status) = self.typed_status(b) {
-                    job.run.observe(owner, job.elapsed(), &status)
-                }
-                job.run.poll(owner, job.elapsed(), |command| {
-                    // The exclusive &mut AppService borrow prevents interleaving;
-                    // restore the reservation even when preparation or enqueue fails.
-                    let tx = &mut self.checked_stream(b).ok()?.history.transactions;
-                    if !tx.factory_reserved {
-                        return None;
+                let now = job.elapsed();
+                let status = self.typed_status(b);
+                match &mut job.run {
+                    FactoryTask::Mpt(run) => {
+                        if let Some(status) = status {
+                            run.observe(owner, now, &status)
+                        }
+                        run.poll(owner, now, |cmd| {
+                            self.submit_factory(b, false, |app| app.prepare_gh3220(b, cmd))
+                        });
                     }
-                    tx.factory_reserved = false;
-                    let sent = self
-                        .prepare_gh3220(b, command)
-                        .and_then(|ticket| self.submit_typed(ticket));
-                    self.checked_stream(b)
-                        .ok()?
-                        .history
-                        .transactions
-                        .factory_reserved = true;
-                    sent.ok()
-                });
+                    FactoryTask::Rpc(run) => {
+                        if let Some(status) = status {
+                            run.observe(owner, now, &status)
+                        }
+                        run.poll(owner, now, |cmd| {
+                            self.submit_factory(b, true, |app| app.prepare_gh_rpc(b, cmd))
+                        });
+                    }
+                }
             }
             if job.run.phase() == Phase::Finished {
                 if job.run.recovery() != Recovery::Unknown
@@ -183,6 +325,25 @@ impl AppService {
                 self.factory_jobs.active.insert(key, job);
             }
         }
+    }
+    fn submit_factory(
+        &mut self,
+        b: StreamBinding,
+        rpc: bool,
+        prepare: impl FnOnce(&mut Self) -> Result<TypedPreview, Error>,
+    ) -> Option<u64> {
+        // Exclusive borrow: no outside ticket can enter during this call.
+        let tx = &mut self.checked_stream(b).ok()?.history.transactions;
+        if !tx.factory_reserved {
+            return None;
+        }
+        tx.factory_reserved = false;
+        tx.factory_rpc_internal = rpc;
+        let sent = prepare(self).and_then(|ticket| self.submit_typed(ticket));
+        let tx = &mut self.checked_stream(b).ok()?.history.transactions;
+        tx.factory_reserved = true;
+        tx.factory_rpc_internal = false;
+        sent.ok()
     }
 }
 #[cfg(test)]
@@ -222,6 +383,38 @@ tests:
             thread::sleep(Duration::from_millis(3))
         }
         app.pump()
+    }
+    #[test]
+    fn rpc_job_preflight_reserves_only_the_selected_binding() {
+        let mut app = AppService::new();
+        let (b, mut peer) = connect(&mut app);
+        let b = app.bind_protocol(b, "gh-rpc", 1, None).unwrap();
+        let yaml = std::str::from_utf8(PLAN)
+            .unwrap()
+            .replace("gh3220", "gh3036")
+            .replace("mcu", "probe");
+        assert!(app.start_factory_mcu(b, PLAN).is_err());
+        assert!(app.start_factory_rpc(b, PLAN, &[]).is_err());
+        let owner = app.start_factory_rpc(b, yaml.as_bytes(), &[]).unwrap();
+        assert!(app.factory_run(&owner).is_none());
+        assert!(app.factory_rpc_run(&owner).is_some());
+        assert!(app.send(b.device_id, b"external").is_err());
+        assert!(
+            app.start_protocol_csv(b, &std::env::temp_dir(), &[6])
+                .is_err()
+        );
+        assert!(app.cancel_factory(&owner));
+        app.pump();
+        assert_eq!(
+            app.factory_task(&owner).unwrap().fault(),
+            Some(Fault::Cancelled)
+        );
+        assert!(app.automation_ready(owner.session));
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
     #[test]
     fn simultaneous_sessions_exclude_external_writes_and_stale_owners() {
