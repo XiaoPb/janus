@@ -6,8 +6,8 @@
 
 |使用场景|今天可做的事|仍需验证|
 |---|---|---|
-|GH3036|协议页或 Lua 单条命令、寄存器表预检、离线 D/L/D 回放|在线探测、全停、eFuse、自动任务和计算|
-|GH3220|协议页或 Lua 单步 MPT、工具箱合成演练、离线 MCU 回放判定与 CSV、工程构建的 MCU 任务|固件 ACK、A1 端序、正式自动任务和 App 计算|
+|GH3036|协议页或 Lua 单条命令、寄存器表预检、离线 D/L/D 回放、App 单项 RX 计算|在线探测、全停、eFuse、自动任务和真机比对|
+|GH3220|协议页或 Lua 单步 MPT、工具箱合成演练、离线 MCU 回放判定与 CSV、工程构建的 MCU 任务、App 单项 RX 计算|固件 ACK、A1 端序、正式自动任务和真机比对|
 |两者共用|协议页 YAML 预检、波形与数据录制、服务层共享读取|可组合仪表盘界面、正式归档、真机一致性|
 
 ## 选配置与运行
@@ -353,6 +353,37 @@ Get-Content -Raw crates/janus-protocols/examples/fixtures/mpt.json |
 - 单文件上限 128 KiB。预检输出项目、版本、文件 SHA-256、路径选择、步骤、计算参数及每通道实际规则。拒绝重复键、未知字段、错误型号、越界通道、非法阈值和未覆盖的通道。GH3220 MCU 固件字数固定，App 要求显式禁用 UID。GH3036 走探测路径，fg_over_limit 列出超过当前 FG 返回能力的测项。
 - --replay 只接收完整、未取消的 GH3220 MCU 离线结果。先校验全部项目及字数，再按首个匹配规则判定。stop 在首个失败处停止判定，continue 保留失败并继续。进程成功仅表示完成分析，需查看 thresholds_met、evaluated、planned 和 rows。UID 每个字按高字节在前输出。输入未做来源认证，禁止用作生产放行。
 - 使用 ComBridge config/factory 中的两份 YAML 实测，各解析 6 项。GH3036 的 LPCTR、LPLCTR 各要求 32 通道，超过当前 FG 的 20 字上限。GH3220 的合成回放在第 3 项底噪触发 stop，输出 3/6 和 false，符合该文件阈值。此处只验证参考配置和合成数据，未确认配置适用于具体设备。
+
+### App 单项原始 RX 离线计算
+
+每次只输入一个已分离测项的二进制 RX 文件，不能混入 TX、文本十六进制或其他测项。支持已启用的 `base_noise`、`ppg_noise`、`lpctr`、`lplctr`。GH3036 由调用者确认采样来自 App 分支。GH3220 要使用 App YAML，MCU 无需此步骤。
+
+```sh
+cargo run --locked -q -p janus-tools --example factory_check -- gh3036 project.yaml --samples base_noise noise.bin
+cargo run --locked -q -p janus-tools --example factory_check -- gh3220 app.yaml --samples lpctr ctr.bin
+```
+
+```mermaid
+flowchart TD
+  A[单项 RX 最多 8 MiB] --> B{生产协议解码器}
+  B -->|GH3036| C[仅 TEST1 ID 6，最近 16 帧按帧号和时间戳去重]
+  B -->|GH3220 App| D[仅功能 0，按原通道索引取 raw 和 algo]
+  B -->|诊断或残帧| X[拒绝分析]
+  C --> E[按帧号回绕检查断点，保留缺测位置]
+  D --> E
+  E --> F{满足跳过量、最少帧数及连续性要求}
+  F -->|否| X
+  F -->|是| G{测项}
+  G -->|噪声| H[完整 RAW 预热及高通滤波，取末段总体标准差]
+  G -->|CTR| I[末段平均 IPD，缺失时按 RAW 和增益换算，再除以 LED 电流]
+  H --> J[逐通道应用 YAML 规则，列出无效原因]
+  I --> J
+  J --> K[输出 offline JSON 和配置摘要]
+```
+
+- 窗口上限 10 万帧、100 万通道单元。默认取末 100 帧，噪声默认先积累 200 帧。要求连续时末段必须连续，断点计入 gaps。噪声按默认 100 Hz 或指定采样率做七阶 0.5 Hz 高通。
+- CTR 优先使用完整 IPD 序列，pA 转 nA。回退 RAW 时 GH3220 扣除 8388608，GH3036 偏移为零。GH3036 优先用末帧 AGC 电流，缺失才使用 YAML。GH3220 需要已标定的 led_current_ma，不能用相对驱动码代替。缺增益、缺 RAW 或无有效电流时检查 invalid，不能补零。
+- 噪声按 uV、CTR 按 nA/mA 准备阈值。unit 仅为配置标签，不执行换算。该路径验证解码与运算，无法证明寄存器生效、光环境正确或整机合格。
 
 ### 离线 CSV 与正式归档的边界
 
