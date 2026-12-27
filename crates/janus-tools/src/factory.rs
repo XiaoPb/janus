@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod profile;
+pub mod registers;
 
 pub const SCHEMA_VERSION: u16 = 1;
 pub const MAX_CHANNELS: usize = 64;

@@ -21,7 +21,8 @@ fn read(source: impl Read) -> Result<Vec<u8>, String> {
 }
 fn main() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "factory_check gh3036|gh3220 CONFIG.yaml [--replay|--replay-csv]";
+    let usage =
+        "factory_check gh3036|gh3220 CONFIG.yaml [--register-dir DIR|--replay|--replay-csv]";
     let chip = match args.first().and_then(|s| s.to_str()) {
         Some("gh3036") => Chip::Gh3036,
         Some("gh3220") => Chip::Gh3220,
@@ -33,6 +34,11 @@ fn main() -> Result<(), String> {
     }
     let profile = Profile::parse(&read(file)?, chip)?;
     let report = match &args[2..] {
+        [flag, dir] if flag == "--register-dir" => {
+            let tables =
+                janus_tools::factory::registers::load(&profile, std::path::Path::new(dir))?;
+            serde_json::json!({"source":"configuration","chip":chip,"pathway":profile.pathway,"tables":tables})
+        }
         [flag] if flag == "--replay-csv" => {
             use std::io::Write;
             let csv = profile.replay_csv(&read(io::stdin())?)?;
