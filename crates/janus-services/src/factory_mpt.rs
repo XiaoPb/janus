@@ -25,7 +25,8 @@ pub enum Phase {
     Settling,
     Finished,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Fault {
     Cancelled,
     Disconnected,
@@ -39,14 +40,15 @@ pub enum Fault {
     EmptyUid,
     Threshold,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Recovery {
     NotEntered,
     Required,
     Unknown,
     Confirmed,
 }
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Row {
     pub item: Item,
     pub words: Vec<u16>,
@@ -57,6 +59,7 @@ pub struct Row {
 }
 #[derive(Debug)]
 pub struct Run {
+    started_unix_ms: u64,
     owner: Owner,
     profile: Profile,
     phase: Phase,
@@ -84,6 +87,7 @@ impl Run {
             return Err("a GH3220 MCU binding and route are required".into());
         }
         Ok(Self {
+            started_unix_ms: janus_core::time::unix_now_ms(),
             owner,
             profile,
             phase: Phase::Enter,
@@ -123,6 +127,26 @@ impl Run {
     }
     pub fn profile(&self) -> &Profile {
         &self.profile
+    }
+    /// Snapshot of this run only. No endpoint, credentials or production verdict.
+    pub fn engineering_report(&self) -> Option<Vec<u8>> {
+        if self.phase != Phase::Finished {
+            return None;
+        }
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "source": "engineering_mpt",
+            "run_id": self.owner.run_id,
+            "started_unix_ms": self.started_unix_ms,
+            "elapsed_ms": self.now,
+            "profile": self.profile,
+            "rows": self.rows,
+            "fault": self.fault(),
+            "recovery": self.recovery,
+            "cleanup_error": self.cleanup_error,
+            "last_rejection": self.last_rejection,
+        }))
+        .ok()
     }
     fn item(&self) -> u8 {
         self.profile.steps[self.index].mode.trailing_zeros() as u8
@@ -516,6 +540,13 @@ tests:
         assert_eq!(r.rows()[2].fault, Some(Fault::Threshold));
         assert_eq!(r.fault(), Some(Fault::Threshold));
         assert_eq!(r.recovery(), Recovery::Confirmed);
+        let report: serde_json::Value =
+            serde_json::from_slice(&r.engineering_report().unwrap()).unwrap();
+        assert_eq!(report["source"], "engineering_mpt");
+        assert_eq!(report["rows"][2]["fault"], "threshold");
+        assert_eq!(report["recovery"], "confirmed");
+        assert_eq!(report["profile"]["sha256"], r.profile().sha256);
+        assert!(report.get("route").is_none());
     }
     #[test]
     fn cancel_pending_start_waits_for_ack_then_stops_once() {
@@ -542,6 +573,7 @@ tests:
     #[test]
     fn rejected_start_exits_but_lost_exit_does_not_claim_recovery() {
         let (_app, _peer, o, mut r) = setup();
+        assert!(r.engineering_report().is_none());
         exchange(&mut r, &o, 0, Cmd::MptEnter, vec![0]);
         r.poll(&o, 300, |_| Some(8));
         let mut s = reply(&Cmd::MptStart { item: 0 }, 8, vec![55]);
@@ -558,6 +590,13 @@ tests:
         assert_eq!(r.fault(), Some(Fault::Rejected));
         assert_eq!(r.cleanup_error(), Some(Fault::Disconnected));
         assert_eq!(r.recovery(), Recovery::Unknown);
+        let report: serde_json::Value =
+            serde_json::from_slice(&r.engineering_report().unwrap()).unwrap();
+        assert_eq!(report["fault"], "rejected");
+        assert_eq!(report["last_rejection"][0], 55);
+        assert_eq!(report["cleanup_error"], "disconnected");
+        assert_eq!(report["recovery"], "unknown");
+        assert_eq!(report["rows"].as_array().unwrap().len(), 0);
     }
     #[test]
     fn expired_requests_cannot_trigger_recovery_writes() {
