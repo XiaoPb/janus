@@ -151,6 +151,21 @@ pub fn preview_gh_rpc(
     cmd: &GhRpcCommand,
     invoke: u8,
 ) -> Result<TypedRequest, String> {
+    encode_rpc(profile, cmd, invoke, false)
+}
+impl GhRpcCommand {
+    /// Dedicated reference-frame preview only. No executable command variant
+    /// is admitted to the session, UI or automation dispatchers.
+    pub fn preview_factory_stop_all(profile: &Profile, invoke: u8) -> Result<TypedRequest, String> {
+        encode_rpc(profile, &Switch { mask: 0, on: false }, invoke, true)
+    }
+}
+fn encode_rpc(
+    profile: &Profile,
+    cmd: &GhRpcCommand,
+    invoke: u8,
+    factory_stop: bool,
+) -> Result<TypedRequest, String> {
     if profile.chip != Chip::Gh3036 || profile.protocol != profile.chip.protocol() {
         return Err("wrong RPC profile".into());
     }
@@ -216,6 +231,9 @@ pub fn preview_gh_rpc(
             ctrl: ctrl @ (0xc0 | 0xc2..=0xc4),
         } => (c::FMT_GH3X_CHIP_CTRL, vec![ctrl]),
         WorkMode { mode: mode @ 0..=2 } => (c::FMT_GH_SET_WORK_MODE_CMD, vec![mode]),
+        Switch { mask: 0, on: false } if factory_stop => {
+            (c::FMT_GH3X_SW_FUNCTION_CMD, vec![0, 0, 0, 0, 1])
+        }
         Switch { mask, on } if valid(mask) => {
             let mut v = mask.to_le_bytes().to_vec();
             v.push(u8::from(!on));
@@ -295,6 +313,36 @@ mod tests {
         assert_eq!(f.invoke, invoke);
         assert!(req.matcher.matches(&BinaryMessage::Rpc(f)).is_none());
         req.matcher
+    }
+    #[test]
+    fn factory_stop_preview_is_not_a_normal_switch() {
+        let p = builtin("gh-rpc").unwrap();
+        for on in [true, false] {
+            assert!(preview_gh_rpc(&p, &Switch { mask: 0, on }, 7).is_err());
+        }
+        assert!(GhRpcCommand::preview_factory_stop_all(&p, 0).is_err());
+        let request = GhRpcCommand::preview_factory_stop_all(&p, 7).unwrap();
+        let f = crate::rpc::RpcDecoder::default()
+            .feed(&request.bytes)
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.invoke, Some(7));
+        assert_eq!(f.params, [0x29, 0, 0, 0, 0, 0x59, 1]);
+        let key = "GH3X_SwFunctionCmd";
+        assert!(
+            request
+                .matcher
+                .matches(&incoming(key, &[25, 2, 25, 7]))
+                .is_some()
+        );
+        assert!(
+            request
+                .matcher
+                .matches(&incoming(key, &[25, 2, 25, 6]))
+                .is_none()
+        );
+        check(WorkMode { mode: 2 }, &[0x59, 2], Some(7));
     }
     #[test]
     fn call_replies_are_strict_arrays() {
