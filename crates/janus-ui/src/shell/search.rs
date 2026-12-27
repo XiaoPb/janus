@@ -1,7 +1,7 @@
 //! The single title-bar input owns search. Only matching results float below it.
 use super::*;
 use crate::ui::{
-    design::{control, shell, space},
+    design::{control, glass::CONTROL_RADIUS, shell, space},
     regular_input,
 };
 use gpui_kit::base::FocusTrapElement as _;
@@ -326,17 +326,17 @@ impl JanusApp {
             .when(glass.enabled, |el| {
                 glass
                     .style(el, tokens, crate::theme::glass::Layer::Input)
-                    .rounded(px(8.))
+                    .rounded(CONTROL_RADIUS)
                     .border_1()
                     .border_color(if selected {
                         rgb(tokens.accent)
                     } else {
-                        gpui_kit::rgba((tokens.control_border() << 8) | 160)
+                        rgb(tokens.control_border())
                     })
                     .children(glass.edge_layer(
                         tokens,
                         crate::theme::glass::Layer::Input,
-                        px(8.),
+                        CONTROL_RADIUS,
                         0.85,
                     ))
             })
