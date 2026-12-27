@@ -190,7 +190,14 @@ impl History {
             }
             fields.push((name, value));
         }
-        self.push_record(route, time_ms, fields, vec![], Some(gh), metadata);
+        self.push_record(
+            route,
+            time_ms,
+            fields,
+            vec![],
+            Some(SampleSource::Gh(gh)),
+            metadata,
+        );
     }
 }
 

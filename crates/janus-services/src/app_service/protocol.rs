@@ -129,6 +129,9 @@ impl MessageProtocol {
 
 #[derive(Clone, Debug)]
 pub struct ProtocolRecord {
+    /// Unprojected G record. The surrounding StreamBinding supplies the codec
+    /// version and generation. An absent function ID is never inferred.
+    pub rpc: Option<Arc<janus_protocols::gh_rpc::Sample>>,
     pub gh: Option<GhFrame>,
     /// Packed AGC words and FIFO IDs are not waveform samples.
     pub metadata: Vec<(String, f64)>,
@@ -142,6 +145,17 @@ pub struct ProtocolRecord {
 impl ProtocolRecord {
     fn cost(&self) -> usize {
         size_of::<Self>()
+            + self.rpc.as_deref().map_or(0, |s| {
+                size_of_val(s)
+                    + 2 * size_of::<usize>()
+                    + (s.rawdata.capacity()
+                        + s.ipd_pa.capacity()
+                        + s.gs.capacity()
+                        + s.algo.capacity())
+                        * size_of::<i32>()
+                    + s.flags.capacity() * size_of::<u32>()
+                    + s.agc_info.capacity() * size_of::<(u32, u32)>()
+            })
             + 2 * size_of::<usize>()
             + size_of::<Arc<Self>>()
             + self.route.capacity()
@@ -290,7 +304,7 @@ impl History {
         time_ms: u64,
         fields: Vec<(String, f64)>,
         text: Vec<(String, String)>,
-        gh: Option<GhFrame>,
+        source: Option<SampleSource>,
         metadata: Vec<(String, f64)>,
     ) {
         const LIMIT: usize = 1 << 20;
@@ -299,7 +313,14 @@ impl History {
         self.stats.metadata_fields += metadata.len() as u64;
         let row = ProtocolRecord {
             metadata,
-            gh,
+            gh: match &source {
+                Some(SampleSource::Gh(frame)) => Some(*frame),
+                _ => None,
+            },
+            rpc: match source {
+                Some(SampleSource::Rpc(sample)) => Some(sample),
+                _ => None,
+            },
             seq: self.stats.records,
             time_ms,
             route: route.into(),
@@ -368,7 +389,14 @@ impl History {
                 } else {
                     self.rpc_mixed = true;
                 }
-                self.record(route, time_ms, fields, vec![])
+                self.push_record(
+                    route,
+                    time_ms,
+                    fields,
+                    vec![],
+                    Some(SampleSource::Rpc(Arc::new(sample))),
+                    vec![],
+                )
             }
             StructuredEvent::Record(fields) => self.record(route, time_ms, fields, vec![]),
             StructuredEvent::Line { fields, text } => self.record(route, time_ms, fields, text),
@@ -624,9 +652,48 @@ impl AppService {
     }
 }
 
+enum SampleSource {
+    Gh(GhFrame),
+    Rpc(Arc<janus_protocols::gh_rpc::Sample>),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rpc_identity_and_native_values_survive_projection() {
+        let mut h = History::default();
+        for (id, frame_cnt) in [(Some(6), u32::MAX), (Some(2), 8), (None, 1), (Some(6), 0)] {
+            let sample = janus_protocols::gh_rpc::Sample {
+                id,
+                frame_cnt,
+                timestamp: Some(u64::MAX),
+                slot_cfg: Some(42),
+                rawdata: vec![-3],
+                algo: vec![i32::MIN],
+                flags: vec![u32::MAX],
+                agc_info: vec![(123, u32::MAX)],
+                ..Default::default()
+            };
+            h.event("rx", 1, StructuredEvent::RpcSample(sample.clone()));
+            let row = h.rows.back().unwrap();
+            assert_eq!(row.rpc.as_deref(), Some(&sample));
+            assert_eq!(row.fields, sample.fields());
+            assert!(row.gh.is_none());
+        }
+        assert_eq!(h.used, h.rows.iter().map(|r| r.cost()).sum::<usize>());
+        assert_eq!(h.rows.back().unwrap().seq, 4);
+        h.clear();
+        assert!(h.rows.is_empty());
+        assert_eq!(h.used, 0);
+        let sample = janus_protocols::gh_rpc::Sample {
+            algo: Vec::with_capacity(1 << 19),
+            ..Default::default()
+        };
+        h.event("rx", 2, StructuredEvent::RpcSample(sample));
+        assert_eq!(h.stats.dropped, 1);
+        assert!(h.rows.is_empty());
+    }
     #[test]
     fn gh_function_info_stays_out_of_rows_and_clears_with_binding() {
         let mut h = History::default();

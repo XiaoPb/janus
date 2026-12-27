@@ -59,6 +59,7 @@ fn fixture(function_id: u8, n: usize, ordinal: u64) -> (GhGroup, GhBatch) {
         cursor: ordinal,
     };
     let row = ProtocolRecord {
+        rpc: None,
         seq: ordinal,
         metadata: g
             .agc_fields

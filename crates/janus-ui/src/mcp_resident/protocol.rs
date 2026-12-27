@@ -446,6 +446,7 @@ impl MqttDecoder {
             }
             self.latest = self.latest.saturating_add(1);
             self.records.push_back(record(&ProtocolRecord {
+                rpc: None,
                 gh: None,
                 metadata: Vec::new(),
                 seq: self.latest,

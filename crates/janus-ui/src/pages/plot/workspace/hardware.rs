@@ -1050,6 +1050,7 @@ mod tests {
             stale: false,
         };
         let row = |seq, peer: &str, route: String| janus_services::ProtocolRecord {
+            rpc: None,
             gh: None,
             metadata: vec![],
             seq,
@@ -1123,6 +1124,7 @@ mod tests {
             cursor,
             dropped,
             records: vec![janus_services::ProtocolRecord {
+                rpc: None,
                 gh: None,
                 metadata: vec![],
                 seq: cursor,
