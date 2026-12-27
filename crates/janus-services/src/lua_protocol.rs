@@ -172,6 +172,8 @@ fn commands(id: &str, opts: &Value) -> Result<Value, String> {
                 };
                 if matches!(row.state, Unavailable | Receive | Local)
                     || (row.state == Preview && cap != "gh3036.version")
+                    // Work mode is a GUI-confirmed action, not a Lua grant.
+                    || cap == "gh3036.work_mode"
                     || opts.get("command_id").is_some_and(|v| v != cap)
                 {
                     continue;
@@ -728,6 +730,10 @@ mod tests {
                 "gh3220.conn_status",
             ] {
                 assert!(signature(denied).is_err());
+                assert_eq!(
+                    commands(id, &json!({"command_id": denied})).unwrap(),
+                    json!([])
+                );
             }
             let entries = all.as_array().unwrap();
             let ids: std::collections::BTreeSet<_> =
