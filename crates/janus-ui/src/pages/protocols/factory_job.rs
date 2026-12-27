@@ -11,6 +11,7 @@ use janus_services::{
 use std::{io::Read, path::Path};
 
 struct Input {
+    directory: std::path::PathBuf,
     bytes: Vec<u8>,
     plan: Plan,
     tables: Vec<registers::Table>,
@@ -35,6 +36,7 @@ impl Draft {
 }
 #[derive(Clone, Copy)]
 enum Failure {
+    Export,
     Read,
     Plan,
     Registers,
@@ -64,6 +66,7 @@ fn load(path: &Path, chip: Chip) -> Result<Input, Failure> {
             .map_err(|_| Failure::Registers)?
     };
     Ok(Input {
+        directory: path.parent().ok_or(Failure::Read)?.to_owned(),
         bytes,
         plan,
         tables,
@@ -76,6 +79,102 @@ pub(super) fn running(app: &JanusApp, tab: &Tab) -> bool {
         .as_ref()
         .and_then(|o| app.service.factory_run(o))
         .is_some_and(|r| r.phase() != Phase::Finished)
+}
+fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    let invalid = || Error::from(ErrorKind::InvalidInput);
+    let local = |p: &Path| {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            p.is_absolute()
+                && matches!(p.components().next(),Some(Component::Prefix(v)) if matches!(v.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
+        }
+        #[cfg(not(windows))]
+        {
+            p.is_absolute()
+        }
+    };
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.contains(':'))
+        .ok_or_else(invalid)?;
+    if !local(path)
+        || bytes.is_empty()
+        || !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+    {
+        return Err(invalid());
+    }
+    let dir = path.parent().ok_or_else(invalid)?.canonicalize()?;
+    if !local(&dir) {
+        return Err(invalid());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(dir.join(name))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Context<JanusApp>) {
+    if !selected(app, id, &lease) {
+        return;
+    }
+    let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
+        return;
+    };
+    let d = &mut tab.queries.factory;
+    if d.pending || d.owner.as_ref() != Some(&owner) {
+        return;
+    }
+    let Some(input) = &d.input else { return };
+    let Some(bytes) = app
+        .service
+        .factory_run(&owner)
+        .and_then(|r| r.engineering_report())
+    else {
+        return;
+    };
+    let name = format!(
+        "gh3220-mpt-{}-{}.json",
+        janus_core::time::unix_now_ms(),
+        owner.run_id
+    );
+    let picker = cx.prompt_for_new_path(&input.directory, Some(&name));
+    d.pending = true;
+    d.error = None;
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let failed = match picker.await {
+            Ok(Ok(Some(path))) => {
+                cx.background_spawn(async move { publish(&path, &bytes).is_err() })
+                    .await
+            }
+            Ok(Ok(None)) => false,
+            _ => true,
+        };
+        let _ = this.update(cx, |app, cx| {
+            let Some(tab) = app
+                .protocol_panel
+                .live
+                .desk
+                .lookup(id)
+                .filter(|t| t.lease == lease)
+            else {
+                return;
+            };
+            let d = &mut tab.queries.factory;
+            if d.owner.as_ref() == Some(&owner) {
+                d.pending = false;
+                d.error = failed.then_some(Failure::Export);
+                cx.notify()
+            }
+        });
+    })
+    .detach();
 }
 fn selected(app: &JanusApp, id: u64, lease: &Lease) -> bool {
     !app.is_mock()
@@ -308,6 +407,10 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     if let Some(error) = d.error {
         body = body.child(
             plain(match error {
+                Failure::Export => tr(
+                    "导出失败，请选择新的 JSON 文件",
+                    "Export failed. Choose a new JSON file",
+                ),
                 Failure::Read => tr("无法读取文件", "Unable to read file"),
                 Failure::Plan => tr("无效的产测输入", "Invalid factory input"),
                 Failure::Registers => tr(
@@ -397,6 +500,19 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             body = body.child(line)
         }
         if let Some(r) = run {
+            if r.phase() == Phase::Finished
+                && let Some(owner) = d.owner.clone()
+            {
+                let target = tab.lease.clone();
+                controls = controls.child(
+                    regular_button(Button::new(format!("factory-report-{id}")))
+                        .label(tr("导出产测记录", "Export factory record"))
+                        .disabled(d.pending)
+                        .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                            export(app, id, target.clone(), owner.clone(), cx)
+                        })),
+                );
+            }
             let status = match r.phase() {
                 Phase::Environment => tr("等待环境确认", "Awaiting environment confirmation"),
                 Phase::Exit | Phase::Stop | Phase::Settling => tr("结束", "Cleanup"),
@@ -420,6 +536,17 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn factory_report_never_overwrites_or_leaves_partials() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("测项.json");
+        publish(&p, b"{}").unwrap();
+        assert!(publish(&p, b"changed").is_err());
+        assert!(publish(&p.with_extension("csv"), b"{}").is_err());
+        assert!(publish(Path::new("relative.json"), b"{}").is_err());
+        assert_eq!(std::fs::read(p).unwrap(), b"{}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
     const YAML: &str = "project: station\nversion: '1'\nchip: gh3220\ncompute_mode: mcu\nglobal: {default_operator: lt, fail_action: stop}\ntests:\n  chip_init: {enabled: true, mode: 1}\n  chip_uid: {enabled: true, mode: 2}\n  base_noise: {enabled: true, mode: 4, channels: 4, global_threshold: {value: 80}}\n";
     #[test]
     fn factory_picker_mcu_ignores_invalid_register_files() {

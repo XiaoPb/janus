@@ -46,6 +46,7 @@ serde_json.workspace = true
 serde.workspace = true
 anyhow.workspace = true
 rust-i18n.workspace = true
+tempfile = "3"
 
 [build-dependencies]
 base64 = "0.22"
@@ -55,7 +56,6 @@ serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "=0.10.9"
-tempfile = "3"
 zip = { version = "=2.6.1", default-features = false, features = ["deflate"] }
 futures-channel = "0.3"
 raw-window-handle = "=0.6.2"
@@ -88,4 +88,3 @@ janus-services = { workspace = true, features = ["test-fixtures"] }
 # The real-file cross-platform fixture hashes its source before and after import.
 sha2 = "=0.10.9"
 janus-transports.workspace = true
-tempfile = "3"
