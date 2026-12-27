@@ -313,6 +313,7 @@ impl WorkspaceSchema {
                             stage.widget == Widget::Label && stage.id == "stage"
                         }
                         ("reg_list", [regs, _]) => input(regs, "regs"),
+                        ("work_mode", [mode, _]) => select(mode, "work_mode", &[0, 2]),
                         ("link_status", [kind, result, _]) => {
                             select(kind, "link_type", &[0]) && output(result)
                         }

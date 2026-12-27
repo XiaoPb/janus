@@ -209,7 +209,7 @@ fn activate(
     id: u64,
     binding: StreamBinding,
     r: &'static CommandRow,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<JanusApp>,
 ) {
     let desk = &app.protocol_panel.live.desk;
@@ -264,14 +264,20 @@ fn activate(
     q.focus = Some(&r.id);
     q.output.remove(&r.id);
     let prepared = if rpc {
-        rpc_form::draft(q, r, en, cx, count, |ids| {
+        let draft = rpc_form::draft(q, r, en, cx, count, |ids| {
             app.service.protocol_function_mask(b, ids).ok()
-        })
-        .and_then(|cmd| {
-            app.service
-                .prepare_gh_rpc(b, &cmd)
-                .map_err(|e| e.to_string())
-        })
+        });
+        let cmd = match draft {
+            Ok(cmd) => cmd,
+            Err(detail) => {
+                protocol_operation_error(app, window.window_handle(), detail);
+                cx.notify();
+                return;
+            }
+        };
+        app.service
+            .prepare_gh_rpc(b, &cmd)
+            .map_err(|e| e.to_string())
     } else if register {
         let draft = if r.state == RowState::Factory {
             factory_form::draft(q, r, en)
@@ -297,6 +303,23 @@ fn activate(
             .map_err(|e| e.to_string())
     };
     match prepared {
+        Err(_)
+            if rpc
+                && app
+                    .service
+                    .typed_status(b)
+                    .is_some_and(|s| s.phase == TypedPhase::TimedOut) =>
+        {
+            protocol_operation_error(
+                app,
+                window.window_handle(),
+                tr(
+                    en,
+                    "请求超时，请重新连接",
+                    "Request timed out. Reconnect the device",
+                ),
+            )
+        }
         Err(_) => protocol_operation_error(
             app,
             window.window_handle(),
@@ -307,30 +330,51 @@ fn activate(
             ),
         ),
         Ok(ticket) if !(rpc || register || q.may_send(r, &profile)) => q.ticket = Some(ticket),
-        Ok(ticket) => {
-            // The service validates the freshly prepared single-use ticket at submission.
-            let bytes = hex(ticket.bytes());
-            if let Some(s) = app.service.typed_status(b) {
-                q.remember(s);
-            }
-            match app.service.submit_typed(ticket) {
-                Ok(rid) => {
-                    q.sent = Some((rid, bytes));
-                    q.output.insert(r.id.clone(), (rid, q.kind(r)));
-                }
-                Err(_) => protocol_operation_error(
-                    app,
-                    window.window_handle(),
-                    tr(
-                        en,
-                        "发送失败，请检查连接",
-                        "Send failed; check the connection",
-                    ),
-                ),
-            }
+        Ok(ticket) if rpc && r.id == "work_mode" => {
+            rpc_form::confirm_work_mode(app, id, r, ticket, window, cx)
         }
+        Ok(ticket) => submit(app, id, r, ticket, window.window_handle()),
     }
     cx.notify();
+}
+fn submit(
+    app: &mut JanusApp,
+    id: u64,
+    r: &CommandRow,
+    ticket: TypedPreview,
+    window: gpui_kit::AnyWindowHandle,
+) {
+    let b = ticket.binding();
+    let Some(tab) = app
+        .protocol_panel
+        .live
+        .desk
+        .lookup(id)
+        .filter(|tab| tab.lease.binding == b)
+    else {
+        return;
+    };
+    let q = &mut tab.queries;
+    // The service revalidates the original, single-use ticket at submission.
+    let bytes = hex(ticket.bytes());
+    if let Some(s) = app.service.typed_status(b) {
+        q.remember(s);
+    }
+    match app.service.submit_typed(ticket) {
+        Ok(rid) => {
+            q.sent = Some((rid, bytes));
+            q.output.insert(r.id.clone(), (rid, q.kind(r)));
+        }
+        Err(_) => protocol_operation_error(
+            app,
+            window,
+            tr(
+                app.language == Language::English,
+                "发送失败，请检查连接",
+                "Send failed; check the connection",
+            ),
+        ),
+    }
 }
 struct Form<'a> {
     app: &'a JanusApp,

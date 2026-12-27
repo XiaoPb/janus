@@ -56,13 +56,12 @@ pages:
         label_en: "Work mode"
         capability: "gh3036.work_mode"
         wire: "GHSetWorkModeCmd"
-        state: "unavailable"
+        state: "rpc_action"
         note: "切换模式会改变设备状态。"
         note_en: "Switching modes changes device state."
         controls:
           - {id: "work_mode", widget: "select", label: "模式", label_en: "Mode", bind: "work_mode", format: "u8", options: [
               {value: 0, label: "MCU 在线", label_en: "MCU online"},
-              {value: 1, label: "MCU 离线", label_en: "MCU offline"},
               {value: 2, label: "产测", label_en: "Factory"}
             ]}
           - {id: "action", widget: "button", label: "切换", label_en: "Switch"}
