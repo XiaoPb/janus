@@ -3,6 +3,7 @@
 //! [`AppService`] owns live state. [`AppFacade`] exposes isolated protocol previews.
 
 mod app_service;
+pub use app_service::dashboard;
 pub use app_service::{LuaConnections, LuaProfile, LuaTcpListeners, LuaTcpPeer};
 pub use app_service::{
     PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetMethod, RttResetPreview,

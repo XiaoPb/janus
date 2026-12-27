@@ -1,5 +1,6 @@
 use super::*;
 mod capture;
+pub mod dashboard;
 pub(super) mod modbus;
 mod transactions;
 pub use modbus::{ModbusPhase, ModbusStatus};

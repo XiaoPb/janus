@@ -64,6 +64,7 @@ pub use rtt_reset::{
     RttResetStatus,
 };
 mod protocol;
+pub use protocol::dashboard;
 pub use modbus_read::{
     ModbusTarget, ModbusWritePreview, RemoteModbusWriteOrigin, RemoteModbusWriteStatus,
 };

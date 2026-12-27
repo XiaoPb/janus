@@ -1,0 +1,385 @@
+//! One display cursor per concrete session, binding and route. The samples are
+//! shared with protocol history. Pausing never mutates that history or the sink.
+use super::{AppService, History, ProtocolRecord, StreamBinding};
+use crate::{SessionKey, TransportState};
+use std::{collections::VecDeque, sync::Arc};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Generic,
+    Rpc(Option<u8>),
+    Gh { function: u8, revision: u64 },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field<'a> {
+    Signal(&'a str),
+    Text(&'a str),
+    Metadata(&'a str),
+    Frame,
+    DeviceTime,
+    Slot,
+    Flag(usize),
+    Algorithm(usize),
+    Agc(usize),
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Value<'a> {
+    Number(f64),
+    Text(&'a str),
+    Unsigned(u64),
+    Signed(i32),
+    Words(u32, u32),
+}
+impl Value<'_> {
+    pub fn bit(self, index: u8) -> Option<bool> {
+        let bits = match self {
+            Self::Unsigned(v) => v,
+            Self::Signed(v) if index < 32 => u64::from(v as u32),
+            _ => return None,
+        };
+        Some(bits & 1u64.checked_shl(u32::from(index))? != 0)
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Point<'a> {
+    pub seq: u64,
+    pub time_ms: u64,
+    pub gap_before: bool,
+    pub value: Option<Value<'a>>,
+}
+pub fn group(row: &ProtocolRecord) -> Group {
+    if let Some(r) = &row.rpc {
+        Group::Rpc(r.id)
+    } else if let Some(g) = row.gh {
+        Group::Gh {
+            function: g.function_id,
+            revision: g.revision,
+        }
+    } else {
+        Group::Generic
+    }
+}
+fn read<'a>(row: &'a ProtocolRecord, field: Field<'_>) -> Option<Value<'a>> {
+    let rpc = row.rpc.as_deref();
+    let gh = row.gh;
+    let lookup = |entries: &[(String, f64)], key: &str| {
+        entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| *v)
+            .filter(|v| v.is_finite())
+            .map(Value::Number)
+    };
+    match field {
+        Field::Signal(k) => lookup(&row.fields, k),
+        Field::Metadata(k) => lookup(&row.metadata, k),
+        Field::Text(k) => row
+            .text
+            .iter()
+            .find(|(name, _)| name == k)
+            .map(|(_, s)| Value::Text(s)),
+        Field::Frame => rpc
+            .map(|s| u64::from(s.frame_cnt))
+            .or_else(|| gh.map(|g| u64::from(g.frame_id)))
+            .map(Value::Unsigned),
+        Field::DeviceTime => rpc?.timestamp.map(Value::Unsigned),
+        Field::Slot => rpc
+            .and_then(|s| s.slot_cfg)
+            .map(|v| Value::Unsigned(v.into()))
+            .or_else(|| gh?.slot_cfg.map(Value::Signed)),
+        Field::Flag(i) => rpc?.flags.get(i).map(|v| Value::Unsigned(u64::from(*v))),
+        Field::Algorithm(i) => rpc?.algo.get(i).copied().map(Value::Signed),
+        Field::Agc(i) => rpc?.agc_info.get(i).map(|&(a, b)| Value::Words(a, b)),
+    }
+}
+#[derive(Debug, Default)]
+struct Window {
+    rows: VecDeque<Arc<ProtocolRecord>>,
+    cursor: u64,
+    lost: u64,
+    errors: u64,
+}
+impl Window {
+    fn update(&mut self, history: &History, route: &str) {
+        // Evict on exactly the same boundary as the service. A paused view
+        // can retain at most one old history window.
+        let first = history
+            .rows
+            .front()
+            .map_or(history.stats.records, |r| r.seq - 1);
+        self.lost += first.saturating_sub(self.cursor);
+        if history.stats.errors != self.errors {
+            self.rows.clear();
+            self.errors = history.stats.errors;
+        }
+        while self.rows.front().is_some_and(|r| r.seq <= first) {
+            self.rows.pop_front();
+        }
+        for row in history
+            .rows
+            .iter()
+            .skip(self.cursor.saturating_sub(first) as usize)
+        {
+            if row.route == route {
+                self.rows.push_back(row.clone())
+            }
+        }
+        self.cursor = history.stats.records;
+    }
+    fn points<'a>(
+        &'a self,
+        source: Group,
+        field: Field<'a>,
+    ) -> impl Iterator<Item = Point<'a>> + 'a {
+        let mut previous = None;
+        let mut gap = true;
+        self.rows
+            .iter()
+            .filter(move |r| group(r) == source)
+            .map(move |row| {
+                let value = read(row, field);
+                let discontinuity = row.gh.is_some_and(|g| g.discontinuity)
+                    || row.rpc.as_ref().is_some_and(|s| {
+                        let last = previous.replace(s.frame_cnt);
+                        last.is_some_and(|v: u32| v.wrapping_add(1) != s.frame_cnt)
+                    });
+                let point = Point {
+                    seq: row.seq,
+                    time_ms: row.time_ms,
+                    gap_before: gap || discontinuity || value.is_none(),
+                    value,
+                };
+                gap = point.value.is_none();
+                point
+            })
+    }
+}
+#[derive(Debug)]
+pub struct Feed {
+    session: SessionKey,
+    binding: StreamBinding,
+    route: String,
+    window: Window,
+    paused: bool,
+    closed: bool,
+}
+impl Feed {
+    pub fn attach(app: &AppService, binding: StreamBinding) -> Option<Self> {
+        let session = app.session_key(binding.device_id)?;
+        let route = app.protocol_route(binding).ok()?;
+        let mut feed = Self {
+            session,
+            binding,
+            route,
+            window: Window::default(),
+            paused: false,
+            closed: false,
+        };
+        feed.refresh(app).then_some(feed)
+    }
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused
+    }
+    pub fn lost(&self) -> u64 {
+        self.window.lost
+    }
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+    pub fn binding(&self) -> StreamBinding {
+        self.binding
+    }
+    pub fn route(&self) -> &str {
+        &self.route
+    }
+    pub fn session(&self) -> SessionKey {
+        self.session
+    }
+    pub fn refresh(&mut self, app: &AppService) -> bool {
+        if self.closed {
+            return false;
+        }
+        if app.session_key(self.binding.device_id) != Some(self.session)
+            || !app
+                .live_session(self.session)
+                .is_some_and(|s| s.state == TransportState::Open)
+            || app.protocol_route(self.binding).ok().as_ref() != Some(&self.route)
+        {
+            self.closed = true;
+            return false;
+        }
+        if !self.paused {
+            let Ok(history) = app.protocol_history(self.binding) else {
+                self.closed = true;
+                return false;
+            };
+            self.window.update(history, &self.route);
+        }
+        true
+    }
+    pub fn points<'a>(
+        &'a self,
+        source: Group,
+        field: Field<'a>,
+    ) -> impl Iterator<Item = Point<'a>> + 'a {
+        self.window.points(source, field)
+    }
+    pub fn rows(&self) -> impl DoubleEndedIterator<Item = &ProtocolRecord> {
+        self.window.rows.iter().map(Arc::as_ref)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use janus_protocols::{gh_rpc::Sample, session::StructuredEvent};
+    #[test]
+    fn mixed_functions_retain_integer_precision_and_gaps() {
+        let mut h = History::default();
+        for (id, n, v) in [
+            (Some(1), u32::MAX, Some(-2)),
+            (None, 1, Some(3)),
+            (Some(2), 5, Some(4)),
+            (Some(1), 0, Some(0)),
+            (Some(1), 1, None),
+            (Some(1), 2, Some(6)),
+            (Some(1), 8, Some(10)),
+        ] {
+            h.event(
+                "a",
+                5,
+                StructuredEvent::RpcSample(Sample {
+                    id,
+                    frame_cnt: n,
+                    algo: v.into_iter().collect(),
+                    timestamp: Some(u64::MAX),
+                    flags: vec![1 << 31],
+                    agc_info: vec![(23, 456)],
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut w = Window::default();
+        w.update(&h, "a");
+        w.update(&h, "a");
+        assert_eq!(w.rows.len(), 7);
+        assert!(Arc::ptr_eq(&w.rows[0], &h.rows[0]));
+        let group = Group::Rpc(Some(1));
+        let points = w.points(group, Field::Algorithm(0)).collect::<Vec<_>>();
+        assert_eq!(
+            points.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            [1, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            points.iter().map(|p| p.gap_before).collect::<Vec<_>>(),
+            [true, false, true, true, true]
+        );
+        assert_eq!(points[1].value, Some(Value::Signed(0)));
+        assert_eq!(points[2].value, None);
+        assert_eq!(
+            read(&w.rows[0], Field::Flag(0)).unwrap().bit(31),
+            Some(true)
+        );
+        assert_eq!(read(&w.rows[0], Field::Agc(0)), Some(Value::Words(23, 456)));
+        assert_eq!(
+            read(&w.rows[0], Field::DeviceTime),
+            Some(Value::Unsigned(u64::MAX))
+        );
+        assert_eq!(w.points(Group::Rpc(None), Field::Frame).count(), 1);
+    }
+    #[test]
+    fn two_live_sources_pause_and_rebind_independently() {
+        use std::{
+            io::Write,
+            net::TcpListener,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let connect = |app: &mut AppService| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            let b = app
+                .bind_protocol(app.stream_binding(id).unwrap(), "wave-text", 1, None)
+                .unwrap();
+            (b, peer)
+        };
+        let (a, mut left) = connect(&mut app);
+        let (b, mut right) = connect(&mut app);
+        let pump = |app: &mut AppService, count| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while [a, b]
+                .iter()
+                .any(|&s| app.protocol_summary(s).unwrap().records < count)
+            {
+                app.pump();
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        left.write_all(b"x=1\n").unwrap();
+        right.write_all(b"x=2\n").unwrap();
+        pump(&mut app, 1);
+        let mut x = Feed::attach(&app, a).unwrap();
+        let mut y = Feed::attach(&app, b).unwrap();
+        let latest = |f: &Feed| {
+            f.points(Group::Generic, Field::Signal("x"))
+                .last()
+                .unwrap()
+                .value
+                .map(|v| match v {
+                    Value::Number(n) => n,
+                    _ => panic!(),
+                })
+        };
+        assert_eq!(latest(&x), Some(1.));
+        assert_eq!(latest(&y), Some(2.));
+        x.set_paused(true);
+        left.write_all(b"x=3\n").unwrap();
+        right.write_all(b"x=4\n").unwrap();
+        pump(&mut app, 2);
+        assert!(x.refresh(&app) && y.refresh(&app));
+        assert_eq!(latest(&x), Some(1.));
+        assert_eq!(latest(&y), Some(4.));
+        x.set_paused(false);
+        assert!(x.refresh(&app));
+        assert_eq!(latest(&x), Some(3.));
+        app.bind_protocol(a, "gh-rpc", 1, None).unwrap();
+        assert!(!x.refresh(&app) && x.closed());
+        assert!(y.refresh(&app));
+    }
+    #[test]
+    fn slow_cursor_reports_eviction_once_and_filters_routes() {
+        let mut h = History::default();
+        let mut w = Window::default();
+        for i in 0..300 {
+            h.record(
+                if i % 2 == 0 { "a" } else { "b" },
+                i,
+                vec![("x".into(), i as f64)],
+                vec![("device".into(), "A".into())],
+            );
+            if i == 0 {
+                w.update(&h, "a")
+            }
+        }
+        assert_eq!(w.rows.len(), 1);
+        w.update(&h, "a");
+        w.update(&h, "a");
+        assert_eq!(w.lost, 43);
+        assert_eq!(w.rows.len(), 128);
+        assert_eq!(
+            w.points(Group::Generic, Field::Text("device"))
+                .last()
+                .unwrap()
+                .value,
+            Some(Value::Text("A"))
+        );
+        assert_eq!(
+            w.points(Group::Generic, Field::Signal("x"))
+                .last()
+                .unwrap()
+                .value,
+            Some(Value::Number(298.))
+        );
+    }
+}
