@@ -350,12 +350,15 @@ flowchart TD
 $fixtures = 'crates/janus-protocols/examples/fixtures'
 Get-Content -Raw "$fixtures/mpt.json" | cargo run --locked -q -p janus-protocols --example factory_replay
 Get-Content -Raw "$fixtures/download.json" | cargo run --locked -q -p janus-protocols --example factory_replay
+Get-Content -Raw "$fixtures/gh3036-mcu.json" | cargo run --locked -q -p janus-protocols --example factory_replay
 cargo test --locked -p janus-protocols --example factory_replay
 ```
 
 - [MPT 样本](../../crates/janus-protocols/examples/fixtures/mpt.json) 使用已分帧的十进制数组，tx/rx 依次为相对毫秒、操作码、载荷。environment 为本次环境确认的相对毫秒。按 items 顺序校验，输出六组小端原值、重试标志和预计稳定时间。将首个 128 应答改为空数组应报 invalid ACK。等待空闲时可在两次交换之间插入 {"cancel":400} 表示第 400 ms 取消，此后必须有 82 和退出的完整应答，输出 cancelled_item 标明中止测项。未模拟在途取消、并发、CRC、生产阈值或现场环境。
 - [下载样本](../../crates/janus-protocols/examples/fixtures/download.json) 的 regs 为地址和值，replies 为键和已解帧的控制参数。回放从 invoke 1 起连续编号，调用生产编码和匹配器，输出 D0、逐批 L、D1 的请求字节。将第二个回复末字节改为 1 应在第二步失败。尚未覆盖真实配置文件解析与在途并发。
-- 两份样本均按原稿 §3、§8 与 Janus 源码合成，未采自设备，固件版本未知。程序输出 source=offline，无生产 PASS。真实验收需另存脱敏请求和应答、配置、原始 TEST1/0B、固件标识、参考判定及 CSV。
+- [GH3036 MCU 样本](../../crates/janus-protocols/examples/fixtures/gh3036-mcu.json) 包含 13 笔合成事务。每笔提供相对毫秒 tx_ms、rx_ms，请求 key、params、安全 SEND 的 invoke，以及独立的 reply_key、reply。请求参数与生产编码结果逐字节比较，返回由生产匹配器核验。测试夹具假定每次仅有一个在途请求，普通 CALL 不能依据键识别同键旧回复。输入已经解帧，不能验证串口校验和。
+- 回放从 M 2、等待 100 ms、S(0,1) 开始。全停只开放离线专用预览，普通 S 的零掩码仍被拒绝。初始化要求 FG 01 恰为一个字且值为 1，UID 要求 16 个字且前后各 8 个字均非全零。随后按 items 的 mode 递增执行 FS、D0、L、D1、TEST1 开停和 FG。sampling_ms 从开采确认算起，LPLCTR 需在前一项完成后、FS 前提供 environment_ms。当前 FG 仅 1–20 字，32 通道 CTR 拒绝整轮，不能截断。夹具只核对协议与时序，不执行阈值判定、取消清理或自动 App 回退。
+- 三份样本均按原稿 §3、§8 与 Janus 源码合成，未采自设备，固件版本未知。程序输出 source=offline，无生产 PASS。真实验收需另存脱敏请求和应答、配置、原始 TEST1/0B、固件标识、参考判定及 CSV。
 
 |计划项|已具备的证据|下一道验收条件|
 |---|---|---|

@@ -1,0 +1,19 @@
+{
+  "protocol": "gh3036-mcu",
+  "items": [{"mode":4,"channels":2,"regs":[[1,2]],"sampling_ms":3000}],
+  "exchanges": [
+    {"tx_ms":0,"rx_ms":1,"key":"GHSetWorkModeCmd","params":[89,2],"invoke":1,"reply_key":"GHSetWorkModeCmd","reply":[25,2,25,1]},
+    {"tx_ms":101,"rx_ms":102,"key":"GH3X_SwFunctionCmd","params":[41,0,0,0,0,89,1],"invoke":2,"reply_key":"GH3X_SwFunctionCmd","reply":[25,2,25,2]},
+    {"tx_ms":102,"rx_ms":103,"key":"F_SetMode","params":[89,1],"invoke":3,"reply_key":"F_SetMode","reply":[25,2,25,3]},
+    {"tx_ms":603,"rx_ms":604,"key":"F_GetMode","params":[89,1],"reply_key":"F_GetMode","reply":[101,1,1,0]},
+    {"tx_ms":604,"rx_ms":605,"key":"F_SetMode","params":[89,2],"invoke":4,"reply_key":"F_SetMode","reply":[25,2,25,4]},
+    {"tx_ms":705,"rx_ms":706,"key":"F_GetMode","params":[89,2],"reply_key":"F_GetMode","reply":[101,16,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]},
+    {"tx_ms":706,"rx_ms":707,"key":"F_SetMode","params":[89,4],"invoke":5,"reply_key":"F_SetMode","reply":[25,2,25,5]},
+    {"tx_ms":807,"rx_ms":808,"key":"download_config","params":[89,0],"invoke":6,"reply_key":"download_config","reply":[25,2,25,6]},
+    {"tx_ms":808,"rx_ms":809,"key":"GH3X_RegsListWriteCmd","params":[101,2,1,0,2,0],"invoke":7,"reply_key":"GH3X_RegsListWriteCmd","reply":[25,2,25,7]},
+    {"tx_ms":809,"rx_ms":810,"key":"download_config","params":[89,1],"invoke":8,"reply_key":"download_config","reply":[25,2,25,8]},
+    {"tx_ms":810,"rx_ms":811,"key":"GH3X_SwFunctionCmd","params":[41,64,0,0,0,89,0],"invoke":9,"reply_key":"GH3X_SwFunctionCmd","reply":[25,2,25,9]},
+    {"tx_ms":3811,"rx_ms":3812,"key":"GH3X_SwFunctionCmd","params":[41,64,0,0,0,89,1],"invoke":10,"reply_key":"GH3X_SwFunctionCmd","reply":[25,2,25,10]},
+    {"tx_ms":4812,"rx_ms":4813,"key":"F_GetMode","params":[89,4],"reply_key":"F_GetMode","reply":[101,2,1,0,2,0]}
+  ]
+}
