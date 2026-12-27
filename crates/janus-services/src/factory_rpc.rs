@@ -418,7 +418,7 @@ impl Run {
         let mut values = vec![None; n];
         if valid_len {
             if uid {
-                for (slot, half) in values.iter_mut().zip(words.chunks_exact(8)) {
+                for (slot, half) in values.iter_mut().zip(words.as_chunks::<8>().0) {
                     *slot = half.iter().any(|&v| v != 0).then_some(1.);
                 }
             } else {
@@ -648,7 +648,7 @@ tests:
             self.run
                 .poll(&self.o, self.now + 5000, |_| panic!("duplicated cleanup"));
         }
-        fn to_gate(&mut self) {
+        fn reach_gate(&mut self) {
             self.init(&[1; 16]);
             self.measure(4, 51, 3000, &[1, 2]);
             self.measure(8, 1, 4200, &[2; 16]);
@@ -662,7 +662,7 @@ tests:
         let mut r = Rig::new();
         assert!(r.run.engineering_report().is_none());
         assert!(!r.run.confirm(&r.o, 0));
-        r.to_gate();
+        r.reach_gate();
         assert!(r.run.confirm(&r.o, r.now));
         assert!(!r.run.confirm(&r.o, r.now));
         r.measure(32, 300, 3000, &[4; 16]);
@@ -841,7 +841,7 @@ tests:
     #[test]
     fn late_environment_confirmation_and_disconnected_exit_keep_both_faults() {
         let mut r = Rig::new();
-        r.to_gate();
+        r.reach_gate();
         r.now += 120000;
         assert!(!r.run.confirm(&r.o, r.now));
         r.send(0, Cmd::StopAll);
