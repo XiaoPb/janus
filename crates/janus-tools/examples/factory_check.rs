@@ -21,7 +21,7 @@ fn read(source: impl Read) -> Result<Vec<u8>, String> {
 }
 fn main() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "factory_check gh3036|gh3220 CONFIG.yaml [--replay]";
+    let usage = "factory_check gh3036|gh3220 CONFIG.yaml [--replay|--replay-csv]";
     let chip = match args.first().and_then(|s| s.to_str()) {
         Some("gh3036") => Chip::Gh3036,
         Some("gh3220") => Chip::Gh3220,
@@ -33,6 +33,13 @@ fn main() -> Result<(), String> {
     }
     let profile = Profile::parse(&read(file)?, chip)?;
     let report = match &args[2..] {
+        [flag] if flag == "--replay-csv" => {
+            use std::io::Write;
+            let csv = profile.replay_csv(&read(io::stdin())?)?;
+            return io::stdout()
+                .write_all(csv.as_bytes())
+                .map_err(|e| e.to_string());
+        }
         [] => serde_json::json!({"source":"configuration","profile":profile,
         "fg_over_limit":profile.steps.iter().filter(|s|chip==Chip::Gh3036 && s.thresholds.len()>20).map(|s|s.item).collect::<Vec<_>>()}),
         [flag] if flag == "--replay" => profile.evaluate_replay(&read(io::stdin())?)?,

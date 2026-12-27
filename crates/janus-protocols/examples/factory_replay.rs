@@ -40,6 +40,7 @@ enum Event {
 struct Replay {
     events: std::vec::IntoIter<Event>,
     time: u64,
+    sampling_ms: u64,
 }
 impl Replay {
     fn next(&mut self) -> Result<Event, String> {
@@ -81,6 +82,9 @@ impl Replay {
     // guessing which transaction an in-flight response belongs to.
     fn measure(&mut self, i: &Item, delay: u64) -> Result<Option<Vec<u16>>, String> {
         let id = i.item;
+        let Some(Event::Tx(sent, ..)) = self.events.as_slice().first().cloned() else {
+            return Err("expected start request".into());
+        };
         self.exchange(0x80, id, 10000, delay)?;
         let start = self.time;
         let mut wait = 0;
@@ -101,6 +105,7 @@ impl Replay {
             }
         }
         let idle = self.time;
+        self.sampling_ms += idle - sent;
         wait = 0;
         loop {
             let result = self.exchange(0x81, 0, 1000, wait)?;
@@ -172,6 +177,7 @@ fn audit(trace: Trace) -> Result<Value, String> {
             let mut r = Replay {
                 events: events.into_iter(),
                 time: 0,
+                sampling_ms: 0,
             };
             r.exchange(0x10, 7, 2000, 0)?;
             let entered = r.time;
@@ -182,6 +188,7 @@ fn audit(trace: Trace) -> Result<Value, String> {
                     return Err("environment confirmation required".into());
                 }
                 let delay = 300u64.saturating_sub(r.time - entered);
+                r.sampling_ms = 0;
                 let Some(mut words) = r.measure(&i, delay)? else {
                     cancelled = Some(i.item);
                     break;
@@ -197,7 +204,7 @@ fn audit(trace: Trace) -> Result<Value, String> {
                 if (i.item == 0 && words != [1]) || (i.item == 1 && words.iter().all(|&v| v == 0)) {
                     return Err(format!("invalid initialization or UID at item {}", i.item));
                 }
-                rows.push(json!({"item":i.item,"words":words,"retried":retry}));
+                rows.push(json!({"item":i.item,"words":words,"retried":retry,"sampling_ms":r.sampling_ms}));
             }
             r.exchange(0x10, 3, 2000, 0)?;
             if r.events.next().is_some() {

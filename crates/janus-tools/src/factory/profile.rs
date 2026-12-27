@@ -288,11 +288,15 @@ struct Reading {
     item: u8,
     words: Vec<u16>,
     retried: bool,
+    sampling_ms: Option<u64>,
 }
 
 impl Profile {
     /// This input is untrusted, even when a caller claims a successful replay.
     pub fn evaluate_replay(&self, bytes: &[u8]) -> Result<serde_json::Value, String> {
+        self.analyze(bytes).map(|(report, _)| report)
+    }
+    fn analyze(&self, bytes: &[u8]) -> Result<(serde_json::Value, Replay), String> {
         use serde_json::json;
         if self.chip != Chip::Gh3220
             || self.pathway != Pathway::Mcu
@@ -317,7 +321,7 @@ impl Profile {
                 return Err(format!("wrong item, size or retry at {:?}", step.item));
             }
         }
-        for (step, r) in self.steps.iter().zip(replay.items) {
+        for (step, r) in self.steps.iter().zip(&replay.items) {
             let values = r
                 .words
                 .iter()
@@ -339,16 +343,106 @@ impl Profile {
             });
             rows.push(
                 json!({"item":step.item,"unit":step.unit,"channels":channels,"uid":uid,
-                "fault":fault,"retried":r.retried}),
+                "fault":fault,"retried":r.retried,"sampling_ms":r.sampling_ms}),
             );
             if failed && self.fail_action == FailAction::Stop {
                 break;
             }
         }
-        Ok(
+        Ok((
             json!({"source":"offline","project":self.project,"version":self.version,"config_sha256":self.sha256,
             "settled_at_ms":replay.settled_at_ms,"thresholds_met":!failed,"evaluated":rows.len(),"planned":self.steps.len(),"rows":rows}),
-        )
+            replay,
+        ))
+    }
+}
+
+impl Profile {
+    /// Offline evidence has no wall clock or verified hardware identity. Only
+    /// fixed labels and numbers are emitted, never user-supplied CSV fragments.
+    pub fn replay_csv(&self, bytes: &[u8]) -> Result<String, String> {
+        let (report, replay) = self.analyze(bytes)?;
+        let evaluated = report["rows"].as_array().ok_or("invalid evaluation")?;
+        let readings = &replay.items[..evaluated.len()];
+        let names = [
+            "chip_init",
+            "chip_uid",
+            "base_noise",
+            "ppg_noise",
+            "lpctr",
+            "lplctr",
+        ];
+        let mut columns = Vec::new();
+        let mut cells = Vec::new();
+        let mut push = |name: String, value: String| {
+            columns.push(name);
+            cells.push(value)
+        };
+        let fault = evaluated
+            .iter()
+            .find_map(|r| r["fault"].as_str())
+            .unwrap_or("");
+        let words = |id| {
+            readings
+                .iter()
+                .find(|r| r.item == id)
+                .map_or(&[][..], |r| r.words.as_slice())
+        };
+        let value = |id, i: usize| words(id).get(i).map(u16::to_string).unwrap_or_default();
+        let uid = words(1)
+            .iter()
+            .map(|v| format!("{v:04X}"))
+            .collect::<String>();
+        for (key, v) in [
+            ("timestamp", String::new()),
+            ("datetime", String::new()),
+            (
+                "overall_result",
+                if fault.is_empty() {
+                    "OFFLINE_OK"
+                } else {
+                    "OFFLINE_FAIL"
+                }
+                .into(),
+            ),
+            ("error_code", fault.into()),
+            ("device_info", "offline".into()),
+            ("chip_init_status", value(0, 0)),
+            ("compute_mode", "mcu".into()),
+            ("uuid", uid),
+        ] {
+            push(key.into(), v)
+        }
+        for i in 0..4 {
+            push(format!("base_noise_{i}"), value(2, i))
+        }
+        for i in 0..32 {
+            for id in 3..=5 {
+                push(format!("{}_{i}", names[id as usize]), value(id, i))
+            }
+        }
+        let counts = readings
+            .iter()
+            .map(|r| format!("{}={}", names[r.item as usize], r.words.len()))
+            .collect::<Vec<_>>()
+            .join(";");
+        let elapsed = readings
+            .iter()
+            .try_fold(0u64, |sum, r| sum.checked_add(r.sampling_ms?));
+        if elapsed.is_some_and(|ms| ms > replay.settled_at_ms) {
+            return Err("sampling time exceeds trace".into());
+        }
+        push("mpt_counts".into(), counts);
+        // A threshold violation is not a firmware/transport error.
+        push("mpt_error".into(), String::new());
+        push(
+            "mpt_sampling_ms".into(),
+            elapsed
+                .filter(|&v| v > 0)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        Ok(format!("{}\r\n{}\r\n", columns.join(","), cells.join(",")))
     }
 }
 
@@ -376,6 +470,42 @@ tests:
 "#;
     fn parse(s: &str) -> Result<Profile, String> {
         Profile::parse(s.as_bytes(), Chip::Gh3220)
+    }
+    #[test]
+    fn offline_csv_preserves_interleaving_and_blank_columns() {
+        let mut yaml = YAML.to_string();
+        for (id, key) in [(3, "ppg_noise"), (4, "lpctr"), (5, "lplctr")] {
+            yaml.push_str(&format!(
+                "  {key}: {{enabled: true, mode: {}, global_threshold: {{operator: present}}}}\n",
+                1 << id
+            ));
+        }
+        let profile = parse(&yaml).unwrap();
+        let items = [1, 16, 4, 24, 24, 24]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                json!({
+                    "item":i,"words":vec![i+1;n],"retried":false,"sampling_ms":5
+                })
+            })
+            .collect::<Vec<_>>();
+        let bytes =
+            serde_json::to_vec(&json!({"source":"offline","items":items,"settled_at_ms":99}))
+                .unwrap();
+        let csv = profile.replay_csv(&bytes).unwrap();
+        let rows = csv
+            .lines()
+            .map(|s| s.split(',').collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 111);
+        assert_eq!(rows[1].len(), 111);
+        assert_eq!(&rows[0][12..15], ["ppg_noise_0", "lpctr_0", "lplctr_0"]);
+        assert_eq!(&rows[1][81..84], ["4", "5", "6"]);
+        assert!(rows[1][84..108].iter().all(|s| s.is_empty()));
+        assert_eq!(rows[1][2], "OFFLINE_OK");
+        assert_eq!(rows[1][110], "30");
     }
     #[test]
     fn ordered_channel_rules_and_missing_data() {
