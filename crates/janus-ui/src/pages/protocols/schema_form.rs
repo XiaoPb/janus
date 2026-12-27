@@ -519,6 +519,9 @@ impl Form<'_> {
             (4, if self.en { 128. } else { ACTION_MIN_WIDTH }),
         ]);
         let mut middle = row().flex_wrap().min_w_0();
+        if let Some(status) = factory_form::feedback(q, r, self.last.as_ref(), self.app.language) {
+            middle = middle.child(plain(status).text_color(rgb(self.t.warn)));
+        }
         let mut actions = row().flex_wrap().justify_end().min_w_0();
         let note = if r.capability.as_deref() == Some("gh3220.work_mode") {
             let selected = |key: &str| {
