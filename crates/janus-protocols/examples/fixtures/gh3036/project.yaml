@@ -1,0 +1,9 @@
+project: offline-gh3036
+version: "1"
+chip: gh3036
+compute_mode: probe
+global: {default_operator: lt, fail_action: stop}
+tests:
+  chip_init: {enabled: true, mode: 1, unit: status}
+  chip_uid: {enabled: true, mode: 2}
+  base_noise: {enabled: true, mode: 4, channels: 2, unit: uV, global_threshold: {value: 2}}

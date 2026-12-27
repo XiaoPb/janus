@@ -284,7 +284,9 @@ impl RpcReplay {
             if words.len() != item.channels {
                 return Err("wrong FG width".into());
             }
-            rows.push(json!({"mode":mode,"words":words}));
+            rows.push(
+                json!({"mode":mode,"words":words,"regs":item.regs,"sampling_ms":item.sampling_ms}),
+            );
         }
         if self.exchanges.next().is_some() {
             return Err("extra transaction".into());

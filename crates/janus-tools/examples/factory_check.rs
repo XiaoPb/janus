@@ -21,7 +21,7 @@ fn read(source: impl Read) -> Result<Vec<u8>, String> {
 }
 fn main() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "factory_check gh3036|gh3220 CONFIG.yaml [--register-dir DIR|--replay|--replay-csv|--samples ITEM RX.bin]";
+    let usage = "factory_check gh3036|gh3220 CONFIG.yaml [--register-dir DIR|--rpc-replay DIR|--replay|--replay-csv|--samples ITEM RX.bin]";
     let chip = match args.first().and_then(|s| s.to_str()) {
         Some("gh3036") => Chip::Gh3036,
         Some("gh3220") => Chip::Gh3220,
@@ -33,6 +33,11 @@ fn main() -> Result<(), String> {
     }
     let profile = Profile::parse(&read(file)?, chip)?;
     let report = match &args[2..] {
+        [flag, dir] if flag == "--rpc-replay" => janus_tools::factory::registers::evaluate_rpc(
+            &profile,
+            std::path::Path::new(dir),
+            &read(io::stdin())?,
+        )?,
         [flag, item, path] if flag == "--samples" => {
             use janus_tools::factory::{Item, compute::analyze_rx};
             let item = match item.to_str() {

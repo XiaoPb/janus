@@ -365,9 +365,9 @@ cargo test --locked -p janus-protocols --example factory_replay
 |A1、A2 部分|GH3036 清单、0/1/50/51/300/301 对拆批、拒绝与旧 invoke 回放|补实机返回、M 及全停、配置文件和 D1 失败恢复|
 |J32-1、J32-4 部分|六项合成时序和服务层状态机，覆盖拒绝、全零 UID、错项、缺字、截止时间、环境门槛、取消和退出失联|补真实 MPT、A1、INI、0B、CSV 及停止和退出异常样本|
 |J32-2|已修正生产匹配器、事务、Lua 和串口样本，回环验证拒绝、错项和无回复截止时间|复测虚拟串口及无回显硬件，核对固件行为|
-|A3、B1 部分|共享原始 RPC 样本与读取游标，验证交错、无 ID、回绕、清空、双连接隔离和内存计费|字段目录、组件、B2 网格与模板、显示延迟测量|
+|A3、B1、B2 部分|共享原始 RPC 样本与读取游标、协议标签字段选择与组件编辑，验证交错、无 ID、回绕、清空、双连接隔离和内存计费|拖动、模板、重启恢复、原生界面与显示延迟测量|
 |F1、J32-3/6 部分|解析两份参考 YAML，按芯片选择寄存器表、按通道判定，离线 GH3220 MCU 报告列序测试|正式归档、A1 端序和下游对照|
-|F2–F5、P1–P2、J32-5/7|上文四条目标时序和原稿逐项差异|任务独占、算法基准、在线页、自动化授权及报告对照|
+|F2–F5、P1–P2、J32-5/7 部分|GH3220 MCU 独占与工程页、终态 JSON、双芯片 App 单项离线计算、GH3036 MCU 回放和配置比对|GH3036 在线执行、双芯片 App 在线任务、算法基准、自动化授权及报告对照|
 |V1、J32-8|未做真机放行|同一 DUT 分次比对，逐链路记录正反例，稳定性和工装容差见原稿 §6.3、§9.3|
 
 ### 首轮验证记录
@@ -391,6 +391,35 @@ Get-Content -Raw crates/janus-protocols/examples/fixtures/mpt.json |
 - 单文件上限 128 KiB。预检输出项目、版本、文件 SHA-256、路径选择、步骤、计算参数及每通道实际规则。拒绝重复键、未知字段、错误型号、越界通道、非法阈值和未覆盖的通道。GH3220 MCU 固件字数固定，App 要求显式禁用 UID。GH3036 走探测路径，fg_over_limit 列出超过当前 FG 返回能力的测项。
 - --replay 只接收完整、未取消的 GH3220 MCU 离线结果。先校验全部项目及字数，再按首个匹配规则判定。stop 在首个失败处停止判定，continue 保留失败并继续。进程成功仅表示完成分析，需查看 thresholds_met、evaluated、planned 和 rows。UID 每个字按高字节在前输出。输入未做来源认证，禁止用作生产放行。
 - 使用 ComBridge config/factory 中的两份 YAML 实测，各解析 6 项。GH3036 的 LPCTR、LPLCTR 各要求 32 通道，超过当前 FG 的 20 字上限。GH3220 的合成回放在第 3 项底噪触发 stop，输出 3/6 和 false，符合该文件阈值。此处只验证参考配置和合成数据，未确认配置适用于具体设备。
+
+### GH3036 MCU 回放与实际配置比对
+
+使用[合成 YAML](../../crates/janus-protocols/examples/fixtures/gh3036/project.yaml) 和[一对寄存器的配置](../../crates/janus-protocols/examples/fixtures/gh3036/base_noise.config)验证整个离线流程。两份文件仅用于回放，不得用于写入设备。
+
+```powershell
+$dir = 'crates/janus-protocols/examples/fixtures/gh3036'
+$trace = Get-Content -Raw "$dir/../gh3036-mcu.json" | cargo run --locked -q -p janus-protocols --example factory_replay
+if ($LASTEXITCODE) { throw 'RPC replay failed' }
+$trace | cargo run --locked -q -p janus-tools --example factory_check -- gh3036 "$dir/project.yaml" --rpc-replay $dir
+```
+
+```mermaid
+flowchart TD
+  A[gh3036-mcu 事务记录] --> B{生产编码与回复匹配、计时均通过}
+  B -->|否| X[拒绝输入，非零退出]
+  B -->|是| C[输出 offline，保留测项、寄存器顺序和 FG 原值]
+  C --> D{项目 YAML 启用项、通道数和 UID 双段检查一致}
+  D -->|否| X
+  D -->|是| E[仅读当前项目扩展名以 config 结尾的寄存器表]
+  E --> F{逐对地址、值和先后次序一致}
+  F -->|否| X
+  F -->|是| G[按 YAML 判定各通道，记录项目与寄存器文件摘要]
+  G --> H{所有通道达标}
+  H -->|否| I[thresholds_met 为 false，检查失败通道]
+  H -->|是| J[thresholds_met 为 true，仅代表离线数据符合规则]
+```
+
+本例预期 **thresholds_met 为 false**。底噪限制为小于 2，索引 0 的原值 1 通过，索引 1 的原值 2 失败。进程正常退出只表示分析完成。UID 行的两个 1 是两段有效标记，报告不回填原始 UID。回放中间 JSON 是未签名的离线输入，不能证明设备身份或写入生效。
 
 ### App 单项原始 RX 离线计算
 

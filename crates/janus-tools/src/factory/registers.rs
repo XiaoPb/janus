@@ -257,6 +257,102 @@ pub fn load(profile: &Profile, dir: &Path) -> Result<Vec<Table>, String> {
     }
     Ok(tables)
 }
+/// Compare decoded offline evidence with the actual ordered table, including
+/// repeated addresses. A matching file name or register count is insufficient.
+pub fn evaluate_rpc(
+    profile: &Profile,
+    dir: &Path,
+    bytes: &[u8],
+) -> Result<serde_json::Value, String> {
+    use serde::Deserialize;
+    use serde_json::json;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Evidence {
+        source: String,
+        branch: String,
+        init: [u16; 1],
+        uid_halves_valid: [bool; 2],
+        rows: Vec<Reading>,
+        finished_ms: u64,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reading {
+        mode: u8,
+        regs: Vec<Pair>,
+        words: Vec<u16>,
+        sampling_ms: u32,
+    }
+    if profile.chip != Chip::Gh3036
+        || profile.pathway != Pathway::Probe
+        || bytes.len() > MAX_INPUT_BYTES
+    {
+        return Err("expected GH3036 offline MCU replay".into());
+    }
+    let data: Evidence = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if data.source != "offline"
+        || data.branch != "gh3036-mcu"
+        || data.init != [1]
+        || data.uid_halves_valid != [true, true]
+        || data.rows.len() + 2 != profile.steps.len()
+    {
+        return Err("incomplete or incompatible MCU replay".into());
+    }
+    let tables = load(profile, dir)?;
+    if tables.len() != data.rows.len() {
+        return Err("missing tables".into());
+    }
+    let mut rows = vec![];
+    let mut passed = true;
+    let mut sample_total = 0u64;
+    for (idx, step) in profile.steps.iter().enumerate() {
+        let (values, table, sampling) = match step.item {
+            Item::ChipInit => (vec![Some(f64::from(data.init[0]))], None, None),
+            Item::ChipUid => (
+                data.uid_halves_valid
+                    .iter()
+                    .map(|&v| v.then_some(1.))
+                    .collect(),
+                None,
+                None,
+            ),
+            _ => {
+                let i = idx.checked_sub(2).ok_or("invalid step order")?;
+                let r = data.rows.get(i).ok_or("missing measurement")?;
+                let t = tables.get(i).ok_or("missing table")?;
+                if r.mode != step.mode
+                    || t.item != step.item
+                    || r.regs != t.pairs
+                    || r.words.len() != step.thresholds.len()
+                    || r.words.len() > 20
+                    || r.sampling_ms == 0
+                {
+                    return Err(format!(
+                        "incompatible measurement or register sequence for {:?}",
+                        step.item
+                    ));
+                }
+                sample_total += u64::from(r.sampling_ms);
+                (
+                    r.words.iter().map(|&v| Some(f64::from(v))).collect(),
+                    Some(&t.sha256),
+                    Some(r.sampling_ms),
+                )
+            }
+        };
+        let channels = step.evaluate(&values)?;
+        passed &= channels.iter().all(|c| c.passed);
+        rows.push(json!({"item":step.item,"unit":step.unit,"channels":channels,"table_sha256":table,"sampling_ms":sampling}));
+    }
+    if data.finished_ms < sample_total {
+        return Err("inconsistent sampling time".into());
+    }
+    Ok(
+        json!({"source":"offline","branch":data.branch,"config_sha256":profile.sha256,"project":profile.project,"version":profile.version,"thresholds_met":passed,"rows":rows,"finished_ms":data.finished_ms}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +369,32 @@ mod tests {
             "project: bench\nversion: '1'\nchip: {model}\ncompute_mode: {mode}\nglobal: {{default_operator: lt, fail_action: stop}}\ntests:\n  chip_init: {{enabled: true, mode: 1}}\n  chip_uid: {{enabled: {uid}, mode: 2}}\n  base_noise: {{enabled: true, mode: 4, channels: 4, global_threshold: {{value: 30}}}}\n"
         );
         Profile::parse(text.as_bytes(), chip).unwrap()
+    }
+    #[test]
+    fn rpc_replay_checks_order_chip_and_threshold_equality() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("base_noise.ini"), INI).unwrap();
+        let p = profile(Chip::Gh3036, "probe");
+        let mut data = serde_json::json!({"source":"offline","branch":"gh3036-mcu","init":[1],"uid_halves_valid":[true,true],"rows":[{"mode":4,"words":[1,2,3,30],"regs":[[16,2],[16,3]],"sampling_ms":3000}],"finished_ms":4900});
+        let run =
+            |d: &serde_json::Value| evaluate_rpc(&p, dir.path(), &serde_json::to_vec(d).unwrap());
+        assert!(run(&data).is_err());
+        fs::write(dir.path().join("base_noise.config"), CONFIG).unwrap();
+        let result = run(&data).unwrap();
+        assert_eq!(result["thresholds_met"], false);
+        assert_eq!(result["rows"][2]["channels"][3]["passed"], false);
+        data["rows"][0]["words"][3] = 29.into();
+        assert_eq!(run(&data).unwrap()["thresholds_met"], true);
+        data["rows"][0]["regs"].as_array_mut().unwrap().reverse();
+        assert!(run(&data).is_err());
+        assert!(
+            evaluate_rpc(
+                &profile(Chip::Gh3220, "mcu"),
+                dir.path(),
+                &serde_json::to_vec(&data).unwrap()
+            )
+            .is_err()
+        );
     }
     #[test]
     fn mcu_never_reads_a_register_directory() {
