@@ -691,10 +691,11 @@ pub(in crate::pages::protocols::live::workspace) fn render(
             }
         });
     let last = app.service.typed_status(tab.lease.binding);
-    let blocked = app
-        .service
-        .capabilities(tab.lease.binding.device_id)
-        .is_none()
+    let blocked = factory_job::running(app, tab)
+        || app
+            .service
+            .capabilities(tab.lease.binding.device_id)
+            .is_none()
         || last
             .as_ref()
             .is_some_and(|s| matches!(s.phase, TypedPhase::Queued | TypedPhase::Transmitted));
@@ -710,6 +711,10 @@ pub(in crate::pages::protocols::live::workspace) fn render(
         started: app.service.gh3220_started_mask(binding),
     };
     if let Some(page) = schema.pages.get(tab.queries.page) {
+        if page.id == "factory" && matches!(p.protocol, "gh-uprotocol" | "gh-rpc") && !app.is_mock()
+        {
+            card = card.child(factory_job::render(app, tab, t, cx));
+        }
         for r in &page.rows {
             card = card.child(form.row(r, cx));
         }

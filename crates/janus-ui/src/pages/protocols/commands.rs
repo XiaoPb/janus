@@ -4,6 +4,7 @@ use gpui_kit::ClipboardItem;
 use janus_services::{TypedPhase, TypedPreview, TypedStatus, profile::Profile};
 #[derive(Default)]
 pub(super) struct Queries {
+    factory: factory_job::Draft,
     page: usize,
     grid_width: std::rc::Rc<std::cell::Cell<f32>>,
     clocks: std::collections::BTreeMap<
@@ -21,6 +22,17 @@ pub(super) struct Queries {
     expanded: Option<u64>,
 }
 impl Queries {
+    pub(super) fn guard_factory_close(&mut self, service: &janus_services::AppService) -> bool {
+        let guarded = self.factory.guard_close(service);
+        if guarded
+            && let Ok(schema) = janus_services::command_schema::builtin("gh-uprotocol")
+            && let Some(index) = schema.pages.iter().position(|page| page.id == "factory")
+        {
+            self.reset();
+            self.page = index;
+        }
+        guarded
+    }
     pub(super) fn page_title(&self, protocol: &str, en: bool) -> Option<&'static str> {
         let page = janus_services::command_schema::builtin(protocol)
             .ok()?
@@ -153,6 +165,8 @@ pub(super) fn history(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Jan
     }
     out
 }
+#[path = "factory_job.rs"]
+pub(super) mod factory_job;
 #[path = "schema_form.rs"]
 mod schema_form;
 pub(super) use schema_form::{initialize, render};

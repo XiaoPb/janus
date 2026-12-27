@@ -112,7 +112,7 @@ impl JanusApp {
     }
     pub(super) fn close_live(&mut self, id: DeviceId) {
         if self.route == Route::Protocols {
-            self.protocol_panel.close_protocol(id);
+            self.protocol_panel.close_protocol(id, &self.service);
             return;
         }
         if self.route == Route::Plot {

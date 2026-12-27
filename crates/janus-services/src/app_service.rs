@@ -63,13 +63,13 @@ pub use rtt_reset::{
     PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetMethod, RttResetPreview,
     RttResetStatus,
 };
-mod protocol;
 mod factory_jobs;
-pub use protocol::dashboard;
+mod protocol;
 pub use modbus_read::{
     ModbusTarget, ModbusWritePreview, RemoteModbusWriteOrigin, RemoteModbusWriteStatus,
 };
 pub use modbus_simulator::{ModbusSimulatorOwner, ModbusSimulatorStatus};
+pub use protocol::dashboard;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, MessageProtocol, ProtocolConfig,
     ProtocolRecord, ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus,
@@ -1109,8 +1109,9 @@ impl AppService {
         // Native UI, Lua, MCP and automatic modem polls also use this direct
         // control entry. Do not let any one of them bypass a Modbus owner.
         self.reject_lua_typed(key)?;
-        if self.session_key(key.session_id)==Some(key)
-            && matches!(self.connections.get(&key.session_id),Some(Connection::Hardware{stream,..}) if stream.history.transactions.factory_reserved) {
+        if self.session_key(key.session_id) == Some(key)
+            && matches!(self.connections.get(&key.session_id),Some(Connection::Hardware{stream,..}) if stream.history.transactions.factory_reserved)
+        {
             return Err(Error::Operation("factory session is exclusive".into()));
         }
         if self.modbus_claimed(key) {

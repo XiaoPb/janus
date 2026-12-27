@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+# Explicit local engineering builds only, pending hardware sign-off.
+factory-engineering = []
 rtt-vendor-native = ["janus-services/rtt-vendor-native"]
 # Windows selects Mica Alt with an opaque fallback; other platforms remain Solid.
 default = ["windows-mica-alt", "rtt-vendor-native"]

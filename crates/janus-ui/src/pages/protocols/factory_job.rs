@@ -1,0 +1,458 @@
+//! Binding-scoped preflight. The ordinary build only reads local files.
+use super::*;
+use janus_services::{
+    factory::{
+        Item, MAX_INPUT_BYTES,
+        profile::{Chip, Pathway, Profile as Plan},
+        registers,
+    },
+    factory_mpt::{Owner, Phase, Recovery},
+};
+use std::{io::Read, path::Path};
+
+struct Input {
+    bytes: Vec<u8>,
+    plan: Plan,
+    tables: Vec<registers::Table>,
+}
+#[derive(Default)]
+pub(super) struct Draft {
+    closing: bool,
+    pending: bool,
+    input: Option<Input>,
+    error: Option<Failure>,
+    owner: Option<Owner>,
+}
+impl Draft {
+    pub(super) fn guard_close(&mut self, service: &janus_services::AppService) -> bool {
+        self.closing = self
+            .owner
+            .as_ref()
+            .and_then(|o| service.factory_run(o))
+            .is_some_and(|r| r.phase() != Phase::Finished);
+        self.closing
+    }
+}
+#[derive(Clone, Copy)]
+enum Failure {
+    Read,
+    Plan,
+    Registers,
+    Start,
+}
+fn load(path: &Path, chip: Chip) -> Result<Input, Failure> {
+    if !path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("yaml") || s.eq_ignore_ascii_case("yml"))
+    {
+        return Err(Failure::Plan);
+    }
+    let file = std::fs::File::open(path).map_err(|_| Failure::Read)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Failure::Read);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::Read)?;
+    let plan = Plan::parse(&bytes, chip).map_err(|_| Failure::Plan)?;
+    let tables = if plan.pathway == Pathway::Mcu {
+        vec![]
+    } else {
+        registers::load(&plan, path.parent().ok_or(Failure::Read)?)
+            .map_err(|_| Failure::Registers)?
+    };
+    Ok(Input {
+        bytes,
+        plan,
+        tables,
+    })
+}
+pub(super) fn running(app: &JanusApp, tab: &Tab) -> bool {
+    tab.queries
+        .factory
+        .owner
+        .as_ref()
+        .and_then(|o| app.service.factory_run(o))
+        .is_some_and(|r| r.phase() != Phase::Finished)
+}
+fn selected(app: &JanusApp, id: u64, lease: &Lease) -> bool {
+    !app.is_mock()
+        && app.route == Route::Protocols
+        && lease.valid(app)
+        && app.protocol_panel.live.desk.current().is_some_and(|tab| {
+            tab.id == id
+                && &tab.lease == lease
+                && janus_services::command_schema::builtin(lease.binding.protocol.id)
+                    .ok()
+                    .and_then(|schema| schema.pages.get(tab.queries.page))
+                    .is_some_and(|page| page.id == "factory")
+        })
+}
+fn choose(app: &mut JanusApp, id: u64, lease: Lease, cx: &mut Context<JanusApp>) {
+    if !selected(app, id, &lease) {
+        return;
+    }
+    let Some(tab) = app.protocol_panel.live.desk.current() else {
+        return;
+    };
+    if running(app, tab) || tab.queries.factory.pending {
+        return;
+    }
+    let chip = if lease.binding.protocol.id == "gh-rpc" {
+        Chip::Gh3036
+    } else {
+        Chip::Gh3220
+    };
+    let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: None,
+    });
+    let draft = &mut app
+        .protocol_panel
+        .live
+        .desk
+        .lookup(id)
+        .unwrap()
+        .queries
+        .factory;
+    draft.pending = true;
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let result = match picker.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(path) = paths.pop() {
+                    Some(cx.background_spawn(async move { load(&path, chip) }).await)
+                } else {
+                    None
+                }
+            }
+            Ok(Ok(None)) => None,
+            _ => Some(Err(Failure::Read)),
+        };
+        let _ = this.update(cx, |app, cx| {
+            let valid = lease.valid(app);
+            let Some(tab) = app
+                .protocol_panel
+                .live
+                .desk
+                .lookup(id)
+                .filter(|t| t.lease == lease)
+            else {
+                return;
+            };
+            let d = &mut tab.queries.factory;
+            if !d.pending {
+                return;
+            }
+            d.pending = false;
+            if let Some(result) = result.filter(|_| valid) {
+                d.owner = None;
+                match result {
+                    Ok(input) => {
+                        d.input = Some(input);
+                        d.error = None
+                    }
+                    Err(e) => {
+                        d.input = None;
+                        d.error = Some(e)
+                    }
+                }
+            }
+            cx.notify()
+        });
+    })
+    .detach();
+}
+fn name(item: Item, en: bool) -> &'static str {
+    match item {
+        Item::ChipInit => {
+            if en {
+                "Chip Init"
+            } else {
+                "芯片初始化"
+            }
+        }
+        Item::ChipUid => {
+            if en {
+                "Chip UID"
+            } else {
+                "芯片标识"
+            }
+        }
+        Item::BaseNoise => {
+            if en {
+                "Base Noise"
+            } else {
+                "底噪"
+            }
+        }
+        Item::PpgNoise => "PPG Noise",
+        Item::Lpctr => "LPCTR",
+        Item::Lplctr => "LPLCTR",
+    }
+}
+fn start(
+    app: &mut JanusApp,
+    id: u64,
+    lease: Lease,
+    window: &mut Window,
+    cx: &mut Context<JanusApp>,
+) {
+    if !cfg!(feature = "factory-engineering") || !selected(app, id, &lease) {
+        return;
+    }
+    let Some(tab) = app.protocol_panel.live.desk.current() else {
+        return;
+    };
+    let d = &tab.queries.factory;
+    let Some(input) = &d.input else { return };
+    if d.pending || running(app, tab) || input.plan.pathway != Pathway::Mcu {
+        return;
+    }
+    let en = app.language == Language::English;
+    let target = format!(
+        "{} · {} · {}",
+        tab.title(app.language),
+        input.plan.project,
+        input.plan.version
+    );
+    let prompt = window.prompt(
+        crate::gpui::PromptLevel::Info,
+        if en {
+            "Start GH3220 MCU test on an echo-free connection?"
+        } else {
+            "确认在无回显连接上启动 GH3220 MCU 产测？"
+        },
+        Some(&target),
+        &[
+            if en { "Cancel" } else { "取消" },
+            if en { "Run" } else { "运行" },
+        ],
+        cx,
+    );
+    app.protocol_panel
+        .live
+        .desk
+        .lookup(id)
+        .unwrap()
+        .queries
+        .factory
+        .pending = true;
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let approved = matches!(prompt.await, Ok(1));
+        let _ = this.update(cx, |app, cx| {
+            let valid = selected(app, id, &lease);
+            let Some(tab) = app
+                .protocol_panel
+                .live
+                .desk
+                .lookup(id)
+                .filter(|t| t.lease == lease)
+            else {
+                return;
+            };
+            let d = &mut tab.queries.factory;
+            if !d.pending {
+                return;
+            }
+            d.pending = false;
+            if valid
+                && approved
+                && let Some(input) = &d.input
+            {
+                match app.service.start_factory_mcu(lease.binding, &input.bytes) {
+                    Ok(owner) => {
+                        d.closing = false;
+                        d.owner = Some(owner);
+                        d.error = None;
+                        tab.queries.reset()
+                    }
+                    Err(_) => d.error = Some(Failure::Start),
+                }
+            }
+            cx.notify()
+        });
+    })
+    .detach();
+}
+pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
+    let id = tab.id;
+    let lease = tab.lease.clone();
+    let en = app.language == Language::English;
+    let tr = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
+    let d = &tab.queries.factory;
+    let busy = running(app, tab);
+    let mut controls = row().flex_wrap().child(
+        regular_button(Button::new(format!("factory-yaml-{id}")))
+            .label(tr("导入产测配置", "Load factory configuration"))
+            .disabled(d.pending || busy)
+            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                choose(app, id, lease.clone(), cx)
+            })),
+    );
+    let mut body = stack().gap(px(space::SM));
+    if busy && d.closing {
+        body = body.child(hint(
+            tr(
+                "请先取消产测并等待清理完成",
+                "Cancel the factory test and wait for cleanup before closing",
+            ),
+            t,
+        ));
+    }
+    if let Some(error) = d.error {
+        body = body.child(
+            plain(match error {
+                Failure::Read => tr("无法读取文件", "Unable to read file"),
+                Failure::Plan => tr("无效的产测输入", "Invalid factory input"),
+                Failure::Registers => tr(
+                    "寄存器配置缺失、重复或无效",
+                    "Missing, duplicate or invalid register configuration",
+                ),
+                Failure::Start => tr("无法启动产测", "Cannot start factory test"),
+            })
+            .text_color(rgb(t.warn)),
+        )
+    }
+    if let Some(input) = &d.input {
+        let p = &input.plan;
+        let mode = match p.pathway {
+            Pathway::Mcu => "MCU",
+            Pathway::App => "App",
+            Pathway::Probe => tr("自动探测", "Auto detect"),
+        };
+        controls = controls.child(plain(format!("{} · {} · {mode}", p.project, p.version)));
+        let run = d.owner.as_ref().and_then(|o| app.service.factory_run(o));
+        if busy && let Some(owner) = d.owner.clone() {
+            if run.is_some_and(|r| r.phase() == Phase::Environment) {
+                let target = owner.clone();
+                controls = controls.child(
+                    regular_button(Button::new(format!("factory-confirm-{id}")))
+                        .label(tr("确认环境切换", "Confirm Environment Change"))
+                        .primary()
+                        .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                            app.service.confirm_factory_environment(&target);
+                            cx.notify()
+                        })),
+                );
+            }
+            controls = controls.child(
+                regular_button(Button::new(format!("factory-cancel-{id}")))
+                    .label(tr("取消", "Cancel"))
+                    .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                        app.service.cancel_factory(&owner);
+                        cx.notify()
+                    })),
+            );
+        } else if cfg!(feature = "factory-engineering") && p.pathway == Pathway::Mcu {
+            let target = tab.lease.clone();
+            controls = controls.child(
+                regular_button(Button::new(format!("factory-start-{id}")))
+                    .label(tr("运行", "Run"))
+                    .primary()
+                    .disabled(
+                        d.pending
+                            || !target.valid(app)
+                            || run.is_some_and(|r| r.recovery() == Recovery::Unknown),
+                    )
+                    .on_click(JanusApp::window_listener(cx, move |app, _, win, cx| {
+                        start(app, id, target.clone(), win, cx)
+                    })),
+            );
+        }
+        for step in &p.steps {
+            let mut line = row().flex_wrap().child(plain(name(step.item, en)));
+            line = line.child(hint(
+                format!("{} {}", step.thresholds.len(), tr("通道", "channels")),
+                t,
+            ));
+            if let Some(table) = input.tables.iter().find(|v| v.item == step.item) {
+                line = line.child(hint(
+                    format!("{} {}", table.count, tr("对寄存器", "register pairs")),
+                    t,
+                ));
+            }
+            if p.chip == Chip::Gh3036 && step.thresholds.len() > 20 {
+                line = line.child(
+                    plain(tr("超出 FG 返回上限", "Exceeds FG response limit"))
+                        .text_color(rgb(t.warn)),
+                );
+            }
+            if let Some(r) = run.and_then(|run| run.rows().iter().find(|r| r.item == step.item)) {
+                line = line.child(plain(if r.fault.is_some() { "FAIL" } else { "PASS" }));
+                for c in &r.channels {
+                    let value = format!("{} · {} {}", c.index, r.words[c.index], step.unit);
+                    line = line.child(if c.passed {
+                        hint(value, t)
+                    } else {
+                        plain(value).text_color(rgb(t.warn))
+                    });
+                }
+            }
+            body = body.child(line)
+        }
+        if let Some(r) = run {
+            let status = match r.phase() {
+                Phase::Environment => tr("等待环境确认", "Awaiting environment confirmation"),
+                Phase::Exit | Phase::Stop | Phase::Settling => tr("结束", "Cleanup"),
+                Phase::Finished if r.recovery() == Recovery::Unknown => {
+                    tr("设备恢复未确认", "Device recovery unconfirmed")
+                }
+                Phase::Finished
+                    if r.fault() == Some(janus_services::factory_mpt::Fault::Cancelled) =>
+                {
+                    "CANCEL"
+                }
+                Phase::Finished if r.fault().is_some() => "FAIL",
+                Phase::Finished => tr("完成", "Done"),
+                _ => tr("运行中", "Running"),
+            };
+            controls = controls.child(plain(status));
+        }
+    }
+    stack().gap(px(space::SM)).child(controls).child(body)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const YAML: &str = "project: station\nversion: '1'\nchip: gh3220\ncompute_mode: mcu\nglobal: {default_operator: lt, fail_action: stop}\ntests:\n  chip_init: {enabled: true, mode: 1}\n  chip_uid: {enabled: true, mode: 2}\n  base_noise: {enabled: true, mode: 4, channels: 4, global_threshold: {value: 80}}\n";
+    #[test]
+    fn factory_picker_mcu_ignores_invalid_register_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("factory_config_GH3220.yaml");
+        std::fs::write(&path, YAML).unwrap();
+        std::fs::write(dir.path().join("base_noise.ini"), "broken").unwrap();
+        let input = load(&path, Chip::Gh3220).ok().unwrap();
+        assert!(input.tables.is_empty());
+        assert_eq!(input.plan.steps.len(), 3);
+        assert_eq!(input.bytes, YAML.as_bytes());
+        assert!(matches!(load(&path, Chip::Gh3036), Err(Failure::Plan)));
+    }
+    #[test]
+    fn factory_picker_3036_uses_config_even_beside_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("factory_config_GH3036.yaml");
+        std::fs::write(
+            &path,
+            YAML.replace("gh3220", "gh3036").replace("mcu", "probe"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("base_noise.ini"), "[Register_List]\n{1,2}").unwrap();
+        assert!(matches!(load(&path, Chip::Gh3036), Err(Failure::Registers)));
+        std::fs::write(
+            dir.path().join("base_noise.config"),
+            "[Register_List]\n{1,3}",
+        )
+        .unwrap();
+        let input = load(&path, Chip::Gh3036).ok().unwrap();
+        assert_eq!(input.tables[0].batches().next().unwrap(), &[(1, 3)]);
+        for item in [Item::ChipInit, Item::ChipUid, Item::BaseNoise] {
+            assert_ne!(name(item, true), name(item, false));
+        }
+    }
+}

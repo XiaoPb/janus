@@ -218,6 +218,35 @@ pub struct JanusApp {
     search: Entity<InputState>,
 }
 
+impl JanusApp {
+    fn guard_factory_close(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> bool {
+        if !self.service.factory_busy() {
+            return false;
+        }
+        let en = self.language == Language::English;
+        let prompt = window.prompt(
+            crate::gpui::PromptLevel::Info,
+            if en {
+                "Cancel the factory test and wait for cleanup before closing"
+            } else {
+                "请先取消产测并等待清理完成"
+            },
+            None,
+            &[if en { "OK" } else { "确定" }],
+            cx,
+        );
+        cx.spawn(async move |_, _| {
+            let _ = prompt.await;
+        })
+        .detach();
+        true
+    }
+}
+
 fn is_isolated_fixture(mode: ServiceMode, fixture: bool) -> bool {
     fixture && mode == ServiceMode::Mock
 }
@@ -481,6 +510,10 @@ impl JanusApp {
                         view.drain_event_slice(Instant::now(), cx.background_executor().now());
                     let modbus_changed =
                         !view.is_mock() && view.service.modbus_tick(Instant::now());
+                    let factory_busy = view.service.factory_busy();
+                    if factory_busy {
+                        view.service.tick_factory_jobs();
+                    }
                     let pending = view.service.modbus_remote_pending_writes();
                     let next_pending = (pending.first().map(|p| p.id), pending.len());
                     let approval_changed = view.remote_modbus_pending != next_pending;
@@ -493,6 +526,7 @@ impl JanusApp {
                             | view.service.automation_tick_non_timers(Instant::now())))
                         | (view.is_mock() && view.devices_ui.tick(cx))
                         | (modbus_changed && view.route == Route::Protocols)
+                        | (factory_busy && view.route == Route::Protocols)
                         | approval_changed
                         | show_clock
                     {
@@ -1961,6 +1995,15 @@ pub fn run() {
             };
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
+                #[cfg(not(windows))]
+                {
+                    let app=app.downgrade();
+                    let _=cx.update(|cx|handle.update(cx,|_,window,cx|{
+                        window.on_window_should_close(cx,move|window,cx|{
+                            app.update(cx,|app,cx|!app.guard_factory_close(window,cx)).unwrap_or(true)
+                        });
+                    }));
+                }
                 #[cfg(windows)]
                 {
                     let app = app.downgrade();

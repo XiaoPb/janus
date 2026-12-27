@@ -427,7 +427,16 @@ impl ProtocolPanel {
         }
         desk.active = id.filter(|id| desk.tabs.iter().any(|tab| tab.id == *id));
     }
-    pub(crate) fn close_protocol(&mut self, id: u64) {
+    pub(crate) fn close_protocol(&mut self, id: u64, service: &janus_services::AppService) {
+        if self
+            .live
+            .desk
+            .lookup(id)
+            .is_some_and(|tab| tab.queries.guard_factory_close(service))
+        {
+            self.live.desk.active = Some(id);
+            return;
+        }
         self.live.desk.close(id);
     }
 }
