@@ -12,6 +12,46 @@ pub(super) mod simple;
 use crate::state::navigation::Tabs;
 use gpui_kit::component::checkbox::Checkbox;
 use janus_services::SessionKey;
+fn local_path(p: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        p.is_absolute()
+            && matches!(p.components().next(),Some(Component::Prefix(v)) if matches!(v.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
+    }
+    #[cfg(not(windows))]
+    {
+        p.is_absolute()
+    }
+}
+fn publish_json(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    let invalid = || Error::from(ErrorKind::InvalidInput);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.contains(':'))
+        .ok_or_else(invalid)?;
+    if !local_path(path)
+        || bytes.is_empty()
+        || !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+    {
+        return Err(invalid());
+    }
+    let dir = path.parent().ok_or_else(invalid)?.canonicalize()?;
+    if !local_path(&dir) {
+        return Err(invalid());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(dir.join(name))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct Capture {
     functions: std::collections::BTreeSet<u8>,

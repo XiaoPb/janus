@@ -5,6 +5,8 @@ use gpui_kit::base::Selectable;
 use gpui_kit::{PathBuilder, canvas, point};
 use janus_services::dashboard::{Feed, Field as Key, Group, Value, group};
 use std::collections::VecDeque;
+#[path = "dashboard_template.rs"]
+mod template;
 
 const LIMIT: usize = 16;
 const PAGE: usize = 8;
@@ -12,7 +14,8 @@ const TRACE: usize = 128;
 const CARD_MIN: f32 = FIELD_MAX_WIDTH;
 const TRACE_HEIGHT: f32 = control::FORM * 3.;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Source {
     Signal(String),
     Text(String),
@@ -59,7 +62,8 @@ struct Card {
     kind: Kind,
     span: usize,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Kind {
     Latest,
     Trend,
@@ -95,6 +99,7 @@ impl Card {
 }
 #[derive(Clone)]
 enum Edit {
+    Replace(Vec<Card>),
     Add(Card),
     Copy(usize),
     Remove(usize),
@@ -114,6 +119,7 @@ impl Layout {
         let mut next = self.cards.clone();
         let n = next.len();
         match edit {
+            Edit::Replace(cards) if (1..=LIMIT).contains(&cards.len()) => next = cards,
             Edit::Undo => {
                 if let Some(old) = self.undo.pop_back() {
                     self.cards = old
@@ -146,6 +152,8 @@ impl Layout {
 }
 #[derive(Default)]
 pub(super) struct Board {
+    pending: Option<std::rc::Rc<()>>,
+    template_error: bool,
     feed: Option<Feed>,
     layout: Layout,
     paused: bool,
@@ -248,6 +256,7 @@ impl JanusApp {
 }
 #[derive(Clone)]
 enum Action {
+    Template(bool),
     Toggle,
     Pause,
     Editor,
@@ -265,6 +274,7 @@ fn button(
     let tab_id = tab.id;
     regular_button(Button::new(format!("dashboard-{tab_id}-{id}")))
         .label(label)
+        .disabled(tab.board.pending.is_some())
         .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
             if !lease.valid(app) {
                 return;
@@ -277,7 +287,11 @@ fn button(
                 return;
             };
             let b = &mut tab.board;
+            if b.pending.is_some() {
+                return;
+            }
             match action.clone() {
+                Action::Template(save) => template::choose(tab, save, cx),
                 Action::Toggle => {
                     if b.feed.is_some() {
                         b.feed = None;
@@ -454,6 +468,29 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         ));
     let mut root = panel(t);
     if b.editing {
+        bar = bar
+            .child(btn(
+                "import",
+                w("导入模板", "Import template"),
+                Action::Template(false),
+            ))
+            .child(
+                btn(
+                    "export",
+                    w("导出模板", "Export template"),
+                    Action::Template(true),
+                )
+                .disabled(b.layout.cards.is_empty() || b.pending.is_some()),
+            );
+        if b.template_error {
+            bar = bar.child(
+                plain(w(
+                    "模板读写失败或字段不匹配",
+                    "Template file error or incompatible fields",
+                ))
+                .text_color(rgb(t.warn)),
+            )
+        }
         bar = bar.child(
             btn("undo", w("撤销", "Undo"), Action::Change(Edit::Undo))
                 .disabled(b.layout.undo.is_empty()),

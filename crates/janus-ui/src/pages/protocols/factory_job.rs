@@ -80,45 +80,6 @@ pub(super) fn running(app: &JanusApp, tab: &Tab) -> bool {
         .and_then(|o| app.service.factory_run(o))
         .is_some_and(|r| r.phase() != Phase::Finished)
 }
-fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Write};
-    let invalid = || Error::from(ErrorKind::InvalidInput);
-    let local = |p: &Path| {
-        #[cfg(windows)]
-        {
-            use std::path::{Component, Prefix};
-            p.is_absolute()
-                && matches!(p.components().next(),Some(Component::Prefix(v)) if matches!(v.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
-        }
-        #[cfg(not(windows))]
-        {
-            p.is_absolute()
-        }
-    };
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.contains(':'))
-        .ok_or_else(invalid)?;
-    if !local(path)
-        || bytes.is_empty()
-        || !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
-    {
-        return Err(invalid());
-    }
-    let dir = path.parent().ok_or_else(invalid)?.canonicalize()?;
-    if !local(&dir) {
-        return Err(invalid());
-    }
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(dir.join(name))
-        .map_err(|e| e.error)?;
-    Ok(())
-}
 fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Context<JanusApp>) {
     if !selected(app, id, &lease) {
         return;
@@ -150,7 +111,7 @@ fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Cont
     cx.spawn(async move |this, cx| {
         let failed = match picker.await {
             Ok(Ok(Some(path))) => {
-                cx.background_spawn(async move { publish(&path, &bytes).is_err() })
+                cx.background_spawn(async move { publish_json(&path, &bytes).is_err() })
                     .await
             }
             Ok(Ok(None)) => false,
@@ -540,10 +501,10 @@ mod tests {
     fn factory_report_never_overwrites_or_leaves_partials() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("测项.json");
-        publish(&p, b"{}").unwrap();
-        assert!(publish(&p, b"changed").is_err());
-        assert!(publish(&p.with_extension("csv"), b"{}").is_err());
-        assert!(publish(Path::new("relative.json"), b"{}").is_err());
+        publish_json(&p, b"{}").unwrap();
+        assert!(publish_json(&p, b"changed").is_err());
+        assert!(publish_json(&p.with_extension("csv"), b"{}").is_err());
+        assert!(publish_json(Path::new("relative.json"), b"{}").is_err());
         assert_eq!(std::fs::read(p).unwrap(), b"{}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
