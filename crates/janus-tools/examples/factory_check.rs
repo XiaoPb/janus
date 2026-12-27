@@ -21,8 +21,7 @@ fn read(source: impl Read) -> Result<Vec<u8>, String> {
 }
 fn main() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage =
-        "factory_check gh3036|gh3220 CONFIG.yaml [--register-dir DIR|--replay|--replay-csv]";
+    let usage = "factory_check gh3036|gh3220 CONFIG.yaml [--register-dir DIR|--replay|--replay-csv|--samples ITEM RX.bin]";
     let chip = match args.first().and_then(|s| s.to_str()) {
         Some("gh3036") => Chip::Gh3036,
         Some("gh3220") => Chip::Gh3220,
@@ -34,6 +33,22 @@ fn main() -> Result<(), String> {
     }
     let profile = Profile::parse(&read(file)?, chip)?;
     let report = match &args[2..] {
+        [flag, item, path] if flag == "--samples" => {
+            use janus_tools::factory::{Item, compute::analyze_rx};
+            let item = match item.to_str() {
+                Some("base_noise") => Item::BaseNoise,
+                Some("ppg_noise") => Item::PpgNoise,
+                Some("lpctr") => Item::Lpctr,
+                Some("lplctr") => Item::Lplctr,
+                _ => return Err(usage.into()),
+            };
+            let rx = File::open(path).map_err(|e| e.to_string())?;
+            if !rx.metadata().is_ok_and(|m| m.is_file()) {
+                return Err("expected RX file".into());
+            }
+            let analysis = analyze_rx(&profile, item, rx)?;
+            serde_json::json!({"source":"offline","chip":chip,"config_sha256":profile.sha256,"analysis":analysis})
+        }
         [flag, dir] if flag == "--register-dir" => {
             let tables =
                 janus_tools::factory::registers::load(&profile, std::path::Path::new(dir))?;
