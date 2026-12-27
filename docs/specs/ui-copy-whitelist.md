@@ -154,6 +154,7 @@
 - 复制路径 / Copy path.
 
 - 导出产测记录 / Export factory record，导出失败，请选择新的 JSON 文件 / Export failed. Choose a new JSON file。
+- 确认启动 GH3036 MCU 产测并写入所选寄存器表？ / Start GH3036 MCU test and write the selected register tables?；状态 / Status，已停止 / Stopped，设备拒绝 / Device rejected，未完成 / Not ready，切换工作模式 / Switch work mode，取消 / Cancel，切换 / Switch，请求超时，请重新连接 / Request timed out. Reconnect the device，请检查参数范围或功能选择 / Check the value range and function selection。
 
 - 仪表盘 / Dashboard。编辑 / Edit，完成 / Done，暂停 / Pause，继续 / Resume，撤销 / Undo，最新值 / Latest，趋势 / Trend，表格 / Table，位图 / Bits，宽度 / Width，复制 / Duplicate，删除 / Delete。字段名来自绑定协议，+ 添加，‹ › 翻页，← → 排序，— 表示缺测。
 - 导入模板 / Import template，导出模板 / Export template，模板读写失败或字段不匹配 / Template file error or incompatible fields。

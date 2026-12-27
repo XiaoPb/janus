@@ -16,6 +16,18 @@ struct Input {
     plan: Plan,
     tables: Vec<registers::Table>,
 }
+impl Input {
+    fn supports_run(&self) -> bool {
+        match (self.plan.chip, self.plan.pathway) {
+            (Chip::Gh3220, Pathway::Mcu) => self.tables.is_empty(),
+            (Chip::Gh3036, Pathway::Probe) => {
+                self.plan.steps.iter().all(|s| s.thresholds.len() <= 20)
+                    && self.tables.len() + 2 == self.plan.steps.len()
+            }
+            _ => false,
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Draft {
     closing: bool,
@@ -29,7 +41,7 @@ impl Draft {
         self.closing = self
             .owner
             .as_ref()
-            .and_then(|o| service.factory_run(o))
+            .and_then(|o| service.factory_task(o))
             .is_some_and(|r| r.phase() != Phase::Finished);
         self.closing
     }
@@ -77,7 +89,7 @@ pub(super) fn running(app: &JanusApp, tab: &Tab) -> bool {
         .factory
         .owner
         .as_ref()
-        .and_then(|o| app.service.factory_run(o))
+        .and_then(|o| app.service.factory_task(o))
         .is_some_and(|r| r.phase() != Phase::Finished)
 }
 fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Context<JanusApp>) {
@@ -94,13 +106,18 @@ fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Cont
     let Some(input) = &d.input else { return };
     let Some(bytes) = app
         .service
-        .factory_run(&owner)
+        .factory_task(&owner)
         .and_then(|r| r.engineering_report())
     else {
         return;
     };
     let name = format!(
-        "gh3220-mpt-{}-{}.json",
+        "{}-{}-{}.json",
+        if input.plan.chip == Chip::Gh3036 {
+            "gh3036-rpc"
+        } else {
+            "gh3220-mpt"
+        },
         janus_core::time::unix_now_ms(),
         owner.run_id
     );
@@ -270,7 +287,7 @@ fn start(
     };
     let d = &tab.queries.factory;
     let Some(input) = &d.input else { return };
-    if d.pending || running(app, tab) || input.plan.pathway != Pathway::Mcu {
+    if d.pending || running(app, tab) || !input.supports_run() {
         return;
     }
     let en = app.language == Language::English;
@@ -282,10 +299,11 @@ fn start(
     );
     let prompt = window.prompt(
         crate::gpui::PromptLevel::Info,
-        if en {
-            "Start GH3220 MCU test on an echo-free connection?"
-        } else {
-            "确认在无回显连接上启动 GH3220 MCU 产测？"
+        match (input.plan.chip, en) {
+            (Chip::Gh3220, true) => "Start GH3220 MCU test on an echo-free connection?",
+            (Chip::Gh3220, false) => "确认在无回显连接上启动 GH3220 MCU 产测？",
+            (Chip::Gh3036, true) => "Start GH3036 MCU test and write the selected register tables?",
+            (Chip::Gh3036, false) => "确认启动 GH3036 MCU 产测并写入所选寄存器表？",
         },
         Some(&target),
         &[
@@ -324,8 +342,16 @@ fn start(
             if valid
                 && approved
                 && let Some(input) = &d.input
+                && input.supports_run()
             {
-                match app.service.start_factory_mcu(lease.binding, &input.bytes) {
+                let started = match input.plan.chip {
+                    Chip::Gh3220 => app.service.start_factory_mcu(lease.binding, &input.bytes),
+                    Chip::Gh3036 => {
+                        app.service
+                            .start_factory_rpc(lease.binding, &input.bytes, &input.tables)
+                    }
+                };
+                match started {
                     Ok(owner) => {
                         d.closing = false;
                         d.owner = Some(owner);
@@ -388,10 +414,10 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         let mode = match p.pathway {
             Pathway::Mcu => "MCU",
             Pathway::App => "App",
-            Pathway::Probe => tr("自动探测", "Auto detect"),
+            Pathway::Probe => "MCU",
         };
         controls = controls.child(plain(format!("{} · {} · {mode}", p.project, p.version)));
-        let run = d.owner.as_ref().and_then(|o| app.service.factory_run(o));
+        let run = d.owner.as_ref().and_then(|o| app.service.factory_task(o));
         if busy && let Some(owner) = d.owner.clone() {
             if run.is_some_and(|r| r.phase() == Phase::Environment) {
                 let target = owner.clone();
@@ -413,7 +439,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                         cx.notify()
                     })),
             );
-        } else if cfg!(feature = "factory-engineering") && p.pathway == Pathway::Mcu {
+        } else if cfg!(feature = "factory-engineering") && input.supports_run() {
             let target = tab.lease.clone();
             controls = controls.child(
                 regular_button(Button::new(format!("factory-start-{id}")))
@@ -450,7 +476,12 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             if let Some(r) = run.and_then(|run| run.rows().iter().find(|r| r.item == step.item)) {
                 line = line.child(plain(if r.fault.is_some() { "FAIL" } else { "PASS" }));
                 for c in &r.channels {
-                    let value = format!("{} · {} {}", c.index, r.words[c.index], step.unit);
+                    let value = format!(
+                        "{} · {} {}",
+                        c.index,
+                        c.value.map_or_else(|| "—".into(), |v| v.to_string()),
+                        step.unit
+                    );
                     line = line.child(if c.passed {
                         hint(value, t)
                     } else {
@@ -517,6 +548,7 @@ mod tests {
         std::fs::write(dir.path().join("base_noise.ini"), "broken").unwrap();
         let input = load(&path, Chip::Gh3220).ok().unwrap();
         assert!(input.tables.is_empty());
+        assert!(input.supports_run());
         assert_eq!(input.plan.steps.len(), 3);
         assert_eq!(input.bytes, YAML.as_bytes());
         assert!(matches!(load(&path, Chip::Gh3036), Err(Failure::Plan)));
@@ -539,6 +571,15 @@ mod tests {
         .unwrap();
         let input = load(&path, Chip::Gh3036).ok().unwrap();
         assert_eq!(input.tables[0].batches().next().unwrap(), &[(1, 3)]);
+        assert!(input.supports_run());
+        std::fs::write(
+            &path,
+            YAML.replace("gh3220", "gh3036")
+                .replace("mcu", "probe")
+                .replace("channels: 4", "channels: 32"),
+        )
+        .unwrap();
+        assert!(!load(&path, Chip::Gh3036).ok().unwrap().supports_run());
         for item in [Item::ChipInit, Item::ChipUid, Item::BaseNoise] {
             assert_ne!(name(item, true), name(item, false));
         }
