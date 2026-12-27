@@ -722,7 +722,9 @@ pub(super) fn example(
     );
     match v {
         Map => {
-            actions = actions.child(publish.neutral_outline()).child(test.primary());
+            actions = actions
+                .child(publish.neutral_outline())
+                .child(test.primary());
             let raw = w("原值", "Raw");
             let yes = w("已选择", "Selected");
             let no = w("未选择", "Not selected");
@@ -794,7 +796,10 @@ pub(super) fn example(
         Test | Invalid => {
             let bad = v == Invalid;
             actions = actions
-                .child(go(w("原始诊断", "Raw diagnostics"), "proto-raw", Raw, None, cx).neutral_outline())
+                .child(
+                    go(w("原始诊断", "Raw diagnostics"), "proto-raw", Raw, None, cx)
+                        .neutral_outline(),
+                )
                 .child(if bad {
                     go(
                         w("切换到正常帧", "Show valid frame"),

@@ -76,7 +76,11 @@ pub(super) fn parameter_input(state: &Entity<InputState>) -> Input {
     crate::ui::regular_input(state).w_full()
 }
 pub(super) fn terminal_input(state: &Entity<InputState>) -> Input {
-    Styled::h(crate::ui::input_surface(Input::new(state).small()), px(control::TERMINAL)).w_full()
+    Styled::h(
+        crate::ui::input_surface(Input::new(state).small()),
+        px(control::TERMINAL),
+    )
+    .w_full()
 }
 
 // Wrap pairs independently: a wide card never produces a third column,

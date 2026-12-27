@@ -591,7 +591,11 @@ impl Form<'_> {
                         cx,
                         move |app, _, window, cx| activate(app, id, binding, r, window, cx),
                     ));
-                actions = actions.child(if enabled { action.neutral_outline() } else { action });
+                actions = actions.child(if enabled {
+                    action.neutral_outline()
+                } else {
+                    action
+                });
             } else {
                 middle = middle.child(self.control(r, c, cx));
             }

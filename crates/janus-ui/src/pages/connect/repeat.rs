@@ -554,9 +554,12 @@ pub(super) fn controls(
         .child(text(label, t.ink))
         .child(
             div().w(px(INTERVAL_WIDTH)).child(
-                Styled::h(crate::ui::input_surface(NumberInput::new(&f.interval)), px(control::FORM))
-                    .accessibility_label(label)
-                    .stepper(false),
+                Styled::h(
+                    crate::ui::input_surface(NumberInput::new(&f.interval)),
+                    px(control::FORM),
+                )
+                .accessibility_label(label)
+                .stepper(false),
             ),
         )
         .child(text(

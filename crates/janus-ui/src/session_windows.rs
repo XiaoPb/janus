@@ -1174,12 +1174,7 @@ impl Render for SessionView {
                         .glass_style_at(tab.0, t, [t.status_surface(); 2]);
                     glass.retire_disabled(window);
                     let caption = crate::components::title_bar::render_child(
-                        app,
-                        title,
-                        t,
-                        &glass,
-                        window,
-                        cx,
+                        app, title, t, &glass, window, cx,
                     );
                     div()
                         .id("detached-session")

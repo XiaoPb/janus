@@ -833,11 +833,12 @@ impl JanusApp {
                     gpui_kit::component::tooltip::Tooltip::new(label).build(w, cx)
                 });
             if !busy {
-                item = item
-                    .cursor_pointer()
-                    .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                item = item.cursor_pointer().on_click(JanusApp::window_listener(
+                    cx,
+                    move |app, _, w, cx| {
                         app.select_tcp_entry_mode(mode, w, cx);
-                    }));
+                    },
+                ));
             }
             if current {
                 item = item.font_weight(gpui_kit::FontWeight::SEMIBOLD);

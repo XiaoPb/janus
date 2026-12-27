@@ -151,7 +151,11 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
             div()
                 .p(px(space::MD))
                 .rounded(crate::ui::design::corner::MD)
-                .bg(crate::theme::glass::fill(t, t.accent_soft, crate::theme::glass::Layer::Dialog))
+                .bg(crate::theme::glass::fill(
+                    t,
+                    t.accent_soft,
+                    crate::theme::glass::Layer::Dialog,
+                ))
                 .text_color(rgb(t.ink))
                 .child(if en {
                     "Waiting for the first valid frame"

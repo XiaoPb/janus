@@ -78,14 +78,7 @@ impl Render for DetachedView {
                         )
                         .text_size(px(app.visual_font_size() as f32))
                         .children(glass.wallpaper())
-                        .child(render_child(
-                            app,
-                            title,
-                            t,
-                            &glass,
-                            window,
-                            cx,
-                        ))
+                        .child(render_child(app, title, t, &glass, window, cx))
                         .child(
                             app.preferences
                                 .workspace_body(
