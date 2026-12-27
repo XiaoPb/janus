@@ -413,6 +413,75 @@ tests:
         }
     }
     #[test]
+    fn gh3220_noise_and_ctr_match_independent_numeric_vectors() {
+        // These reference values were calculated outside the Janus decoder:
+        // seven first-order complex Butterworth poles, and direct arithmetic
+        // over the last 100 samples for the RAW and IPD branches.
+        let mut p = profile(Chip::Gh3220);
+        let noise = p
+            .steps
+            .iter_mut()
+            .find(|s| s.item == Item::BaseNoise)
+            .unwrap();
+        noise.compute.skip_number = Some(200);
+        let ctr = &mut p
+            .steps
+            .iter_mut()
+            .find(|s| s.item == Item::Lpctr)
+            .unwrap()
+            .compute;
+        ctr.min_number = Some(100);
+        ctr.led_current_ma = Some(17.);
+        ctr.gain_k = Some(120.);
+        let frame = |id: u8, i: i32, raw: u32, ipd: Option<i32>| {
+            let mut payload = vec![
+                id,
+                if ipd.is_some() { 2 } else { 0 },
+                0,
+                0,
+                0,
+                1,
+                0,
+                if ipd.is_some() { 11 } else { 6 },
+                i as u8,
+            ];
+            payload.extend(raw.to_be_bytes());
+            if let Some(v) = ipd {
+                payload.extend([5, 0x80]);
+                payload.extend(v.to_le_bytes());
+            } else {
+                payload.push(0)
+            }
+            janus_protocols::gh3220::encode_command(0x0b, &payload).unwrap()
+        };
+        let mut bytes = vec![];
+        for i in 0..400 {
+            let x = f64::from(i);
+            let delta = 200. * (std::f64::consts::TAU * x * 3.5 / 100.).sin()
+                + 7. * (x * 0.28).cos()
+                + x / 10.;
+            bytes.extend(frame(0, i, (8388608 + delta as i32) as u32, None));
+            bytes.extend(frame(1, i, 0, None));
+        }
+        let result = analyze_rx(&p, Item::BaseNoise, bytes.as_slice()).unwrap();
+        assert_eq!((result.frames, result.gaps), (400, 0));
+        assert!((result.channels[0].value.unwrap() - 30.046941188502064).abs() < 1e-7);
+        for (with_ipd, expected) in [(false, 0.7311912143931669), (true, -0.5915588235294118)] {
+            bytes.clear();
+            for i in 0..150 {
+                bytes.extend(frame(
+                    0,
+                    i,
+                    (8388608 + 12700 + 300 * (i % 9)) as u32,
+                    with_ipd.then_some(-12345 + 23 * i),
+                ));
+            }
+            let result = analyze_rx(&p, Item::Lpctr, bytes.as_slice()).unwrap();
+            assert_eq!(result.frames, 150);
+            assert!((result.channels[0].value.unwrap() - expected).abs() < 1e-12);
+        }
+    }
+    #[test]
     fn gh3220_rejects_remapped_channels_but_allows_agc_and_other_functions() {
         let p = profile(Chip::Gh3220);
         let frame = |function, mask, id, x, agc| {
