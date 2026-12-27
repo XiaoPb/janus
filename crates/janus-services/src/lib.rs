@@ -20,6 +20,7 @@ mod facade;
 mod lua_transport;
 pub use lua_transport::LuaMqttRxSubscription;
 pub mod factory_files;
+pub mod factory_mpt;
 mod modbus_simulator;
 pub mod mqtt;
 mod plot_pipeline;
