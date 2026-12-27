@@ -218,6 +218,7 @@ pub(in crate::app_service) struct Transactions {
     gh3220_running: Option<u32>,
     gh3220_mode: Option<(u8, u32)>,
     factory_active: bool,
+    pub(in crate::app_service) factory_reserved: bool,
     factory_item: Option<u8>,
     factory_ready: Option<Instant>,
     rpc_config_count: Option<usize>,
@@ -273,7 +274,8 @@ impl Transactions {
         Ok(())
     }
     pub(in crate::app_service) fn check_external(&self) -> Result<(), Error> {
-        if self.modbus.blocks_external()
+        if self.factory_reserved
+            || self.modbus.blocks_external()
             || self.factory_active
             || self.blocked
                 && self
@@ -294,13 +296,15 @@ impl Transactions {
         Ok(())
     }
     pub(in crate::app_service) fn busy(&self) -> bool {
-        self.modbus.blocks_external()
+        self.factory_reserved
+            || self.modbus.blocks_external()
             || self.blocked
             || self.rpc_config_uncertain
             || self.pending.as_ref().is_some_and(Pending::live)
     }
     pub(in crate::app_service) fn blocks_reset(&self) -> bool {
-        self.modbus.blocks_external()
+        self.factory_reserved
+            || self.modbus.blocks_external()
             || self.rpc_config_uncertain
             || self.rpc_config_count.is_some()
             || self.factory_active

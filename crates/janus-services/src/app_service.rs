@@ -64,6 +64,7 @@ pub use rtt_reset::{
     RttResetStatus,
 };
 mod protocol;
+mod factory_jobs;
 pub use protocol::dashboard;
 pub use modbus_read::{
     ModbusTarget, ModbusWritePreview, RemoteModbusWriteOrigin, RemoteModbusWriteStatus,
@@ -527,6 +528,7 @@ pub use network::{
 
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {
+    factory_jobs: factory_jobs::Jobs,
     pub(crate) automation: crate::automation::Manager,
     pub(crate) automation_devices: HashMap<DeviceId, crate::automation_plans::DeviceIdentity>,
     lua_leases: lua_connect::Leases,
@@ -574,6 +576,7 @@ impl AppService {
     /// Creates a service in the requested mode.
     pub fn with_mode(mode: ServiceMode) -> Self {
         Self {
+            factory_jobs: Default::default(),
             mode,
             lua_leases: Default::default(),
             lua_tcp_leases: Default::default(),
@@ -838,6 +841,7 @@ impl AppService {
 
     fn disconnect_at(&mut self, device_id: DeviceId, requested_at: Instant) -> Result<(), Error> {
         if let Some(key) = self.session_key(device_id) {
+            self.factory_jobs.disconnected(key);
             self.cancel_modbus_write_for(key);
             self.cancel_rtt_reset_for(key);
         }
@@ -1105,6 +1109,10 @@ impl AppService {
         // Native UI, Lua, MCP and automatic modem polls also use this direct
         // control entry. Do not let any one of them bypass a Modbus owner.
         self.reject_lua_typed(key)?;
+        if self.session_key(key.session_id)==Some(key)
+            && matches!(self.connections.get(&key.session_id),Some(Connection::Hardware{stream,..}) if stream.history.transactions.factory_reserved) {
+            return Err(Error::Operation("factory session is exclusive".into()));
+        }
         if self.modbus_claimed(key) {
             return Err(Error::Operation("Modbus session is exclusive".into()));
         }
@@ -1169,6 +1177,7 @@ impl AppService {
     /// Compatibility entry point for manually driven embedders.
     pub fn pump(&mut self) {
         self.dispatch_ready();
+        self.tick_factory_jobs();
         #[cfg(all(windows, feature = "mcp-local-dev"))]
         {
             self.poll_mcp_uart_capture();
