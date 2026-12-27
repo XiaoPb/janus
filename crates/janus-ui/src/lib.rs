@@ -520,6 +520,7 @@ impl JanusApp {
                     view.remote_modbus_pending = next_pending;
                     view.collect_network_notices();
                     view.poll_protocol_csv_errors();
+                    let dashboard_changed = view.route == Route::Protocols && view.poll_dashboard();
                     view.flush_operation_notices(cx);
                     if (!view.is_mock()
                         && (view.validate_live_repeats(cx)
@@ -527,6 +528,7 @@ impl JanusApp {
                         | (view.is_mock() && view.devices_ui.tick(cx))
                         | (modbus_changed && view.route == Route::Protocols)
                         | (factory_busy && view.route == Route::Protocols)
+                        | dashboard_changed
                         | approval_changed
                         | show_clock
                     {

@@ -152,3 +152,5 @@
 - 自动下载 / Automatically download; 自动选择 / Automatic; 取消下载 / Cancel download; 正在取消 / Cancelling; 更新已就绪 / Update ready (accessible settings label).
 
 - 复制路径 / Copy path.
+
+- 协议仪表盘 / Dashboard。编辑 / Edit，完成 / Done，暂停 / Pause，继续 / Resume，撤销 / Undo，最新值 / Latest，趋势 / Trend，表格 / Table，位图 / Bits，宽度 / Width，复制 / Duplicate，删除 / Delete。字段名来自绑定协议，+ 添加，‹ › 翻页，← → 排序，— 表示缺测。

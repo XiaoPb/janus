@@ -5,6 +5,8 @@ const FILE_LABEL_WIDTH: f32 = 148.;
 
 #[path = "commands.rs"]
 mod commands;
+#[path = "dashboard.rs"]
+mod dashboard;
 #[path = "simple.rs"]
 pub(super) mod simple;
 use crate::state::navigation::Tabs;
@@ -170,6 +172,7 @@ impl Lease {
     }
 }
 pub(super) struct Tab {
+    board: dashboard::Board,
     id: u64,
     lease: Lease,
     caption: Option<TargetCaption>,
@@ -231,6 +234,7 @@ impl Desk {
         self.next += 1;
         self.active = Some(self.next);
         self.tabs.push(Tab {
+            board: Default::default(),
             id: self.next,
             lease,
             caption,
@@ -252,6 +256,7 @@ impl Desk {
                 tab.lease = lease;
                 tab.caption = caption;
                 tab.queries = Default::default();
+                tab.board = Default::default();
                 tab.capture = Capture::default();
                 tab.simple = None;
             }
@@ -706,6 +711,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             Section::Simple => simple::render(app, tab, form.expect("simple protocol"), t, cx),
             Section::History => commands::history(app, tab, t, cx),
         });
+        if matches!(section, Section::Commands | Section::Simple) {
+            root = root.child(dashboard::render(app, tab, t, cx));
+        }
     }
     root
 }
