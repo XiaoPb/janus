@@ -39,6 +39,8 @@ pub enum GhRpcCommand {
     WorkMode {
         mode: u8,
     },
+    /// Factory task only. Acknowledgement does not prove sampling stopped.
+    StopAll,
     Switch {
         mask: u32,
         on: bool,
@@ -65,7 +67,7 @@ impl GhRpcCommand {
             BitWrite { .. } => "gh3036.bit_write",
             ChipCtrl { .. } => "gh3036.chip_ctrl",
             WorkMode { .. } => "gh3036.work_mode",
-            Switch { .. } => "gh3036.switch",
+            Switch { .. } | StopAll => "gh3036.switch",
             FactorySet { .. } => "gh3036.factory_set",
             LowPower { .. } => "gh3036.low_power",
         }
@@ -157,21 +159,6 @@ pub fn preview_gh_rpc(
     cmd: &GhRpcCommand,
     invoke: u8,
 ) -> Result<TypedRequest, String> {
-    encode_rpc(profile, cmd, invoke, false)
-}
-impl GhRpcCommand {
-    /// Dedicated reference-frame preview only. No executable command variant
-    /// is admitted to the session, UI or automation dispatchers.
-    pub fn preview_factory_stop_all(profile: &Profile, invoke: u8) -> Result<TypedRequest, String> {
-        encode_rpc(profile, &Switch { mask: 0, on: false }, invoke, true)
-    }
-}
-fn encode_rpc(
-    profile: &Profile,
-    cmd: &GhRpcCommand,
-    invoke: u8,
-    factory_stop: bool,
-) -> Result<TypedRequest, String> {
     if profile.chip != Chip::Gh3036 || profile.protocol != profile.chip.protocol() {
         return Err("wrong RPC profile".into());
     }
@@ -237,9 +224,7 @@ fn encode_rpc(
             ctrl: ctrl @ (0xc0 | 0xc2..=0xc4),
         } => (c::FMT_GH3X_CHIP_CTRL, vec![ctrl]),
         WorkMode { mode: mode @ 0..=2 } => (c::FMT_GH_SET_WORK_MODE_CMD, vec![mode]),
-        Switch { mask: 0, on: false } if factory_stop => {
-            (c::FMT_GH3X_SW_FUNCTION_CMD, vec![0, 0, 0, 0, 1])
-        }
+        StopAll => (c::FMT_GH3X_SW_FUNCTION_CMD, vec![0, 0, 0, 0, 1]),
         Switch { mask, on } if valid(mask) => {
             let mut v = mask.to_le_bytes().to_vec();
             v.push(u8::from(!on));
@@ -288,6 +273,11 @@ fn encode_rpc(
     })
 }
 
+impl GhRpcCommand {
+    pub fn preview_factory_stop_all(profile: &Profile, invoke: u8) -> Result<TypedRequest, String> {
+        preview_gh_rpc(profile, &StopAll, invoke)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
