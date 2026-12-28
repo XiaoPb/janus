@@ -294,6 +294,7 @@ impl History {
         let stamp = self.ingress.stamp(device, generation, time_ms);
         let ack = self.transactions.observe(route, received, event);
         self.ingress.observe(stamp, route, ack);
+        self.capture_raw(stamp, route, event);
         stamp
     }
     pub(super) fn observed(&mut self, ms: u64) {

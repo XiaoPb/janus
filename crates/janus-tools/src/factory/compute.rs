@@ -34,9 +34,9 @@ pub struct Analysis {
     pub channels: Vec<Channel>,
     pub invalid: Vec<Option<Invalid>>,
 }
-pub struct Window<'a> {
+pub struct Window {
     chip: Chip,
-    step: &'a Step,
+    step: Step,
     noise: bool,
     minimum: usize,
     skip: usize,
@@ -50,8 +50,8 @@ pub struct Window<'a> {
     tail: usize,
     failed: bool,
 }
-impl<'a> Window<'a> {
-    pub fn new(profile: &'a Profile, item: Item) -> Result<Self, String> {
+impl Window {
+    pub fn new(profile: &Profile, item: Item) -> Result<Self, String> {
         if profile.pathway == Pathway::Mcu || matches!(item, Item::ChipInit | Item::ChipUid) {
             return Err("App measurement required".into());
         }
@@ -75,7 +75,7 @@ impl<'a> Window<'a> {
         }
         Ok(Self {
             chip: profile.chip,
-            step,
+            step: step.clone(),
             noise,
             minimum,
             skip,

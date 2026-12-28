@@ -49,7 +49,7 @@ struct Test {
     #[serde(default)]
     channel_rules: Vec<Rule>,
 }
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compute {
     pub sample_rate_hz: Option<u32>,
@@ -90,7 +90,7 @@ impl Rule {
         Ok(t)
     }
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Profile {
     pub project: String,
     pub version: String,
@@ -100,7 +100,7 @@ pub struct Profile {
     pub fail_action: FailAction,
     pub steps: Vec<Step>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Step {
     pub item: Item,
     pub mode: u8,

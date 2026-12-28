@@ -445,7 +445,7 @@ impl PlainStream {
                     {
                         sink.offer(&event, time_ms);
                     }
-                    let _stamp = self.history.observe_raw(
+                    self.history.observe_raw(
                         device_id,
                         generation,
                         &route,
@@ -453,8 +453,6 @@ impl PlainStream {
                         packet.timestamp,
                         &event,
                     );
-                    // A future exclusively-owned App capture consumes _stamp
-                    // and the full event here, before projected history.
                     self.history.event(&route, time_ms, event);
                 });
                 if !offer

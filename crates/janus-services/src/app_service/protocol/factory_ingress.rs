@@ -1,6 +1,4 @@
-//! Preparation for App-side factory capture. The production decoder stamps
-//! complete raw observations and records the matched start boundary. No active
-//! collector is installed yet; no commands or authority are introduced.
+//! Capture on the decoder path so the first sample in the start ACK packet is retained.
 use super::*;
 use crate::{SessionKey, factory_mpt::Owner};
 use janus_protocols::session::StructuredEvent;
@@ -42,6 +40,7 @@ pub(super) struct Ingress {
     ordinal: u64,
     armed: Option<Armed>,
     start: Option<Fence>,
+    live: Option<Live>,
 }
 impl Ingress {
     pub(super) fn stamp(
@@ -67,7 +66,6 @@ impl Ingress {
     }
     /// Arm before the service next pumps RX, only from the owning factory
     /// job's start submission. This records an expectation, not authority.
-    #[allow(dead_code)]
     pub(super) fn arm(
         &mut self,
         transactions: &transactions::Transactions,
@@ -112,18 +110,14 @@ impl Ingress {
             self.start = Some(Fence { stamp, ack, armed });
         }
     }
-    // Intentionally dormant until App tasks own the exact service session and
-    // can install the collector at the raw ingress boundary; never expose this
-    // as a command or derive authority from a matched ACK alone.
-    #[allow(dead_code)]
-    pub(super) fn take<'a>(
+    pub(super) fn take(
         &mut self,
         transactions: &transactions::Transactions,
         owner: &Owner,
         request: crate::RequestId,
-        profile: &'a Profile,
+        profile: &Profile,
         item: Item,
-    ) -> Result<Adapter<'a>, String> {
+    ) -> Result<Adapter, String> {
         let fence = self.start.as_ref().ok_or("no matched start fence")?;
         let ack = &fence.ack;
         if !transactions.current_start(ack)
@@ -154,12 +148,10 @@ impl Ingress {
         })
     }
 }
-#[allow(dead_code)]
-pub(super) struct Adapter<'a> {
-    capture: Capture<'a, (Owner, Item)>,
+pub(in crate::app_service) struct Adapter {
+    capture: Capture<(Owner, Item)>,
 }
-#[allow(dead_code)]
-impl Adapter<'_> {
+impl Adapter {
     pub(super) fn offer(
         &mut self,
         current: &Owner,
@@ -181,7 +173,91 @@ impl Adapter<'_> {
             event,
         )
     }
-    pub(super) fn finish(self) -> Result<CaptureAnalysis, String> {
+    pub(in crate::app_service) fn finish(self) -> Result<CaptureAnalysis, String> {
         self.capture.finish()
+    }
+}
+
+struct Live {
+    owner: Owner,
+    item: Item,
+    request: crate::RequestId,
+    profile: Profile,
+    adapter: Option<Adapter>,
+    failed: bool,
+}
+impl History {
+    pub(in crate::app_service) fn arm_capture(
+        &mut self,
+        owner: &Owner,
+        item: Item,
+        request: crate::RequestId,
+        profile: &Profile,
+    ) -> Result<(), String> {
+        if !self.transactions.factory_reserved || self.ingress.live.is_some() {
+            return Err("unreserved or duplicate capture".into());
+        }
+        self.ingress.arm(&self.transactions, owner, item, request)?;
+        self.ingress.live = Some(Live {
+            owner: owner.clone(),
+            item,
+            request,
+            profile: profile.clone(),
+            adapter: None,
+            failed: false,
+        });
+        Ok(())
+    }
+    pub(super) fn capture_raw(
+        &mut self,
+        stamp: Option<Stamp>,
+        route: &str,
+        event: &StructuredEvent,
+    ) {
+        let Some(mut live) = self.ingress.live.take() else {
+            return;
+        };
+        if stamp.is_none() || !self.transactions.factory_reserved {
+            live.failed = true;
+        } else if !live.failed {
+            if self.ingress.start.is_some() {
+                match self.ingress.take(
+                    &self.transactions,
+                    &live.owner,
+                    live.request,
+                    &live.profile,
+                    live.item,
+                ) {
+                    Ok(adapter) => live.adapter = Some(adapter),
+                    Err(_) => live.failed = true,
+                }
+            } else if let (Some(a), Some(stamp)) = (&mut live.adapter, stamp) {
+                live.failed = a
+                    .offer(&live.owner, live.item, stamp, route, event)
+                    .is_err();
+            }
+        }
+        self.ingress.live = Some(live);
+    }
+    pub(in crate::app_service) fn capture_ready(
+        &self,
+        owner: &Owner,
+        item: Item,
+    ) -> Result<bool, ()> {
+        let live = self
+            .ingress
+            .live
+            .as_ref()
+            .filter(|l| &l.owner == owner && l.item == item && !l.failed)
+            .ok_or(())?;
+        Ok(live.adapter.as_ref().ok_or(())?.capture.ready())
+    }
+    pub(in crate::app_service) fn retire_capture(&mut self, owner: &Owner) -> Option<Adapter> {
+        if self.ingress.live.as_ref().is_none_or(|l| &l.owner != owner) {
+            return None;
+        }
+        self.ingress.start = None;
+        self.ingress.armed = None;
+        self.ingress.live.take().filter(|l| !l.failed)?.adapter
     }
 }

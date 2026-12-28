@@ -45,10 +45,10 @@ pub struct CaptureAnalysis {
 /// One already-delimited App measurement. It owns no device or clock.
 /// The opaque scope must contain the complete service binding identity; equality
 /// is not a replacement for the service's exclusive transaction ownership.
-pub struct Capture<'a, S> {
+pub struct Capture<S> {
     scope: S,
     chip: Chip,
-    window: Window<'a>,
+    window: Window,
     start_ms: u64,
     deadline_ms: u64,
     boundary: u64,
@@ -58,9 +58,9 @@ pub struct Capture<'a, S> {
     discarded: Discarded,
     failed: bool,
 }
-impl<'a, S: Eq> Capture<'a, S> {
+impl<S: Eq> Capture<S> {
     pub fn new(
-        profile: &'a Profile,
+        profile: &Profile,
         item: Item,
         scope: S,
         start_ms: u64,

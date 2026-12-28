@@ -400,7 +400,6 @@ impl Transactions {
         })
     }
 
-    #[allow(dead_code)] // Dormant until App jobs have exclusive ownership.
     pub(super) fn pending_measurement_start(
         &self,
         owner: &crate::factory_mpt::Owner,
@@ -1368,6 +1367,80 @@ mod protocol_transaction {
                 .factory_ready = None;
             assert_eq!(app.prepare_gh3220(b, &MptResult).is_ok(), owned);
         }
+    }
+    #[test]
+    fn reserved_capture_includes_first_sample_coalesced_with_ack() {
+        use crate::factory_mpt::Owner;
+        use janus_tools::factory::{
+            Item,
+            profile::{Chip, Profile},
+        };
+        let profile = Profile::parse(br#"
+project: lab
+version: "1"
+chip: gh3220
+compute_mode: app
+global: {default_operator: lt, fail_action: stop}
+tests:
+  chip_init: {mode: 1, enabled: true}
+  chip_uid: {mode: 2, enabled: false}
+  lpctr: {mode: 16, enabled: true, channels: 1, unit: nA/mA, compute: {min_number: 2, gain_k: 100, led_current_ma: 20}, global_threshold: {operator: present}}
+"#, Chip::Gh3220).unwrap();
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        let owner = Owner {
+            run_id: 1,
+            session: app.session_key(b.device_id).unwrap(),
+            binding: b,
+            route: app.protocol_route(b).unwrap(),
+        };
+        let ticket = app
+            .prepare_gh3220(
+                b,
+                &Gh3220Command::Start {
+                    mask: 1,
+                    slot_en: 0,
+                },
+            )
+            .unwrap();
+        let request = app.submit_typed(ticket.clone()).unwrap();
+
+        let h = &mut app.checked_stream(b).unwrap().history;
+        assert!(
+            h.arm_capture(&owner, Item::Lpctr, request, &profile)
+                .is_err()
+        );
+        h.transactions.factory_reserved = true;
+        h.arm_capture(&owner, Item::Lpctr, request, &profile)
+            .unwrap();
+        assert!(
+            h.arm_capture(&owner, Item::Lpctr, request, &profile)
+                .is_err()
+        );
+        let mut wire = vec![0; ticket.bytes().len()];
+        peer.read_exact(&mut wire).unwrap();
+        let sample = |n| {
+            janus_protocols::gh3220::encode_command(
+                11,
+                &[0, 0, 0, 0, 0, 1, 0, 6, n, 0, 129, 0, 0, 0],
+            )
+            .unwrap()
+        };
+        let ack = janus_protocols::gh3220::encode_command(12, &[0]).unwrap();
+        peer.write_all(&[sample(90), ack, sample(1), sample(2)].concat())
+            .unwrap();
+        wait(&mut app, |app| {
+            app.typed_status(b).unwrap().phase == TypedPhase::Matched
+        });
+        let h = &mut app.checked_stream(b).unwrap().history;
+        let stale = Owner {
+            run_id: 2,
+            ..owner.clone()
+        };
+        assert!(h.retire_capture(&stale).is_none());
+        assert_eq!(h.capture_ready(&owner, Item::Lpctr), Ok(true));
+        let analysis = h.retire_capture(&owner).unwrap().finish().unwrap();
+        assert_eq!(analysis.analysis.frames, 2);
+        assert!(h.retire_capture(&owner).is_none());
     }
     #[test]
     fn factory_ingress_fence_requires_matched_start_and_preprojection_order() {
