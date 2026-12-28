@@ -94,22 +94,10 @@ impl RpcResponse {
         self.cmd.expects_reply()
     }
     fn params<'a>(&self, m: &'a BinaryMessage) -> Option<&'a [u8]> {
-        let BinaryMessage::Rpc(f) = m else {
-            return None;
-        };
-        (f.key == self.key.as_bytes()
-            && f.type_key == 0x9e
-            && f.invoke.is_none()
-            && f.index.is_none())
-        .then_some(&f.params)
+        fin_params(self.key, m)
     }
-    // Legacy rpc/core.rs secure_control_frame_with_data: the envelope is
-    // ordinary FIN; the invoke lives in the second typed scalar, not the header.
     fn control(&self, m: &BinaryMessage) -> Option<u8> {
-        let [0x19, code, 0x19, invoke] = self.params(m)? else {
-            return None;
-        };
-        (*invoke == self.invoke?).then_some(*code)
+        secure_control_code(self.key, self.invoke?, m)
     }
     pub(super) fn decode(&self, m: &BinaryMessage) -> Option<DecodedReply> {
         if !self.expects_reply() {
@@ -145,6 +133,23 @@ impl RpcResponse {
         Some(DecodedReply { value })
     }
 }
+fn fin_params<'a>(key: &str, m: &'a BinaryMessage) -> Option<&'a [u8]> {
+    let BinaryMessage::Rpc(f) = m else {
+        return None;
+    };
+    (f.key == key.as_bytes() && f.type_key == 0x9e && f.invoke.is_none() && f.index.is_none())
+        .then_some(&f.params)
+}
+
+// Legacy rpc/core.rs secure_control_frame_with_data: the envelope is
+// ordinary FIN; the invoke lives in the second typed scalar, not the header.
+fn secure_control_code(key: &str, expected_invoke: u8, m: &BinaryMessage) -> Option<u8> {
+    let [0x19, code, 0x19, invoke] = fin_params(key, m)? else {
+        return None;
+    };
+    (*invoke == expected_invoke).then_some(*code)
+}
+
 fn words(v: &[u64]) -> Vec<u8> {
     v.iter().flat_map(|x| (*x as u16).to_le_bytes()).collect()
 }
@@ -613,3 +618,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "clock_contract.rs"]
+mod clock_contract;
