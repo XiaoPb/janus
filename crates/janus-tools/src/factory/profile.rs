@@ -144,7 +144,40 @@ impl Step {
             .collect())
     }
 }
+/// Read-only projection of the original YAML order, not effective per-channel
+/// slots: later overlapping legacy rules must remain visible to the editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelRuleView {
+    pub channels: Vec<usize>,
+    pub threshold: Threshold,
+}
+
 impl Profile {
+    pub fn channel_rule_views(
+        bytes: &[u8],
+        expected: Chip,
+        item: Item,
+    ) -> Result<Vec<ChannelRuleView>, String> {
+        let plan = Self::parse(bytes, expected)?;
+        if !plan.steps.iter().any(|step| step.item == item) {
+            return Err("channel rules require an enabled measurement".into());
+        }
+        let yaml: serde_yaml::Value = serde_yaml::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut doc: Document = serde_yaml::from_value(yaml).map_err(|e| e.to_string())?;
+        let test = doc.tests.remove(&item).ok_or("missing measurement")?;
+        test.channel_rules
+            .into_iter()
+            .map(|rule| {
+                let threshold = rule.compile(&doc.global.default_operator)?;
+                let channels = rule.channels.ok_or("missing selector")?;
+                Ok(ChannelRuleView {
+                    channels,
+                    threshold,
+                })
+            })
+            .collect()
+    }
+
     pub fn parse(bytes: &[u8], expected: Chip) -> Result<Self, String> {
         if bytes.len() > MAX_INPUT_BYTES {
             return Err("YAML exceeds 128 KiB".into());

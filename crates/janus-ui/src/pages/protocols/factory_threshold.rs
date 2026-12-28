@@ -1,8 +1,9 @@
-//! Global fallback threshold drafts. Only Save As writes a new local file;
+//! Global fallback and ordered channel threshold drafts. Only Save As writes a new local file;
 //! no operation here changes the loaded plan or reaches device transport.
 use super::*;
 use janus_services::factory::{
     Threshold,
+    profile::{ChannelRuleView, Profile},
     threshold_edit::{Edit, apply_threshold_edits},
 };
 use std::rc::Rc;
@@ -87,9 +88,97 @@ impl Operator {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scope {
+    Global,
+    Append,
+    Replace(usize),
+    Remove(usize),
+}
+
+fn parse_channels(value: &str, count: usize) -> Result<Vec<usize>, ()> {
+    let mut seen = std::collections::BTreeSet::new();
+    value
+        .split(',')
+        .map(|part| {
+            let index = part.trim().parse::<usize>().map_err(|_| ())?;
+            if index >= count || !seen.insert(index) {
+                return Err(());
+            }
+            Ok(index)
+        })
+        .collect()
+}
+
+fn make_edit(
+    item: Item,
+    scope: Scope,
+    operator: Option<Operator>,
+    value: &str,
+    upper: &str,
+    channels: &str,
+    count: usize,
+) -> Result<Edit, ()> {
+    if let Scope::Remove(index) = scope {
+        return Ok(Edit::RemoveChannelRule { item, index });
+    }
+    let threshold = operator.ok_or(())?.threshold(value, upper)?;
+    Ok(match scope {
+        Scope::Global => Edit::SetGlobal { item, threshold },
+        Scope::Append => Edit::AddChannelRule {
+            item,
+            channels: parse_channels(channels, count)?,
+            threshold,
+        },
+        Scope::Replace(index) => Edit::ReplaceChannelRule {
+            item,
+            index,
+            threshold,
+        },
+        Scope::Remove(_) => unreachable!(),
+    })
+}
+
+fn selector(rule: &ChannelRuleView) -> String {
+    rule.channels
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn threshold_text(value: Threshold, en: bool) -> String {
+    let (op, value, upper) = operands(value);
+    if op == Operator::Present {
+        op.label(en).to_owned()
+    } else if op == Operator::Range {
+        format!("[{value}, {upper}]")
+    } else {
+        format!("{} {value}", op.label(en))
+    }
+}
+
+fn operands(threshold: Threshold) -> (Operator, String, String) {
+    let (operator, value) = match threshold {
+        Threshold::Lt(v) => (Operator::Lt, v),
+        Threshold::Le(v) => (Operator::Le, v),
+        Threshold::Gt(v) => (Operator::Gt, v),
+        Threshold::Ge(v) => (Operator::Ge, v),
+        Threshold::Eq(v) => (Operator::Eq, v),
+        Threshold::Ne(v) => (Operator::Ne, v),
+        Threshold::Range([l, u]) => return (Operator::Range, l.to_string(), u.to_string()),
+        Threshold::Present => return (Operator::Present, String::new(), String::new()),
+    };
+    (operator, value.to_string(), String::new())
+}
+
 pub(super) struct Editor {
     pub(super) item: Item,
     token: Rc<()>,
+    scope: Scope,
+    rules: Vec<ChannelRuleView>,
+    channels: Entity<InputState>,
+    count: usize,
     operator: Option<Operator>,
     value: Entity<InputState>,
     upper: Entity<InputState>,
@@ -145,8 +234,34 @@ fn begin(
     if !editable(app, id, lease, item, None) {
         return;
     }
+    let input = app
+        .protocol_panel
+        .live
+        .desk
+        .current()
+        .unwrap()
+        .queries
+        .factory
+        .input
+        .as_ref()
+        .unwrap();
+    let Ok(rules) = Profile::channel_rule_views(&input.bytes, input.plan.chip, item) else {
+        return;
+    };
+    let count = input
+        .plan
+        .steps
+        .iter()
+        .find(|s| s.item == item)
+        .unwrap()
+        .thresholds
+        .len();
     let editor = Editor {
         item,
+        scope: Scope::Global,
+        rules,
+        channels: cx.new(|cx| InputState::new(window, cx)),
+        count,
         token: Rc::new(()),
         // Global thresholds cannot be inferred from effective channel values
         // (overrides can cover every channel). Require explicit entry.
@@ -178,9 +293,9 @@ pub(super) fn edit_button(
     let lease = tab.lease.clone();
     regular_button(Button::new(format!("factory-edit-threshold-{id}-{item:?}")))
         .label(if en {
-            "Edit global threshold"
+            "Edit thresholds"
         } else {
-            "编辑全局阈值"
+            "编辑阈值"
         })
         .disabled(!editable(app, id, &lease, item, None))
         .on_click(JanusApp::window_listener(cx, move |app, _, win, cx| {
@@ -222,34 +337,35 @@ fn save(
     let input = d.input.as_ref().unwrap();
     let value = editor.value.read(cx).value().to_string();
     let upper = editor.upper.read(cx).value().to_string();
-    let Some(threshold) = editor
-        .operator
-        .and_then(|op| op.threshold(&value, &upper).ok())
-    else {
-        protocol_operation_error(
-            app,
-            window.window_handle(),
-            if en {
-                "Select an operator and enter valid finite values; lower must not exceed upper."
-            } else {
-                "请选择运算符并输入有效有限数值；下限不能大于上限。"
-            },
-        );
-        cx.notify();
-        return;
-    };
-    let Ok(bytes) = apply_threshold_edits(
-        &input.bytes,
-        input.plan.chip,
-        &[Edit::SetGlobal { item, threshold }],
+    let Ok(edit) = make_edit(
+        item,
+        editor.scope,
+        editor.operator,
+        &value,
+        &upper,
+        &editor.channels.read(cx).value().to_string(),
+        editor.count,
     ) else {
         protocol_operation_error(
             app,
             window.window_handle(),
             if en {
-                "Cannot validate the new threshold configuration."
+                "Select an operator and enter finite values with lower <= upper; new rules require unique, in-range channel indices."
             } else {
-                "无法验证新的阈值配置。"
+                "请选择操作符并输入有效有限数值，下限不得大于上限；新规则通道编号须唯一且在范围内。"
+            },
+        );
+        cx.notify();
+        return;
+    };
+    let Ok(bytes) = apply_threshold_edits(&input.bytes, input.plan.chip, &[edit]) else {
+        protocol_operation_error(
+            app,
+            window.window_handle(),
+            if en {
+                "Cannot validate the draft: check channel overlap, valid selectors and fallback coverage."
+            } else {
+                "无法验证草稿：请检查通道重叠、选择器及兜底阈值覆盖。"
             },
         );
         cx.notify();
@@ -367,44 +483,159 @@ pub(super) fn render(
     let mut body = stack().gap(px(space::SM)).child(plain(format!(
         "{} · {}",
         name(item, en),
-        tr("新全局阈值", "New global threshold")
+        tr("阈值草稿", "Threshold draft")
     )));
-    body = body.child(hint(tr("仅设置全局回退阈值，已有通道规则和载入计划不变。另存会规范 YAML 格式，可能丢失注释。重新导入后才生效；若依赖寄存器文件，建议另存到原目录。", "Only the global fallback changes; overrides and the loaded plan stay unchanged. Save As normalizes YAML and may omit comments. Reimport to apply; keep required register files beside the new YAML."), t));
+    body = body.child(hint(tr("单次编辑全局阈值或一条通道规则。按原顺序首个匹配优先。当前计划不变，另存可能丢失注释，需重新导入并保留配套寄存器文件。", "Edit the global fallback or a single ordered channel rule. Earlier matching rules take precedence. The loaded plan stays unchanged. Save As normalizes YAML and may omit comments. Reimport to apply; keep required register files beside the new YAML."), t));
     if d.pending {
         return body.child(hint(tr("正在另存…", "Saving…"), t));
     }
+    let mut choices = vec![
+        (Scope::Global, tr("全局兜底", "Global fallback").to_owned()),
+        (
+            Scope::Append,
+            tr("追加通道规则", "Append channel rule").to_owned(),
+        ),
+    ];
+    for (index, rule) in editor.rules.iter().enumerate() {
+        let detail = format!(
+            "#{} CH {}: {}",
+            index + 1,
+            selector(rule),
+            threshold_text(rule.threshold, en)
+        );
+        choices.push((
+            Scope::Replace(index),
+            format!("{} {detail}", tr("替换", "Replace")),
+        ));
+        choices.push((
+            Scope::Remove(index),
+            format!("{} {detail}", tr("移除", "Remove")),
+        ));
+    }
+    let scope_lease = lease.clone();
+    let scope_token = token.clone();
+    body = body.child(div().max_w(px(560.)).child(crate::pages::choice::select(
+        format!("factory-threshold-scope-{id}-{item:?}"),
+        tr("规则", "Rule"),
+        tr("选择规则", "Choose rule"),
+        Some(editor.scope),
+        choices,
+        move |app, scope, win, cx| {
+            if !editable(app, id, &scope_lease, item, Some(&scope_token)) {
+                return;
+            }
+            let e = app
+                .protocol_panel
+                .live
+                .desk
+                .lookup(id)
+                .unwrap()
+                .queries
+                .factory
+                .threshold
+                .as_mut()
+                .unwrap();
+            let (op, value, upper) = match scope {
+                Scope::Replace(index) => {
+                    let Some(rule) = e.rules.get(index) else {
+                        return;
+                    };
+                    let (op, value, upper) = operands(rule.threshold);
+                    (Some(op), value, upper)
+                }
+                Scope::Remove(index) => {
+                    if index >= e.rules.len() {
+                        return;
+                    }
+                    (None, String::new(), String::new())
+                }
+                _ => (None, String::new(), String::new()),
+            };
+            e.scope = scope;
+            // Invalidate callbacks rendered for the previous action.
+            e.token = Rc::new(());
+            e.operator = op;
+            e.value
+                .update(cx, |input, cx| input.set_value(value, win, cx));
+            e.upper
+                .update(cx, |input, cx| input.set_value(upper, win, cx));
+            e.channels
+                .update(cx, |input, cx| input.set_value("", win, cx));
+            cx.notify();
+        },
+        cx,
+    )));
+    if editor.scope == Scope::Append {
+        body = body.child(
+            row()
+                .child(hint(
+                    format!(
+                        "{} (0..{})",
+                        tr("通道，逗号分隔", "Channels, comma separated"),
+                        editor.count - 1
+                    ),
+                    t,
+                ))
+                .child(
+                    div()
+                        .w(px(220.))
+                        .child(regular_input(&editor.channels).aria_label(tr("通道", "Channels"))),
+                ),
+        );
+    }
+    if let Scope::Replace(index) | Scope::Remove(index) = editor.scope {
+        if let Some(rule) = editor.rules.get(index) {
+            body = body.child(hint(
+                format!(
+                    "CH {}: {} {}",
+                    selector(rule),
+                    threshold_text(rule.threshold, en),
+                    unit
+                ),
+                t,
+            ));
+        }
+    }
+    if matches!(editor.scope, Scope::Remove(_)) {
+        body = body.child(hint(tr("移除后使用余下规则或全局阈值，重叠或缺失覆盖时禁止保存。", "Removal uses remaining rules or global fallback; overlap or uncovered channels reject the draft."), t));
+    }
     let option_lease = lease.clone();
     let option_token = token.clone();
-    let mut fields = row().flex_wrap().child(
-        div().w(px(150.)).child(crate::pages::choice::select(
-            format!("factory-threshold-op-{id}-{item:?}"),
-            tr("运算符", "Operator"),
-            tr("选择运算符", "Choose operator"),
-            editor.operator,
-            Operator::ALL
-                .into_iter()
-                .map(|op| (op, op.label(en).to_string()))
-                .collect(),
-            move |app, op, _, cx| {
-                if editable(app, id, &option_lease, item, Some(&option_token)) {
-                    app.protocol_panel
-                        .live
-                        .desk
-                        .lookup(id)
-                        .unwrap()
-                        .queries
-                        .factory
-                        .threshold
-                        .as_mut()
-                        .unwrap()
-                        .operator = Some(op);
-                    cx.notify();
-                }
-            },
-            cx,
-        )),
-    );
-    if editor.operator.is_some_and(|op| op != Operator::Present) {
+    let mut fields = row().flex_wrap();
+    if !matches!(editor.scope, Scope::Remove(_)) {
+        fields = fields.child(
+            div().w(px(150.)).child(crate::pages::choice::select(
+                format!("factory-threshold-op-{id}-{item:?}"),
+                tr("运算符", "Operator"),
+                tr("选择运算符", "Choose operator"),
+                editor.operator,
+                Operator::ALL
+                    .into_iter()
+                    .map(|op| (op, op.label(en).to_string()))
+                    .collect(),
+                move |app, op, _, cx| {
+                    if editable(app, id, &option_lease, item, Some(&option_token)) {
+                        app.protocol_panel
+                            .live
+                            .desk
+                            .lookup(id)
+                            .unwrap()
+                            .queries
+                            .factory
+                            .threshold
+                            .as_mut()
+                            .unwrap()
+                            .operator = Some(op);
+                        cx.notify();
+                    }
+                },
+                cx,
+            )),
+        );
+    }
+    if !matches!(editor.scope, Scope::Remove(_))
+        && editor.operator.is_some_and(|op| op != Operator::Present)
+    {
         let label = if editor.operator == Some(Operator::Range) {
             tr("下限", "Lower")
         } else {
@@ -437,7 +668,10 @@ pub(super) fn render(
         regular_button(Button::new(format!("factory-threshold-save-{id}")))
             .label(tr("另存 YAML", "Save As YAML"))
             .primary()
-            .disabled(editor.operator.is_none() || !editable(app, id, &lease, item, Some(&token)))
+            .disabled(
+                (editor.operator.is_none() && !matches!(editor.scope, Scope::Remove(_)))
+                    || !editable(app, id, &lease, item, Some(&token)),
+            )
             .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
                 save(
                     app,
@@ -473,6 +707,91 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_actions_preserve_original_order_and_validate_selectors() {
+        let source = b"project: station
+version: '1'
+chip: gh3220
+compute_mode: mcu
+global: {default_operator: lt, fail_action: stop}
+tests:
+  chip_init: {enabled: true, mode: 1}
+  chip_uid: {enabled: true, mode: 2}
+  base_noise: {enabled: true, mode: 4, channels: 4, unit: uV, global_threshold: {value: 80}, channel_rules: [{channels: [2, 0], value: 5}, {channels: [1], operator: present}]}
+";
+        let item = Item::BaseNoise;
+        let rules = Profile::channel_rule_views(source, Chip::Gh3220, item).unwrap();
+        assert_eq!(rules[0].channels, vec![2, 0]);
+        assert_eq!(rules[0].threshold, Threshold::Lt(5.));
+        assert_eq!(rules[1].threshold, Threshold::Present);
+        for rule in rules {
+            let (op, value, upper) = operands(rule.threshold);
+            assert_eq!(op.threshold(&value, &upper).unwrap(), rule.threshold);
+        }
+        for bad in ["", "0,0", "0,", "4", "-1", "a", "1.0"] {
+            assert!(parse_channels(bad, 4).is_err(), "{bad}");
+        }
+        let edit = |scope, channels| {
+            make_edit(item, scope, Some(Operator::Eq), "9", "", channels, 4).unwrap()
+        };
+        assert!(apply_threshold_edits(source, Chip::Gh3220, &[edit(Scope::Append, "0")]).is_err());
+        let bytes = apply_threshold_edits(
+            source,
+            Chip::Gh3220,
+            &[
+                edit(Scope::Append, "3"),
+                edit(Scope::Replace(0), ""),
+                make_edit(item, Scope::Remove(1), None, "", "", "", 4).unwrap(),
+            ],
+        )
+        .unwrap();
+        let rules = Profile::channel_rule_views(&bytes, Chip::Gh3220, item).unwrap();
+        assert_eq!(
+            rules.iter().map(|r| r.channels.clone()).collect::<Vec<_>>(),
+            vec![vec![2, 0], vec![3]]
+        );
+        let plan = Profile::parse(&bytes, Chip::Gh3220).unwrap();
+        assert_eq!(
+            plan.steps[2].thresholds,
+            [
+                Threshold::Eq(9.),
+                Threshold::Lt(80.),
+                Threshold::Eq(9.),
+                Threshold::Eq(9.)
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_overlap_visible_but_not_editable() {
+        let source = b"project: station
+version: '1'
+chip: gh3220
+compute_mode: mcu
+global: {default_operator: lt, fail_action: stop}
+tests:
+  chip_init: {enabled: true, mode: 1}
+  chip_uid: {enabled: true, mode: 2}
+  base_noise: {enabled: true, mode: 4, channels: 4, global_threshold: {value: 80}, channel_rules: [{channels: [0], value: 5}, {channels: [0, 1], value: 10}]}
+";
+        let rules = Profile::channel_rule_views(source, Chip::Gh3220, Item::BaseNoise).unwrap();
+        assert_eq!(rules[1].threshold, Threshold::Lt(10.));
+        assert_eq!(rules[1].channels, vec![0, 1]);
+        assert!(
+            apply_threshold_edits(
+                source,
+                Chip::Gh3220,
+                &[Edit::RemoveChannelRule {
+                    item: Item::BaseNoise,
+                    index: 1
+                }]
+            )
+            .is_err()
+        );
+        assert!(Profile::channel_rule_views(source, Chip::Gh3036, Item::BaseNoise).is_err());
+        assert!(Profile::channel_rule_views(source, Chip::Gh3220, Item::PpgNoise).is_err());
+    }
 
     #[test]
     fn threshold_operator_parser_uses_only_explicit_active_operands() {
