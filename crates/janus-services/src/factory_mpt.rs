@@ -500,6 +500,10 @@ tests:
                 assert!(r.confirm(&o, now()));
                 assert!(!r.confirm(&o, now()));
             }
+            if !app.factory_dispatch_ready(o.binding) {
+                std::thread::sleep(Duration::from_millis(3));
+                continue;
+            }
             r.poll(&o, now(), |cmd| {
                 assert_eq!(app.session_key(o.binding.device_id), Some(o.session));
                 assert_eq!(app.protocol_route(o.binding).unwrap(), o.route);

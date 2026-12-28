@@ -501,6 +501,20 @@ impl AppService {
             .sampling_mask
     }
 
+    // Runs use whole elapsed milliseconds. A rounded tick can reach the
+    // nominal delay before the exact Instant enforced by the typed sender.
+    // Defer only known time gates. Other errors must reach submission.
+    pub(crate) fn factory_dispatch_ready(&self, binding: StreamBinding) -> bool {
+        let Ok(h) = self.protocol_history(binding) else {
+            return true;
+        };
+        let now = Instant::now();
+        h.last_command
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(100))
+            && h.transactions
+                .factory_ready
+                .is_none_or(|deadline| now >= deadline)
+    }
     pub fn gh3220_factory_active(&self, binding: StreamBinding) -> bool {
         self.can_prepare_gh3220(binding)
             && self

@@ -296,22 +296,27 @@ impl AppService {
             } else {
                 let now = job.elapsed();
                 let status = self.typed_status(b);
+                let ready = self.factory_dispatch_ready(b);
                 match &mut job.run {
                     FactoryTask::Mpt(run) => {
                         if let Some(status) = status {
                             run.observe(owner, now, &status)
                         }
-                        run.poll(owner, now, |cmd| {
-                            self.submit_factory(b, false, |app| app.prepare_gh3220(b, cmd))
-                        });
+                        if ready {
+                            run.poll(owner, now, |cmd| {
+                                self.submit_factory(b, false, |app| app.prepare_gh3220(b, cmd))
+                            });
+                        }
                     }
                     FactoryTask::Rpc(run) => {
                         if let Some(status) = status {
                             run.observe(owner, now, &status)
                         }
-                        run.poll(owner, now, |cmd| {
-                            self.submit_factory(b, true, |app| app.prepare_gh_rpc(b, cmd))
-                        });
+                        if ready {
+                            run.poll(owner, now, |cmd| {
+                                self.submit_factory(b, true, |app| app.prepare_gh_rpc(b, cmd))
+                            });
+                        }
                     }
                 }
             }
@@ -453,6 +458,45 @@ tests:
         app.disconnect(b.device_id).unwrap();
         assert_eq!(app.factory_run(&y).unwrap().recovery(), Recovery::Unknown);
         assert!(!app.factory_busy())
+    }
+    #[test]
+    fn factory_waits_for_precise_mode_deadline_before_polling_start() {
+        let mut app = AppService::new();
+        let (b, mut peer) = connect(&mut app);
+        let owner = app.start_factory_mcu(b, PLAN).unwrap();
+        app.pump();
+        let mut wire = [0; 6];
+        peer.read_exact(&mut wire).unwrap();
+        assert_eq!(wire, [170, 17, 16, 1, 7, 196]);
+        peer.write_all(&janus_protocols::gh3220::encode_command(16, &[0]).unwrap())
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while app.factory_run(&owner).unwrap().phase() == Phase::Enter {
+            assert!(Instant::now() < until);
+            app.pump();
+            thread::yield_now();
+        }
+        // Advance just the integer clock so the scheduler reaches its next
+        // command while the precise transaction deadline is still in force.
+        app.factory_jobs
+            .active
+            .get_mut(&owner.session)
+            .unwrap()
+            .started -= Duration::from_millis(300);
+        app.tick_factory_jobs();
+        assert_eq!(app.factory_run(&owner).unwrap().phase(), Phase::Start);
+        assert_eq!(app.factory_run(&owner).unwrap().fault(), None);
+        assert!(app.factory_busy());
+        while !app.factory_dispatch_ready(b) {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        app.pump();
+        peer.read_exact(&mut wire).unwrap();
+        assert_eq!(
+            wire.to_vec(),
+            janus_protocols::gh3220::encode_command(128, &[0]).unwrap()
+        );
     }
     #[test]
     fn full_mcu_run_is_command_only_through_environment_and_exit() {
