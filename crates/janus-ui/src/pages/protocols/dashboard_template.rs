@@ -72,7 +72,7 @@ fn decode(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, (
         .cards
         .into_iter()
         .map(|widget| {
-            if !matches!(widget.span, 8 | 12 | 24) {
+            if !SPANS.contains(&widget.span) {
                 return Err(());
             }
             let mut card = choices
@@ -242,6 +242,25 @@ mod tests {
         let huge = dir.path().join("huge.json");
         std::fs::write(&huge, vec![0; MAX_BYTES + 1]).unwrap();
         assert!(read(&huge).is_err());
+    }
+    #[test]
+    fn dragged_width_and_order_roundtrip_on_a_new_revision() {
+        let signal = field(2);
+        let mut frame = signal.clone();
+        frame.source = Source::Frame;
+        let mut layout = Layout {
+            cards: vec![signal, frame],
+            ..Default::default()
+        };
+        layout.apply(Edit::Move(1, 0));
+        layout.apply(Edit::SetSpan(0, 24));
+        let data = encode("gh-uprotocol", &layout.cards).unwrap();
+        let live = field(8);
+        let mut frame = live.clone();
+        frame.source = Source::Frame;
+        let cards = decode("gh-uprotocol", &[live.clone(), frame.clone()], &data).unwrap();
+        frame.span = 24;
+        assert_eq!(cards, [frame, live]);
     }
     #[test]
     fn templates_rebind_and_undo_without_serializing_runtime_state() {

@@ -2,9 +2,12 @@
 use super::*;
 use crate::ui::grid::{Columns, Grid};
 use gpui_kit::base::Selectable;
-use gpui_kit::{PathBuilder, canvas, point};
+use gpui_kit::{
+    AnyWindowHandle, InteractiveElement, IntoElement, PathBuilder, Render,
+    StatefulInteractiveElement, canvas, point, relative,
+};
 use janus_services::dashboard::{Feed, Field as Key, Group, Value, group};
-use std::collections::VecDeque;
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
 #[path = "dashboard_template.rs"]
 mod template;
 
@@ -13,6 +16,7 @@ const PAGE: usize = 8;
 const TRACE: usize = 128;
 const CARD_MIN: f32 = FIELD_MAX_WIDTH;
 const TRACE_HEIGHT: f32 = control::FORM * 3.;
+const SPANS: [usize; 3] = [8, 12, 24];
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +108,8 @@ enum Edit {
     Copy(usize),
     Remove(usize),
     Resize(usize),
+    SetSpan(usize, usize),
+    Move(usize, usize),
     Left(usize),
     Right(usize),
     Cycle(usize),
@@ -113,8 +119,13 @@ enum Edit {
 struct Layout {
     cards: Vec<Card>,
     undo: VecDeque<Vec<Card>>,
+    // A drag belongs to exactly one editable snapshot, even across undo/rebind.
+    revision: Rc<()>,
 }
 impl Layout {
+    fn invalidate_drag(&mut self) {
+        self.revision = Rc::new(())
+    }
     fn apply(&mut self, edit: Edit) {
         let mut next = self.cards.clone();
         let n = next.len();
@@ -122,7 +133,8 @@ impl Layout {
             Edit::Replace(cards) if (1..=LIMIT).contains(&cards.len()) => next = cards,
             Edit::Undo => {
                 if let Some(old) = self.undo.pop_back() {
-                    self.cards = old
+                    self.cards = old;
+                    self.invalidate_drag();
                 }
                 return;
             }
@@ -131,6 +143,11 @@ impl Layout {
             Edit::Remove(i) if i < n => {
                 next.remove(i);
             }
+            Edit::Move(from, to) if from < n && to < n && from != to => {
+                let moved = next.remove(from);
+                next.insert(to, moved);
+            }
+            Edit::SetSpan(i, span) if i < n && SPANS.contains(&span) => next[i].span = span,
             Edit::Resize(i) if i < n => {
                 next[i].span = match next[i].span {
                     8 => 12,
@@ -143,6 +160,10 @@ impl Layout {
             Edit::Cycle(i) if i < n => next[i].kind = next[i].next(),
             _ => return,
         }
+        if next == self.cards {
+            return;
+        }
+        self.invalidate_drag();
         if self.undo.len() == 32 {
             self.undo.pop_front();
         }
@@ -152,7 +173,7 @@ impl Layout {
 }
 #[derive(Default)]
 pub(super) struct Board {
-    pending: Option<std::rc::Rc<()>>,
+    pending: Option<Rc<()>>,
     template_error: bool,
     feed: Option<Feed>,
     layout: Layout,
@@ -160,7 +181,7 @@ pub(super) struct Board {
     editing: bool,
     page: usize,
     choices: Vec<Card>,
-    width: std::rc::Rc<std::cell::Cell<f32>>,
+    width: Rc<Cell<f32>>,
 }
 fn choices(feed: &Feed) -> Vec<Card> {
     let mut seen = Vec::new();
@@ -263,13 +284,7 @@ enum Action {
     Page(usize),
     Change(Edit),
 }
-fn button(
-    tab: &Tab,
-    id: String,
-    label: String,
-    action: Action,
-    cx: &mut Context<JanusApp>,
-) -> Button {
+fn button(tab: &Tab, id: String, label: String, action: Action, cx: &Context<JanusApp>) -> Button {
     let lease = tab.lease.clone();
     let tab_id = tab.id;
     regular_button(Button::new(format!("dashboard-{tab_id}-{id}")))
@@ -291,8 +306,12 @@ fn button(
                 return;
             }
             match action.clone() {
-                Action::Template(save) => template::choose(tab, save, cx),
+                Action::Template(save) => {
+                    b.layout.invalidate_drag();
+                    template::choose(tab, save, cx)
+                }
                 Action::Toggle => {
+                    b.layout.invalidate_drag();
                     if b.feed.is_some() {
                         b.feed = None;
                         b.choices.clear();
@@ -312,6 +331,7 @@ fn button(
                     }
                 }
                 Action::Editor => {
+                    b.layout.invalidate_drag();
                     if let Some(f) = &b.feed {
                         b.editing = !b.editing;
                         b.choices = choices(f);
@@ -438,10 +458,180 @@ fn value_view(card: &Card, feed: &Feed, t: Tokens) -> Div {
         }
     }
 }
+fn rendered_span(grid: Grid, span: usize) -> usize {
+    SPANS
+        .into_iter()
+        .find(|s| *s >= span && grid.span(*s) >= CARD_MIN)
+        .unwrap_or(24)
+}
+
+#[derive(Clone, Copy)]
+struct ResizeAnchor {
+    grid: Grid,
+    span: usize,
+    x: f32,
+    left: bool,
+}
+impl ResizeAnchor {
+    fn release(self, width: f32, x: f32) -> Option<usize> {
+        if !x.is_finite() || !width.is_finite() || (width - self.grid.width()).abs() >= 0.5 {
+            return None;
+        }
+        let next = self.snap(x);
+        (next != self.span).then_some(next)
+    }
+    fn snap(self, x: f32) -> usize {
+        let delta = if self.left { self.x - x } else { x - self.x };
+        let wanted = self.grid.span(self.span) + delta;
+        SPANS
+            .into_iter()
+            .filter(|s| self.grid.span(*s) >= CARD_MIN)
+            .min_by(|a, b| {
+                let distance = |s| (self.grid.span(s) - wanted).abs();
+                distance(*a).total_cmp(&distance(*b))
+            })
+            .unwrap_or(24)
+    }
+}
+
+struct Drag {
+    revision: Rc<()>,
+    index: usize,
+    origin: Cell<Option<AnyWindowHandle>>,
+}
+impl Drag {
+    fn new(tab: &Tab, index: usize) -> Self {
+        Self {
+            revision: tab.board.layout.revision.clone(),
+            index,
+            origin: Cell::new(None),
+        }
+    }
+    fn target<'a>(&self, app: &'a mut JanusApp, window: &Window, id: u64) -> Option<&'a mut Board> {
+        if self.origin.get() != Some(window.window_handle()) || app.route != Route::Protocols {
+            return None;
+        }
+        let current = app.protocol_panel.live.desk.current()?;
+        if current.id != id || !current.lease.valid(app) {
+            return None;
+        }
+        let b = &mut app.protocol_panel.live.desk.lookup(id)?.board;
+        (b.editing
+            && b.pending.is_none()
+            && b.feed.as_ref().is_some_and(|f| !f.closed())
+            && Rc::ptr_eq(&self.revision, &b.layout.revision)
+            && self.index < b.layout.cards.len())
+        .then_some(b)
+    }
+}
+struct Resize {
+    drag: Drag,
+    anchor: Cell<Option<ResizeAnchor>>,
+}
+struct Preview {
+    text: String,
+    t: Tokens,
+    anchor: Option<ResizeAnchor>,
+}
+impl Render for Preview {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut preview = stack()
+            .w(px(CARD_MIN))
+            .bg(rgb(self.t.surface))
+            .border_1()
+            .border_color(rgb(self.t.accent))
+            .rounded(crate::ui::design::corner::MD)
+            .p(px(space::SM))
+            .child(
+                plain(self.text.clone())
+                    .truncate()
+                    .text_color(rgb(self.t.ink)),
+            );
+        if let Some(anchor) = self.anchor {
+            let span = anchor.snap(window.mouse_position().x.into());
+            preview = preview.child(
+                div().w_full().bg(rgb(self.t.line)).child(
+                    div()
+                        .w(relative(span as f32 / 24.))
+                        .h(px(space::XS))
+                        .bg(rgb(self.t.accent)),
+                ),
+            );
+        }
+        preview
+    }
+}
+fn card_header(tab: &Tab, index: usize, grid: Grid, span: usize, t: Tokens) -> Div {
+    let text = tab.board.layout.cards[index].label();
+    if !tab.board.editing || tab.board.pending.is_some() {
+        return hint(text, t);
+    }
+    let id = tab.id;
+    let label = text.clone();
+    let title = hint(text.clone(), t)
+        .id(format!("card-move-{id}-{index}"))
+        .truncate()
+        .flex_1()
+        .min_w_0()
+        .cursor_move()
+        .hover(move |s| s.text_color(rgb(t.accent)))
+        .on_drag(Drag::new(tab, index), move |drag, _, window, cx| {
+            drag.origin.set(Some(window.window_handle()));
+            cx.new(|_| Preview {
+                text: label.clone(),
+                t,
+                anchor: None,
+            })
+        });
+    let grip = |left: bool| {
+        let label = text.clone();
+        div()
+            .id(format!("card-size-{id}-{index}-{left}"))
+            .cursor_col_resize()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(control::ICON_COMPACT))
+            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .child(
+                div()
+                    .w(px(space::XXS))
+                    .h(px(control::INLINE_ICON))
+                    .bg(rgb(t.ink_muted)),
+            )
+            .on_drag(
+                Resize {
+                    drag: Drag::new(tab, index),
+                    anchor: Cell::new(None),
+                },
+                move |resize, offset, window, cx| {
+                    let x = f32::from(window.mouse_position().x - offset.x)
+                        + control::ICON_COMPACT / 2.;
+                    resize.drag.origin.set(Some(window.window_handle()));
+                    resize.anchor.set(Some(ResizeAnchor {
+                        grid,
+                        x,
+                        span,
+                        left,
+                    }));
+                    cx.new(|_| Preview {
+                        text: label.clone(),
+                        t,
+                        anchor: resize.anchor.get(),
+                    })
+                },
+            )
+    };
+    if rendered_span(grid, 8) == 24 {
+        return row().child(title);
+    }
+    row().child(grip(true)).child(title).child(grip(false))
+}
 pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
     let b = &tab.board;
-    let mut btn = |id: &str, text: &str, a| button(tab, id.to_owned(), text.to_owned(), a, cx);
+    let btn = |id: &str, text: &str, a| button(tab, id.to_owned(), text.to_owned(), a, cx);
     let mut bar = row()
         .flex_wrap()
         .w_full()
@@ -519,17 +709,57 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     }
     let grid = Grid::new(b.width.get(), Columns::TwentyFour);
     let mut cards = row().w_full().gap(px(grid.gutter())).flex_wrap();
+    let id = tab.id;
+    let editable = b.editing && b.pending.is_none();
+    if editable {
+        cards = cards.on_drop(JanusApp::window_listener(
+            cx,
+            move |app, resize: &Resize, window, cx| {
+                let Some(b) = resize.drag.target(app, window, id) else {
+                    return;
+                };
+                let Some(anchor) = resize.anchor.get() else {
+                    return;
+                };
+                if let Some(span) = anchor.release(b.width.get(), window.mouse_position().x.into())
+                {
+                    b.layout.apply(Edit::SetSpan(resize.drag.index, span));
+                    cx.notify()
+                }
+            },
+        ));
+    }
     for (i, card) in b.layout.cards.iter().enumerate() {
-        let span = [8, 12, 24]
-            .into_iter()
-            .find(|s| *s >= card.span && grid.span(*s) >= CARD_MIN)
-            .unwrap_or(24);
+        let span = rendered_span(grid, card.span);
         let mut view = stack()
             .w(px(grid.span(span)))
             .flex_none()
             .gap(px(space::SM))
-            .child(hint(card.label(), t))
+            .child(card_header(tab, i, grid, span, t))
             .child(value_view(card, feed, t));
+        if editable {
+            let revision = b.layout.revision.clone();
+            view = view
+                .drag_over(move |style, drag: &Drag, window, _| {
+                    if i != drag.index
+                        && drag.origin.get() == Some(window.window_handle())
+                        && Rc::ptr_eq(&revision, &drag.revision)
+                    {
+                        style.bg(rgb(t.surface_hover))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(JanusApp::window_listener(
+                    cx,
+                    move |app, drag: &Drag, window, cx| {
+                        if let Some(b) = drag.target(app, window, id) {
+                            b.layout.apply(Edit::Move(drag.index, i));
+                            cx.notify()
+                        }
+                    },
+                ));
+        }
         if b.editing {
             let kind = match card.next() {
                 Kind::Latest => w("最新值", "Latest"),
@@ -582,6 +812,80 @@ mod tests {
             kind: Kind::Latest,
             span: 8,
         }
+    }
+    #[test]
+    fn dragging_moves_without_swapping_and_invalidates_old_gestures() {
+        let mut layout = Layout {
+            cards: (0..4).map(card).collect(),
+            ..Default::default()
+        };
+        let before = layout.revision.clone();
+        layout.apply(Edit::Move(0, 2));
+        assert_eq!(layout.cards, [card(1), card(2), card(0), card(3)]);
+        assert_eq!(layout.undo.len(), 1);
+        assert!(!Rc::ptr_eq(&layout.revision, &before));
+        let stale = layout.revision.clone();
+        layout.apply(Edit::Move(3, 0));
+        assert_eq!(layout.cards, [card(3), card(1), card(2), card(0)]);
+        layout.apply(Edit::Undo);
+        assert_eq!(layout.cards, [card(1), card(2), card(0), card(3)]);
+        assert!(!Rc::ptr_eq(&layout.revision, &stale));
+        layout.apply(Edit::Undo);
+        assert_eq!(layout.cards, [card(0), card(1), card(2), card(3)]);
+        for ignored in [
+            Edit::Move(1, 1),
+            Edit::Move(4, 0),
+            Edit::Move(0, usize::MAX),
+            Edit::SetSpan(1, 10),
+            Edit::SetSpan(1, 8),
+        ] {
+            layout.apply(ignored);
+        }
+        assert!(layout.undo.is_empty());
+        assert!(!Rc::ptr_eq(&layout.revision, &before));
+    }
+    #[test]
+    fn dragging_snaps_from_either_edge_and_only_release_records_undo() {
+        let grid = Grid::new(1200., Columns::TwentyFour);
+        let mut layout = Layout {
+            cards: vec![card(1)],
+            ..Default::default()
+        };
+        let right = ResizeAnchor {
+            grid,
+            span: 8,
+            x: grid.span(8),
+            left: false,
+        };
+        let left = ResizeAnchor {
+            x: grid.width() - grid.span(8),
+            left: true,
+            ..right
+        };
+        for span in SPANS {
+            assert_eq!(right.snap(grid.span(span)), span);
+            assert_eq!(left.snap(grid.width() - grid.span(span)), span);
+        }
+        assert!(layout.undo.is_empty());
+        assert_eq!(right.release(800., 1100.), None);
+        assert_eq!(right.release(grid.width(), right.x), None);
+        let next = left.release(grid.width(), 0.).unwrap();
+        layout.apply(Edit::SetSpan(0, next));
+        assert_eq!(layout.cards[0].span, 24);
+        assert_eq!(layout.undo.len(), 1);
+        layout.apply(Edit::Undo);
+        assert_eq!(layout.cards[0].span, 8);
+        let grid = Grid::new(750., Columns::TwentyFour);
+        assert_eq!(rendered_span(grid, 8), 12);
+        let narrow = ResizeAnchor {
+            grid,
+            x: grid.span(12),
+            span: 12,
+            left: false,
+        };
+        assert_eq!(narrow.release(grid.width(), 0.), None);
+        assert_eq!(narrow.release(grid.width(), grid.width()), Some(24));
+        assert_eq!(rendered_span(Grid::new(460., Columns::TwentyFour), 8), 24);
     }
     #[test]
     fn layout_edits_bound_history_and_preserve_source() {
