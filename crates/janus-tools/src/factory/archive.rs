@@ -44,6 +44,8 @@ pub enum ReportSource {
     Mpt,
     #[serde(rename = "engineering_rpc_mcu")]
     RpcMcu,
+    #[serde(rename = "engineering_rpc_app")]
+    RpcApp,
 }
 
 /// A separately allocated instance identifier prevents process-local run IDs
@@ -194,6 +196,7 @@ fn summarize(
             (m.source, m.profile.chip, m.profile.pathway),
             (ReportSource::Mpt, Chip::Gh3220, Pathway::Mcu)
                 | (ReportSource::RpcMcu, Chip::Gh3036, Pathway::Probe)
+                | (ReportSource::RpcApp, Chip::Gh3036, Pathway::Probe)
         )
         || m.profile.sha256.len() != 64
         || !m.profile.sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -471,6 +474,35 @@ impl Archive {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn concurrent_daily_sync_never_duplicates_or_reorders_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let name = "factory_gh3036_lab_2026-12-28_app.csv";
+        let first = b"header\r\nfirst\r\n";
+        let full = b"header\r\nfirst\r\nsecond\r\n";
+        archive.append_daily(name, first).unwrap();
+        std::thread::scope(|scope| {
+            let writes = (0..4)
+                .map(|_| scope.spawn(|| archive.append_daily(name, full)))
+                .collect::<Vec<_>>();
+            assert!(
+                writes
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .any(|w| w.is_ok())
+            );
+        });
+        assert_eq!(fs::read(dir.path().join(name)).unwrap(), full);
+        assert!(archive.append_daily(name, first).is_err());
+        assert!(
+            archive
+                .append_daily(name, b"header\r\nsecond\r\nfirst\r\n")
+                .is_err()
+        );
+        assert_eq!(fs::read(dir.path().join(name)).unwrap(), full);
+    }
 
     #[test]
     fn daily_publication_checks_prefix_lock_and_partial_rows() {
