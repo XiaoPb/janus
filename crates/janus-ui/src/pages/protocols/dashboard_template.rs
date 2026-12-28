@@ -374,6 +374,28 @@ mod tests {
     }
 
     #[test]
+    fn gauge_template_cycles_roundtrips_and_rejects_non_numeric_fields() {
+        let protocol = "gh-uprotocol";
+        let mut card = field(1);
+        card.kind = Kind::Stats;
+        assert_eq!(card.next(), Kind::Gauge);
+        card.kind = card.next();
+        assert_eq!(card.next(), Kind::Latest);
+        let encoded = encode(protocol, &[card]).unwrap();
+        let mut restored = field(9);
+        restored.kind = Kind::Gauge;
+        assert_eq!(decode(protocol, &[field(9)], &encoded).unwrap(), [restored]);
+        for source in [Source::Text("state".into()), Source::Agc(0)] {
+            let mut invalid = field(1);
+            invalid.source = source;
+            invalid.kind = Kind::Gauge;
+            let encoded = encode(protocol, &[invalid.clone()]).unwrap();
+            assert!(parse_layout(protocol, &encoded).is_err());
+            assert!(decode(protocol, &[invalid], &encoded).is_err());
+        }
+    }
+
+    #[test]
     fn persisted_layout_restores_only_complete_matches_and_current_revision() {
         let dir = tempfile::tempdir().unwrap();
         let mut first = Persistence::open(dir.path(), "gh-uprotocol").unwrap();

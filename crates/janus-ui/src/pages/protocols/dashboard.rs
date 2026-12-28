@@ -74,9 +74,10 @@ enum Kind {
     Table,
     Bits,
     Stats,
+    Gauge,
 }
 impl Kind {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
 }
 impl Card {
     fn label(&self) -> String {
@@ -103,7 +104,8 @@ impl Card {
             Kind::Trend | Kind::Bits => Kind::Table,
             Kind::Table if matches!(self.source, Source::Text(_) | Source::Agc(_)) => Kind::Latest,
             Kind::Table => Kind::Stats,
-            Kind::Stats => Kind::Latest,
+            Kind::Stats => Kind::Gauge,
+            Kind::Gauge => Kind::Latest,
         }
     }
 }
@@ -484,6 +486,42 @@ fn summarize(points: impl Iterator<Item = Option<f64>>) -> Stats {
     }
 }
 
+// This gauge is deliberately relative to observed samples, not a rated
+// device range, threshold, percentage measurement, or production judgment.
+#[derive(Debug, PartialEq)]
+struct Gauge {
+    stats: Stats,
+    latest: Option<f64>,
+    position: Option<f32>,
+}
+
+fn gauge(points: impl Iterator<Item = Option<f64>>) -> Gauge {
+    let mut latest = None;
+    let stats = summarize(points.inspect(|value| latest = value.filter(|n| n.is_finite())));
+    let position = latest
+        .zip(stats.values.as_ref())
+        .and_then(|(value, range)| {
+            let width = range.max - range.min;
+            if width == 0. {
+                None
+            } else {
+                // Avoid subtracting opposite extreme magnitudes when the
+                // observed range itself cannot be represented as finite f64.
+                let fraction = if width.is_finite() {
+                    (value - range.min) / width
+                } else {
+                    (value * 0.5 - range.min * 0.5) / (range.max * 0.5 - range.min * 0.5)
+                };
+                Some(fraction.clamp(0., 1.) as f32)
+            }
+        });
+    Gauge {
+        stats,
+        latest,
+        position,
+    }
+}
+
 fn stat_display(value: Option<f64>) -> String {
     let Some(n) = value else { return "—".into() };
     if n == 0. {
@@ -564,6 +602,45 @@ fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language) -> Div {
                 );
             }
             body
+        }
+        Kind::Gauge => {
+            let observed = gauge(points.map(|p| numeric(p.value)));
+            let w = |z, e| wf(language, z, e);
+            let values = observed.stats.values.as_ref();
+            body = body
+                .child(plain(stat_display(observed.latest)).text_base())
+                .child(hint(
+                    format!(
+                        "{} · {} {} · {} {}/{}",
+                        w("观测范围", "Observed range"),
+                        w("最近", "Last"),
+                        TRACE,
+                        w("有效", "Valid"),
+                        observed.stats.valid,
+                        observed.stats.records,
+                    ),
+                    t,
+                ));
+            if let Some(position) = observed.position {
+                body = body.child(
+                    div().w_full().bg(rgb(t.line)).child(
+                        div()
+                            .w(relative(position))
+                            .h(px(space::SM))
+                            .bg(rgb(t.accent)),
+                    ),
+                );
+            } else if observed.latest.is_some() {
+                body = body.child(hint(w("观测值恒定", "Constant observed value"), t));
+            } else {
+                body = body.child(hint(w("当前缺测", "Current sample missing"), t));
+            }
+            body.child(
+                row()
+                    .justify_between()
+                    .child(hint(stat_display(values.map(|v| v.min)), t))
+                    .child(hint(stat_display(values.map(|v| v.max)), t)),
+            )
         }
         Kind::Trend => {
             let mut data = VecDeque::new();
@@ -960,6 +1037,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 Kind::Table => w("表格", "Table"),
                 Kind::Trend => w("趋势", "Trend"),
                 Kind::Stats => w("统计", "Statistics"),
+                Kind::Gauge => w("观测范围", "Observed range"),
             };
             let mut tools = row().flex_wrap();
             for (j, (label, e, disabled)) in [
@@ -1007,6 +1085,36 @@ mod tests {
             span: 8,
         }
     }
+    #[test]
+    fn observed_gauge_uses_recent_window_and_latest_missing_is_not_stale() {
+        let current = gauge((0..200).map(|i| Some(i as f64)).chain([Some(150.)]));
+        assert_eq!((current.stats.valid, current.stats.records), (TRACE, TRACE));
+        assert_eq!(current.latest, Some(150.));
+        assert_eq!(
+            current.position,
+            Some((150. - 73.) as f32 / (199. - 73.) as f32)
+        );
+        let missing = gauge([Some(1.), Some(2.), None].into_iter());
+        assert_eq!(missing.stats.valid, 2);
+        assert_eq!(missing.latest, None);
+        assert_eq!(missing.position, None);
+        assert_eq!(gauge([Some(1.), Some(f64::NAN)].into_iter()).position, None);
+    }
+
+    #[test]
+    fn observed_gauge_handles_constant_extreme_and_tiny_ranges() {
+        for (samples, expected) in [
+            (vec![Some(2.), Some(2.)], None),
+            (vec![Some(-f64::MAX), Some(f64::MAX), Some(0.)], Some(0.5)),
+            (vec![Some(-f64::MAX), Some(f64::MAX)], Some(1.)),
+            (vec![Some(f64::MAX), Some(-f64::MAX)], Some(0.)),
+            (vec![Some(0.), Some(f64::from_bits(1))], Some(1.)),
+            (vec![None, Some(f64::INFINITY)], None),
+        ] {
+            assert_eq!(gauge(samples.into_iter()).position, expected);
+        }
+    }
+
     #[test]
     fn stats_are_bounded_and_exclude_missing_or_nonfinite_records() {
         let stats = summarize((0..200).map(|i| Some(i as f64)));
