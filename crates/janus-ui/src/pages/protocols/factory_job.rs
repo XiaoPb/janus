@@ -12,6 +12,7 @@ use std::{io::Read, path::Path};
 
 #[path = "factory_threshold.rs"]
 mod threshold;
+pub(in super::super) use threshold::threshold_text;
 
 struct Input {
     directory: std::path::PathBuf,

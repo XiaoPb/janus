@@ -147,7 +147,7 @@ fn selector(rule: &ChannelRuleView) -> String {
         .join(",")
 }
 
-fn threshold_text(value: Threshold, en: bool) -> String {
+pub(in super::super::super) fn threshold_text(value: Threshold, en: bool) -> String {
     let (op, value, upper) = operands(value);
     if op == Operator::Present {
         op.label(en).to_owned()
