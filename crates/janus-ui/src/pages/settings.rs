@@ -145,6 +145,12 @@ impl Values {
 const ABOUT_FEEDBACK: usize = 1;
 
 impl Preferences {
+    pub(crate) fn dashboard_layout_root(&self) -> Option<std::path::PathBuf> {
+        (!self.memory_only)
+            .then(crate::platform_paths::config_dir)
+            .flatten()
+    }
+
     #[cfg(all(windows, feature = "mcp-local-dev"))]
     pub(crate) fn mcp_storage_visible(&self) -> bool {
         self.state.section == Storage

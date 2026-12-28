@@ -1,7 +1,11 @@
 //! Logical field references only. Never serialize a device, lease, revision or sample.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::Path, rc::Rc};
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 const MAX_BYTES: usize = 64 * 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +39,13 @@ struct Widget {
     span: usize,
 }
 fn encode(protocol: &str, cards: &[Card]) -> Result<Vec<u8>, ()> {
-    if !(1..=LIMIT).contains(&cards.len()) {
+    if cards.is_empty() {
+        return Err(());
+    }
+    encode_layout(protocol, cards)
+}
+fn encode_layout(protocol: &str, cards: &[Card]) -> Result<Vec<u8>, ()> {
+    if cards.len() > LIMIT {
         return Err(());
     }
     let template = Template {
@@ -57,18 +67,43 @@ fn encode(protocol: &str, cards: &[Card]) -> Result<Vec<u8>, ()> {
     }
     Ok(data)
 }
-fn decode(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, ()> {
+fn parse_layout(protocol: &str, bytes: &[u8]) -> Result<Template, ()> {
     if bytes.len() > MAX_BYTES {
         return Err(());
     }
     let template: Template = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if template.version != 1
-        || template.protocol != protocol
-        || !(1..=LIMIT).contains(&template.cards.len())
-    {
+    if template.version != 1 || template.protocol != protocol || template.cards.len() > LIMIT {
         return Err(());
     }
-    template
+    for widget in &template.cards {
+        if !SPANS.contains(&widget.span) {
+            return Err(());
+        }
+        let mut card = Card {
+            group: Group::Generic,
+            source: widget.source.clone(),
+            kind: Kind::Latest,
+            span: widget.span,
+        };
+        if !(0..4).any(|_| {
+            let allowed = card.kind == widget.kind;
+            card.kind = card.next();
+            allowed
+        }) {
+            return Err(());
+        }
+    }
+    Ok(template)
+}
+fn decode(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, ()> {
+    let cards = decode_layout(protocol, choices, bytes)?;
+    if cards.is_empty() {
+        return Err(());
+    }
+    Ok(cards)
+}
+fn decode_layout(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, ()> {
+    parse_layout(protocol, bytes)?
         .cards
         .into_iter()
         .map(|widget| {
@@ -119,6 +154,110 @@ fn read(path: &Path) -> Result<Vec<u8>, ()> {
     }
     Ok(bytes)
 }
+
+// One logical template per protocol, not a session or a device. An older open
+// board may not clobber a newer explicitly edited layout in another tab.
+pub(super) struct Persistence {
+    path: PathBuf,
+    protocol: &'static str,
+    previous: Option<Vec<u8>>,
+    restore: bool,
+}
+
+impl Persistence {
+    pub(super) fn open(root: &Path, protocol: &'static str) -> Result<Self, ()> {
+        if !local_path(root)
+            || protocol.is_empty()
+            || protocol.len() > 64
+            || !protocol
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(());
+        }
+        let path = root.join(format!("dashboard-layout-v1-{protocol}.json"));
+        let previous = Self::read_existing(&path, protocol)?;
+        let restore = previous.is_some();
+        Ok(Self {
+            path,
+            protocol,
+            previous,
+            restore,
+        })
+    }
+    fn read_existing(path: &Path, protocol: &str) -> Result<Option<Vec<u8>>, ()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                let data = read(path)?;
+                parse_layout(protocol, &data)?;
+                Ok(Some(data))
+            }
+            Ok(_) => Err(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+    pub(super) fn pending(&self) -> bool {
+        self.restore
+    }
+    pub(super) fn restore(&mut self, choices: &[Card]) -> Option<Vec<Card>> {
+        if !self.restore {
+            return None;
+        }
+        let cards = decode_layout(self.protocol, choices, self.previous.as_deref()?).ok()?;
+        self.restore = false;
+        Some(cards)
+    }
+    pub(super) fn save(&mut self, cards: &[Card]) -> Result<(), ()> {
+        self.restore = false;
+        let data = encode_layout(self.protocol, cards)?;
+        let parent = self.path.parent().ok_or(())?;
+        std::fs::create_dir_all(parent).map_err(|_| ())?;
+        let parent = parent.canonicalize().map_err(|_| ())?;
+        if !local_path(&parent) {
+            return Err(());
+        }
+        let path = parent.join(self.path.file_name().ok_or(())?);
+        // Serialize compare-and-replace across cooperating instances without
+        // blocking the UI or retrying another owner's edit after contention.
+        let lock_path = path.with_extension("lock");
+        if std::fs::symlink_metadata(&lock_path)
+            .is_ok_and(|m| !m.is_file() || m.file_type().is_symlink())
+        {
+            return Err(());
+        }
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|_| ())?;
+        lock.try_lock().map_err(|_| ())?;
+        let current = Self::read_existing(&path, self.protocol)?;
+        if current != self.previous {
+            return Err(());
+        }
+        if current.as_deref() == Some(data.as_slice()) {
+            return Ok(());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(&parent).map_err(|_| ())?;
+        temp.write_all(&data).map_err(|_| ())?;
+        temp.as_file().sync_all().map_err(|_| ())?;
+        // Recheck immediately prior to replacing; stale boards cannot overwrite.
+        if Self::read_existing(&path, self.protocol)? != self.previous {
+            return Err(());
+        }
+        if current.is_none() {
+            temp.persist_noclobber(&path).map_err(|_| ())?;
+        } else {
+            temp.persist(&path).map_err(|_| ())?;
+        }
+        self.previous = Some(data);
+        Ok(())
+    }
+}
+
 pub(super) fn choose(tab: &mut Tab, save: bool, cx: &mut Context<JanusApp>) {
     let id = tab.id;
     let lease = tab.lease.clone();
@@ -188,7 +327,7 @@ pub(super) fn choose(tab: &mut Tab, save: bool, cx: &mut Context<JanusApp>) {
                 b.template_error = match result {
                     Ok(Some(bytes)) => match decode(protocol, &b.choices, &bytes) {
                         Ok(cards) => {
-                            b.layout.apply(Edit::Replace(cards));
+                            b.edit(Edit::Replace(cards));
                             false
                         }
                         Err(()) => true,
@@ -216,6 +355,81 @@ mod tests {
             span: 12,
         }
     }
+    #[test]
+    fn persisted_layout_restores_only_complete_matches_and_current_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        assert!(!first.pending());
+        let mut frame = field(1);
+        frame.source = Source::Frame;
+        first.save(&[field(1), frame.clone()]).unwrap();
+        let mut second = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        let mut frame = frame;
+        frame.group = field(9).group;
+        assert!(second.restore(&[field(9)]).is_none());
+        assert!(second.pending());
+        assert_eq!(
+            second.restore(&[field(9), frame.clone()]),
+            Some(vec![field(9), frame])
+        );
+        assert!(!second.pending());
+        assert!(second.restore(&[field(9)]).is_none());
+        assert!(!Persistence::open(dir.path(), "gh-rpc").unwrap().pending());
+        second.save(&[]).unwrap();
+        let mut restart = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        assert_eq!(restart.restore(&[]), Some(vec![]));
+        assert!(!restart.pending());
+    }
+
+    #[test]
+    fn stale_open_board_cannot_replace_a_more_recent_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        first.save(&[field(1)]).unwrap();
+        let mut stale = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        let mut newer = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        let mut changed = field(3);
+        changed.span = 24;
+        newer.save(&[changed.clone()]).unwrap();
+        assert!(stale.save(&[]).is_err());
+        let mut restart = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        assert_eq!(restart.restore(&[field(3)]), Some(vec![changed]));
+    }
+
+    #[test]
+    fn layout_save_does_not_wait_or_replace_while_another_writer_holds_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Persistence::open(dir.path(), "gh-rpc").unwrap();
+        board.save(&[field(1)]).unwrap();
+        let path = dir.path().join("dashboard-layout-v1-gh-rpc.json");
+        let previous = std::fs::read(&path).unwrap();
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(board.save(&[]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        drop(lock);
+        board.save(&[]).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), previous);
+    }
+
+    #[test]
+    fn persistence_refuses_malformed_or_foreign_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Persistence::open(dir.path(), "../external").is_err());
+        let mut fresh = Persistence::open(dir.path(), "gh-uprotocol").unwrap();
+        let path = dir.path().join("dashboard-layout-v1-gh-uprotocol.json");
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert!(Persistence::open(dir.path(), "gh-uprotocol").is_err());
+        assert!(fresh.save(&[field(1)]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
+        std::fs::write(&path, encode("gh-rpc", &[field(1)]).unwrap()).unwrap();
+        assert!(Persistence::open(dir.path(), "gh-uprotocol").is_err());
+    }
+
     #[test]
     fn template_file_roundtrip_and_limits() {
         let dir = tempfile::tempdir().unwrap();

@@ -175,6 +175,9 @@ impl Layout {
 pub(super) struct Board {
     pending: Option<Rc<()>>,
     template_error: bool,
+    persistence: Option<template::Persistence>,
+    persistence_initialized: bool,
+    persistence_error: bool,
     feed: Option<Feed>,
     layout: Layout,
     paused: bool,
@@ -248,6 +251,40 @@ fn same_stream(a: Group, b: Group) -> bool {
     }
 }
 impl Board {
+    fn open_persistence(&mut self, root: Option<&std::path::Path>, protocol: &'static str) {
+        if self.persistence_initialized {
+            return;
+        }
+        self.persistence_initialized = true;
+        if let Some(root) = root {
+            match template::Persistence::open(root, protocol) {
+                Ok(store) => self.persistence = Some(store),
+                Err(()) => self.persistence_error = true,
+            }
+        }
+    }
+    fn restore(&mut self) {
+        if self.layout.cards.is_empty()
+            && let Some(cards) = self
+                .persistence
+                .as_mut()
+                .and_then(|p| p.restore(&self.choices))
+        {
+            // A restart/rebind is not an edit or an undoable user action.
+            self.layout.cards = cards;
+            self.layout.invalidate_drag();
+            self.editing = self.layout.cards.is_empty();
+        }
+    }
+    fn edit(&mut self, edit: Edit) {
+        let before = self.layout.revision.clone();
+        self.layout.apply(edit);
+        if !Rc::ptr_eq(&before, &self.layout.revision)
+            && let Some(store) = self.persistence.as_mut()
+        {
+            self.persistence_error = store.save(&self.layout.cards).is_err();
+        }
+    }
     fn refresh(&mut self, service: &janus_services::AppService) -> bool {
         let Some(feed) = self.feed.as_mut() else {
             return false;
@@ -260,10 +297,16 @@ impl Board {
         if before == feed.rows().next_back().map(|r| r.seq) {
             return false;
         }
-        if self.editing {
+        if self.editing
+            || self
+                .persistence
+                .as_ref()
+                .is_some_and(template::Persistence::pending)
+        {
             self.choices = choices(feed);
             self.page = self.page.min(self.choices.len().saturating_sub(1) / PAGE)
         }
+        self.restore();
         true
     }
 }
@@ -294,6 +337,9 @@ fn button(tab: &Tab, id: String, label: String, action: Action, cx: &Context<Jan
             if !lease.valid(app) {
                 return;
             }
+            let root = (!app.is_mock())
+                .then(|| app.preferences.dashboard_layout_root())
+                .flatten();
             let desk = &mut app.protocol_panel.live.desk;
             if desk.active != Some(tab_id) {
                 return;
@@ -320,7 +366,9 @@ fn button(tab: &Tab, id: String, label: String, action: Action, cx: &Context<Jan
                         b.editing = b.layout.cards.is_empty();
                         b.choices = choices(&feed);
                         b.page = 0;
-                        b.feed = Some(feed)
+                        b.feed = Some(feed);
+                        b.open_persistence(root.as_deref(), lease.binding.protocol.id);
+                        b.restore()
                     }
                 }
                 Action::Pause => {
@@ -339,7 +387,7 @@ fn button(tab: &Tab, id: String, label: String, action: Action, cx: &Context<Jan
                     }
                 }
                 Action::Page(p) => b.page = p,
-                Action::Change(e) => b.layout.apply(e),
+                Action::Change(e) => b.edit(e),
             }
             cx.notify()
         }))
@@ -692,6 +740,27 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             bar = bar.child(btn("next", "›", Action::Page(b.page + 1)))
         }
     }
+    if b.persistence_error {
+        bar = bar.child(
+            plain(w(
+                "布局保存失败或已被其他标签修改",
+                "Layout could not be saved or was edited in another tab",
+            ))
+            .text_color(rgb(t.warn)),
+        );
+    } else if b
+        .persistence
+        .as_ref()
+        .is_some_and(template::Persistence::pending)
+    {
+        bar = bar.child(hint(
+            w(
+                "等待匹配已保存布局的字段",
+                "Waiting for saved layout fields",
+            ),
+            t,
+        ));
+    }
     root = root.child(bar);
     if b.editing {
         let mut fields = row().flex_wrap();
@@ -723,7 +792,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 };
                 if let Some(span) = anchor.release(b.width.get(), window.mouse_position().x.into())
                 {
-                    b.layout.apply(Edit::SetSpan(resize.drag.index, span));
+                    b.edit(Edit::SetSpan(resize.drag.index, span));
                     cx.notify()
                 }
             },
@@ -754,7 +823,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                     cx,
                     move |app, drag: &Drag, window, cx| {
                         if let Some(b) = drag.target(app, window, id) {
-                            b.layout.apply(Edit::Move(drag.index, i));
+                            b.edit(Edit::Move(drag.index, i));
                             cx.notify()
                         }
                     },
@@ -813,6 +882,39 @@ mod tests {
             span: 8,
         }
     }
+    #[test]
+    fn dashboard_never_gets_a_file_root_in_memory_only_preferences() {
+        assert!(
+            crate::pages::settings::Preferences::fixture()
+                .dashboard_layout_root()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pending_restore_is_cancelled_by_explicit_board_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = template::Persistence::open(dir.path(), "gh-rpc").unwrap();
+        original.save(&[card(1)]).unwrap();
+        let mut board = Board::default();
+        board.open_persistence(Some(dir.path()), "gh-rpc");
+        assert!(board.persistence.as_ref().unwrap().pending());
+        board.choices = vec![card(2)];
+        board.restore();
+        assert!(board.layout.cards.is_empty());
+        board.edit(Edit::Add(card(2)));
+        assert!(!board.persistence.as_ref().unwrap().pending());
+        board.choices = vec![card(1), card(2)];
+        board.restore();
+        assert_eq!(board.layout.cards, [card(2)]);
+        let mut next = Board::default();
+        next.open_persistence(Some(dir.path()), "gh-rpc");
+        next.choices = board.choices.clone();
+        next.restore();
+        assert_eq!(next.layout.cards, [card(2)]);
+        assert!(next.layout.undo.is_empty());
+    }
+
     #[test]
     fn dragging_moves_without_swapping_and_invalidates_old_gestures() {
         let mut layout = Layout {
