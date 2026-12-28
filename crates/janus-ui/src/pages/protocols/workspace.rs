@@ -28,7 +28,11 @@ fn publish_json(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     publish_local(path, bytes, "json")
 }
 
-fn publish_local(path: &std::path::Path, bytes: &[u8], extension: &str) -> std::io::Result<()> {
+pub(crate) fn publish_local(
+    path: &std::path::Path,
+    bytes: &[u8],
+    extension: &str,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     let invalid = || Error::from(ErrorKind::InvalidInput);
     let name = path

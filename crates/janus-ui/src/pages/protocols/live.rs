@@ -228,6 +228,7 @@ mod fixture;
 mod profile;
 #[path = "workspace.rs"]
 mod workspace;
+pub(crate) use workspace::publish_local;
 
 #[path = "sidebar.rs"]
 mod sidebar;

@@ -9,7 +9,10 @@ use janus_services::{
     },
     factory_files::{self, LoadError},
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
+#[path = "factory_history.rs"]
+mod history;
+pub(super) use history::{available as history_available, view as history_view};
 
 const STEP_LABEL_MIN: f32 = 136.;
 const STEP_STATE_MIN: f32 = 200.;
@@ -56,12 +59,13 @@ pub(super) struct Workspace {
     errors: [Option<LoadError>; 2],
     active: Option<Active>,
     report: Option<Report>,
+    history_picker: Option<Rc<()>>,
 }
 
 impl Workspace {
     #[cfg(windows)]
     pub(super) fn busy_for_restart(&self) -> bool {
-        self.pending || self.active.is_some()
+        self.pending || self.active.is_some() || self.history_picker.is_some()
     }
     pub(super) fn close(&mut self) {
         self.cancel();

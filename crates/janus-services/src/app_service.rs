@@ -64,7 +64,7 @@ pub use rtt_reset::{
     RttResetStatus,
 };
 mod factory_jobs;
-pub use factory_jobs::FactoryTask;
+pub use factory_jobs::{FactoryHistoryEntry, FactoryTask};
 mod protocol;
 pub use modbus_read::{
     ModbusTarget, ModbusWritePreview, RemoteModbusWriteOrigin, RemoteModbusWriteStatus,

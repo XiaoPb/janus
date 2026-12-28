@@ -13,6 +13,19 @@ use std::collections::VecDeque;
 
 mod engineering_csv;
 
+/// A bounded, process-local summary of a terminal engineering run. Deliberately
+/// excludes the owner route, device session, raw measurements and UID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FactoryHistoryEntry {
+    pub run_id: u64,
+    pub source: &'static str,
+    pub fault: Option<Fault>,
+    pub recovery: Recovery,
+    pub cleanup_error: Option<Fault>,
+    pub rows: usize,
+    pub planned_rows: usize,
+}
+
 pub enum FactoryTask {
     Mpt(Run),
     Rpc(factory_rpc::Run),
@@ -251,6 +264,52 @@ impl AppService {
             })
             .map(|j| &j.run)
     }
+    /// Newest-first, already-completed engineering runs only. Does not look
+    /// up a device or route, pump I/O, or expose an active run.
+    pub fn factory_history(&self) -> Vec<FactoryHistoryEntry> {
+        self.factory_jobs
+            .completed
+            .iter()
+            .rev()
+            .filter(|job| job.run.phase() == Phase::Finished)
+            .map(|job| {
+                let (source, planned_rows, cleanup_error) = match &job.run {
+                    FactoryTask::Mpt(run) => (
+                        "engineering_mpt",
+                        run.profile().steps.len(),
+                        run.cleanup_error(),
+                    ),
+                    FactoryTask::Rpc(run) => (
+                        "engineering_rpc_mcu",
+                        run.profile().steps.len(),
+                        run.cleanup_error(),
+                    ),
+                };
+                FactoryHistoryEntry {
+                    run_id: job.owner.run_id,
+                    source,
+                    fault: job.run.fault(),
+                    recovery: job.run.recovery(),
+                    cleanup_error,
+                    rows: job.run.rows().len(),
+                    planned_rows,
+                }
+            })
+            .collect()
+    }
+
+    /// Exact immutable terminal snapshot, even after the originating binding
+    /// or connection is gone. A process-local ID cannot address a new run
+    /// after eviction; no fallback to the latest or active task.
+    pub fn factory_history_report(&self, run_id: u64) -> Option<Vec<u8>> {
+        self.factory_jobs
+            .completed
+            .iter()
+            .find(|job| job.owner.run_id == run_id && job.run.phase() == Phase::Finished)?
+            .run
+            .engineering_report()
+    }
+
     pub fn factory_busy(&self) -> bool {
         !self.factory_jobs.active.is_empty()
     }
@@ -417,12 +476,80 @@ tests:
             Some(Fault::Cancelled)
         );
         assert!(app.automation_ready(owner.session));
+        let entry = app.factory_history()[0];
+        assert_eq!(entry.source, "engineering_rpc_mcu");
+        assert_eq!(entry.run_id, owner.run_id);
+        assert_eq!(entry.fault, Some(Fault::Cancelled));
+        let snapshot = app.factory_history_report(owner.run_id).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&snapshot).unwrap();
+        assert_eq!(report["source"], entry.source);
+        assert_eq!(report["run_id"], owner.run_id);
         peer.set_nonblocking(true).unwrap();
         assert_eq!(
             peer.read(&mut [0; 1]).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
     }
+    #[test]
+    fn engineering_history_retains_completed_snapshots_across_binding_and_disconnect() {
+        let mut app = AppService::new();
+        let (binding, mut peer) = connect(&mut app);
+        let owner = app.start_factory_mcu(binding, PLAN).unwrap();
+        assert!(app.factory_history().is_empty());
+        assert!(app.factory_history_report(owner.run_id).is_none());
+        assert!(app.cancel_factory(&owner));
+        app.pump();
+        let before = app.factory_history_report(owner.run_id).unwrap();
+        let entry = app.factory_history()[0];
+        assert_eq!(entry.fault, Some(Fault::Cancelled));
+        assert_eq!(entry.recovery, Recovery::NotEntered);
+        assert_eq!(entry.source, "engineering_mpt");
+        assert_eq!(entry.planned_rows, 2);
+        assert_eq!(entry.rows, 0);
+        app.disconnect(binding.device_id).unwrap();
+        assert_eq!(app.factory_history_report(owner.run_id), Some(before));
+        assert_eq!(app.factory_history(), [entry]);
+        peer.set_nonblocking(true).unwrap();
+        // Cancellation before dispatch and history inspection never sent a command.
+        assert!(match peer.read(&mut [0; 1]) {
+            Ok(0) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+            _ => false,
+        });
+    }
+
+    #[test]
+    fn engineering_history_caps_retention_and_rejects_active_or_evicted_ids() {
+        let mut app = AppService::new();
+        let (binding, mut peer) = connect(&mut app);
+        let mut ids = Vec::new();
+        for _ in 0..33 {
+            let owner = app.start_factory_mcu(binding, PLAN).unwrap();
+            ids.push(owner.run_id);
+            assert!(app.factory_history_report(owner.run_id).is_none());
+            assert!(app.cancel_factory(&owner));
+            app.pump();
+        }
+        let records = app.factory_history();
+        assert_eq!(records.len(), 32);
+        assert_eq!(
+            records.iter().map(|r| r.run_id).collect::<Vec<_>>(),
+            ids[1..].iter().rev().copied().collect::<Vec<_>>()
+        );
+        assert!(app.factory_history_report(ids[0]).is_none());
+        for (id, record) in ids[1..].iter().rev().zip(records) {
+            let bytes = app.factory_history_report(*id).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(report["run_id"], *id);
+            assert_eq!(report["source"], record.source);
+        }
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
     #[test]
     fn simultaneous_sessions_exclude_external_writes_and_stale_owners() {
         let mut app = AppService::new();

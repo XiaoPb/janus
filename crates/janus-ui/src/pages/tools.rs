@@ -848,6 +848,15 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         Factory => {
             return page
                 .child(factory::view(&tb.factory, area, *t, en, cx))
+                .when(factory::history_available(hardware), |page| {
+                    page.child(factory::history_view(
+                        &tb.factory,
+                        context.service,
+                        *t,
+                        en,
+                        cx,
+                    ))
+                })
                 .into_any_element();
         }
         Loopback => {
