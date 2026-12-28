@@ -728,6 +728,9 @@ mod tests {
                 "gh3036.bit_write",
                 "gh3036.firmware",
                 "gh3220.conn_status",
+                "gh3220.ecg_classification",
+                "gh3220.bp_transfer",
+                "gh3220.function_info",
             ] {
                 assert!(signature(denied).is_err());
                 assert_eq!(
