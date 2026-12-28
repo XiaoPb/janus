@@ -24,6 +24,7 @@ pub mod factory_app3220;
 pub mod factory_files;
 pub mod factory_mpt;
 pub mod factory_rpc;
+pub mod gh3220_capture;
 mod modbus_simulator;
 pub mod mqtt;
 mod plot_pipeline;
