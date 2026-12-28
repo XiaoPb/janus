@@ -22,26 +22,44 @@ fn clear_row(protocol: &str, row: &CommandRow) -> bool {
         && matches!(row.controls.as_slice(), [c] if c.id == "clear" && c.widget == Widget::Button)
 }
 
-pub(super) fn clear_action(
+fn preference_row(protocol: &str, row: &CommandRow) -> bool {
+    protocol == GH
+        && row.state == RowState::Local
+        && row.id == "update_preferences"
+        && row.capability.is_none()
+        && row.wire.is_none()
+        && matches!(row.controls.as_slice(), [c] if c.id == "auto_csv" && c.widget == Widget::Button)
+}
+
+pub(super) fn local_action(
     form: &Form<'_>,
     row: &'static CommandRow,
     control: &Control,
     cx: &Context<JanusApp>,
 ) -> Option<Button> {
     let lease = form.tab.lease.clone();
-    if !clear_row(lease.binding.protocol.id, row) {
+    let protocol = lease.binding.protocol.id;
+    let preference = preference_row(protocol, row);
+    if !preference && !clear_row(protocol, row) {
         return None;
     }
     let id = form.tab.id;
-    let label = tr(form.en, &control.label, &control.label_en);
+    let enabled = preference
+        .then(|| form.app.gh3220_auto_csv().ok())
+        .flatten();
+    let label = match enabled {
+        Some(true) => tr(form.en, "关闭", "Disable"),
+        Some(false) => tr(form.en, "开启", "Enable"),
+        None => tr(form.en, &control.label, &control.label_en),
+    };
     let note = tr(form.en, row.note.as_deref()?, row.note_en.as_deref()?);
     Some(
-        regular_button(Button::new(format!("clear-stats-{id}")))
+        regular_button(Button::new(format!("local-{id}-{}", row.id)))
             .neutral_outline()
             .label(label)
             .tooltip(note)
             .min_w(px(ACTION_MIN_WIDTH))
-            .disabled(!lease.valid(form.app))
+            .disabled(!lease.valid(form.app) || (preference && enabled.is_none()))
             .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
                 let desk = &app.protocol_panel.live.desk;
                 let Some(tab) = desk.current().filter(|tab| {
@@ -55,6 +73,18 @@ pub(super) fn clear_action(
                 }) else {
                     return;
                 };
+                if preference {
+                    let Some(old) = enabled else { return };
+                    if app.gh3220_auto_csv() != Ok(old) {
+                        return;
+                    }
+                    let failed = app.set_gh3220_auto_csv(!old).is_err();
+                    if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                        tab.queries.csv_preference_failed = failed;
+                    }
+                    cx.notify();
+                    return;
+                }
                 let Some(bytes) = app.service.devices_stats(tab.lease.binding.device_id) else {
                     return;
                 };
@@ -76,6 +106,7 @@ pub(super) fn supported(protocol: &str, row: &CommandRow) -> bool {
             row.id.as_str(),
             "get_status"
                 | "get_stats"
+                | "get_preferences"
                 | "get_capture_status"
                 | "get_version_types"
                 | "get_command_codes"
@@ -131,6 +162,22 @@ pub(super) fn value(app: &JanusApp, tab: &Tab, row: &CommandRow, en: bool) -> Op
             })
         }
         "get_status" => Some(tr(en, "本地会话已连接", "Local session connected")),
+        "get_preferences" => {
+            let mut value = match app.gh3220_auto_csv() {
+                Ok(true) => tr(en, "已开启", "Enabled"),
+                Ok(false) => tr(en, "已关闭", "Disabled"),
+                Err(()) => return Some(tr(en, "无法读取偏好设置", "Cannot read preferences")),
+            };
+            if tab.queries.csv_preference_failed {
+                value.push_str(&tr(en, " · 保存失败", " · Save failed"));
+            }
+            if let Some(root) =
+                capture_root(&app.preferences.applied().path, std::env::home_dir(), None)
+            {
+                value.push_str(&format!(" · {}", root.display()));
+            }
+            Some(value)
+        }
         "get_stats" => app.service.devices_stats(binding.device_id).map(|totals| {
             let (rx, tx) = displayed_bytes(&tab.queries, &tab.lease, totals);
             format!(
@@ -153,6 +200,26 @@ pub(super) fn value(app: &JanusApp, tab: &Tab, row: &CommandRow, en: bool) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preference_is_an_explicit_local_action_only() {
+        let rows = command_schema::builtin(GH)
+            .unwrap()
+            .pages
+            .iter()
+            .flat_map(|p| &p.rows);
+        let row = rows.clone().find(|r| r.id == "update_preferences").unwrap();
+        assert_eq!(row.controls[0].widget, Widget::Button);
+        assert!(row.capability.is_none() && row.wire.is_none());
+        assert!(preference_row(GH, row));
+        assert!(!preference_row("gh-rpc", row));
+        let mut changed = row.clone();
+        changed.wire = Some("0C".into());
+        assert!(!preference_row(GH, &changed));
+        let read = rows.clone().find(|r| r.id == "get_preferences").unwrap();
+        assert!(supported(GH, read));
+        assert!(!supported(GH, row));
+    }
 
     #[test]
     fn gh3220_clear_is_local_only() {
@@ -235,7 +302,7 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
     }
 
     #[test]

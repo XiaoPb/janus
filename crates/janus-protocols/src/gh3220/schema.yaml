@@ -579,18 +579,18 @@ pages:
         label: "读取偏好"
         label_en: "Read preferences"
         state: "local"
-        note: "由应用管理，不能通过协议页调用。"
-        note_en: "Managed by the application, not callable from this page."
+        note: "新绑定 GH3220 时自动录制 CSV。"
+        note_en: "Record CSV automatically on new GH3220 bindings."
         controls:
-          - {id: "prefs", widget: "read_only", label: "偏好设置", label_en: "Preferences", bind: "prefs", format: "json"}
+          - {id: "prefs", widget: "read_only", label: "自动录制 CSV", label_en: "Auto-record CSV", bind: "prefs", format: "status"}
       - id: "update_preferences"
-        label: "更新偏好"
-        label_en: "Update preferences"
+        label: "自动录制 CSV"
+        label_en: "Auto-record CSV"
         state: "local"
-        note: "由应用管理，不能通过协议页调用。"
-        note_en: "Managed by the application, not callable from this page."
+        note: "仅影响后续 GH3220 绑定，不改变当前录制。"
+        note_en: "Applies to future GH3220 bindings only. Current recording is unchanged."
         controls:
-          - {id: "prefs", widget: "input", label: "偏好设置", label_en: "Preferences", bind: "prefs", format: "json"}
+          - {id: "auto_csv", widget: "button", label: "切换", label_en: "Toggle"}
       - id: "get_version_types"
         label: "版本类型目录"
         label_en: "Version catalog"

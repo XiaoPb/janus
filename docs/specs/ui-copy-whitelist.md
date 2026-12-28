@@ -182,3 +182,9 @@
 - 统计 / Statistics；观测范围 / Observed range；热力图 / Heatmap；最近 / Last；最多 / Last；有效 / Valid；最小值 / Min；最大值 / Max；均值 / Mean；标准差 / Std dev；观测值恒定 / Constant observed value；当前缺测 / Current sample missing。允许实际观测窗口、有效样本数、通道及范围。
 - 参考对比 / Reference comparison；设备字段 / Device field；参考字段 / Reference field；设备单位 / Device unit；参考单位 / Reference unit；主机单调时间 / Monotonic host time；最大配对间隔 / Maximum pairing interval；有效期 / Maximum age；绑定 / Bind；取消绑定 / Unbind；清空 / Clear；设备值 / Device value；参考值 / Reference value；差值 / Difference；未匹配 / Unmatched；配对参数无效 / Invalid pairing settings；来源失效 / Source unavailable。允许实际设备标识、字段、单位、读数、时间及毫秒间隔。
 - 只读产测组件可显示产测步骤 / Factory steps；事件 / Events；结果矩阵 / Result matrix；阈值 / Threshold；已断开 / Disconnected；设备拒绝 / Device rejected；通信异常 / Communication error；响应无效 / Invalid response；等待超时 / Timeout；结果未发布 / Result unavailable；初始化失败 / Initialization failed；标识为空 / Empty UID。复用产测状态和项目名称，显示实际进度、用时、通道值、阈值与判定。
+
+### GH3220 本地统计与录制偏好
+
+- 通信统计 / Statistics、统计值 / Counters、本机会话 / Host session、清除统计 / Clear statistics、清零 / Reset。本标签显示的 RX/TX 字节数。 / RX/TX bytes displayed in this tab. 仅清零本标签显示的 RX/TX 字节数。 / Reset the displayed RX/TX byte counts in this tab only.
+- 读取偏好 / Read preferences、自动录制 CSV / Auto-record CSV、开启 / Enable、关闭 / Disable、切换 / Toggle、已开启 / Enabled、已关闭 / Disabled、保存失败 / Save failed、无法读取偏好设置 / Cannot read preferences。目录显示已应用的录制路径。
+- 新绑定 GH3220 时自动录制 CSV。 / Record CSV automatically on new GH3220 bindings. 仅影响后续 GH3220 绑定，不改变当前录制。 / Applies to future GH3220 bindings only. Current recording is unchanged.

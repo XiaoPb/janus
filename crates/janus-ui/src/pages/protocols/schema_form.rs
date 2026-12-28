@@ -622,7 +622,7 @@ impl Form<'_> {
         }
         for c in &r.controls {
             if c.widget == Widget::Button {
-                if let Some(action) = local_readout::clear_action(self, r, c, cx) {
+                if let Some(action) = local_readout::local_action(self, r, c, cx) {
                     actions = actions.child(action);
                     continue;
                 }

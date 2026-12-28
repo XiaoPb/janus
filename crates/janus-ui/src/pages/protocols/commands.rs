@@ -5,6 +5,7 @@ use janus_services::{TypedPhase, TypedPreview, TypedStatus, profile::Profile};
 #[derive(Default)]
 pub(super) struct Queries {
     factory: factory_job::Draft,
+    csv_preference_failed: bool,
     stats_baseline: Option<(Lease, (u64, u64))>,
     page: usize,
     grid_width: std::rc::Rc<std::cell::Cell<f32>>,
