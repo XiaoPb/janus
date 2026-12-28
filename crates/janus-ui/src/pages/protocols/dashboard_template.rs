@@ -85,7 +85,7 @@ fn parse_layout(protocol: &str, bytes: &[u8]) -> Result<Template, ()> {
             kind: Kind::Latest,
             span: widget.span,
         };
-        if !(0..4).any(|_| {
+        if !(0..Kind::COUNT).any(|_| {
             let allowed = card.kind == widget.kind;
             card.kind = card.next();
             allowed
@@ -117,7 +117,7 @@ fn decode_layout(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<C
                 .clone();
             card.span = widget.span;
             card.kind = Kind::Latest;
-            for _ in 0..4 {
+            for _ in 0..Kind::COUNT {
                 if card.kind == widget.kind {
                     return Ok(card);
                 }
@@ -355,6 +355,24 @@ mod tests {
             span: 12,
         }
     }
+    #[test]
+    fn stats_template_roundtrips_and_text_or_agc_reject_numeric_stats() {
+        let protocol = "gh-uprotocol";
+        let mut stats = field(1);
+        stats.kind = Kind::Stats;
+        let encoded = encode(protocol, &[stats]).unwrap();
+        let mut restored = field(9);
+        restored.kind = Kind::Stats;
+        assert_eq!(decode(protocol, &[field(9)], &encoded).unwrap(), [restored]);
+        for source in [Source::Text("state".into()), Source::Agc(0)] {
+            let mut invalid = field(1);
+            invalid.source = source;
+            invalid.kind = Kind::Stats;
+            let encoded = encode(protocol, &[invalid.clone()]).unwrap();
+            assert!(decode(protocol, &[invalid], &encoded).is_err());
+        }
+    }
+
     #[test]
     fn persisted_layout_restores_only_complete_matches_and_current_revision() {
         let dir = tempfile::tempdir().unwrap();

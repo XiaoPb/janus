@@ -73,6 +73,10 @@ enum Kind {
     Trend,
     Table,
     Bits,
+    Stats,
+}
+impl Kind {
+    const COUNT: usize = 5;
 }
 impl Card {
     fn label(&self) -> String {
@@ -97,7 +101,9 @@ impl Card {
                 Kind::Bits
             }
             Kind::Trend | Kind::Bits => Kind::Table,
-            Kind::Table => Kind::Latest,
+            Kind::Table if matches!(self.source, Source::Text(_) | Source::Agc(_)) => Kind::Latest,
+            Kind::Table => Kind::Stats,
+            Kind::Stats => Kind::Latest,
         }
     }
 }
@@ -403,7 +409,95 @@ fn display(v: Option<Value<'_>>) -> String {
         None => "—".into(),
     }
 }
-fn value_view(card: &Card, feed: &Feed, t: Tokens) -> Div {
+#[derive(Debug, PartialEq)]
+struct Stats {
+    records: usize,
+    valid: usize,
+    values: Option<StatsValues>,
+}
+#[derive(Debug, PartialEq)]
+struct StatsValues {
+    min: f64,
+    max: f64,
+    mean: f64,
+    std_dev: f64,
+}
+fn numeric(value: Option<Value<'_>>) -> Option<f64> {
+    match value? {
+        Value::Number(n) if n.is_finite() => Some(n),
+        Value::Signed(n) => Some(n as f64),
+        Value::Unsigned(n) => Some(n as f64),
+        _ => None,
+    }
+}
+fn summarize(points: impl Iterator<Item = Option<f64>>) -> Stats {
+    let mut tail = VecDeque::with_capacity(TRACE);
+    for value in points {
+        if tail.len() == TRACE {
+            tail.pop_front();
+        }
+        tail.push_back(value.filter(|v| v.is_finite()));
+    }
+    let records = tail.len();
+    let mut valid = 0;
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for n in tail.iter().flatten().copied() {
+        valid += 1;
+        low = low.min(n);
+        high = high.max(n);
+    }
+    let values = if valid == 0 {
+        None
+    } else {
+        // Normalize before Welford: neither opposite MAX magnitudes nor
+        // squaring very large inputs may produce NaN/Inf. The population
+        // variance of values in [-1, 1] is bounded by 1.
+        let scale = low.abs().max(high.abs());
+        let (mean, std_dev) = if scale == 0. {
+            (0., 0.)
+        } else {
+            let mut mean = 0.;
+            let mut m2 = 0.;
+            for (i, n) in tail.iter().flatten().copied().enumerate() {
+                let x = n / scale;
+                let delta = x - mean;
+                mean += delta / (i + 1) as f64;
+                m2 += delta * (x - mean);
+            }
+            (
+                (mean.clamp(-1., 1.) * scale).clamp(low, high),
+                (m2 / valid as f64).clamp(0., 1.).sqrt() * scale,
+            )
+        };
+        Some(StatsValues {
+            min: low,
+            max: high,
+            mean,
+            std_dev,
+        })
+    };
+    Stats {
+        records,
+        valid,
+        values,
+    }
+}
+
+fn stat_display(value: Option<f64>) -> String {
+    let Some(n) = value else { return "—".into() };
+    if n == 0. {
+        "0".into()
+    } else if !(0.001..1_000_000.).contains(&n.abs()) {
+        format!("{n:.4e}")
+    } else {
+        format!("{n:.5}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language) -> Div {
     let mut body = stack().w_full().overflow_hidden();
     let current = feed
         .rows()
@@ -438,6 +532,36 @@ fn value_view(card: &Card, feed: &Feed, t: Tokens) -> Div {
                         .child(hint(p.seq.to_string(), t))
                         .child(plain(display(p.value))),
                 )
+            }
+            body
+        }
+        Kind::Stats => {
+            let stats = summarize(points.map(|p| numeric(p.value)));
+            let values = stats.values.as_ref();
+            let w = |z, e| wf(language, z, e);
+            body = body.child(hint(
+                format!(
+                    "{} {}/{} ({} {})",
+                    w("有效", "Valid"),
+                    stats.valid,
+                    stats.records,
+                    w("最多", "Last"),
+                    TRACE
+                ),
+                t,
+            ));
+            for (label, value) in [
+                (w("最小值", "Min"), values.map(|v| v.min)),
+                (w("最大值", "Max"), values.map(|v| v.max)),
+                (w("均值", "Mean"), values.map(|v| v.mean)),
+                (w("标准差", "Std dev"), values.map(|v| v.std_dev)),
+            ] {
+                body = body.child(
+                    row()
+                        .justify_between()
+                        .child(hint(label, t))
+                        .child(plain(stat_display(value))),
+                );
             }
             body
         }
@@ -805,7 +929,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             .flex_none()
             .gap(px(space::SM))
             .child(card_header(tab, i, grid, span, t))
-            .child(value_view(card, feed, t));
+            .child(value_view(card, feed, t, app.language));
         if editable {
             let revision = b.layout.revision.clone();
             view = view
@@ -835,6 +959,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 Kind::Bits => w("位图", "Bits"),
                 Kind::Table => w("表格", "Table"),
                 Kind::Trend => w("趋势", "Trend"),
+                Kind::Stats => w("统计", "Statistics"),
             };
             let mut tools = row().flex_wrap();
             for (j, (label, e, disabled)) in [
@@ -882,6 +1007,79 @@ mod tests {
             span: 8,
         }
     }
+    #[test]
+    fn stats_are_bounded_and_exclude_missing_or_nonfinite_records() {
+        let stats = summarize((0..200).map(|i| Some(i as f64)));
+        assert_eq!((stats.valid, stats.records), (TRACE, TRACE));
+        let values = stats.values.unwrap();
+        assert_eq!((values.min, values.max), (72., 199.));
+        assert!((values.mean - 135.5).abs() < 1e-10);
+        assert!((values.std_dev - ((128_f64.powi(2) - 1.) / 12.).sqrt()).abs() < 1e-10);
+        let mixed = summarize(
+            [
+                None,
+                Some(f64::INFINITY),
+                Some(f64::NAN),
+                Some(1.),
+                Some(3.),
+            ]
+            .into_iter(),
+        );
+        assert_eq!((mixed.valid, mixed.records), (2, 5));
+        assert_eq!(
+            mixed.values.unwrap(),
+            StatsValues {
+                min: 1.,
+                max: 3.,
+                mean: 2.,
+                std_dev: 1.
+            }
+        );
+        let empty = summarize([None, Some(f64::NAN)].into_iter());
+        assert_eq!(
+            empty,
+            Stats {
+                records: 2,
+                valid: 0,
+                values: None
+            }
+        );
+        assert_eq!(stat_display(None), "—");
+        assert_eq!(numeric(Some(Value::Text("2"))), None);
+        assert_eq!(numeric(Some(Value::Words(1, 2))), None);
+    }
+
+    #[test]
+    fn stats_remain_finite_for_opposite_extremes_and_identical_values() {
+        let values = summarize([Some(-f64::MAX), Some(f64::MAX)].into_iter())
+            .values
+            .unwrap();
+        assert_eq!(
+            values,
+            StatsValues {
+                min: -f64::MAX,
+                max: f64::MAX,
+                mean: 0.,
+                std_dev: f64::MAX
+            }
+        );
+        assert_eq!(
+            summarize([Some(0.), Some(0.)].into_iter())
+                .values
+                .unwrap()
+                .std_dev,
+            0.
+        );
+        assert_eq!(
+            summarize([Some(f64::MAX)].into_iter())
+                .values
+                .unwrap()
+                .std_dev,
+            0.
+        );
+        assert!(stat_display(Some(f64::MAX)).contains("e"));
+    }
+
     #[test]
     fn dashboard_never_gets_a_file_root_in_memory_only_preferences() {
         assert!(
