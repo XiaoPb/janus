@@ -10,6 +10,8 @@ use janus_services::dashboard::{Feed, Field as Key, Group, Value, group};
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 #[path = "dashboard_template.rs"]
 mod template;
+#[path = "reference.rs"]
+mod reference;
 
 const LIMIT: usize = 16;
 const PAGE: usize = 8;
@@ -183,6 +185,7 @@ impl Layout {
 }
 #[derive(Default)]
 pub(super) struct Board {
+    reference: reference::State,
     pending: Option<Rc<()>>,
     template_error: bool,
     persistence: Option<template::Persistence>,
@@ -304,8 +307,9 @@ impl Board {
             *self = Self::default();
             return true;
         }
+        let comparison_changed = !self.paused && self.reference.refresh(service);
         if before == feed.rows().next_back().map(|r| r.seq) {
-            return false;
+            return comparison_changed;
         }
         if self.editing
             || self
@@ -370,6 +374,7 @@ fn button(tab: &Tab, id: String, label: String, action: Action, cx: &Context<Jan
                     b.layout.invalidate_drag();
                     if b.feed.is_some() {
                         b.feed = None;
+                        b.reference = Default::default();
                         b.choices.clear();
                         b.paused = false
                     } else if let Some(feed) = Feed::attach(&app.service, lease.binding) {
@@ -1199,6 +1204,8 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     }
     let measured = b.width.clone();
     root.child(cards)
+        .child(reference::render(app, tab, t, cx))
+        .when_some(reference::task(app, tab, t), |root, task| root.child(task))
         .on_children_prepainted(move |children, window, _| {
             if let Some(bounds) = children.first() {
                 let width = f32::from(bounds.size.width);
