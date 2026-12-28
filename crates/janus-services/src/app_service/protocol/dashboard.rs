@@ -4,6 +4,8 @@ use super::{AppService, History, ProtocolRecord, StreamBinding};
 use crate::{SessionKey, TransportState};
 use std::{collections::VecDeque, sync::Arc};
 
+pub mod reference;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Generic,
