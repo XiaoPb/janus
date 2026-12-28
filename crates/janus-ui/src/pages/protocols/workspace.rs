@@ -25,6 +25,10 @@ fn local_path(p: &std::path::Path) -> bool {
     }
 }
 fn publish_json(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_local(path, bytes, "json")
+}
+
+fn publish_local(path: &std::path::Path, bytes: &[u8], extension: &str) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     let invalid = || Error::from(ErrorKind::InvalidInput);
     let name = path
@@ -36,7 +40,7 @@ fn publish_json(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         || bytes.is_empty()
         || !path
             .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+            .is_some_and(|s| s.eq_ignore_ascii_case(extension))
     {
         return Err(invalid());
     }

@@ -48,7 +48,7 @@ impl Draft {
 }
 #[derive(Clone, Copy)]
 enum Failure {
-    Export,
+    Export(ReportFormat),
     Read,
     Plan,
     Registers,
@@ -92,7 +92,27 @@ pub(in super::super) fn running(app: &JanusApp, tab: &Tab) -> bool {
         .and_then(|o| app.service.factory_task(o))
         .is_some_and(|r| r.phase() != Phase::Finished)
 }
-fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Context<JanusApp>) {
+#[derive(Clone, Copy)]
+enum ReportFormat {
+    Json,
+    Csv,
+}
+impl ReportFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+        }
+    }
+}
+fn export(
+    format: ReportFormat,
+    app: &mut JanusApp,
+    id: u64,
+    lease: Lease,
+    owner: Owner,
+    cx: &mut Context<JanusApp>,
+) {
     if !selected(app, id, &lease) {
         return;
     }
@@ -109,17 +129,20 @@ fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Cont
         .factory_task(&owner)
         .and_then(|r| r.engineering_report())
     else {
+        d.error = Some(Failure::Export(format));
+        cx.notify();
         return;
     };
     let name = format!(
-        "{}-{}-{}.json",
+        "{}-{}-{}.{}",
         if input.plan.chip == Chip::Gh3036 {
             "gh3036-rpc"
         } else {
             "gh3220-mpt"
         },
         janus_core::time::unix_now_ms(),
-        owner.run_id
+        owner.run_id,
+        format.extension()
     );
     let picker = cx.prompt_for_new_path(&input.directory, Some(&name));
     d.pending = true;
@@ -128,8 +151,20 @@ fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Cont
     cx.spawn(async move |this, cx| {
         let failed = match picker.await {
             Ok(Ok(Some(path))) => {
-                cx.background_spawn(async move { publish_json(&path, &bytes).is_err() })
-                    .await
+                cx.background_spawn(async move {
+                    let data = match format {
+                        ReportFormat::Json => bytes,
+                        ReportFormat::Csv => {
+                            let Some(csv) = janus_services::FactoryTask::engineering_csv(&bytes)
+                            else {
+                                return true;
+                            };
+                            csv
+                        }
+                    };
+                    publish_local(&path, &data, format.extension()).is_err()
+                })
+                .await
             }
             Ok(Ok(None)) => false,
             _ => true,
@@ -147,7 +182,7 @@ fn export(app: &mut JanusApp, id: u64, lease: Lease, owner: Owner, cx: &mut Cont
             let d = &mut tab.queries.factory;
             if d.owner.as_ref() == Some(&owner) {
                 d.pending = false;
-                d.error = failed.then_some(Failure::Export);
+                d.error = failed.then_some(Failure::Export(format));
                 cx.notify()
             }
         });
@@ -418,7 +453,11 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     if let Some(error) = d.error {
         body = body.child(
             plain(match error {
-                Failure::Export => tr(
+                Failure::Export(ReportFormat::Csv) => tr(
+                    "导出失败，请选择新的 CSV 文件",
+                    "Export failed. Choose a new CSV file",
+                ),
+                Failure::Export(ReportFormat::Json) => tr(
                     "导出失败，请选择新的 JSON 文件",
                     "Export failed. Choose a new JSON file",
                 ),
@@ -524,15 +563,27 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             if r.phase() == Phase::Finished
                 && let Some(owner) = d.owner.clone()
             {
-                let target = tab.lease.clone();
-                controls = controls.child(
-                    regular_button(Button::new(format!("factory-report-{id}")))
-                        .label(tr("导出产测记录", "Export factory record"))
+                for (format, label) in [
+                    (
+                        ReportFormat::Json,
+                        tr("导出产测记录", "Export factory record"),
+                    ),
+                    (ReportFormat::Csv, tr("导出产测 CSV", "Export factory CSV")),
+                ] {
+                    let target = tab.lease.clone();
+                    let owner = owner.clone();
+                    controls = controls.child(
+                        regular_button(Button::new(format!(
+                            "factory-report-{id}-{}",
+                            format.extension()
+                        )))
+                        .label(label)
                         .disabled(d.pending)
                         .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                            export(app, id, target.clone(), owner.clone(), cx)
+                            export(format, app, id, target.clone(), owner.clone(), cx)
                         })),
-                );
+                    );
+                }
             }
             let status = match r.phase() {
                 Phase::Environment => tr("等待环境确认", "Awaiting environment confirmation"),
@@ -585,9 +636,15 @@ mod tests {
         publish_json(&p, b"{}").unwrap();
         assert!(publish_json(&p, b"changed").is_err());
         assert!(publish_json(&p.with_extension("csv"), b"{}").is_err());
+        let csv = p.with_extension("CSV");
+        let ext = ReportFormat::Csv.extension();
+        assert!(publish_local(&p.with_file_name("wrong.json"), b"one", ext).is_err());
+        publish_local(&csv, b"one", ext).unwrap();
+        assert!(publish_local(&csv, b"two", ext).is_err());
+        assert_eq!(std::fs::read(&csv).unwrap(), b"one");
         assert!(publish_json(Path::new("relative.json"), b"{}").is_err());
         assert_eq!(std::fs::read(p).unwrap(), b"{}");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
     const YAML: &str = "project: station\nversion: '1'\nchip: gh3220\ncompute_mode: mcu\nglobal: {default_operator: lt, fail_action: stop}\ntests:\n  chip_init: {enabled: true, mode: 1}\n  chip_uid: {enabled: true, mode: 2}\n  base_noise: {enabled: true, mode: 4, channels: 4, global_threshold: {value: 80}}\n";
     #[test]
