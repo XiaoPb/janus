@@ -21,6 +21,15 @@ struct Input {
     tables: Vec<registers::Table>,
 }
 impl Input {
+    fn supports(&self, sample: Option<Item>) -> bool {
+        let Some(item) = sample else {
+            return self.supports_run();
+        };
+        self.plan.chip == Chip::Gh3036
+            && self.plan.pathway == Pathway::Probe
+            && self.tables.iter().any(|t| t.item == item)
+            && janus_services::factory::capture::Capture::new(&self.plan, item, (), 0, 0).is_ok()
+    }
     fn supports_run(&self) -> bool {
         match (self.plan.chip, self.plan.pathway) {
             (Chip::Gh3220, Pathway::Mcu) => self.tables.is_empty(),
@@ -327,6 +336,7 @@ fn start(
     app: &mut JanusApp,
     id: u64,
     lease: Lease,
+    sample: Option<Item>,
     window: &mut Window,
     cx: &mut Context<JanusApp>,
 ) {
@@ -349,25 +359,31 @@ fn start(
         recovery,
         app.service.protocol_csv_status(lease.binding).as_ref(),
     ) || running(app, tab)
-        || !input.supports_run()
+        || !input.supports(sample)
     {
         return;
     }
     let en = app.language == Language::English;
-    let target = format!(
+    let mut target = format!(
         "{} · {} · {}",
         tab.title(app.language),
         input.plan.project,
         input.plan.version
     );
+    if let Some(item) = sample {
+        target.push_str(&format!(" · {}", name(item, en)))
+    }
     let prompt = window.prompt(
         crate::gpui::PromptLevel::Info,
-        match (input.plan.chip, en) {
+        match (sample,en) {
+       (Some(_),true)=>"Write this register table and capture TEST1 on a drained, echo-free GH3036 connection?",
+       (Some(_),false)=>"确认在已排空且无回显的 GH3036 上写入本项寄存器表并采集 TEST1？",
+       _=> match (input.plan.chip,en){
             (Chip::Gh3220, true) => "Start GH3220 MCU test on an echo-free connection?",
             (Chip::Gh3220, false) => "确认在无回显连接上启动 GH3220 MCU 产测？",
             (Chip::Gh3036, true) => "Start GH3036 MCU test and write the selected register tables?",
             (Chip::Gh3036, false) => "确认启动 GH3036 MCU 产测并写入所选寄存器表？",
-        },
+        }},
         Some(&target),
         &[
             if en { "Cancel" } else { "取消" },
@@ -410,13 +426,23 @@ fn start(
                 && approved
                 && d.threshold.is_none()
                 && let Some(input) = &d.input
-                && input.supports_run()
+                && input.supports(sample)
             {
-                let started = match input.plan.chip {
-                    Chip::Gh3220 => app.service.start_factory_mcu(lease.binding, &input.bytes),
-                    Chip::Gh3036 => {
-                        app.service
-                            .start_factory_rpc(lease.binding, &input.bytes, &input.tables)
+                let started = if let Some(item) = sample {
+                    app.service.start_factory_rpc_sample(
+                        lease.binding,
+                        &input.bytes,
+                        &input.tables,
+                        item,
+                    )
+                } else {
+                    match input.plan.chip {
+                        Chip::Gh3220 => app.service.start_factory_mcu(lease.binding, &input.bytes),
+                        Chip::Gh3036 => app.service.start_factory_rpc(
+                            lease.binding,
+                            &input.bytes,
+                            &input.tables,
+                        ),
                     }
                 };
                 match started {
@@ -483,13 +509,16 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     }
     if let Some(input) = &d.input {
         let p = &input.plan;
+        let run = d.owner.as_ref().and_then(|o| app.service.factory_task(o));
+        let sample =
+            matches!(run,Some(janus_services::FactoryTask::Rpc(r)) if r.sample_item().is_some());
         let mode = match p.pathway {
             Pathway::Mcu => "MCU",
             Pathway::App => "App",
+            Pathway::Probe if sample => tr("GH3036 试采", "GH3036 trial capture"),
             Pathway::Probe => "MCU",
         };
         controls = controls.child(plain(format!("{} · {} · {mode}", p.project, p.version)));
-        let run = d.owner.as_ref().and_then(|o| app.service.factory_task(o));
         if busy && let Some(owner) = d.owner.clone() {
             if run.is_some_and(|r| r.phase() == Phase::Environment) {
                 let target = owner.clone();
@@ -511,26 +540,28 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                         cx.notify()
                     })),
             );
-        } else if cfg!(feature = "factory-engineering") && input.supports_run() {
+        } else if cfg!(feature = "factory-engineering") {
             let target = tab.lease.clone();
             let csv = app.service.protocol_csv_status(target.binding);
             if csv.as_ref().is_some_and(|s| s.active && !s.finished) {
                 controls = controls.child(stop_csv_button("factory-csv-stop", app, tab, true, cx));
             }
-            controls = controls.child(
-                regular_button(Button::new(format!("factory-start-{id}")))
-                    .label(tr("运行", "Run"))
-                    .primary()
-                    .disabled(run_blocked(
-                        d.pending || d.threshold.is_some(),
-                        target.valid(app),
-                        run.map(|r| r.recovery()),
-                        csv.as_ref(),
-                    ))
-                    .on_click(JanusApp::window_listener(cx, move |app, _, win, cx| {
-                        start(app, id, target.clone(), win, cx)
-                    })),
-            );
+            if input.supports_run() {
+                controls = controls.child(
+                    regular_button(Button::new(format!("factory-start-{id}")))
+                        .label(tr("运行", "Run"))
+                        .primary()
+                        .disabled(run_blocked(
+                            d.pending || d.threshold.is_some(),
+                            target.valid(app),
+                            run.map(|r| r.recovery()),
+                            csv.as_ref(),
+                        ))
+                        .on_click(JanusApp::window_listener(cx, move |app, _, win, cx| {
+                            start(app, id, target.clone(), None, win, cx)
+                        })),
+                );
+            }
         }
         for step in &p.steps {
             let mut line = row().flex_wrap().child(plain(name(step.item, en)));
@@ -551,6 +582,23 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 );
             }
             if !busy {
+                let item = step.item;
+                if cfg!(feature = "factory-engineering") && input.supports(Some(item)) {
+                    let target = tab.lease.clone();
+                    line = line.child(
+                        regular_button(Button::new(format!("factory-sample-{id}-{}", step.mode)))
+                            .label(tr("App 单项", "App measurement"))
+                            .disabled(run_blocked(
+                                d.pending || d.threshold.is_some(),
+                                target.valid(app),
+                                run.map(|r| r.recovery()),
+                                app.service.protocol_csv_status(target.binding).as_ref(),
+                            ))
+                            .on_click(JanusApp::window_listener(cx, move |app, _, win, cx| {
+                                start(app, id, target.clone(), Some(item), win, cx)
+                            })),
+                    );
+                }
                 line = line.child(threshold::edit_button(app, tab, step.item, cx));
             }
             if let Some(r) = run.and_then(|run| run.rows().iter().find(|r| r.item == step.item)) {
@@ -594,6 +642,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                     ),
                     (ReportFormat::Csv, tr("导出产测 CSV", "Export factory CSV")),
                 ] {
+                    if sample && matches!(format, ReportFormat::Csv) {
+                        continue;
+                    }
                     let target = tab.lease.clone();
                     let owner = owner.clone();
                     controls = controls.child(
@@ -715,6 +766,9 @@ mod tests {
         let input = load(&path, Chip::Gh3036).ok().unwrap();
         assert_eq!(input.tables[0].batches().next().unwrap(), &[(1, 3)]);
         assert!(input.supports_run());
+        assert!(input.supports(Some(Item::BaseNoise)));
+        assert!(!input.supports(Some(Item::ChipUid)));
+        assert!(!input.supports(Some(Item::ChipInit)));
         std::fs::write(
             &path,
             YAML.replace("gh3220", "gh3036")
