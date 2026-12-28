@@ -375,15 +375,14 @@ fn start(
     }
     let prompt = window.prompt(
         crate::gpui::PromptLevel::Info,
-        match (sample,en) {
-       (Some(_),true)=>"Write this register table and capture TEST1 on a drained, echo-free GH3036 connection?",
-       (Some(_),false)=>"确认在已排空且无回显的 GH3036 上写入本项寄存器表并采集 TEST1？",
-       _=> match (input.plan.chip,en){
-            (Chip::Gh3220, true) => "Start GH3220 MCU test on an echo-free connection?",
-            (Chip::Gh3220, false) => "确认在无回显连接上启动 GH3220 MCU 产测？",
-            (Chip::Gh3036, true) => "Start GH3036 MCU test and write the selected register tables?",
-            (Chip::Gh3036, false) => "确认启动 GH3036 MCU 产测并写入所选寄存器表？",
-        }},
+        match (sample,input.plan.chip,en) {
+            (Some(_),_,true) => "Write this register table and capture TEST1 on a drained, echo-free GH3036 connection?",
+            (Some(_),_,false) => "确认在已排空且无回显的 GH3036 上写入本项寄存器表并采集 TEST1？",
+            (None,Chip::Gh3220, true) => "Start GH3220 MCU test on an echo-free connection?",
+            (None,Chip::Gh3220, false) => "确认在无回显连接上启动 GH3220 MCU 产测？",
+            (None,Chip::Gh3036, true) => "Start GH3036 MCU test and write the selected register tables?",
+            (None,Chip::Gh3036, false) => "确认启动 GH3036 MCU 产测并写入所选寄存器表？",
+        },
         Some(&target),
         &[
             if en { "Cancel" } else { "取消" },
@@ -549,7 +548,11 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             if input.supports_run() {
                 controls = controls.child(
                     regular_button(Button::new(format!("factory-start-{id}")))
-                        .label(tr("运行", "Run"))
+                        .label(if p.chip == Chip::Gh3036 {
+                            tr("运行 MCU", "Run MCU")
+                        } else {
+                            tr("运行", "Run")
+                        })
                         .primary()
                         .disabled(run_blocked(
                             d.pending || d.threshold.is_some(),

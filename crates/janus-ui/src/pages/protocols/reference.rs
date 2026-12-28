@@ -338,17 +338,21 @@ fn fault_label(fault: janus_services::factory_mpt::Fault, language: Language) ->
 pub(super) fn task(app: &JanusApp, tab: &Tab, t: Tokens) -> Option<Div> {
     use commands::factory_job::{name, task_status, threshold_text};
     let (plan, task) = tab.queries.dashboard_task(&app.service)?;
+    let planned = match task {
+        janus_services::FactoryTask::Rpc(run) => run.planned_steps(),
+        janus_services::FactoryTask::Mpt(_) => &plan.steps,
+    };
     let tr = |zh, en| wf(app.language, zh, en);
     let en = app.language == Language::English;
     let mut steps = row()
         .flex_wrap()
         .child(plain(tr("产测步骤", "Factory steps")))
-        .child(plain(format!("{}/{}", task.rows().len(), plan.steps.len())))
+        .child(plain(format!("{}/{}", task.rows().len(), planned.len())))
         .child(plain(task_status(task, en)));
     let mut matrix = stack().gap(px(space::SM));
     let mut events = row().flex_wrap().child(plain(tr("事件", "Events")));
     let mut has_events = false;
-    for step in &plan.steps {
+    for step in planned {
         let label = name(step.item, en);
         let result = task.rows().iter().find(|r| r.item == step.item);
         let Some(result) = result else {
