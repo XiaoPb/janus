@@ -111,7 +111,7 @@ JSON 和 CSV 均为单轮工程记录，不自动追加、换日或签核，也�
 
 |短名|能力名|RPC 键|参数、响应和限制|
 |---|---|---|---|
-|V|version|GH3X_GetVersion|kind 为 1 或 3–10，返回 1–150 字节，算法版本 32–36 未开放|
+|V|version|GH3X_GetVersion|kind 为 1、3–10 或 32–36（依次为 HR、HRV、SpO₂、ADT、NADT 算法版本），返回 1–150 字节。算法版本查询已通过软件编码与响应校验，尚未真机验收|
 |R|reg_read|GH3X_RegsReadCmd|地址可为 0，count 为 1–200，默认 1，末地址小于 0xFFFE，返回等量 u16|
 |W|reg_write|GH3X_RegsWriteCmd|regs 仅一对，地址小于 0xFFFE|
 |C|chip_ctrl|GH3X_ChipCtrl|ctrl 仅 0xC0、0xC2、0xC3、0xC4|
@@ -168,7 +168,7 @@ JSON 和 CSV 均为单轮工程记录，不自动追加、换日或签核，也�
 
 拒绝、超时和失败反馈只对应当前请求及选项。旧版 v0.6.10 与独立软件模拟器手工交互时，83 的 FF 00 已有回包，但界面灰色“运行中”会造成误读。上表给出当前代码的解析和处理规则，历史交互不能替代这一版的 GUI 验收。
 
-1A conn_status、14 ecg_classification、2B bp_transfer、2C function_info 未开放为主动命令。0B 数据和 16 事件为接收方向。聚合设备信息、组合采集、原始发送、配置获取与批次任务不计为单条协议命令。36 个应用接口逐项差异见原稿 §8.2。
+1A conn_status、14 ecg_classification、2B bp_transfer 未开放为主动命令。1A 的请求与成功应答载荷相同，且固件路径涉及芯片唤醒/休眠，不能在普通查询中凭回显判定成功；需先验证无回显和状态切换门禁。2C function_info 为设备主动上报，0B 数据和 16 事件也为接收方向，不作为主动查询开放。聚合设备信息、组合采集、原始发送、配置获取与批次任务不计为单条协议命令。36 个应用接口逐项差异见原稿 §8.2。
 
 复核入口见 [类型目录](../../crates/janus-protocols/src/capabilities/mod.rs)、[RPC 编码](../../crates/janus-protocols/src/capabilities/rpc_operations.rs)、[µProtocol 编码](../../crates/janus-protocols/src/capabilities/operations.rs)、[协议表单](../../crates/janus-ui/src/pages/protocols/)、[Lua 绑定](../../crates/janus-services/src/lua_protocol.rs) 和 [事务层](../../crates/janus-services/src/app_service/protocol/transactions.rs)。
 
