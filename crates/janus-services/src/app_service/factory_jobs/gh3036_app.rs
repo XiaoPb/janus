@@ -269,6 +269,12 @@ fn check(case: Case) {
     } else {
         assert!(run.app_measurements().is_empty());
     }
+    let report = run.engineering_report().unwrap();
+    assert_eq!(
+        crate::FactoryTask::engineering_csv(&report).is_some(),
+        case != Case::Single,
+        "{case:?}"
+    );
     // Exercise the public send entry point after the exact run releases its lease.
     // The fixture is a local TCP peer, never a real device.
     let marker = b"released-lease";
