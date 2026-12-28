@@ -1,6 +1,7 @@
 use super::*;
 mod capture;
 pub mod dashboard;
+mod factory_ingress;
 pub(super) mod modbus;
 mod transactions;
 pub use modbus::{ModbusPhase, ModbusStatus};
@@ -215,6 +216,7 @@ pub struct ProtocolSnapshot {
 #[derive(Default)]
 pub(super) struct History {
     function_info: Option<janus_protocols::session::FunctionInfo>,
+    ingress: factory_ingress::Ingress,
     pub(super) csv: Option<crate::protocol_csv::Sink>,
     pub(super) profile: Option<Arc<janus_protocols::profile::Profile>>,
     pub(super) transactions: transactions::Transactions,
@@ -278,6 +280,22 @@ impl History {
         }
     }
 
+    /// All complete decoder observations (including control and errors) get
+    /// a single ingress ordinal before field projection; plot rows are lossy.
+    pub(super) fn observe_raw(
+        &mut self,
+        device: DeviceId,
+        generation: u64,
+        route: &str,
+        time_ms: u64,
+        received: Instant,
+        event: &StructuredEvent,
+    ) -> Option<factory_ingress::Stamp> {
+        let stamp = self.ingress.stamp(device, generation, time_ms);
+        let ack = self.transactions.observe(route, received, event);
+        self.ingress.observe(stamp, route, ack);
+        stamp
+    }
     pub(super) fn observed(&mut self, ms: u64) {
         self.stats.last_rx_ms = Some(ms);
     }

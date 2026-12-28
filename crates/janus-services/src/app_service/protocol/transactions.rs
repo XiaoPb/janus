@@ -129,6 +129,8 @@ struct Pending {
     started: Instant,
     local_disconnect: Option<Instant>,
     sampling_change: Option<Option<u32>>,
+    // Only exact start commands, never aggregate post-command masks or STOP.
+    measurement_start: Option<(StreamBinding, u32)>,
     mode_change: Option<(u8, u32)>,
     factory_change: Option<bool>,
     factory_start: Option<u8>,
@@ -367,16 +369,65 @@ impl Transactions {
             _ => {}
         }
     }
-    pub(in crate::app_service) fn observe(
+    pub(super) fn observe(
         &mut self,
         route: &str,
         received: Instant,
         event: &StructuredEvent,
-    ) {
+    ) -> Option<super::factory_ingress::StartAck> {
         let StructuredEvent::Reply(message) = event else {
-            return;
+            return None;
         };
-        self.reply(route, received, message)
+        let awaiting = self.pending.as_ref().is_some_and(Pending::live);
+        self.reply(route, received, message);
+        let p = self.pending.as_ref()?;
+        if !awaiting
+            || p.local_disconnect.is_some()
+            || p.status.phase != TypedPhase::Matched
+            || p.status.request_id == 0
+            || p.route != route
+        {
+            return None;
+        }
+        let (binding, mask) = p.measurement_start?;
+        Some(super::factory_ingress::StartAck {
+            session: p.session,
+            binding,
+            route: p.route.clone(),
+            mask,
+            request: p.status.request_id,
+            serial: self.serial,
+        })
+    }
+
+    #[allow(dead_code)] // Dormant until App jobs have exclusive ownership.
+    pub(super) fn pending_measurement_start(
+        &self,
+        owner: &crate::factory_mpt::Owner,
+        request: crate::RequestId,
+    ) -> Option<u64> {
+        let p = self.pending.as_ref()?;
+        (request != 0
+            && p.live()
+            && p.local_disconnect.is_none()
+            && p.status.request_id == request
+            && p.session == owner.session
+            && p.route == owner.route
+            && p.measurement_start
+                .is_some_and(|(binding, _)| binding == owner.binding))
+        .then_some(self.serial)
+    }
+    // A newer command, cancellation, reset or local disconnect retires a fence.
+    pub(super) fn current_start(&self, ack: &super::factory_ingress::StartAck) -> bool {
+        self.serial == ack.serial
+            && self.pending.as_ref().is_some_and(|p| {
+                p.status.phase == TypedPhase::Matched
+                    && p.status.request_id == ack.request
+                    && p.local_disconnect.is_none()
+                    && p.session == ack.session
+                    && p.route == ack.route
+                    && p.measurement_start == Some((ack.binding, ack.mask))
+            })
     }
     fn reply(&mut self, route: &str, received: Instant, message: &BinaryMessage) {
         let Some(p) = &mut self.pending else { return };
@@ -778,6 +829,12 @@ impl AppService {
             local_disconnect: None,
             mode_change: match ticket.gh3220 {
                 Some(Gh3220Command::WorkMode { mode, mask }) => Some((mode, mask)),
+                _ => None,
+            },
+            measurement_start: match (&ticket.gh3220, &ticket.gh_rpc) {
+                // F0/GH3220 and TEST1/GH3036 only, not combined sampling.
+                (Some(Gh3220Command::Start { mask: 1, .. }), _) => Some((b, 1)),
+                (_, Some(GhRpcCommand::Switch { mask: 64, on: true })) => Some((b, 64)),
                 _ => None,
             },
             sampling_change: match ticket.gh3220 {
@@ -1312,6 +1369,310 @@ mod protocol_transaction {
             assert_eq!(app.prepare_gh3220(b, &MptResult).is_ok(), owned);
         }
     }
+    #[test]
+    fn factory_ingress_fence_requires_matched_start_and_preprojection_order() {
+        use crate::factory_mpt::Owner;
+        use janus_tools::factory::{
+            Item,
+            capture::Admission,
+            profile::{Chip, Profile},
+        };
+        let profile = Profile::parse(br#"
+project: lab
+version: "1"
+chip: gh3220
+compute_mode: app
+global: {default_operator: lt, fail_action: stop}
+tests:
+  chip_init: {mode: 1, enabled: true}
+  chip_uid: {mode: 2, enabled: false}
+  lpctr: {mode: 16, enabled: true, channels: 1, unit: nA/mA, compute: {min_number: 2, gain_k: 100, led_current_ma: 20}, global_threshold: {operator: present}}
+"#, Chip::Gh3220).unwrap();
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        let owner = Owner {
+            run_id: 1,
+            session: app.session_key(b.device_id).unwrap(),
+            binding: b,
+            route: app.protocol_route(b).unwrap(),
+        };
+        let ticket = app
+            .prepare_gh3220(
+                b,
+                &Gh3220Command::Start {
+                    mask: 1,
+                    slot_en: 0,
+                },
+            )
+            .unwrap();
+        let request = app.submit_typed(ticket.clone()).unwrap();
+        {
+            let h = &mut app.checked_stream(b).unwrap().history;
+            h.ingress
+                .arm(&h.transactions, &owner, Item::Lpctr, request)
+                .unwrap();
+        }
+        let mut wire = vec![0; ticket.bytes().len()];
+        peer.read_exact(&mut wire).unwrap();
+        peer.write_all(&wire).unwrap(); // serial/TCP echo is not ACK
+        wait(&mut app, |app| {
+            app.typed_status(b).unwrap().phase == TypedPhase::Transmitted
+        });
+        let sample = |n: u8| {
+            let bytes = janus_protocols::gh3220::encode_command(
+                11,
+                &[0, 0, 0, 0, 0, 1, 0, 6, n, 0, 129, 0, 0, 0],
+            )
+            .unwrap();
+            let Session::Structured(mut decoder) =
+                janus_protocols::session::SessionRegistry::open("gh-uprotocol", 1, None).unwrap()
+            else {
+                panic!("structured protocol")
+            };
+            decoder
+                .feed(&bytes)
+                .into_iter()
+                .find(|event| matches!(event, StructuredEvent::GhSample(_)))
+                .unwrap()
+        };
+        let before = {
+            let stream = app.checked_stream(b).unwrap();
+            let h = &mut stream.history;
+            let before = h
+                .observe_raw(
+                    b.device_id,
+                    b.generation,
+                    &owner.route,
+                    stream.started.elapsed().as_millis() as u64,
+                    Instant::now(),
+                    &sample(254),
+                )
+                .unwrap();
+            assert!(
+                h.ingress
+                    .take(&h.transactions, &owner, request, &profile, Item::Lpctr)
+                    .is_err()
+            );
+            before
+        };
+        peer.write_all(&janus_protocols::gh3220::encode_command(0x0c, &[0]).unwrap())
+            .unwrap();
+        wait(&mut app, |app| {
+            app.typed_status(b).unwrap().phase == TypedPhase::Matched
+        });
+        let mut adapter = {
+            let h = &mut app.checked_stream(b).unwrap().history;
+            let stale = Owner {
+                session: SessionKey {
+                    epoch: owner.session.epoch + 1,
+                    ..owner.session
+                },
+                ..owner.clone()
+            };
+            assert!(
+                h.ingress
+                    .take(&h.transactions, &stale, request, &profile, Item::Lpctr)
+                    .is_err()
+            );
+            assert!(
+                h.ingress
+                    .take(&h.transactions, &owner, request + 1, &profile, Item::Lpctr)
+                    .is_err()
+            );
+            let wrong_run = Owner {
+                run_id: owner.run_id + 1,
+                ..owner.clone()
+            };
+            assert!(
+                h.ingress
+                    .take(&h.transactions, &wrong_run, request, &profile, Item::Lpctr)
+                    .is_err()
+            );
+            assert!(
+                h.ingress
+                    .take(&h.transactions, &owner, request, &profile, Item::PpgNoise)
+                    .is_err()
+            );
+            let a = h
+                .ingress
+                .take(&h.transactions, &owner, request, &profile, Item::Lpctr)
+                .unwrap();
+            assert!(
+                h.ingress
+                    .take(&h.transactions, &owner, request, &profile, Item::Lpctr)
+                    .is_err()
+            );
+            a
+        };
+        assert_eq!(
+            adapter
+                .offer(&owner, Item::Lpctr, before, &owner.route, &sample(254))
+                .unwrap(),
+            Admission::BeforeStart
+        );
+        for (frame, expected) in [
+            (255, Admission::Accepted),
+            (255, Admission::Duplicate),
+            (0, Admission::Ready),
+        ] {
+            let stream = app.checked_stream(b).unwrap();
+            let e = sample(frame);
+            let stamp = stream
+                .history
+                .observe_raw(
+                    b.device_id,
+                    b.generation,
+                    &owner.route,
+                    stream.started.elapsed().as_millis() as u64,
+                    Instant::now(),
+                    &e,
+                )
+                .unwrap();
+            // Existing current-owner guard includes generation, epoch, route, run & step
+            let wrong_generation = Owner {
+                binding: StreamBinding {
+                    generation: b.generation + 1,
+                    ..b
+                },
+                ..owner.clone()
+            };
+            assert_eq!(
+                adapter
+                    .offer(&wrong_generation, Item::Lpctr, stamp, &owner.route, &e)
+                    .unwrap(),
+                Admission::OtherSource
+            );
+            assert_eq!(
+                adapter
+                    .offer(&owner, Item::Lpctr, stamp, "wrong-route", &e)
+                    .unwrap(),
+                Admission::OtherSource
+            );
+            assert_eq!(
+                adapter
+                    .offer(&owner, Item::PpgNoise, stamp, &owner.route, &e)
+                    .unwrap(),
+                Admission::OtherSource
+            );
+            assert_eq!(
+                adapter
+                    .offer(&owner, Item::Lpctr, stamp, &owner.route, &e)
+                    .unwrap(),
+                expected
+            );
+        }
+        let r = adapter.finish().unwrap();
+        assert_eq!(r.analysis.frames, 2);
+        assert_eq!(r.discarded.duplicate, 1);
+        assert_eq!(r.analysis.gaps, 0);
+    }
+
+    #[test]
+    fn factory_ingress_secure_start_fence_rejects_wrong_invoke_stop_and_rebind() {
+        use crate::factory_mpt::Owner;
+        use janus_tools::factory::{
+            Item,
+            profile::{Chip, Profile},
+        };
+        let profile = Profile::parse(br#"
+project: lab
+version: "1"
+chip: gh3036
+compute_mode: probe
+global: {default_operator: lt, fail_action: stop}
+tests:
+  chip_init: {mode: 1, enabled: true}
+  chip_uid: {mode: 2, enabled: true}
+  lpctr: {mode: 16, enabled: true, channels: 1, unit: nA/mA, compute: {min_number: 2, gain_k: 100, led_current_ma: 20}, global_threshold: {operator: present}}
+"#, Chip::Gh3036).unwrap();
+        let (mut app, b, mut peer) = connect("gh-rpc");
+        let owner = Owner {
+            run_id: 1,
+            session: app.session_key(b.device_id).unwrap(),
+            binding: b,
+            route: app.protocol_route(b).unwrap(),
+        };
+        let ack = |invoke: u8, status: u8| {
+            let key = b"GH3X_SwFunctionCmd";
+            let mut wire = vec![0xaa, 0x11, 0, 0x9e, key.len() as u8];
+            wire.extend_from_slice(key);
+            wire.extend([25, status, 25, invoke]);
+            wire[2] = (wire.len() - 3) as u8;
+            wire.push(wire[3..].iter().copied().fold(0u8, u8::wrapping_add));
+            wire
+        };
+        for (on, status, armed, expected) in [
+            (true, 3, true, TypedPhase::Rejected),
+            (true, 2, false, TypedPhase::Matched),
+            (false, 2, false, TypedPhase::Matched),
+            (true, 2, true, TypedPhase::Matched),
+            (false, 2, false, TypedPhase::Matched),
+        ] {
+            app.checked_stream(b).unwrap().history.last_command = None;
+            let ticket = app
+                .prepare_gh_rpc(b, &GhRpcCommand::Switch { mask: 64, on })
+                .unwrap();
+            let invoke = ticket.invoke;
+            let request = app.submit_typed(ticket.clone()).unwrap();
+            if armed {
+                let h = &mut app.checked_stream(b).unwrap().history;
+                h.ingress
+                    .arm(&h.transactions, &owner, Item::Lpctr, request)
+                    .unwrap();
+            }
+            let mut wire = vec![0; ticket.bytes().len()];
+            peer.read_exact(&mut wire).unwrap();
+            peer.write_all(&ack(invoke.wrapping_add(1), 2)).unwrap();
+            wait(&mut app, |app| {
+                app.typed_status(b).unwrap().phase == TypedPhase::Transmitted
+            });
+            {
+                let h = &mut app.checked_stream(b).unwrap().history;
+                assert!(
+                    h.ingress
+                        .take(&h.transactions, &owner, request, &profile, Item::Lpctr)
+                        .is_err()
+                );
+            }
+            peer.write_all(&ack(invoke, status)).unwrap();
+            wait(&mut app, |app| {
+                app.typed_status(b).unwrap().phase == expected
+            });
+            let h = &mut app.checked_stream(b).unwrap().history;
+            let wrong_binding = Owner {
+                binding: StreamBinding {
+                    generation: b.generation + 1,
+                    ..b
+                },
+                ..owner.clone()
+            };
+            assert!(
+                h.ingress
+                    .take(
+                        &h.transactions,
+                        &wrong_binding,
+                        request,
+                        &profile,
+                        Item::Lpctr
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                h.ingress
+                    .take(&h.transactions, &owner, request, &profile, Item::Lpctr)
+                    .is_ok(),
+                armed && on && status == 2
+            );
+        }
+        let next = app.bind_protocol(b, "gh-rpc", 1, None).unwrap();
+        assert!(app.protocol_history(b).is_err());
+        let h = &mut app.checked_stream(next).unwrap().history;
+        assert!(
+            h.ingress
+                .take(&h.transactions, &owner, 2, &profile, Item::Lpctr)
+                .is_err()
+        );
+    }
+
     #[test]
     fn mode_ack_replaces_registration_and_clears_opened_functions_only_on_success() {
         use Gh3220Command::{Start, WorkMode};
