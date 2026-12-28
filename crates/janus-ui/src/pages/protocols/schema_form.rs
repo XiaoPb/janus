@@ -622,6 +622,10 @@ impl Form<'_> {
         }
         for c in &r.controls {
             if c.widget == Widget::Button {
+                if let Some(action) = local_readout::clear_action(self, r, c, cx) {
+                    actions = actions.child(action);
+                    continue;
+                }
                 let label = if !rpc && r.state == RowState::Preview {
                     tr(self.en, "预览", "Preview")
                 } else if r.state == RowState::RpcAction && r.id == "download" && count.is_some() {

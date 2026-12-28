@@ -555,18 +555,18 @@ pages:
         label: "通信统计"
         label_en: "Statistics"
         state: "local"
-        note: "由应用管理，不能通过协议页调用。"
-        note_en: "Managed by the application, not callable from this page."
+        note: "本标签显示的 RX/TX 字节数。"
+        note_en: "RX/TX bytes displayed in this tab."
         controls:
           - {id: "stats", widget: "read_only", label: "统计值", label_en: "Counters", bind: "stats", format: "json"}
       - id: "clear_stats"
         label: "清除统计"
         label_en: "Clear statistics"
         state: "local"
-        note: "由应用管理，不能通过协议页调用。"
-        note_en: "Managed by the application, not callable from this page."
+        note: "仅清零本标签显示的 RX/TX 字节数。"
+        note_en: "Reset the displayed RX/TX byte counts in this tab only."
         controls:
-          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+          - {id: "clear", widget: "button", label: "清零", label_en: "Reset"}
       - id: "get_capture_status"
         label: "采集状态"
         label_en: "Capture status"
