@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod capture;
 pub mod compute;
 pub mod profile;
 pub mod registers;
