@@ -10,6 +10,9 @@ use janus_services::{
 };
 use std::{io::Read, path::Path};
 
+#[path = "factory_threshold.rs"]
+mod threshold;
+
 struct Input {
     directory: std::path::PathBuf,
     bytes: Vec<u8>,
@@ -35,6 +38,8 @@ pub(super) struct Draft {
     input: Option<Input>,
     error: Option<Failure>,
     owner: Option<Owner>,
+    threshold: Option<threshold::Editor>,
+    threshold_saved: bool,
 }
 impl Draft {
     pub(super) fn guard_close(&mut self, service: &janus_services::AppService) -> bool {
@@ -209,7 +214,7 @@ fn choose(app: &mut JanusApp, id: u64, lease: Lease, cx: &mut Context<JanusApp>)
     let Some(tab) = app.protocol_panel.live.desk.current() else {
         return;
     };
-    if running(app, tab) || tab.queries.factory.pending {
+    if running(app, tab) || tab.queries.factory.pending || tab.queries.factory.threshold.is_some() {
         return;
     }
     let chip = if lease.binding.protocol.id == "gh-rpc" {
@@ -263,6 +268,8 @@ fn choose(app: &mut JanusApp, id: u64, lease: Lease, cx: &mut Context<JanusApp>)
             d.pending = false;
             if let Some(result) = result.filter(|_| valid) {
                 d.owner = None;
+                d.threshold = None;
+                d.threshold_saved = false;
                 match result {
                     Ok(input) => {
                         d.input = Some(input);
@@ -336,7 +343,7 @@ fn start(
         .and_then(|o| app.service.factory_task(o))
         .map(|r| r.recovery());
     if run_blocked(
-        d.pending,
+        d.pending || d.threshold.is_some(),
         true,
         recovery,
         app.service.protocol_csv_status(lease.binding).as_ref(),
@@ -400,6 +407,7 @@ fn start(
                     .protocol_csv_status(lease.binding)
                     .is_some_and(|s| !s.finished)
                 && approved
+                && d.threshold.is_none()
                 && let Some(input) = &d.input
                 && input.supports_run()
             {
@@ -435,7 +443,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     let mut controls = row().flex_wrap().child(
         regular_button(Button::new(format!("factory-yaml-{id}")))
             .label(tr("导入产测配置", "Load factory configuration"))
-            .disabled(d.pending || busy)
+            .disabled(d.pending || busy || d.threshold.is_some())
             .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
                 choose(app, id, lease.clone(), cx)
             })),
@@ -513,7 +521,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                     .label(tr("运行", "Run"))
                     .primary()
                     .disabled(run_blocked(
-                        d.pending,
+                        d.pending || d.threshold.is_some(),
                         target.valid(app),
                         run.map(|r| r.recovery()),
                         csv.as_ref(),
@@ -541,6 +549,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                         .text_color(rgb(t.warn)),
                 );
             }
+            if !busy {
+                line = line.child(threshold::edit_button(app, tab, step.item, cx));
+            }
             if let Some(r) = run.and_then(|run| run.rows().iter().find(|r| r.item == step.item)) {
                 line = line.child(plain(if r.fault.is_some() { "FAIL" } else { "PASS" }));
                 for c in &r.channels {
@@ -557,7 +568,19 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                     });
                 }
             }
-            body = body.child(line)
+            body = body.child(line);
+            if let Some(editor) = d.threshold.as_ref().filter(|e| e.item == step.item) {
+                body = body.child(threshold::render(app, tab, editor, t, cx));
+            }
+        }
+        if d.threshold_saved {
+            body = body.child(hint(
+                tr(
+                    "已另存新配置。当前配置保持不变，请重新导入新 YAML 后使用。",
+                    "Saved a new configuration. The loaded plan is unchanged; reimport the new YAML to use it.",
+                ),
+                t,
+            ));
         }
         if let Some(r) = run {
             if r.phase() == Phase::Finished
@@ -578,7 +601,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                             format.extension()
                         )))
                         .label(label)
-                        .disabled(d.pending)
+                        .disabled(d.pending || d.threshold.is_some())
                         .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
                             export(format, app, id, target.clone(), owner.clone(), cx)
                         })),
