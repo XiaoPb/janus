@@ -140,6 +140,9 @@ impl Run {
     }
     /// Secure SEND IDs needed through normal cleanup. FG is a CALL without an invoke.
     pub fn required_invokes(&self) -> usize {
+        if self.sample_item().is_some() {
+            return 8 + self.downloads[self.index - 2].batches.len();
+        }
         if self.is_app() {
             // M2, S0, probe write, four (select, enable, trigger, restore), S0, M0.
             return 21
@@ -205,6 +208,11 @@ impl Run {
         if self.is_app() {
             report["source"] = "engineering_rpc_app".into();
             report["measurements"] = serde_json::to_value(self.app_measurements()).ok()?;
+        }
+        if let Some(item) = self.sample_item() {
+            report["source"] = "engineering_rpc_sample".into();
+            report["selected_item"] = serde_json::to_value(item).ok()?;
+            report["downloads"] = serde_json::json!([self.downloads[self.index - 2]]);
         }
         serde_json::to_vec_pretty(&report).ok()
     }
@@ -510,6 +518,10 @@ impl Run {
             && (f != Fault::Threshold || self.profile.fail_action == FailAction::Stop)
         {
             self.cleanup(f);
+            return;
+        }
+        if self.sample_item().is_some() {
+            self.phase = Phase::Cleanup;
             return;
         }
         self.index += 1;

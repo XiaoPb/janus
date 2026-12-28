@@ -27,6 +27,7 @@ enum Op {
 #[derive(Debug, Default)]
 pub(super) struct App {
     op: Op,
+    pub(super) sample: Option<Item>,
     selected: u16,
     original: Option<u16>,
     trigger: u16,
@@ -72,7 +73,28 @@ impl App {
     }
 }
 impl Run {
-    pub fn new_app(owner: Owner, yaml: &[u8], tables: &[Table]) -> Result<Self, String> {
+    pub(crate) fn new_sample(
+        owner: Owner,
+        yaml: &[u8],
+        tables: &[Table],
+        item: Item,
+    ) -> Result<Self, String> {
+        let mut run = Self::build(owner, yaml, tables, true)?;
+        let index = run
+            .downloads
+            .iter()
+            .position(|d| d.item == item)
+            .ok_or("missing measurement table")?;
+        Capture::new(&run.profile, item, (), 0, 0)?;
+        run.index = index + 2;
+        run.app.as_mut().unwrap().sample = Some(item);
+        Ok(run)
+    }
+    pub fn sample_item(&self) -> Option<Item> {
+        self.app.as_ref()?.sample
+    }
+    #[cfg(test)]
+    pub(crate) fn new_app(owner: Owner, yaml: &[u8], tables: &[Table]) -> Result<Self, String> {
         let run = Self::build(owner, yaml, tables, true)?;
         if run.downloads.is_empty() {
             return Err("App needs at least one measurement".into());
@@ -109,7 +131,16 @@ impl Run {
             return;
         }
         a.op = match a.op {
-            Link if data == [0] => ProbeWrite,
+            Link if data == [0] && a.sample.is_some() => {
+                self.phase = if self.profile.steps[self.index].needs_environment {
+                    self.wait_until = self.now.saturating_add(ENVIRONMENT_MS);
+                    Phase::Environment
+                } else {
+                    Phase::Begin
+                };
+                return;
+            }
+            Link if data == [0] && cfg!(test) => ProbeWrite,
             ProbeWrite => ProbeRead,
             ProbeRead if word(data) == Some(0x2919) => {
                 self.record(&1u16.to_le_bytes());

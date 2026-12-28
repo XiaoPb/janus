@@ -1,7 +1,6 @@
 //! Local TCP fixture with explicit synthetic register and TEST1 observations.
 //! No physical device, calibration or firmware binary is involved.
-use janus_protocols::rpc::RpcDecoder;
-use janus_services::{
+use crate::{
     AppService,
     factory::{
         profile::{Chip, Profile},
@@ -10,6 +9,7 @@ use janus_services::{
     factory_mpt::{Fault, Recovery},
     factory_rpc::Phase,
 };
+use janus_protocols::rpc::RpcDecoder;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -62,6 +62,7 @@ fn sample(n: u8) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Normal,
+    Single,
     Gap,
     Cancel,
     NotReady,
@@ -93,6 +94,7 @@ fn peer(mut stream: TcpStream, case: Case) -> TcpStream {
         match k {
             "get_chip_link_status" => response.extend([0x5e, 1, u8::from(case == Case::WrongChip)]),
             "GH3X_RegsReadCmd" => {
+                assert_ne!(case, Case::Single);
                 let addr = u16::from_le_bytes([f.params[1], f.params[2]]);
                 let words: Vec<u16> = match addr {
                     0x20 => vec![0x2919],
@@ -124,6 +126,7 @@ fn peer(mut stream: TcpStream, case: Case) -> TcpStream {
                     }
                     "GH3X_RegsWriteCmd" => {
                         assert_ne!(case, Case::WrongChip);
+                        assert_ne!(case, Case::Single);
                         let p = &f.params;
                         match (
                             u16::from_le_bytes([p[2], p[3]]),
@@ -163,7 +166,7 @@ fn peer(mut stream: TcpStream, case: Case) -> TcpStream {
                 restored,
                 match case {
                     Case::NotReady => 1,
-                    Case::WrongChip => 0,
+                    Case::WrongChip | Case::Single => 0,
                     _ => 4,
                 }
             );
@@ -210,7 +213,12 @@ fn check(case: Case) {
     let b = app
         .bind_protocol(app.stream_binding(id).unwrap(), "gh-rpc", 1, None)
         .unwrap();
-    let owner = app.start_factory_rpc_app(b, PLAN, &tables).unwrap();
+    let owner = if case == Case::Single {
+        app.start_factory_rpc_sample(b, PLAN, &tables, tables[0].item)
+    } else {
+        app.reserve_factory(b, PLAN, Some(&tables), super::Mode::SyntheticIdentity)
+    }
+    .unwrap();
     assert!(app.send(id, b"outside").is_err());
     let worker = thread::spawn(move || peer(socket, case));
     let until = Instant::now() + Duration::from_secs(16);
@@ -243,10 +251,16 @@ fn check(case: Case) {
             Case::WrongChip => Some(Fault::Initialization),
             Case::NotReady | Case::Gap => Some(Fault::IdleTimeout),
             Case::Cancel => Some(Fault::Cancelled),
-            Case::Normal => None,
+            Case::Normal | Case::Single => None,
         }
     );
-    if case == Case::Normal {
+    if case == Case::Single {
+        assert_eq!(run.rows().len(), 1);
+        let json: serde_json::Value =
+            serde_json::from_slice(&run.engineering_report().unwrap()).unwrap();
+        assert_eq!(json["source"], "engineering_rpc_sample");
+        assert_eq!(run.app_measurements()[0].analysis.frames, 4);
+    } else if case == Case::Normal {
         assert_eq!(run.rows()[1].words.len(), 16);
         assert_eq!(run.app_measurements()[0].analysis.frames, 4);
         assert_eq!(run.app_measurements()[0].analysis.gaps, 0);
@@ -282,4 +296,9 @@ fn app_not_ready() {
 #[test]
 fn app_wrong_chip() {
     check(Case::WrongChip)
+}
+
+#[test]
+fn app_single_no_identity_writes() {
+    check(Case::Single)
 }

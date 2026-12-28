@@ -13,6 +13,16 @@ use std::collections::VecDeque;
 
 mod archive;
 mod engineering_csv;
+#[cfg(test)]
+mod gh3036_app;
+
+enum Mode {
+    Mcu,
+    Sample(crate::factory::Item),
+    // Untagged register FINs cannot prove which eFuse read they belong to.
+    #[cfg(test)]
+    SyntheticIdentity,
+}
 
 /// A bounded, process-local summary of a terminal engineering run. Deliberately
 /// excludes the owner route, device session, raw measurements and UID.
@@ -128,7 +138,7 @@ impl AppService {
         binding: StreamBinding,
         yaml: &[u8],
     ) -> Result<Owner, Error> {
-        self.reserve_factory(binding, yaml, None, false)
+        self.reserve_factory(binding, yaml, None, Mode::Mcu)
     }
     pub fn start_factory_rpc(
         &mut self,
@@ -136,23 +146,25 @@ impl AppService {
         yaml: &[u8],
         tables: &[Table],
     ) -> Result<Owner, Error> {
-        self.reserve_factory(binding, yaml, Some(tables), false)
+        self.reserve_factory(binding, yaml, Some(tables), Mode::Mcu)
     }
-    /// Explicit, operator-confirmed GH3036 App branch. MCU errors never enter this path.
-    pub fn start_factory_rpc_app(
+    /// One explicitly selected measurement on a drained, echo-free link.
+    /// No chip initialization, UID claim or fallback from an MCU failure.
+    pub fn start_factory_rpc_sample(
         &mut self,
         binding: StreamBinding,
         yaml: &[u8],
         tables: &[Table],
+        item: crate::factory::Item,
     ) -> Result<Owner, Error> {
-        self.reserve_factory(binding, yaml, Some(tables), true)
+        self.reserve_factory(binding, yaml, Some(tables), Mode::Sample(item))
     }
     fn reserve_factory(
         &mut self,
         binding: StreamBinding,
         yaml: &[u8],
         rpc: Option<&[Table]>,
-        app_mode: bool,
+        mode: Mode,
     ) -> Result<Owner, Error> {
         let busy = || Error::Operation("factory session unavailable".into());
         let session = self.session_key(binding.device_id).ok_or_else(busy)?;
@@ -179,10 +191,13 @@ impl AppService {
         };
         self.require_idle_csv(binding.device_id)?;
         let run = if let Some(tables) = rpc {
-            let run = if app_mode {
-                factory_rpc::Run::new_app(owner.clone(), yaml, tables)
-            } else {
-                factory_rpc::Run::new(owner.clone(), yaml, tables)
+            let run = match mode {
+                Mode::Mcu => factory_rpc::Run::new(owner.clone(), yaml, tables),
+                Mode::Sample(item) => {
+                    factory_rpc::Run::new_sample(owner.clone(), yaml, tables, item)
+                }
+                #[cfg(test)]
+                Mode::SyntheticIdentity => factory_rpc::Run::new_app(owner.clone(), yaml, tables),
             }
             .map_err(Error::InvalidConfiguration)?;
             let profile = self.bound_profile(binding)?;
@@ -190,7 +205,9 @@ impl AppService {
             // on a custom binding that omits later capabilities.
             use crate::GhRpcCommand::*;
             let mut commands = vec![WorkMode { mode: 2 }, StopAll, WorkMode { mode: 0 }];
-            if app_mode {
+            if run.sample_item().is_some() {
+                commands.push(LinkStatus { kind: 0 });
+            } else if run.is_app() {
                 commands.extend([
                     LinkStatus { kind: 0 },
                     RegRead {
@@ -309,12 +326,18 @@ impl AppService {
                         run.cleanup_error(),
                     ),
                     FactoryTask::Rpc(run) => (
-                        if run.is_app() {
+                        if run.sample_item().is_some() {
+                            "engineering_rpc_sample"
+                        } else if run.is_app() {
                             "engineering_rpc_app"
                         } else {
                             "engineering_rpc_mcu"
                         },
-                        run.profile().steps.len(),
+                        if run.sample_item().is_some() {
+                            1
+                        } else {
+                            run.profile().steps.len()
+                        },
                         run.cleanup_error(),
                     ),
                 };
