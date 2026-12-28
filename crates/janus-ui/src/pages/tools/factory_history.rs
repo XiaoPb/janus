@@ -26,7 +26,10 @@ fn enabled(app: &JanusApp) -> bool {
 }
 
 fn archivable(source: &str) -> bool {
-    matches!(source, "engineering_mpt" | "engineering_rpc_mcu")
+    matches!(
+        source,
+        "engineering_mpt" | "engineering_rpc_mcu" | "engineering_rpc_app"
+    )
 }
 
 fn begin(app: &mut JanusApp, cx: &mut Context<JanusApp>) -> Rc<()> {
@@ -329,6 +332,50 @@ fn state_label(fault: Option<Fault>, en: bool) -> &'static str {
     }
 }
 
+fn live_fault(fault: Fault) -> &'static str {
+    match fault {
+        Fault::Cancelled => "cancelled",
+        Fault::Disconnected => "disconnected",
+        Fault::Rejected => "rejected",
+        Fault::Transport => "transport",
+        Fault::InvalidReply => "invalid_reply",
+        Fault::IdleTimeout => "idle_timeout",
+        Fault::EnvironmentTimeout => "environment_timeout",
+        Fault::Unpublished => "unpublished",
+        Fault::Initialization => "initialization",
+        Fault::EmptyUid => "empty_uid",
+        Fault::Threshold => "threshold",
+    }
+}
+
+fn fault_label(fault: &str, en: bool) -> &'static str {
+    let w = |z, e| word(en, z, e);
+    match fault {
+        "cancelled" => w("已取消", "Cancelled"),
+        "disconnected" => w("已断开", "Disconnected"),
+        "rejected" => w("设备拒绝", "Device rejected"),
+        "transport" => w("通信异常", "Communication error"),
+        "invalid_reply" => w("响应无效", "Invalid response"),
+        "idle_timeout" => w("等待超时", "Timeout"),
+        "environment_timeout" => w("环境确认超时", "Environment confirmation timed out"),
+        "unpublished" => w("结果未发布", "Result unavailable"),
+        "initialization" => w("初始化失败", "Initialization failed"),
+        "empty_uid" => w("标识为空", "Empty UID"),
+        "threshold" => w("阈值", "Threshold"),
+        _ => w("异常结束", "Ended with fault"),
+    }
+}
+
+fn source_label(source: &str, en: bool) -> &'static str {
+    match source {
+        "engineering_mpt" => "GH3220 MCU",
+        "engineering_rpc_mcu" => "GH3036 MCU",
+        "engineering_rpc_app" => "GH3036 App",
+        "engineering_rpc_sample" => word(en, "GH3036 试采", "GH3036 trial capture"),
+        _ => word(en, "工程产测历史", "Engineering factory history"),
+    }
+}
+
 fn archive_view(
     page: &Workspace,
     t: Tokens,
@@ -365,8 +412,9 @@ fn archive_view(
     for record in &state.records {
         let id = record.key.id();
         let source = match record.source {
-            ReportSource::Mpt => "GH3220",
-            ReportSource::RpcMcu => "GH3036",
+            ReportSource::Mpt => source_label("engineering_mpt", en),
+            ReportSource::RpcMcu => source_label("engineering_rpc_mcu", en),
+            ReportSource::RpcApp => source_label("engineering_rpc_app", en),
         };
         let provenance = match record.provenance {
             Provenance::Simulator => w("仿真", "Simulator"),
@@ -397,14 +445,14 @@ fn archive_view(
                 recovery_label(recovery, en)
             )));
         if let Some(fault) = &record.fault {
-            row = row.child(div().text_color(rgb(t.warn)).child(fault.clone()));
+            row = row.child(div().text_color(rgb(t.warn)).child(fault_label(fault, en)));
         }
         if let Some(cleanup) = &record.cleanup_error {
-            row = row.child(
-                div()
-                    .text_color(rgb(t.warn))
-                    .child(format!("{}: {cleanup}", w("清理", "Cleanup"))),
-            );
+            row = row.child(div().text_color(rgb(t.warn)).child(format!(
+                "{}: {}",
+                w("清理", "Cleanup"),
+                fault_label(cleanup, en)
+            )));
         }
         for (action, name, label) in [
             (
@@ -475,7 +523,7 @@ pub(in super::super) fn view(
             .items_center()
             .flex_wrap()
             .gap(px(space::SM))
-            .child(div().child(format!("#{run_id} · {}", record.source)))
+            .child(div().child(format!("#{run_id} · {}", source_label(record.source, en))))
             .child(div().child(state_label(record.fault, en)))
             .child(div().child(format!(
                 "{}: {}",
@@ -489,16 +537,23 @@ pub(in super::super) fn view(
                 record.planned_rows
             )));
         if let Some(fault) = record.fault {
-            row = row.child(div().text_color(rgb(t.warn)).child(format!("{fault:?}")));
-        }
-        if let Some(cleanup) = record.cleanup_error {
             row = row.child(
                 div()
                     .text_color(rgb(t.warn))
-                    .child(format!("{}: {cleanup:?}", w("清理", "Cleanup"))),
+                    .child(fault_label(live_fault(fault), en)),
             );
         }
+        if let Some(cleanup) = record.cleanup_error {
+            row = row.child(div().text_color(rgb(t.warn)).child(format!(
+                "{}: {}",
+                w("清理", "Cleanup"),
+                fault_label(live_fault(cleanup), en)
+            )));
+        }
         for format in [Format::Json, Format::Csv] {
+            if matches!(format, Format::Csv) && !archivable(record.source) {
+                continue;
+            }
             let ext = format.extension();
             row = row.child(
                 regular_button(Button::new(format!("factory-history-{run_id}-{ext}")))
@@ -565,7 +620,19 @@ mod tests {
         assert_eq!(recovery_label(Recovery::Confirmed, true), "Confirmed");
         assert!(archivable("engineering_mpt"));
         assert!(archivable("engineering_rpc_mcu"));
-        assert!(!archivable("engineering_rpc_app"));
+        assert!(archivable("engineering_rpc_app"));
+        assert!(!archivable("engineering_rpc_sample"));
+        assert_eq!(source_label("engineering_rpc_sample", false), "GH3036 试采");
+        assert_eq!(
+            source_label("engineering_rpc_sample", true),
+            "GH3036 trial capture"
+        );
+        assert_eq!(
+            fault_label(live_fault(Fault::InvalidReply), false),
+            "响应无效"
+        );
+        assert_eq!(fault_label("invalid_reply", true), "Invalid response");
+        assert_eq!(fault_label("invalid_reply", false), "响应无效");
         assert!(!archivable("offline"));
     }
 }
