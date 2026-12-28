@@ -48,6 +48,26 @@
 - 导入产测配置 / Load factory configuration；自动探测 / Auto detect；MCU、App；通道 / channels；对寄存器 / register pairs；超出 FG 返回上限 / Exceeds FG response limit。
 - 寄存器配置缺失、重复或无效 / Missing, duplicate or invalid register configuration；无法启动产测 / Cannot start factory test；确认在无回显连接上启动 GH3220 MCU 产测？ / Start GH3220 MCU test on an echo-free connection?；设备恢复未确认 / Device recovery unconfirmed；请先取消产测并等待清理完成 / Cancel the factory test and wait for cleanup before closing。
 - 复用下方已有测项、操作和判定用语。项目名、项目版本、设备名、通道数据和单位按实际输入显示。
+- App 单项 / App measurement；确认在已排空且无回显的 GH3036 上写入本项寄存器表并采集 TEST1？ / Write this register table and capture TEST1 on a drained, echo-free GH3036 connection?
+
+### 阈值编辑
+
+- 编辑阈值 / Edit thresholds；阈值草稿 / Threshold draft；规则 / Rule；选择规则 / Choose rule；全局兜底 / Global fallback；追加通道规则 / Append channel rule；替换 / Replace；移除 / Remove；通道 / Channels；通道，逗号分隔 / Channels, comma separated；运算符 / Operator；选择运算符 / Choose operator；数值 / Value；下限 / Lower；上限 / Upper；区间（含端点） / Range (inclusive)；有有效值 / Present；另存 YAML / Save As YAML；正在另存… / Saving…；取消 / Cancel。允许实际通道编号、范围、单位、阈值和比较符号。
+- 单次编辑全局阈值或一条通道规则。按原顺序首个匹配优先。当前计划不变，另存可能丢失注释，需重新导入并保留配套寄存器文件。 / Edit the global fallback or a single ordered channel rule. Earlier matching rules take precedence. The loaded plan stays unchanged. Save As normalizes YAML and may omit comments. Reimport to apply; keep required register files beside the new YAML.
+- 移除后使用余下规则或全局阈值，重叠或缺失覆盖时禁止保存。 / Removal uses remaining rules or global fallback; overlap or uncovered channels reject the draft.
+- 请选择操作符并输入有效有限数值，下限不得大于上限；新规则通道编号须唯一且在范围内。 / Select an operator and enter finite values with lower <= upper; new rules require unique, in-range channel indices.
+- 无法验证草稿：请检查通道重叠、选择器及兜底阈值覆盖。 / Cannot validate the draft: check channel overlap, valid selectors and fallback coverage.
+- 无法另存 YAML 草稿，请选择新的本地 .yaml 或 .yml 文件。 / Cannot save the YAML draft. Choose a new local .yaml or .yml file.
+- 已另存新配置。当前配置保持不变，请重新导入新 YAML 后使用。 / Saved a new configuration. The loaded plan is unchanged; reimport the new YAML to use it.
+
+### 工具箱工程产测历史
+
+- 工程产测历史 / Engineering factory history；产测历史 / Factory history；工程归档 / Engineering archive；打开工程归档 / Open engineering archive；归档（仿真） / Archive (simulator)；归档（未核实） / Archive (unverified)；仿真 / Simulator；未核实 / Unverified。
+- GH3220 MCU、GH3036 MCU、GH3036 App、GH3036 试采 / GH3036 trial capture；环境确认超时 / Environment confirmation timed out。
+- 仅本次应用运行，保留最近 32 轮工程记录，不代表产品放行。导出包含原始 UID，请妥善保管。 / Current application process only; latest 32 engineering records. Not a release verdict. Exports include raw UID.
+- 仅选择本机私有目录。记录含原始 UID。 / Choose a private local folder. Records include raw UID.
+- 没有已结束的产测记录 / No completed factory records；已取消 / Cancelled；异常结束 / Ended with fault；已结束 / Finished；恢复 / Recovery；未进入 / Not entered；需要恢复 / Recovery required；恢复未确认 / Unconfirmed；已确认 / Confirmed；测项 / Items；清理 / Cleanup。允许实际运行编号、芯片与来源、时间、目录、完成项数和总数，以及本地化的故障与清理结果。
+- 导出 JSON / Export JSON；导出 CSV / Export CSV；导出每日 CSV / Export daily CSV；同步每日 CSV / Sync daily CSV；每日 CSV 已同步 / Daily CSV synchronized；无法导出产测记录 / Could not export factory record；无法处理工程归档 / Could not process engineering archive。
 
 ## GH3220 离线产测
 
@@ -158,3 +178,7 @@
 
 - 仪表盘 / Dashboard。编辑 / Edit，完成 / Done，暂停 / Pause，继续 / Resume，撤销 / Undo，最新值 / Latest，趋势 / Trend，表格 / Table，位图 / Bits，宽度 / Width，复制 / Duplicate，删除 / Delete。字段名来自绑定协议，+ 添加，‹ › 翻页，← → 排序，— 表示缺测。
 - 导入模板 / Import template，导出模板 / Export template，模板读写失败或字段不匹配 / Template file error or incompatible fields。
+- 布局保存失败或已被其他标签修改 / Layout could not be saved or was edited in another tab；等待匹配已保存布局的字段 / Waiting for saved layout fields。
+- 统计 / Statistics；观测范围 / Observed range；热力图 / Heatmap；最近 / Last；最多 / Last；有效 / Valid；最小值 / Min；最大值 / Max；均值 / Mean；标准差 / Std dev；观测值恒定 / Constant observed value；当前缺测 / Current sample missing。允许实际观测窗口、有效样本数、通道及范围。
+- 参考对比 / Reference comparison；设备字段 / Device field；参考字段 / Reference field；设备单位 / Device unit；参考单位 / Reference unit；主机单调时间 / Monotonic host time；最大配对间隔 / Maximum pairing interval；有效期 / Maximum age；绑定 / Bind；取消绑定 / Unbind；清空 / Clear；设备值 / Device value；参考值 / Reference value；差值 / Difference；未匹配 / Unmatched；配对参数无效 / Invalid pairing settings；来源失效 / Source unavailable。允许实际设备标识、字段、单位、读数、时间及毫秒间隔。
+- 只读产测组件可显示产测步骤 / Factory steps；事件 / Events；结果矩阵 / Result matrix；阈值 / Threshold；已断开 / Disconnected；设备拒绝 / Device rejected；通信异常 / Communication error；响应无效 / Invalid response；等待超时 / Timeout；结果未发布 / Result unavailable；初始化失败 / Initialization failed；标识为空 / Empty UID。复用产测状态和项目名称，显示实际进度、用时、通道值、阈值与判定。

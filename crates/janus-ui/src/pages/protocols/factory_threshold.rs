@@ -8,6 +8,13 @@ use janus_services::factory::{
 };
 use std::rc::Rc;
 
+// Rule labels include channel selectors and bounds. The shorter operator
+// and operand fields share a row, including both bounds for a range.
+const RULE_SELECTOR_MAX_WIDTH: f32 = 560.;
+const CHANNEL_LIST_WIDTH: f32 = 220.;
+const OPERATOR_WIDTH: f32 = 150.;
+const OPERAND_WIDTH: f32 = 100.;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operator {
     Lt,
@@ -514,7 +521,7 @@ pub(super) fn render(
     }
     let scope_lease = lease.clone();
     let scope_token = token.clone();
-    body = body.child(div().max_w(px(560.)).child(crate::pages::choice::select(
+    body = body.child(div().max_w(px(RULE_SELECTOR_MAX_WIDTH)).child(crate::pages::choice::select(
         format!("factory-threshold-scope-{id}-{item:?}"),
         tr("规则", "Rule"),
         tr("选择规则", "Choose rule"),
@@ -578,7 +585,7 @@ pub(super) fn render(
                 ))
                 .child(
                     div()
-                        .w(px(220.))
+                        .w(px(CHANNEL_LIST_WIDTH))
                         .child(regular_input(&editor.channels).aria_label(tr("通道", "Channels"))),
                 ),
         );
@@ -604,7 +611,7 @@ pub(super) fn render(
     let mut fields = row().flex_wrap();
     if !matches!(editor.scope, Scope::Remove(_)) {
         fields = fields.child(
-            div().w(px(150.)).child(crate::pages::choice::select(
+            div().w(px(OPERATOR_WIDTH)).child(crate::pages::choice::select(
                 format!("factory-threshold-op-{id}-{item:?}"),
                 tr("运算符", "Operator"),
                 tr("选择运算符", "Choose operator"),
@@ -644,7 +651,7 @@ pub(super) fn render(
         fields = fields.child(
             row().child(hint(label, t)).child(
                 div()
-                    .w(px(100.))
+                    .w(px(OPERAND_WIDTH))
                     .child(regular_input(&editor.value).aria_label(label)),
             ),
         );
@@ -653,7 +660,7 @@ pub(super) fn render(
             fields = fields.child(
                 row().child(hint(label, t)).child(
                     div()
-                        .w(px(100.))
+                        .w(px(OPERAND_WIDTH))
                         .child(regular_input(&editor.upper).aria_label(label)),
                 ),
             );
