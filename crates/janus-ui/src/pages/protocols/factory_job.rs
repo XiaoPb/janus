@@ -459,6 +459,17 @@ fn start(
     })
     .detach();
 }
+fn count_text(n: usize, en: bool, registers: bool) -> String {
+    let label = match (en, registers) {
+        (true, true) if n == 1 => "register pair",
+        (true, false) if n == 1 => "channel",
+        (true, true) => "register pairs",
+        (true, false) => "channels",
+        (false, true) => "对寄存器",
+        (false, false) => "通道",
+    };
+    format!("{n} {label}")
+}
 pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let id = tab.id;
     let lease = tab.lease.clone();
@@ -568,15 +579,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         }
         for step in &p.steps {
             let mut line = row().flex_wrap().child(plain(name(step.item, en)));
-            line = line.child(hint(
-                format!("{} {}", step.thresholds.len(), tr("通道", "channels")),
-                t,
-            ));
+            line = line.child(hint(count_text(step.thresholds.len(), en, false), t));
             if let Some(table) = input.tables.iter().find(|v| v.item == step.item) {
-                line = line.child(hint(
-                    format!("{} {}", table.count, tr("对寄存器", "register pairs")),
-                    t,
-                ));
+                line = line.child(hint(count_text(table.count, en, true), t));
             }
             if p.chip == Chip::Gh3036 && step.thresholds.len() > 20 {
                 line = line.child(
@@ -698,6 +703,15 @@ pub(in super::super) fn task_status(task: &janus_services::FactoryTask, en: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn factory_counts_follow_language_and_quantity() {
+        assert_eq!(count_text(1, true, false), "1 channel");
+        assert_eq!(count_text(1, true, true), "1 register pair");
+        assert_eq!(count_text(2, true, true), "2 register pairs");
+        assert_eq!(count_text(32, true, false), "32 channels");
+        assert_eq!(count_text(1, false, false), "1 通道");
+        assert_eq!(count_text(2, false, true), "2 对寄存器");
+    }
     #[test]
     fn factory_run_waits_for_csv_final_sync() {
         let mut csv = janus_services::ProtocolCsvStatus {

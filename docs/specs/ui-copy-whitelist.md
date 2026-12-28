@@ -45,7 +45,7 @@
 
 ## 协议页产测预检与工程模式
 
-- 导入产测配置 / Load factory configuration；自动探测 / Auto detect；MCU、App；通道 / channels；对寄存器 / register pairs；超出 FG 返回上限 / Exceeds FG response limit。
+- 导入产测配置 / Load factory configuration；自动探测 / Auto detect；MCU、App；通道 / channel、channels；对寄存器 / register pair、register pairs；超出 FG 返回上限 / Exceeds FG response limit。
 - 寄存器配置缺失、重复或无效 / Missing, duplicate or invalid register configuration；无法启动产测 / Cannot start factory test；确认在无回显连接上启动 GH3220 MCU 产测？ / Start GH3220 MCU test on an echo-free connection?；设备恢复未确认 / Device recovery unconfirmed；请先取消产测并等待清理完成 / Cancel the factory test and wait for cleanup before closing。
 - 复用下方已有测项、操作和判定用语。项目名、项目版本、设备名、通道数据和单位按实际输入显示。
 - 运行 MCU / Run MCU；App 单项 / App measurement；确认在已排空且无回显的 GH3036 上写入本项寄存器表并采集 TEST1？ / Write this register table and capture TEST1 on a drained, echo-free GH3036 connection?
