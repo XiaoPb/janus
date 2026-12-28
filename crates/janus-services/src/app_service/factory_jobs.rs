@@ -11,6 +11,8 @@ use crate::{
 };
 use std::collections::VecDeque;
 
+mod engineering_csv;
+
 pub enum FactoryTask {
     Mpt(Run),
     Rpc(factory_rpc::Run),
