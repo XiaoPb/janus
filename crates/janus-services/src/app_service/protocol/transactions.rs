@@ -652,7 +652,11 @@ impl AppService {
     ) -> Result<Option<Option<usize>>, Error> {
         use GhRpcCommand::*;
         let tx = &self.protocol_history(binding)?.transactions;
-        if matches!(command, StopAll) && !tx.factory_rpc_internal
+        // The wire codec supports offline fixtures for these operations.
+        // Neither bit-field semantics nor the unacknowledged power transition
+        // is verified for live dispatch, even through direct Rust callers.
+        if matches!(command, BitWrite { .. } | LowPower { .. })
+            || matches!(command, StopAll) && !tx.factory_rpc_internal
             || matches!(command, WorkMode { mode } if !matches!(mode, 0 | 2) || tx.sampling_mask.is_some())
         {
             return Err(denied());
@@ -1943,6 +1947,52 @@ tests:
         assert!(app.protocol_function_mask(b, &[1]).is_err());
         assert_eq!(app.protocol_function_mask(next, &[2, 8]).unwrap(), 0x104);
         assert_eq!(app.devices_stats(next.device_id).unwrap().1, 0);
+    }
+
+    #[test]
+    fn restricted_rpc_writes_are_not_dispatchable_by_direct_service_call() {
+        use GhRpcCommand::*;
+        let (mut app, binding, peer) = connect("gh-rpc");
+        for id in ["bit_write", "low_power", "timestamp", "time"] {
+            let id = format!("gh3036.{id}");
+            assert!(app.prepare_typed(binding, &id, None).is_err(), "{id}");
+            assert!(app.prepare_typed(binding, &id, Some(0)).is_err(), "{id}");
+        }
+        let cmds = [
+            BitWrite {
+                addr: 0x1234,
+                lsb: 3,
+                msb: 4,
+                value: 3,
+            },
+            LowPower { mask: 2, ctrl: 1 },
+        ];
+        let allowed = cmds
+            .iter()
+            .filter(|cmd| app.prepare_gh_rpc(binding, cmd).is_ok())
+            .map(GhRpcCommand::id)
+            .collect::<Vec<_>>();
+        assert!(
+            allowed.is_empty(),
+            "unexpected direct commands: {allowed:?}"
+        );
+        for cmd in cmds {
+            // Exercise the submission guard independently of public ticket creation.
+            let mut ticket = app.prepare_gh_rpc(binding, &Version { kind: 1 }).unwrap();
+            let profile = app.bound_profile(binding).unwrap();
+            ticket.request = capabilities::preview_gh_rpc(&profile, &cmd, ticket.invoke).unwrap();
+            ticket.id = cmd.id().into();
+            ticket.uses_rpc_invoke = cmd.expects_reply();
+            ticket.gh_rpc = Some(cmd);
+            assert!(app.submit_typed(ticket).is_err());
+        }
+        assert!(app.typed_status(binding).is_none());
+        assert_eq!(app.devices_stats(binding.device_id).unwrap().1, 0);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            (&peer).read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
