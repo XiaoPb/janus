@@ -11,6 +11,7 @@ pub mod archive;
 pub mod capture;
 pub mod compute;
 pub mod profile;
+pub mod reference;
 pub mod registers;
 pub mod threshold_edit;
 
