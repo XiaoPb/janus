@@ -75,9 +75,10 @@ enum Kind {
     Bits,
     Stats,
     Gauge,
+    Heatmap,
 }
 impl Kind {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 }
 impl Card {
     fn label(&self) -> String {
@@ -105,7 +106,8 @@ impl Card {
             Kind::Table if matches!(self.source, Source::Text(_) | Source::Agc(_)) => Kind::Latest,
             Kind::Table => Kind::Stats,
             Kind::Stats => Kind::Gauge,
-            Kind::Gauge => Kind::Latest,
+            Kind::Gauge if self.source.channels().is_some() => Kind::Heatmap,
+            Kind::Gauge | Kind::Heatmap => Kind::Latest,
         }
     }
 }
@@ -500,26 +502,157 @@ fn gauge(points: impl Iterator<Item = Option<f64>>) -> Gauge {
     let stats = summarize(points.inspect(|value| latest = value.filter(|n| n.is_finite())));
     let position = latest
         .zip(stats.values.as_ref())
-        .and_then(|(value, range)| {
-            let width = range.max - range.min;
-            if width == 0. {
-                None
-            } else {
-                // Avoid subtracting opposite extreme magnitudes when the
-                // observed range itself cannot be represented as finite f64.
-                let fraction = if width.is_finite() {
-                    (value - range.min) / width
-                } else {
-                    (value * 0.5 - range.min * 0.5) / (range.max * 0.5 - range.min * 0.5)
-                };
-                Some(fraction.clamp(0., 1.) as f32)
-            }
-        });
+        .and_then(|(value, range)| normalized(value, range.min, range.max));
     Gauge {
         stats,
         latest,
         position,
     }
+}
+
+fn normalized(value: f64, min: f64, max: f64) -> Option<f32> {
+    let width = max - min;
+    if width == 0. {
+        return None;
+    }
+    // Halve opposite extremes before subtracting to avoid overflow.
+    let fraction = if width.is_finite() {
+        (value - min) / width
+    } else {
+        (value * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+    };
+    Some(fraction.clamp(0., 1.) as f32)
+}
+
+const CHANNELS: usize = 32;
+
+fn channel(key: &str) -> Option<(&str, usize)> {
+    let (family, index) = key.strip_suffix(']')?.rsplit_once('[')?;
+    let number: usize = index.parse().ok()?;
+    (!family.is_empty()
+        && number < CHANNELS
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && (index.len() == 1 || !index.starts_with('0')))
+    .then_some((family, number))
+}
+
+impl Source {
+    fn channels(&self) -> Option<(&str, usize)> {
+        match self {
+            Self::Signal(key) => channel(key),
+            Self::Algo(index) if *index < CHANNELS => Some(("algo", *index)),
+            _ => None,
+        }
+    }
+}
+
+struct Heatmap {
+    records: usize,
+    range: Option<(f64, f64)>,
+    channels: Vec<(Option<f64>, usize)>,
+}
+
+impl Heatmap {
+    fn collect(
+        anchor: usize,
+        rows: impl Iterator<Item = impl Iterator<Item = (usize, f64)>>,
+    ) -> Self {
+        let mut map = Self {
+            records: 0,
+            range: None,
+            channels: vec![(None, 0); anchor + 1],
+        };
+        for fields in rows.take(TRACE) {
+            let mut seen = [false; CHANNELS];
+            for (index, value) in fields {
+                if index >= CHANNELS || seen[index] {
+                    continue;
+                }
+                seen[index] = true;
+                if index >= map.channels.len() {
+                    map.channels.resize(index + 1, (None, 0));
+                }
+                if !value.is_finite() {
+                    continue;
+                }
+                let cell = &mut map.channels[index];
+                if map.records == 0 {
+                    cell.0 = Some(value);
+                }
+                cell.1 += 1;
+                map.range = Some(match map.range {
+                    Some((min, max)) => (min.min(value), max.max(value)),
+                    None => (value, value),
+                });
+            }
+            map.records += 1;
+        }
+        map
+    }
+}
+
+fn heat_color(t: Tokens, position: Option<f32>) -> u32 {
+    position.map_or(t.line, |p| {
+        crate::ui::mix_rgb(t.accent_soft, t.accent, (p * 100.) as u32)
+    })
+}
+
+fn heatmap_view(card: &Card, feed: &Feed, t: Tokens, language: Language) -> Div {
+    let Some((family, anchor)) = card.source.channels() else {
+        return div().child(plain("—"));
+    };
+    let rows = feed.rows().rev().filter(|r| group(r) == card.group);
+    let map = if matches!(card.source, Source::Algo(_)) {
+        Heatmap::collect(
+            anchor,
+            rows.map(|r| {
+                r.rpc
+                    .iter()
+                    .flat_map(|s| s.algo.iter().copied().map(f64::from).enumerate())
+            }),
+        )
+    } else {
+        Heatmap::collect(
+            anchor,
+            rows.map(|r| {
+                r.fields.iter().filter_map(|(key, value)| {
+                    let (name, index) = channel(key)?;
+                    (name == family).then_some((index, *value))
+                })
+            }),
+        )
+    };
+    let w = |z, e| wf(language, z, e);
+    let mut body = stack().child(hint(
+        format!(
+            "{} {} · {} · {}",
+            w("最近", "Last"),
+            TRACE,
+            w("观测范围", "Observed range"),
+            map.range.map_or_else(
+                || "—".into(),
+                |(min, max)| format!("{} – {}", stat_display(Some(min)), stat_display(Some(max)))
+            )
+        ),
+        t,
+    ));
+    for (index, (value, valid)) in map.channels.into_iter().enumerate() {
+        let position = value
+            .zip(map.range)
+            .map(|(value, (min, max))| normalized(value, min, max).unwrap_or(0.5));
+        body = body.child(
+            row()
+                .flex_wrap()
+                .child(div().size(px(space::MD)).bg(rgb(heat_color(t, position))))
+                .child(hint(format!("{family}[{index}]"), t))
+                .child(plain(stat_display(value)))
+                .child(hint(
+                    format!("{} {valid}/{}", w("有效", "Valid"), map.records),
+                    t,
+                )),
+        );
+    }
+    body
 }
 
 fn stat_display(value: Option<f64>) -> String {
@@ -547,6 +680,7 @@ fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language) -> Div {
     }
     let points = feed.points(card.group, card.source.key());
     match card.kind {
+        Kind::Heatmap => heatmap_view(card, feed, t, language),
         Kind::Latest => body.child(plain(display(points.last().and_then(|p| p.value))).text_base()),
         Kind::Bits => {
             let bits = match points.last().and_then(|p| p.value) {
@@ -1038,6 +1172,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 Kind::Trend => w("趋势", "Trend"),
                 Kind::Stats => w("统计", "Statistics"),
                 Kind::Gauge => w("观测范围", "Observed range"),
+                Kind::Heatmap => w("热力图", "Heatmap"),
             };
             let mut tools = row().flex_wrap();
             for (j, (label, e, disabled)) in [
@@ -1085,6 +1220,39 @@ mod tests {
             span: 8,
         }
     }
+    #[test]
+    fn heatmap_keeps_missing_channels_and_bounds_the_window() {
+        let rows = (0..130)
+            .map(|i| {
+                let mut fields = vec![("raw[0]".to_string(), i as f64)];
+                if i != 0 {
+                    fields.push(("raw[2]".into(), if i == 129 { f64::NAN } else { 0. }));
+                }
+                fields.push(("ipd[1]".into(), -100.));
+                fields
+            })
+            .collect::<Vec<_>>();
+        let map = Heatmap::collect(
+            0,
+            rows.iter().rev().map(|r| {
+                r.iter().filter_map(|(k, v)| {
+                    let (name, index) = channel(k)?;
+                    (name == "raw").then_some((index, *v))
+                })
+            }),
+        );
+        assert_eq!(map.records, TRACE);
+        assert_eq!(map.range, Some((0., 129.)));
+        assert_eq!(map.channels.len(), 3);
+        assert_eq!(map.channels[0], (Some(129.), TRACE));
+        assert_eq!(map.channels[1], (None, 0));
+        assert_eq!(map.channels[2], (None, TRACE - 1));
+        for theme in [Tokens::LIGHT, Tokens::DARK] {
+            assert_ne!(heat_color(theme, None), heat_color(theme, Some(0.)));
+            assert_ne!(heat_color(theme, Some(0.)), heat_color(theme, Some(1.)));
+        }
+    }
+
     #[test]
     fn observed_gauge_uses_recent_window_and_latest_missing_is_not_stale() {
         let current = gauge((0..200).map(|i| Some(i as f64)).chain([Some(150.)]));

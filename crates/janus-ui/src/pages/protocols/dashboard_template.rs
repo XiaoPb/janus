@@ -374,13 +374,38 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_template_requires_indexed_numeric_channels() {
+        let protocol = "gh-uprotocol";
+        let mut card = field(1);
+        card.kind = Kind::Gauge;
+        assert_eq!(card.next(), Kind::Heatmap);
+        card.kind = card.next();
+        assert_eq!(card.next(), Kind::Latest);
+        let encoded = encode(protocol, &[card]).unwrap();
+        let mut restored = field(9);
+        restored.kind = Kind::Heatmap;
+        assert_eq!(decode(protocol, &[field(9)], &encoded).unwrap(), [restored]);
+        for source in [
+            Source::Text("raw[0]".into()),
+            Source::Signal("x".into()),
+            Source::Signal("raw[32]".into()),
+            Source::Agc(0),
+        ] {
+            let mut invalid = field(1);
+            invalid.source = source;
+            invalid.kind = Kind::Heatmap;
+            assert!(parse_layout(protocol, &encode(protocol, &[invalid]).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn gauge_template_cycles_roundtrips_and_rejects_non_numeric_fields() {
         let protocol = "gh-uprotocol";
         let mut card = field(1);
         card.kind = Kind::Stats;
         assert_eq!(card.next(), Kind::Gauge);
         card.kind = card.next();
-        assert_eq!(card.next(), Kind::Latest);
+        assert_eq!(card.next(), Kind::Heatmap);
         let encoded = encode(protocol, &[card]).unwrap();
         let mut restored = field(9);
         restored.kind = Kind::Gauge;
