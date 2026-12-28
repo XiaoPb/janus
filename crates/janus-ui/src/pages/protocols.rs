@@ -19,6 +19,7 @@ use crate::{
     ui::{Tokens, page_header},
 };
 
+mod csv_preference;
 mod parity;
 use parity::View;
 mod live;
@@ -40,6 +41,7 @@ use janus_services::{
 /// A window-local draft. Only offline previews delegate to the mock façade.
 /// The model deliberately has no reference to a transport or a real session.
 pub struct ProtocolPanel {
+    csv_preference: csv_preference::Preference,
     live: live::Editor,
     modbus: modbus::Editor,
     scope: Scope,
@@ -75,6 +77,7 @@ impl ProtocolPanel {
         })
         .detach();
         Self {
+            csv_preference: Default::default(),
             field: Field::default(),
             staged: None,
             live: live::Editor::new(window, cx),

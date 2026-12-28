@@ -152,13 +152,15 @@ impl Capture {
         binding: StreamBinding,
         folder: &str,
         name: &str,
+        auto_record: bool,
     ) -> Self {
         // Only a successful new binding arms the writer. Rendering and reopening a
         // tab must never undo a manual stop, including while the writer drains.
         let profile = service.bound_profile(binding).ok();
         let status = service.protocol_csv_status(binding);
         let mut capture = Capture::initialized(profile.as_deref(), status.as_ref());
-        if !crate::protocol_probe_enabled()
+        if auto_record
+            && !crate::protocol_probe_enabled()
             && capture.arm_on_bind(binding.protocol.id, status.as_ref())
         {
             if let Some(path) = capture_root(folder, std::env::home_dir(), None) {
@@ -531,11 +533,13 @@ pub(super) fn open_after_binding(
         .applied
         .get(&binding.device_id)
         .cloned();
+    let auto_record = binding.protocol.id != "gh-uprotocol" || app.load_gh3220_auto_csv();
     let mut capture = Capture::after_binding(
         &mut app.service,
         binding,
         &app.preferences.applied().path,
         app.devices_ui.recording_name(lease.session),
+        auto_record,
     );
     if let Some(notice) = capture.take_failure_notice(app.language, window.window_handle()) {
         app.enqueue_notice(notice);
@@ -1169,7 +1173,10 @@ mod tests {
                 None,
             )
             .unwrap();
-        let capture = Capture::after_binding(&mut service, b, folder, "Bench");
+        let capture = Capture::after_binding(&mut service, b, folder, "Bench", false);
+        assert!(service.protocol_csv_status(b).is_none());
+        assert!(!capture.functions.is_empty());
+        let capture = Capture::after_binding(&mut service, b, folder, "Bench", true);
         assert_eq!(capture.feedback, None);
         let status = service.protocol_csv_status(b).unwrap();
         assert!(status.active && status.active_files.is_empty() && !dir.exists());
@@ -1219,7 +1226,7 @@ mod tests {
         };
         assert_eq!(published.synced, 2);
         assert_eq!(published.files.len(), 2);
-        Capture::after_binding(&mut service, b, folder, "Bench");
+        Capture::after_binding(&mut service, b, folder, "Bench", true);
         assert!(service.protocol_csv_status(b).unwrap().finished);
         for file in published.files {
             assert!(file.starts_with(dir));
@@ -1230,6 +1237,30 @@ mod tests {
         }
         std::fs::remove_dir(dir).unwrap();
         service.disconnect(device).unwrap();
+    }
+
+    #[test]
+    fn disabled_gh3220_auto_recording_still_allows_manual_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut service = janus_services::AppService::new();
+        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        let binding = service
+            .bind_protocol(service.stream_binding(id).unwrap(), "gh-uprotocol", 1, None)
+            .unwrap();
+        let mut capture = Capture::after_binding(
+            &mut service,
+            binding,
+            directory.path().to_str().unwrap(),
+            "Bench",
+            false,
+        );
+        assert!(service.protocol_csv_status(binding).is_none());
+        capture.start(&mut service, binding, directory.path(), "Bench");
+        assert!(service.protocol_csv_status(binding).unwrap().active);
+        service.stop_protocol_csv(binding).unwrap();
+        service.disconnect(id).unwrap();
     }
 
     #[test]
