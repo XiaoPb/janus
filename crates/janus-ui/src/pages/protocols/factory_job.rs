@@ -84,7 +84,7 @@ fn load(path: &Path, chip: Chip) -> Result<Input, Failure> {
         tables,
     })
 }
-pub(super) fn running(app: &JanusApp, tab: &Tab) -> bool {
+pub(in super::super) fn running(app: &JanusApp, tab: &Tab) -> bool {
     tab.queries
         .factory
         .owner
@@ -272,6 +272,14 @@ fn name(item: Item, en: bool) -> &'static str {
         Item::Lplctr => "LPLCTR",
     }
 }
+fn run_blocked(
+    pending: bool,
+    valid: bool,
+    recovery: Option<Recovery>,
+    csv: Option<&janus_services::ProtocolCsvStatus>,
+) -> bool {
+    pending || !valid || recovery == Some(Recovery::Unknown) || csv.is_some_and(|s| !s.finished)
+}
 fn start(
     app: &mut JanusApp,
     id: u64,
@@ -287,7 +295,19 @@ fn start(
     };
     let d = &tab.queries.factory;
     let Some(input) = &d.input else { return };
-    if d.pending || running(app, tab) || !input.supports_run() {
+    let recovery = d
+        .owner
+        .as_ref()
+        .and_then(|o| app.service.factory_task(o))
+        .map(|r| r.recovery());
+    if run_blocked(
+        d.pending,
+        true,
+        recovery,
+        app.service.protocol_csv_status(lease.binding).as_ref(),
+    ) || running(app, tab)
+        || !input.supports_run()
+    {
         return;
     }
     let en = app.language == Language::English;
@@ -340,6 +360,10 @@ fn start(
             }
             d.pending = false;
             if valid
+                && !app
+                    .service
+                    .protocol_csv_status(lease.binding)
+                    .is_some_and(|s| !s.finished)
                 && approved
                 && let Some(input) = &d.input
                 && input.supports_run()
@@ -441,15 +465,20 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             );
         } else if cfg!(feature = "factory-engineering") && input.supports_run() {
             let target = tab.lease.clone();
+            let csv = app.service.protocol_csv_status(target.binding);
+            if csv.as_ref().is_some_and(|s| s.active && !s.finished) {
+                controls = controls.child(stop_csv_button("factory-csv-stop", app, tab, true, cx));
+            }
             controls = controls.child(
                 regular_button(Button::new(format!("factory-start-{id}")))
                     .label(tr("运行", "Run"))
                     .primary()
-                    .disabled(
-                        d.pending
-                            || !target.valid(app)
-                            || run.is_some_and(|r| r.recovery() == Recovery::Unknown),
-                    )
+                    .disabled(run_blocked(
+                        d.pending,
+                        target.valid(app),
+                        run.map(|r| r.recovery()),
+                        csv.as_ref(),
+                    ))
                     .on_click(JanusApp::window_listener(cx, move |app, _, win, cx| {
                         start(app, id, target.clone(), win, cx)
                     })),
@@ -528,6 +557,27 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn factory_run_waits_for_csv_final_sync() {
+        let mut csv = janus_services::ProtocolCsvStatus {
+            active: true,
+            ..Default::default()
+        };
+        assert!(!run_blocked(false, true, None, None));
+        assert!(run_blocked(false, true, None, Some(&csv)), "recording");
+        csv.active = false;
+        assert!(run_blocked(false, true, None, Some(&csv)), "draining");
+        csv.finished = true;
+        assert!(!run_blocked(false, true, None, Some(&csv)));
+        assert!(run_blocked(
+            false,
+            true,
+            Some(Recovery::Unknown),
+            Some(&csv)
+        ));
+        assert!(run_blocked(true, true, None, Some(&csv)));
+        assert!(run_blocked(false, false, None, Some(&csv)));
+    }
     #[test]
     fn factory_report_never_overwrites_or_leaves_partials() {
         let dir = tempfile::tempdir().unwrap();

@@ -826,6 +826,47 @@ fn capture_root(
     }
     crate::pages::resolve_recording_root(applied, home).map(|root| root.join("data"))
 }
+fn stop_csv_button(
+    key: &'static str,
+    app: &JanusApp,
+    tab: &Tab,
+    active: bool,
+    cx: &mut Context<JanusApp>,
+) -> Button {
+    let lease = tab.lease.clone();
+    let b = lease.binding;
+    let id = tab.id;
+    regular_button(Button::new(key))
+        .label(wf(app.language, "停止录制", "Stop recording"))
+        .disabled(!active)
+        .on_click(crate::JanusApp::window_listener(
+            cx,
+            move |app, _, window, cx| {
+                if lease.valid(app)
+                    && let Some(tab) = app
+                        .protocol_panel
+                        .live
+                        .desk
+                        .lookup(id)
+                        .filter(|tab| tab.lease == lease)
+                {
+                    let failure = app
+                        .service
+                        .stop_protocol_csv(b)
+                        .err()
+                        .map(|_| CaptureActionFailure::Stop);
+                    tab.capture.set_failure(failure);
+                    if let Some(notice) = tab
+                        .capture
+                        .take_failure_notice(app.language, window.window_handle())
+                    {
+                        app.enqueue_notice(notice);
+                    }
+                    cx.notify();
+                }
+            },
+        ))
+}
 fn capture(
     app: &JanusApp,
     tab: &Tab,
@@ -881,7 +922,8 @@ fn capture(
                 .primary()
                 .label(w("开始录制", "Start recording"))
                 .disabled(
-                    busy || root.is_none()
+                    busy || commands::factory_job::running(app, tab)
+                        || root.is_none()
                         || (simple.is_none() && tab.capture.functions.is_empty()),
                 )
                 .on_click(crate::JanusApp::window_listener(
@@ -917,31 +959,7 @@ fn capture(
                     },
                 )),
         )
-        .child(
-            regular_button(Button::new("csv-stop"))
-                .label(w("停止录制", "Stop recording"))
-                .disabled(!active)
-                .on_click(crate::JanusApp::window_listener(
-                    cx,
-                    move |app, _, window, cx| {
-                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                            let failure = app
-                                .service
-                                .stop_protocol_csv(b)
-                                .err()
-                                .map(|_| CaptureActionFailure::Stop);
-                            tab.capture.set_failure(failure);
-                            if let Some(notice) = tab
-                                .capture
-                                .take_failure_notice(app.language, window.window_handle())
-                            {
-                                app.enqueue_notice(notice);
-                            }
-                            cx.notify();
-                        }
-                    },
-                )),
-        );
+        .child(stop_csv_button("csv-stop", app, tab, active, cx));
     let mut card = panel(t)
         .gap(px(space::SM))
         .child(heading(if simple.is_some() {
