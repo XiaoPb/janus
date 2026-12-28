@@ -42,6 +42,7 @@ pub struct Window {
     skip: usize,
     continuous: bool,
     data: Vec<Vec<Cell>>,
+    gh3036_slot: Option<u32>,
     gh3220_mask: Option<u32>,
     recent: VecDeque<(u32, Option<u64>)>,
     frames: usize,
@@ -81,6 +82,7 @@ impl Window {
             skip,
             continuous: config.is_continuous.unwrap_or(noise),
             data: vec![vec![]; channels],
+            gh3036_slot: None,
             gh3220_mask: None,
             recent: VecDeque::new(),
             frames: 0,
@@ -108,6 +110,15 @@ impl Window {
         let (seq, ts, channels) = match (self.chip, event) {
             (_, StructuredEvent::Diagnostic(_)) => return Err("decoder error".into()),
             (Chip::Gh3036, StructuredEvent::RpcSample(s)) if s.id == Some(6) => {
+                // Missing slot metadata is itself part of the first frame's
+                // layout. Do not infer channel identities from AGC values.
+                if self.frames != 0 && self.gh3036_slot != s.slot_cfg {
+                    return Err("GH3036 slot configuration changed during measurement".into());
+                }
+                self.gh3036_slot = s.slot_cfg;
+                if s.rawdata.len() > n || s.ipd_pa.len() > n {
+                    return Err("GH3036 sample exceeds configured channel count".into());
+                }
                 let fs = s.agc_info.first().map(|&(a, _)| (a >> 16) & 255);
                 let cells = (0..n)
                     .map(|i| {
@@ -373,6 +384,66 @@ tests:
             rawdata: vec![x],
             ..Default::default()
         }
+    }
+    #[test]
+    fn gh3036_rejects_slot_changes_within_one_test1_window() {
+        let p = profile(Chip::Gh3036);
+        for (first, second) in [(Some(1), Some(2)), (Some(0), None), (None, Some(0))] {
+            let mut window = Window::new(&p, Item::Lpctr).unwrap();
+            let sample = |frame_cnt, slot_cfg| {
+                StructuredEvent::RpcSample(Sample {
+                    slot_cfg,
+                    ..rpc(frame_cnt, 100)
+                })
+            };
+            window.push(&sample(0, first)).unwrap();
+            assert!(
+                window.push(&sample(1, second)).is_err(),
+                "{first:?} -> {second:?}"
+            );
+            assert!(!window.ready());
+            assert!(window.finish().is_err());
+        }
+    }
+    #[test]
+    fn gh3036_rejects_extra_raw_or_ipd_channels() {
+        let p = profile(Chip::Gh3036);
+        for (rawdata, ipd_pa) in [(vec![100, 200], vec![]), (vec![100], vec![20, 30])] {
+            let mut window = Window::new(&p, Item::Lpctr).unwrap();
+            let sample = Sample {
+                rawdata,
+                ipd_pa,
+                ..rpc(0, 100)
+            };
+            assert!(window.push(&StructuredEvent::RpcSample(sample)).is_err());
+            assert!(
+                window
+                    .push(&StructuredEvent::RpcSample(rpc(1, 100)))
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn gh3036_allows_stable_slots_and_keeps_missing_raw_invalid() {
+        let mut p = profile(Chip::Gh3036);
+        p.steps
+            .iter_mut()
+            .find(|s| s.item == Item::BaseNoise)
+            .unwrap()
+            .compute
+            .min_number = Some(2);
+        let mut window = Window::new(&p, Item::BaseNoise).unwrap();
+        for frame in 0..2 {
+            let mut sample = rpc(frame, 100);
+            sample.slot_cfg = Some(0);
+            if frame == 1 {
+                sample.rawdata.clear();
+            }
+            window.push(&StructuredEvent::RpcSample(sample)).unwrap();
+        }
+        let result = window.finish().unwrap();
+        assert_eq!(result.invalid, [Some(Invalid::MissingRaw)]);
+        assert!(!result.channels[0].passed);
     }
     #[test]
     fn noise_reference_wrap_duplicates_and_gaps() {
