@@ -4,7 +4,7 @@
 use super::rtt_vendor_contract as wire;
 use std::io::{self, Read, Write};
 use wire::{Catalog, Config, Error, Frame, Opcode, OpenRequest, Session, Vendor};
-pub const HELLO: [u8; 16] = *b"JANUS-RTT-V5-001";
+pub const HELLO: [u8; 16] = *b"JANUS-RTT-V6-001";
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid RTT worker request")
 }
@@ -150,10 +150,12 @@ pub fn serve<V: Vendor>(
         &request.config,
         &catalog,
     );
-    // Any malformed input/EOF/failure invokes exactly-once stop+close. An
-    // uncertain close requires a nonzero child exit; no successful synthetic ACK.
-    let closed = session.close().map_err(|_| bad());
-    result.and(closed)
+    // Any malformed input/EOF/failure invokes exactly-once stop+close.
+    // A well-formed explicit Close can exit normally with a reported StopRtt
+    // failure only if the exact probe release was independently confirmed.
+    // Missing/invalid requests still return a nonzero worker exit.
+    let closed = session.close_receipt();
+    result.and(if closed.released { Ok(()) } else { Err(bad()) })
 }
 fn serve_open<V: Vendor>(
     input: &mut impl Read,
@@ -207,17 +209,9 @@ fn serve_open<V: Vendor>(
                 }
             }
             Opcode::Close => {
-                let result = session.close();
-                reply(
-                    output,
-                    &request,
-                    if result.is_ok() {
-                        vec![0]
-                    } else {
-                        failure(-1005)
-                    },
-                )?;
-                return result.map_err(|_| bad());
+                let receipt = session.close_receipt();
+                reply(output, &request, receipt.encode())?;
+                return if receipt.released { Ok(()) } else { Err(bad()) };
             }
             _ => {
                 reply(output, &request, failure(-1002))?;

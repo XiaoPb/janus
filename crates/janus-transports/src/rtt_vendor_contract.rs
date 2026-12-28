@@ -9,7 +9,7 @@ const MAX_NAME: usize = 128;
 pub const MAX_CATALOG_FRAME: usize = 3 + 2 * MAX_CATALOG_CHANNELS * (6 + MAX_NAME);
 // Frame ceiling is a catalog reply only; all other kinds have exact lower limits.
 pub const MAX_FRAME: usize = MAX_CATALOG_FRAME;
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -193,7 +193,7 @@ pub struct Session<'a, V: Vendor> {
     attempted_open: bool,
     attempted_start: bool,
     closed: bool,
-    close_result: Option<Result<(), Stage>>,
+    close_result: Option<CloseReceipt>,
     fault: Option<Error>,
     ready: bool,
     trace: Vec<(Stage, u32)>,
@@ -365,33 +365,83 @@ impl<V: Vendor> Session<'_, V> {
             Ok(n)
         }
     }
-    /// Always try both releases exactly once. No reset/halt/go or retry command exists here.
-    pub fn close(&mut self) -> Result<(), Stage> {
-        if let Some(result) = self.close_result {
-            return result;
+    /// Always try both releases exactly once. The evidence for stopping RTT
+    /// (including the runtime-state check) is separate from probe release.
+    pub fn close_receipt(&mut self) -> CloseReceipt {
+        if let Some(receipt) = self.close_result {
+            return receipt;
         }
         self.closed = true;
         self.ready = false;
-        let stop = if self.attempted_start {
-            self.vendor
-                .action(Stage::StopRtt, &self.config)
-                .map_err(|_| Stage::StopRtt)
-        } else {
-            Ok(())
-        };
-        let close = if self.attempted_open {
-            self.vendor
-                .action(Stage::CloseProbe, &self.config)
-                .map_err(|_| Stage::CloseProbe)
-        } else {
-            Ok(())
-        };
-        // A close failure means probe release isn't established and has precedence.
-        let result = close.and(stop);
-        self.close_result = Some(result);
-        result
+        let stopped =
+            !self.attempted_start || self.vendor.action(Stage::StopRtt, &self.config).is_ok();
+        let released =
+            !self.attempted_open || self.vendor.action(Stage::CloseProbe, &self.config).is_ok();
+        let receipt = CloseReceipt { stopped, released };
+        self.close_result = Some(receipt);
+        receipt
+    }
+
+    /// Preserve the existing API and failure precedence for ordinary callers.
+    pub fn close(&mut self) -> Result<(), Stage> {
+        self.close_receipt().result()
     }
 }
+/// Private V6 close receipt. Stop failure is not a successful cleanup, even
+/// if the exact probe has been closed. Unknown/malformed receipts never
+/// establish release. Only the parent may combine this with clean child exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseReceipt {
+    pub stopped: bool,
+    pub released: bool,
+}
+impl CloseReceipt {
+    pub fn result(self) -> Result<(), Stage> {
+        if !self.released {
+            Err(Stage::CloseProbe)
+        } else if !self.stopped {
+            Err(Stage::StopRtt)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn encode(self) -> Vec<u8> {
+        let code: i32 = match (self.stopped, self.released) {
+            (true, true) => return vec![0],
+            (false, true) => -1015,
+            (true, false) => -1016,
+            (false, false) => -1017,
+        };
+        let mut payload = vec![1];
+        payload.extend(code.to_le_bytes());
+        payload
+    }
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        match payload {
+            [0] => Some(Self {
+                stopped: true,
+                released: true,
+            }),
+            [1, a, b, c, d] => match i32::from_le_bytes([*a, *b, *c, *d]) {
+                -1015 => Some(Self {
+                    stopped: false,
+                    released: true,
+                }),
+                -1016 => Some(Self {
+                    stopped: true,
+                    released: false,
+                }),
+                -1017 => Some(Self {
+                    stopped: false,
+                    released: false,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 impl<V: Vendor> Drop for Session<'_, V> {
     fn drop(&mut self) {
         let _ = self.close();

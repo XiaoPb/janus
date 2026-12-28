@@ -72,7 +72,7 @@ use probe_rs::{
     rtt::Rtt,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::Read,
     path::PathBuf,
     sync::{
@@ -179,6 +179,8 @@ pub enum VendorStage {
     Read,
     Write,
     Close,
+    CloseReceipt,
+    WorkerExit,
     Phase(u8),
     Address,
     Channels,
@@ -195,6 +197,8 @@ impl VendorStage {
             Self::Read => "read",
             Self::Write => "write",
             Self::Close => "close",
+            Self::CloseReceipt => "close_receipt",
+            Self::WorkerExit => "worker_exit",
             Self::Phase(n) => match n {
                 0 => "resolve",
                 1 => "disable_fw_update",
@@ -303,6 +307,27 @@ impl std::fmt::Display for VendorReport {
                 discovery_source(source),
                 self.detail
             )?,
+            VendorStage::CloseReceipt if !self.success => write!(
+                f,
+                " cause={}",
+                match self.detail {
+                    1 => "timeout",
+                    2 => "invalid_receipt",
+                    3 => "broken_pipe",
+                    _ => "io_error",
+                }
+            )?,
+            VendorStage::WorkerExit if !self.success => write!(
+                f,
+                " cause={}",
+                match self.detail {
+                    1 => "forced_exit",
+                    2 => "nonzero_exit",
+                    3 => "unclean_pipe",
+                    4 => "wait_failed",
+                    _ => "unknown",
+                }
+            )?,
             VendorStage::Channels => write!(
                 f,
                 " up_count={} down_count={}",
@@ -373,7 +398,7 @@ fn observe_driver(id: &ProbeId) -> DriverDiagnostic {
 /// a target, or modifying the OS. Compatible is not proof of access.
 pub fn probe_driver_status(id: &ProbeId) -> DriverDiagnostic {
     #[cfg(windows)]
-    if probe_kind(id) == ProbeKind::JLink && id.vendor == 0x1366 && OPEN.lock().contains(id) {
+    if probe_kind(id) == ProbeKind::JLink && id.vendor == 0x1366 && OPEN.lock().contains_key(id) {
         return DriverDiagnostic::new(DriverStatus::Busy);
     }
     observe_driver(id)
@@ -627,21 +652,40 @@ pub struct Catalog {
     pub rate: RateInfo,
 }
 
-static OPEN: LazyLock<parking_lot::Mutex<HashSet<ProbeId>>> = LazyLock::new(Default::default);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimState {
+    Active,
+    Quarantined,
+}
+static OPEN: LazyLock<parking_lot::Mutex<HashMap<ProbeId, ClaimState>>> =
+    LazyLock::new(Default::default);
 
 struct Claim(ProbeId, bool);
 impl Claim {
     fn take(id: &ProbeId) -> Result<Self> {
-        if !OPEN.lock().insert(id.clone()) {
-            return Err(TransportError::AlreadyOpen);
+        use std::collections::hash_map::Entry;
+        match OPEN.lock().entry(id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(ClaimState::Active);
+                Ok(Self(id.clone(), true))
+            }
+            Entry::Occupied(entry) if *entry.get() == ClaimState::Quarantined => {
+                Err(TransportError::Diagnosed {
+                    incident: Incident::new(
+                        Domain::Rtt, Operation::ProbeOpen, Reason::RecoveryRequired, Severity::Error,
+                    ).with_probe(probe_kind(id)),
+                    message: "SEGGER RTT: previous probe release was not confirmed. Close Janus completely, check probe and target state, then reconnect.".into(),
+                })
+            }
+            Entry::Occupied(_) => Err(TransportError::AlreadyOpen),
         }
-        Ok(Self(id.clone(), true))
     }
     #[cfg(all(
         any(windows, target_os = "linux", target_os = "macos"),
         feature = "rtt-vendor-native"
     ))]
     fn quarantine(mut self) {
+        OPEN.lock().insert(self.0.clone(), ClaimState::Quarantined);
         self.1 = false;
     }
 }
@@ -1812,6 +1856,9 @@ fn validated_rtt_address(config: &Config) -> Result<Option<u64>> {
 
 fn claim_probe(config: &Config) -> Result<Claim> {
     Claim::take(&config.probe).map_err(|error| {
+        if matches!(&error, TransportError::Diagnosed { .. }) {
+            return error;
+        }
         let incident = Incident::new(
             Domain::Rtt,
             Operation::ProbeOpen,
@@ -2665,6 +2712,36 @@ mod tests {
             make(&JLinkFactory, "synthetic-one"),
         ];
         assert!(exact_probe(&cfg, &ambiguous).is_err());
+    }
+
+    #[cfg(all(
+        any(windows, target_os = "linux", target_os = "macos"),
+        feature = "rtt-vendor-native"
+    ))]
+    #[test]
+    fn native_claim_reopen_after_release_and_quarantine_reports_recovery() {
+        let probe = ProbeId {
+            vendor: 0x1366,
+            product: 1,
+            serial: Some("synthetic-close-claim".into()),
+            interface: Some(1),
+            kind: "J-Link".into(),
+        };
+        let claim = Claim::take(&probe).unwrap();
+        assert!(matches!(
+            Claim::take(&probe),
+            Err(TransportError::AlreadyOpen)
+        ));
+        drop(claim);
+        let claim = Claim::take(&probe).unwrap();
+        claim.quarantine();
+        for _ in 0..2 {
+            assert!(
+                matches!(Claim::take(&probe), Err(TransportError::Diagnosed {incident,..}) if incident.reason == Reason::RecoveryRequired)
+            );
+        }
+        // Test-only cleanup of this exact synthetic key.
+        OPEN.lock().remove(&probe);
     }
 
     #[derive(Clone, Copy)]

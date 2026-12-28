@@ -3,7 +3,11 @@
 #[cfg(unix)]
 use super::rtt_vendor_unix as unix;
 use super::*;
-use super::{rtt_vendor_contract as wire, rtt_vendor_process::WorkerProcess, rtt_vendor_worker};
+use super::{
+    rtt_vendor_contract as wire,
+    rtt_vendor_process::{CloseEvidence, WorkerProcess},
+    rtt_vendor_worker,
+};
 #[cfg(windows)]
 use super::{rtt_vendor_discovery::windows_observation as discovery, rtt_vendor_policy as policy};
 #[cfg(windows)]
@@ -98,6 +102,16 @@ fn parse_catalog(body: &[u8], config: &Config, addr: u32, rate: u32) -> Result<C
     }
     Ok(cat)
 }
+/// Consume the exact claim once. Confirmed probe release and a clean worker
+/// exit are the only conditions to make that identity available again.
+fn settle_close_claim(claim: &mut Option<Claim>, evidence: &CloseEvidence) {
+    if let Some(claim) = claim.take() {
+        if !evidence.release_confirmed() {
+            claim.quarantine();
+        }
+    }
+}
+
 struct VendorIo {
     process: WorkerProcess,
     claim: Option<Claim>,
@@ -129,19 +143,67 @@ impl VendorIo {
         }
         self.closed = true;
         let start = Instant::now();
-        let result = self.process.close(CLOSE_TIMEOUT, CLOSE_TIMEOUT);
-        self.report(VendorStage::Close, start, result.is_ok());
-        if result.is_err() {
-            if let Some(claim) = self.claim.take() {
-                claim.quarantine();
-            }
-            return Err(correlate(
-                err(VendorStage::Close, Reason::RecoveryRequired),
-                self.id,
-            ));
+        let evidence = self
+            .process
+            .close_with_evidence(CLOSE_TIMEOUT, CLOSE_TIMEOUT);
+        if let Ok(receipt) = &evidence.receipt {
+            self.report(
+                VendorStage::Phase(wire::Stage::StopRtt as u8),
+                start,
+                receipt.stopped,
+            );
+            self.report(
+                VendorStage::Phase(wire::Stage::CloseProbe as u8),
+                start,
+                receipt.released,
+            );
+        } else if let Err(error) = &evidence.receipt {
+            self.report_detail(
+                VendorStage::CloseReceipt,
+                start,
+                false,
+                match error.kind() {
+                    io::ErrorKind::TimedOut => 1,
+                    io::ErrorKind::InvalidData => 2,
+                    io::ErrorKind::BrokenPipe => 3,
+                    _ => 4,
+                },
+            );
         }
-        self.claim.take();
-        Ok(())
+        let process_detail = match &evidence.exit {
+            Ok(exit) if exit.forced => 1,
+            Ok(exit) if !exit.status.success() => 2,
+            Ok(exit) if !exit.clean_pipe => 3,
+            Err(_) => 4,
+            _ => 0,
+        };
+        self.report_detail(
+            VendorStage::WorkerExit,
+            start,
+            evidence.clean_exit(),
+            process_detail,
+        );
+        self.report(VendorStage::Close, start, evidence.cleanup_confirmed());
+
+        // Release ownership only with the exact typed acknowledgment and a
+        // clean, reaped worker. Stop failure still surfaces as an error; never
+        // automatically restart sampling or change target state.
+        settle_close_claim(&mut self.claim, &evidence);
+        if evidence.release_confirmed() {
+            if evidence.cleanup_confirmed() {
+                return Ok(());
+            }
+            let mut error = err(VendorStage::Close, Reason::Failed);
+            if let TransportError::Diagnosed { message, .. } = &mut error {
+                *message = "SEGGER RTT: stop or target-state check failed; probe released. Verify target state before reconnecting.".into();
+            }
+            return Err(correlate(error, self.id));
+        }
+        let mut error = err(VendorStage::Close, Reason::RecoveryRequired);
+        if let TransportError::Diagnosed { message, .. } = &mut error {
+            *message = "SEGGER RTT: probe release not confirmed. Close Janus completely, check probe and target state, then reconnect.".into();
+        }
+        Err(correlate(error, self.id))
     }
 }
 impl Drop for VendorIo {
@@ -670,5 +732,62 @@ pub(super) fn run(
     match close {
         Err(e) => Err(e),
         Ok(()) => result,
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::super::rtt_vendor_process::ProcessExit;
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn only_confirmed_release_and_clean_exit_retire_exact_claim() {
+        for (idx, stopped, released, forced, failed, clean_pipe) in [
+            (0, true, true, false, false, true),
+            (1, false, true, false, false, true),
+            (2, true, false, false, false, true),
+            (3, false, true, true, false, true),
+            (4, false, true, false, true, true),
+            (5, true, true, false, false, false),
+        ] {
+            let probe = ProbeId {
+                vendor: 0x1366,
+                product: 1,
+                serial: Some(format!("synthetic-host-close-{idx}")),
+                interface: Some(1),
+                kind: "J-Link".into(),
+            };
+            let mut claim = Some(Claim::take(&probe).unwrap());
+            assert!(matches!(
+                Claim::take(&probe),
+                Err(TransportError::AlreadyOpen)
+            ));
+            let evidence = CloseEvidence {
+                receipt: Ok(wire::CloseReceipt { stopped, released }),
+                exit: Ok(ProcessExit {
+                    status: ExitStatus::from_raw(if failed { 256 } else { 0 }),
+                    forced,
+                    clean_pipe,
+                }),
+            };
+            settle_close_claim(&mut claim, &evidence);
+            assert!(claim.is_none());
+            match Claim::take(&probe) {
+                Ok(next) => {
+                    assert!(idx < 2);
+                    drop(next);
+                }
+                Err(TransportError::Diagnosed { incident, .. }) => {
+                    assert!(idx >= 2 && incident.reason == Reason::RecoveryRequired);
+                }
+                _ => panic!("unexpected close claim state"),
+            }
+            OPEN.lock().remove(&probe); // exact synthetic key only
+        }
     }
 }

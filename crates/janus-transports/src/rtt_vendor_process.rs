@@ -2,7 +2,7 @@
 //! executable; only a trusted internal caller may construct the complete command.
 //! The worker must not create descendants inheriting these pipe handles. Termination
 //! and joining is scoped to this exact child, not a process name or system service.
-use super::rtt_vendor_contract::{Frame, Opcode, Sequence};
+use super::rtt_vendor_contract::{CloseReceipt, Frame, Opcode, Sequence};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, ExitStatus, Stdio},
@@ -29,6 +29,25 @@ pub struct ProcessExit {
     /// Whether both pipes ended normally with no unread frames. This is not a
     /// hardware-release acknowledgement; only close() can confirm that.
     pub clean_pipe: bool,
+}
+
+/// A matched close receipt and the independently reaped child/IPC evidence.
+pub struct CloseEvidence {
+    pub receipt: io::Result<CloseReceipt>,
+    pub exit: io::Result<ProcessExit>,
+}
+impl CloseEvidence {
+    pub fn clean_exit(&self) -> bool {
+        self.exit
+            .as_ref()
+            .is_ok_and(|e| e.status.success() && !e.forced && e.clean_pipe)
+    }
+    pub fn release_confirmed(&self) -> bool {
+        self.clean_exit() && self.receipt.as_ref().is_ok_and(|r| r.released)
+    }
+    pub fn cleanup_confirmed(&self) -> bool {
+        self.release_confirmed() && self.receipt.as_ref().is_ok_and(|r| r.stopped)
+    }
 }
 
 pub struct WorkerProcess {
@@ -214,16 +233,30 @@ impl WorkerProcess {
         result
     }
 
-    /// Confirm the exact protocol Close acknowledgement AND normal child exit.
-    /// Forced exit or a failure response is not vendor cleanup confirmation.
+    /// Preserve both independent observations even when one fails. A worker
+    /// report alone cannot release the claim without a clean reaped child.
+    pub fn close_with_evidence(
+        &mut self,
+        io_timeout: Duration,
+        exit_grace: Duration,
+    ) -> CloseEvidence {
+        let receipt = self
+            .call(Opcode::Close, Vec::new(), io_timeout)
+            .and_then(|frame| CloseReceipt::decode(&frame.payload).ok_or_else(invalid));
+        let exit = self.finish(exit_grace);
+        CloseEvidence { receipt, exit }
+    }
+
+    /// All-or-nothing cleanup result for test/standalone callers which need both stages.
+    #[allow(dead_code)]
     pub fn close(&mut self, io_timeout: Duration, exit_grace: Duration) -> io::Result<()> {
-        let response = self.call(Opcode::Close, Vec::new(), io_timeout);
-        let exit = self.finish(exit_grace)?;
-        let response = response?;
-        if response.payload != [0] || exit.forced || !exit.status.success() || !exit.clean_pipe {
-            return Err(io::Error::other("RTT worker close unconfirmed"));
+        let evidence = self.close_with_evidence(io_timeout, exit_grace);
+        if evidence.cleanup_confirmed() {
+            return Ok(());
         }
-        Ok(())
+        evidence.exit?;
+        evidence.receipt?;
+        Err(io::Error::other("RTT worker close unconfirmed"))
     }
 
     /// Drop stdin, wait at most grace for the worker to exit voluntarily, then

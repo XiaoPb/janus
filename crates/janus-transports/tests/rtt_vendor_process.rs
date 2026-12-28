@@ -7,7 +7,7 @@ mod rtt_vendor_contract;
 mod rtt_vendor_parent;
 #[path = "../src/rtt_vendor_process.rs"]
 mod rtt_vendor_process;
-use rtt_vendor_contract::{Config, Frame, Opcode, OpenRequest};
+use rtt_vendor_contract::{CloseReceipt, Config, Frame, Opcode, OpenRequest};
 use rtt_vendor_process::WorkerProcess;
 use std::{
     io::{Read, Write},
@@ -15,7 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const HELLO: [u8; 16] = *b"JRTT-MOCK-V5-001";
+const HELLO: [u8; 16] = *b"JRTT-MOCK-V6-001";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -105,10 +105,28 @@ fn peer(mode: &str) {
                         }
                     }
                 }
-                if mode == "close-fail" {
-                    vec![1, 255, 255, 255, 255]
-                } else {
-                    vec![0]
+                match mode {
+                    "close-fail" => vec![1, 255, 255, 255, 255], // unknown legacy failure
+                    "stop-only" | "stop-only-crash" => CloseReceipt {
+                        stopped: false,
+                        released: true,
+                    }
+                    .encode(),
+                    "release-fail" => CloseReceipt {
+                        stopped: true,
+                        released: false,
+                    }
+                    .encode(),
+                    "both-fail" => CloseReceipt {
+                        stopped: false,
+                        released: false,
+                    }
+                    .encode(),
+                    _ => CloseReceipt {
+                        stopped: true,
+                        released: true,
+                    }
+                    .encode(),
                 }
             }
         };
@@ -132,7 +150,10 @@ fn peer(mode: &str) {
         frame.put(&mut output).unwrap();
         output.flush().unwrap();
         if req.opcode == Opcode::Close {
-            if mode == "close-crash" {
+            if matches!(
+                mode,
+                "close-crash" | "stop-only-crash" | "release-fail" | "both-fail"
+            ) {
                 std::process::exit(13);
             }
             if mode == "close-hung" {
@@ -228,6 +249,35 @@ fn normal() {
     );
     let exit = p.finish(IO_TIMEOUT).unwrap();
     assert!(exit.status.success() && !exit.forced && exit.clean_pipe);
+}
+fn independent_close_evidence() {
+    for (mode, expect_release, expect_cleanup) in [
+        ("normal", true, true),
+        ("stop-only", true, false),
+        ("stop-only-crash", false, false),
+        ("release-fail", false, false),
+        ("both-fail", false, false),
+        ("close-fail", false, false),
+        ("close-extra", false, false),
+    ] {
+        let mut p = start(mode).unwrap();
+        let evidence = p.close_with_evidence(IO_TIMEOUT, IO_TIMEOUT);
+        assert_eq!(evidence.release_confirmed(), expect_release, "{mode}");
+        assert_eq!(evidence.cleanup_confirmed(), expect_cleanup, "{mode}");
+        assert!(
+            p.call(Opcode::Close, vec![], IO_TIMEOUT).is_err(),
+            "{mode} retired"
+        );
+        if expect_release {
+            // A separate worker can start and close immediately following an
+            // acknowledged release; no wait/retry or hardware access needed.
+            let mut next = start("normal").unwrap();
+            assert!(
+                next.close_with_evidence(IO_TIMEOUT, IO_TIMEOUT)
+                    .cleanup_confirmed()
+            );
+        }
+    }
 }
 fn failure_modes() {
     assert!(start("bad-hello").is_err());
@@ -325,11 +375,18 @@ fn main() {
                 | "close-hung"
                 | "close-extra"
                 | "close-partial"
+                | "stop-only"
+                | "stop-only-crash"
+                | "release-fail"
+                | "both-fail"
         ));
         peer(mode);
     } else {
         normal();
         failure_modes();
-        println!("13 real mock process scenarios passed (no vendor or hardware)");
+        independent_close_evidence();
+        println!(
+            "17 real mock process scenarios and independent close evidence passed (no vendor or hardware)"
+        );
     }
 }

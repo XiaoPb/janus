@@ -893,3 +893,93 @@ fn v5_open_failure_has_exact_strict_opcode_specific_shape() {
         other.put(Vec::new()).unwrap();
     }
 }
+
+#[test]
+fn worker_reports_stop_failure_separately_when_probe_release_is_confirmed() {
+    // A valid Close reply must distinguish failure to stop RTT from failure to
+    // release the exact probe. No hardware is accessed by this mock.
+    let request = OpenRequest {
+        expected_version: Some(98000),
+        expected_digest: [7; 32],
+        expected_file: [8; 24],
+        explicit: true,
+        vendor: 0x1366,
+        product: 1,
+        interface: Some(2),
+        usb_serial: "123456789".into(),
+        config: config(),
+    };
+    let mut input = worker::HELLO.to_vec();
+    Frame {
+        seq: 1,
+        reply: false,
+        opcode: Opcode::Open,
+        payload: request.encode().unwrap(),
+    }
+    .put(&mut input)
+    .unwrap();
+    Frame {
+        seq: 2,
+        reply: false,
+        opcode: Opcode::Close,
+        payload: vec![],
+    }
+    .put(&mut input)
+    .unwrap();
+    let mut output = vec![];
+    let result = worker::serve(input.as_slice(), &mut output, |_| {
+        Ok(Mock {
+            fail: vec![Stage::StopRtt],
+            ..Default::default()
+        })
+    });
+    let mut replies = &output[16..];
+    let opened = Frame::get(&mut replies).unwrap();
+    assert_eq!(opened.payload[0], 0);
+    let closed = Frame::get(&mut replies).unwrap();
+    assert_eq!(closed.opcode, Opcode::Close);
+    assert!(
+        result.is_ok(),
+        "confirmed probe release must permit a normal worker exit even when RTT stop failed"
+    );
+    assert_eq!(closed.payload, [1, 9, 252, 255, 255]); // -1015: stop only
+}
+
+#[test]
+fn close_receipt_records_both_results_and_caches_exactly_once() {
+    for (stopped, released) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut m = Mock {
+            fail: [
+                (!stopped).then_some(Stage::StopRtt),
+                (!released).then_some(Stage::CloseProbe),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            ..Default::default()
+        };
+        let mut session = open(&mut m, &config(), evidence()).unwrap();
+        let receipt = session.close_receipt();
+        assert_eq!((receipt.stopped, receipt.released), (stopped, released));
+        assert_eq!(
+            contract::CloseReceipt::decode(&receipt.encode()),
+            Some(receipt)
+        );
+        assert_eq!(session.close_receipt(), receipt);
+        assert_eq!(session.close(), receipt.result());
+        drop(session);
+        assert_eq!(m.calls.iter().filter(|s| **s == Stage::StopRtt).count(), 1);
+        assert_eq!(
+            m.calls.iter().filter(|s| **s == Stage::CloseProbe).count(),
+            1
+        );
+    }
+    for payload in [
+        vec![],
+        vec![0, 0],
+        vec![1, 255, 255, 255, 255],
+        vec![1, 9, 252, 255, 255, 0],
+    ] {
+        assert!(contract::CloseReceipt::decode(&payload).is_none());
+    }
+}
