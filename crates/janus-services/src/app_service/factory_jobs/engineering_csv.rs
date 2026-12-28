@@ -3,6 +3,7 @@
 use super::FactoryTask;
 use crate::factory::{
     Item, Threshold,
+    archive::{ArchiveError, ArchivedReport, Provenance, ReportSource},
     profile::{Chip, Pathway},
 };
 use serde::Deserialize;
@@ -165,6 +166,10 @@ impl FactoryTask {
     /// Does not open files or consult the live task. None indicates incompatible
     /// input or exceeded CSV limits. Conversion cannot authenticate a snapshot.
     pub fn engineering_csv(report: &[u8]) -> Option<Vec<u8>> {
+        Self::validated_csv(report).map(|(_, bytes)| bytes)
+    }
+
+    fn validated_csv(report: &[u8]) -> Option<(Report, Vec<u8>)> {
         if report.len() > crate::MAX_PLOT_CSV_BYTES {
             return None;
         }
@@ -317,7 +322,174 @@ impl FactoryTask {
                 }
             }
         }
-        Some(csv.into_bytes())
+        Some((report, csv.into_bytes()))
+    }
+}
+
+pub(super) struct DailyCsv {
+    name: String,
+    day: String,
+    project: String,
+    source: ReportSource,
+    origin: Provenance,
+    csv: String,
+}
+
+fn day(record: &ArchivedReport) -> Option<String> {
+    janus_core::time::system_zoned_unix_ms(record.summary().started_unix_ms)
+        .map(|time| time.date().to_string())
+}
+
+fn base_width(source: ReportSource) -> usize {
+    match source {
+        ReportSource::Mpt => 4,
+        ReportSource::RpcMcu => 20,
+    }
+}
+
+fn projection(record: &ArchivedReport) -> Result<Report, ArchiveError> {
+    FactoryTask::validated_csv(record.report())
+        .map(|(report, _)| report)
+        .ok_or(ArchiveError::InvalidReport)
+}
+
+impl DailyCsv {
+    pub(super) fn new(selected: &ArchivedReport) -> Result<Self, ArchiveError> {
+        let report = projection(selected)?;
+        let summary = selected.summary();
+        let day = day(selected).ok_or(ArchiveError::InvalidReport)?;
+        let project = report.profile.project;
+        let chip = match summary.source {
+            ReportSource::Mpt => "gh3220",
+            ReportSource::RpcMcu => "gh3036",
+        };
+        let suffix = match summary.provenance {
+            Provenance::Simulator => "_simulator",
+            Provenance::EngineeringUnverified => "",
+        };
+        if project.len() > 160
+            || project
+                .chars()
+                .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+        {
+            return Err(ArchiveError::UnsafePath);
+        }
+        let name = format!("factory_{chip}_{project}_{day}{suffix}.csv");
+        let mut csv = String::from(
+            "\u{feff}timestamp,datetime,overall_result,error_code,device_info,chip_init_status,compute_mode,uuid",
+        );
+        let base_width = base_width(summary.source);
+        for i in 0..base_width {
+            write!(csv, ",base_noise_{i}").unwrap();
+        }
+        for i in 0..32 {
+            write!(csv, ",ppg_noise_{i},lpctr_{i},lplctr_{i}").unwrap();
+        }
+        csv.push_str(",mpt_counts,mpt_error,mpt_sampling_ms,archive_id,source,project,version,config_sha256,recovery,cleanup_error\r\n");
+        Ok(Self {
+            name,
+            day,
+            project,
+            source: summary.source,
+            origin: summary.provenance,
+            csv,
+        })
+    }
+
+    pub(super) fn push(&mut self, record: &ArchivedReport) -> Result<(), ArchiveError> {
+        let report = projection(record)?;
+        let summary = record.summary();
+        if summary.source != self.source
+            || summary.provenance != self.origin
+            || report.profile.project != self.project
+            || day(record).ok_or(ArchiveError::InvalidReport)? != self.day
+        {
+            return Ok(());
+        }
+        let time = janus_core::time::system_zoned_unix_ms(summary.started_unix_ms)
+            .ok_or(ArchiveError::InvalidReport)?;
+        let words = |item| {
+            report
+                .rows
+                .iter()
+                .find(|r| r.item == item && r.fault.as_deref() != Some("invalid_reply"))
+                .map_or(&[][..], |r| r.words.as_slice())
+        };
+        let value = |item, index: usize| {
+            words(item)
+                .get(index)
+                .map(u16::to_string)
+                .unwrap_or_default()
+        };
+        let uid = words(Item::ChipUid)
+            .iter()
+            .map(|w| format!("{w:04X}"))
+            .collect::<String>();
+        let status = if report.fault.is_some()
+            || report.cleanup_error.is_some()
+            || report.recovery != "confirmed"
+        {
+            "ENGINEERING_FAULT"
+        } else {
+            "ENGINEERING_COMPLETE"
+        };
+        let origin = match self.origin {
+            Provenance::Simulator => "simulator",
+            Provenance::EngineeringUnverified => "engineering_unverified",
+        };
+        let fault = report.fault.as_deref().unwrap_or_default();
+        let datetime = time.strftime("%Y-%m-%d %H:%M:%S%.3f %:z");
+        write!(
+            self.csv,
+            "{},{datetime},{status},{fault},{origin},{},mcu,{uid}",
+            summary.started_unix_ms,
+            value(Item::ChipInit, 0)
+        )
+        .unwrap();
+        let base_width = base_width(self.source);
+        for i in 0..base_width {
+            write!(self.csv, ",{}", value(Item::BaseNoise, i)).unwrap();
+        }
+        for i in 0..32 {
+            for item in [Item::PpgNoise, Item::Lpctr, Item::Lplctr] {
+                write!(self.csv, ",{}", value(item, i)).unwrap();
+            }
+        }
+        let counts = report
+            .rows
+            .iter()
+            .map(|r| format!("{}={}", describe(r.item).0, r.words.len()))
+            .collect::<Vec<_>>()
+            .join(";");
+        let error = match fault {
+            "threshold" | "initialization" | "empty_uid" | "cancelled" => "",
+            _ => fault,
+        };
+        let (counts, error) = if self.source == ReportSource::Mpt {
+            (counts.as_str(), error)
+        } else {
+            ("", "")
+        };
+        write!(
+            self.csv,
+            ",{counts},{error},,{},{},{},{},{},{},{}\r\n",
+            summary.key.id(),
+            report.source,
+            text(&self.project).ok_or(ArchiveError::InvalidReport)?,
+            text(&report.profile.version).ok_or(ArchiveError::InvalidReport)?,
+            report.profile.sha256,
+            report.recovery,
+            report.cleanup_error.as_deref().unwrap_or_default()
+        )
+        .unwrap();
+        if self.csv.len() > crate::MAX_PLOT_CSV_BYTES {
+            return Err(ArchiveError::TooLarge);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> (String, Vec<u8>) {
+        (self.name, self.csv.into_bytes())
     }
 }
 
@@ -559,6 +731,122 @@ tests:
         for prefix in ["-", " +", "\u{feff}=", "\u{200b}@", "＝"] {
             assert!(text(prefix).unwrap().starts_with('\''));
         }
+    }
+    #[test]
+    fn rpc_daily_preserves_twenty_words_and_omits_mpt_metadata() {
+        use crate::factory::archive::ArchiveInstance;
+        let mut data: serde_json::Value = serde_json::from_slice(&rpc_report(&[1; 16])).unwrap();
+        let mut step = data["profile"]["steps"][0].clone();
+        step["item"] = "base_noise".into();
+        step["mode"] = 4.into();
+        let threshold = step["thresholds"][0].clone();
+        step["thresholds"] = serde_json::json!(vec![threshold.clone(); 20]);
+        data["profile"]["steps"].as_array_mut().unwrap().push(step);
+        data["downloads"] = serde_json::json!([{
+            "item":"base_noise","sha256":"a".repeat(64),"count":1
+        }]);
+        data["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "item":"base_noise", "words":(0..20).collect::<Vec<_>>(),
+                "channels":(0..20).map(|i| serde_json::json!({
+                    "index":i, "value":i, "passed":true, "threshold":threshold
+                })).collect::<Vec<_>>(),
+                "elapsed_ms":250,"retried":false,"fault":null
+            }));
+        let record = ArchivedReport::new(
+            ArchiveInstance::new().unwrap(),
+            Provenance::EngineeringUnverified,
+            &serde_json::to_vec(&data).unwrap(),
+        )
+        .unwrap();
+        let mut daily = DailyCsv::new(&record).unwrap();
+        daily.push(&record).unwrap();
+        let (name, bytes) = daily.finish();
+        assert!(name.starts_with("factory_gh3036_bench_"));
+        let data = String::from_utf8(bytes).unwrap();
+        let mut lines = data.lines();
+        let header = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        let row = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(row.len(), header.len());
+        assert_eq!(
+            row[header.iter().position(|s| *s == "base_noise_19").unwrap()],
+            "19"
+        );
+        assert_eq!(
+            row[header.iter().position(|s| *s == "mpt_counts").unwrap()],
+            ""
+        );
+        assert_eq!(
+            row[header.iter().position(|s| *s == "uuid").unwrap()],
+            "0001".repeat(16)
+        );
+    }
+    #[test]
+    fn daily_projection_preserves_width_and_rotates_by_day_project_and_origin() {
+        use crate::factory::archive::{ArchiveInstance, ArchivedReport, Provenance};
+        let instance = ArchiveInstance::new().unwrap();
+        let record = |run_id: u64, time: u64, project: &str, origin| {
+            let mut data: serde_json::Value = serde_json::from_slice(&mpt_report()).unwrap();
+            data["run_id"] = run_id.into();
+            data["started_unix_ms"] = time.into();
+            data["profile"]["project"] = project.into();
+            let row = data["rows"][2].clone();
+            let mut wide = row.clone();
+            wide["item"] = "ppg_noise".into();
+            wide["words"] = serde_json::json!((0..24).collect::<Vec<_>>());
+            let threshold = data["profile"]["steps"][3]["thresholds"][0].clone();
+            wide["channels"] = serde_json::json!(
+                (0..24)
+                    .map(|i| serde_json::json!({
+                        "index":i,"value":i,"passed":true,"threshold":threshold
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            data["rows"].as_array_mut().unwrap().push(wide);
+            ArchivedReport::new(instance, origin, &serde_json::to_vec(&data).unwrap()).unwrap()
+        };
+        let time = 1_767_225_600_000;
+        let first = record(1, time, "bench", Provenance::Simulator);
+        let mut daily = DailyCsv::new(&first).unwrap();
+        daily.push(&first).unwrap();
+        for other in [
+            record(2, time + 86_400_000, "bench", Provenance::Simulator),
+            record(3, time, "other", Provenance::Simulator),
+            record(4, time, "bench", Provenance::EngineeringUnverified),
+            record(5, time + 1, "bench", Provenance::Simulator),
+        ] {
+            daily.push(&other).unwrap();
+        }
+        let (name, bytes) = daily.finish();
+        assert!(name.starts_with("factory_gh3220_bench_"));
+        let data = String::from_utf8(bytes).unwrap();
+        let lines = data.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        let header = lines[0].split(',').collect::<Vec<_>>();
+        let row = lines[1].split(',').collect::<Vec<_>>();
+        assert_eq!(header.len(), row.len());
+        let field = |name: &str| row[header.iter().position(|v| *v == name).unwrap()];
+        assert_eq!(field("ppg_noise_0"), "0");
+        assert_eq!(field("ppg_noise_23"), "23");
+        assert_eq!(field("ppg_noise_24"), "");
+        assert_eq!(field("ppg_noise_31"), "");
+        assert_eq!(
+            field("mpt_counts"),
+            "chip_init=1;chip_uid=16;base_noise=4;ppg_noise=24"
+        );
+        assert_eq!(field("mpt_error"), "");
+        assert_eq!(field("mpt_sampling_ms"), "");
+        assert_eq!(field("overall_result"), "ENGINEERING_FAULT");
+        assert!(
+            lines[2].contains(
+                &record(5, time + 1, "bench", Provenance::Simulator)
+                    .summary()
+                    .key
+                    .id()
+            )
+        );
     }
     #[test]
     fn bad_schema_layout_and_oversized_snapshots_are_never_exported() {

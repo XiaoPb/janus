@@ -67,8 +67,12 @@ pub struct ArchiveKey {
 }
 
 impl ArchiveKey {
+    pub fn id(self) -> String {
+        format!("{}-{:016x}", hex(&self.instance.0), self.run_id)
+    }
+
     fn filename(self) -> String {
-        format!("run-{}-{:016x}.json", hex(&self.instance.0), self.run_id)
+        format!("run-{}.json", self.id())
     }
 }
 
@@ -280,6 +284,17 @@ fn reparse(meta: &fs::Metadata) -> bool {
 
 impl Archive {
     pub fn open(directory: &Path) -> Result<Self, ArchiveError> {
+        if !directory.is_absolute() {
+            return Err(ArchiveError::UnsafePath);
+        }
+        #[cfg(windows)]
+        if !matches!(
+            directory.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+        ) {
+            return Err(ArchiveError::UnsafePath);
+        }
         let metadata = fs::symlink_metadata(directory)?;
         if !metadata.is_dir() || reparse(&metadata) {
             return Err(ArchiveError::UnsafePath);
@@ -369,6 +384,67 @@ impl Archive {
         Ok(outcome)
     }
 
+    /// Synchronize a complete, regenerated daily projection in the selected
+    /// private directory. Never change an existing header or row. A crashed
+    /// partial write fails closed and can be exported to a different file.
+    pub fn append_daily(&self, name: &str, csv: &[u8]) -> Result<(), ArchiveError> {
+        self.check_directory()?;
+        if !name.starts_with("factory_")
+            || !name.ends_with(".csv")
+            || name
+                .chars()
+                .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+        {
+            return Err(ArchiveError::UnsafePath);
+        }
+        if !csv.ends_with(b"\r\n") || csv.len() > 8 * 1024 * 1024 {
+            return Err(ArchiveError::InvalidReport);
+        }
+        let path = self.directory.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !reparse(&meta) => {}
+            Ok(_) => return Err(ArchiveError::UnsafePath),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut temp = tempfile::NamedTempFile::new_in(&self.directory)?;
+                temp.write_all(csv)?;
+                temp.as_file().sync_all()?;
+                match temp.persist_noclobber(&path) {
+                    Ok(_) => {
+                        #[cfg(unix)]
+                        File::open(&self.directory)?.sync_all()?;
+                        return Ok(());
+                    }
+                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&path)?;
+                        if !meta.is_file() || reparse(&meta) {
+                            return Err(ArchiveError::UnsafePath);
+                        }
+                    }
+                    Err(e) => return Err(e.error.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        let mut existing = Vec::new();
+        (&mut file)
+            .take(csv.len() as u64 + 1)
+            .read_to_end(&mut existing)?;
+        if !existing.ends_with(b"\r\n") || !csv.starts_with(&existing) {
+            return Err(ArchiveError::Conflict);
+        }
+        if let Err(error) = file
+            .write_all(&csv[existing.len()..])
+            .and_then(|_| file.sync_all())
+        {
+            file.set_len(existing.len() as u64)?;
+            file.sync_all()?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Explicit bounded scan; validates each managed record before returning
     /// summary metadata. Temporary files and unrelated files are never read.
     /// Malformed managed entries are reported, not silently hidden.
@@ -395,6 +471,38 @@ impl Archive {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn daily_publication_checks_prefix_lock_and_partial_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let name = "factory_gh3220_bench_2026-12-28.csv";
+        let path = dir.path().join(name);
+        let first = b"header\r\nfirst\r\n";
+        let second = b"header\r\nfirst\r\nsecond\r\n";
+        assert!(archive.append_daily("../outside.csv", first).is_err());
+        archive.append_daily(name, first).unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        locked.try_lock().unwrap();
+        assert!(archive.append_daily(name, second).is_err());
+        drop(locked);
+        archive.append_daily(name, second).unwrap();
+        archive.append_daily(name, second).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), second);
+        for bad in [
+            b"header\r\nfirst\r\nsec".as_slice(),
+            b"header\r\nwrong\r\n",
+            b"other\r\n",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(archive.append_daily(name, second).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+    }
 
     fn instance(n: u8) -> ArchiveInstance {
         ArchiveInstance([n; 16])
