@@ -183,7 +183,10 @@ pub fn preview_gh_rpc(
             }
             (c::FMT_GH3X_REGS_LIST_WRITE_CMD, raw)
         }
-        Version { kind } if matches!(kind, 1 | 3..=10) && spec.options.contains(&kind) => {
+        // ComBridge GH3036 version catalog: algorithm versions 32 through 36.
+        Version { kind }
+            if matches!(kind, 1 | 3..=10 | 32..=36) && spec.options.contains(&kind) =>
+        {
             (c::FMT_GH3X_GET_VERSION, vec![kind])
         }
         LinkStatus { kind: 0 } => (c::FMT_GET_CHIP_LINK_STATUS, vec![0]),
@@ -388,6 +391,88 @@ mod tests {
         );
         check(WorkMode { mode: 2 }, &[0x59, 2], Some(7));
     }
+    #[test]
+    fn algorithm_version_queries_share_the_bounded_version_contract() {
+        let profile = builtin("gh-rpc").unwrap();
+        let schema = crate::command_schema::builtin("gh-rpc").unwrap();
+        let options = &schema
+            .pages
+            .iter()
+            .flat_map(|p| &p.rows)
+            .find(|r| r.id == "version")
+            .unwrap()
+            .controls
+            .iter()
+            .find(|c| c.id == "kind")
+            .unwrap()
+            .options;
+        let key = c::KEY_GH3X_GET_VERSION;
+        // Exercise malformed envelopes at the matcher boundary even if the
+        // production stream decoder would discard them earlier.
+        let raw = |key: &str, params: &[u8]| {
+            BinaryMessage::Rpc(RpcFrame::command(key.as_bytes(), None, None, params).unwrap())
+        };
+        for kind in 32..=36 {
+            let typed = check(Version { kind }, &[0x59, kind], None);
+            assert!(options.iter().any(|o| o.value == u32::from(kind)));
+            let secure = preview(&profile, "gh3036.version", Some(kind), 7).unwrap();
+            let frame = crate::rpc::RpcDecoder::default()
+                .feed(&secure.bytes)
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.params, [0x59, kind]);
+            assert_eq!(frame.invoke, Some(7));
+            assert_eq!(
+                typed
+                    .matches(&incoming(key, &[0x5d, 2, b'A', b'1']))
+                    .unwrap()
+                    .value,
+                b"A1"
+            );
+            assert_eq!(
+                secure
+                    .matcher
+                    .matches(&incoming(key, &[25, 2, 25, 7, 0x5d, 2, b'A', b'1']))
+                    .unwrap()
+                    .value,
+                b"A1"
+            );
+            for payload in [&[][..], &[0x5d, 0][..], &[0x5d, 2, b'A'][..]] {
+                assert!(typed.matches(&raw(key, payload)).is_none());
+                let secure_payload = [&[25, 2, 25, 7][..], payload].concat();
+                assert!(secure.matcher.matches(&raw(key, &secure_payload)).is_none());
+            }
+            let maximum = [&[0x5d, 150][..], &[b'X'; 150]].concat();
+            assert_eq!(
+                typed.matches(&raw(key, &maximum)).unwrap().value,
+                [b'X'; 150]
+            );
+            let secure_payload = [&[25, 2, 25, 7][..], &maximum].concat();
+            assert_eq!(
+                secure
+                    .matcher
+                    .matches(&raw(key, &secure_payload))
+                    .unwrap()
+                    .value,
+                [b'X'; 150]
+            );
+            let oversized = [&[0x5d, 151][..], &[b'X'; 151]].concat();
+            assert!(typed.matches(&raw(key, &oversized)).is_none());
+            let secure_payload = [&[25, 2, 25, 7][..], &oversized].concat();
+            assert!(secure.matcher.matches(&raw(key, &secure_payload)).is_none());
+            assert!(
+                typed
+                    .matches(&raw(c::KEY_F_GET_MODE, &[0x5d, 1, b'A']))
+                    .is_none()
+            );
+        }
+        for kind in [0, 2, 11, 31, 37, 255] {
+            assert!(preview_gh_rpc(&profile, &Version { kind }, 7).is_err());
+            assert!(preview(&profile, "gh3036.version", Some(kind), 7).is_err());
+        }
+    }
+
     #[test]
     fn call_replies_are_strict_arrays() {
         let v = check(Version { kind: 1 }, &[0x59, 1], None);

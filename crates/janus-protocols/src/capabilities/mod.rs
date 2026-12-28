@@ -114,7 +114,7 @@ pub(crate) fn catalog(chip: Chip) -> Vec<CommandSpec> {
                 "GH3X_GetVersion",
                 "Query",
                 None,
-                &[1, 3, 4, 5, 6, 7, 8, 9, 10],
+                &[1, 3, 4, 5, 6, 7, 8, 9, 10, 32, 33, 34, 35, 36],
             );
             add("reg_read", "GH3X_RegsReadCmd", "Register", idle, &[]);
             for (id, key, group) in [
@@ -270,7 +270,8 @@ impl ReplyMatcher {
                 else {
                     return None;
                 };
-                if bytes.is_empty() {
+                // The original GH3036 firmware wrapper uses a 150-byte buffer.
+                if !(1..=150).contains(&bytes.len()) {
                     return None;
                 }
                 bytes.iter().map(|&b| b as u8).collect()

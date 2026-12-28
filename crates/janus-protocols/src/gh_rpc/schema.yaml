@@ -23,18 +23,15 @@ pages:
               {value: 7, label: "驱动", label_en: "Driver"},
               {value: 8, label: "芯片", label_en: "Chip"},
               {value: 9, label: "蓝牙", label_en: "BLE"},
-              {value: 10, label: "演示程序", label_en: "Demo"}
+              {value: 10, label: "演示程序", label_en: "Demo"},
+              {value: 32, label: "心率算法", label_en: "HR algorithm"},
+              {value: 33, label: "心率变异性算法", label_en: "HRV algorithm"},
+              {value: 34, label: "血氧算法", label_en: "SpO₂ algorithm"},
+              {value: 35, label: "ADT 算法", label_en: "ADT algorithm"},
+              {value: 36, label: "NADT 算法", label_en: "NADT algorithm"}
             ]}
           - {id: "version_value", widget: "read_only", label: "返回版本", label_en: "Version reply", bind: "version", format: "bytes", source: {offset: 0, encoding: utf8_or_hex}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
-      - id: "algorithm_versions"
-        label: "算法版本"
-        label_en: "Algorithm versions"
-        state: "unavailable"
-        note: "算法版本类型尚未开放预览。"
-        note_en: "Algorithm version types are not available for preview."
-        controls:
-          - {id: "algorithms", widget: "read_only", label: "32 HR · 33 HRV · 34 SpO₂ · 35 ADT · 36 NADT", label_en: "32 HR · 33 HRV · 34 SpO₂ · 35 ADT · 36 NADT", bind: "algorithms", format: "text"}
       - id: "chip_ctrl"
         label: "芯片控制"
         label_en: "Chip control"
