@@ -11,6 +11,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 
+mod archive;
 mod engineering_csv;
 
 /// A bounded, process-local summary of a terminal engineering run. Deliberately
@@ -94,6 +95,7 @@ impl Job {
 #[derive(Default)]
 pub(super) struct Jobs {
     serial: u64,
+    archive_instance: Option<crate::factory::archive::ArchiveInstance>,
     active: HashMap<SessionKey, Job>,
     completed: VecDeque<Job>,
 }
