@@ -1,4 +1,4 @@
-//! GH3036 MCU-only factory sequence. Time and typed submission are supplied by
+//! GH3036 MCU and explicitly requested App factory sequence. Time and typed submission are supplied by
 //! the owner of the AppService reservation. A missing result never authorizes App writes.
 use crate::{
     GhRpcCommand as Cmd, TypedPhase, TypedStatus,
@@ -10,6 +10,7 @@ use crate::{
     factory_mpt::{Fault, Owner, Recovery, Row},
 };
 
+mod app;
 const RPC_GAP_MS: u64 = 100;
 const RPC_TIMEOUT_MS: u64 = 2_000;
 const ENVIRONMENT_MS: u64 = 120_000;
@@ -20,6 +21,9 @@ const TEST1: u32 = 0x40;
 pub enum Phase {
     Enter,
     StopAll,
+    Identity,
+    Collect,
+    Evaluate,
     Set,
     Begin,
     List,
@@ -51,6 +55,7 @@ struct Pending {
 
 #[derive(Debug)]
 pub struct Run {
+    app: Option<app::App>,
     owner: Owner,
     profile: Profile,
     downloads: Vec<Download>,
@@ -74,6 +79,9 @@ impl Run {
     /// Take a bounded, immutable copy of the tables read during preflight.
     /// No directory lookups or implicit fallback to another chip during execution.
     pub fn new(owner: Owner, yaml: &[u8], tables: &[Table]) -> Result<Self, String> {
+        Self::build(owner, yaml, tables, false)
+    }
+    fn build(owner: Owner, yaml: &[u8], tables: &[Table], app: bool) -> Result<Self, String> {
         let profile = Profile::parse(yaml, Chip::Gh3036)?;
         if owner.binding.protocol.id != "gh-rpc"
             || owner.binding.device_id != owner.session.session_id
@@ -85,7 +93,7 @@ impl Run {
         }
         let mut downloads = vec![];
         for (step, table) in profile.steps.iter().skip(2).zip(tables) {
-            if step.thresholds.len() > 20 {
+            if !app && step.thresholds.len() > 20 {
                 return Err(format!("{:?} exceeds the FG limit of 20 words", step.item));
             }
             let config = table
@@ -109,6 +117,7 @@ impl Run {
             });
         }
         Ok(Self {
+            app: app.then(app::App::default),
             owner,
             profile,
             downloads,
@@ -131,6 +140,15 @@ impl Run {
     }
     /// Secure SEND IDs needed through normal cleanup. FG is a CALL without an invoke.
     pub fn required_invokes(&self) -> usize {
+        if self.is_app() {
+            // M2, S0, probe write, four (select, enable, trigger, restore), S0, M0.
+            return 21
+                + self
+                    .downloads
+                    .iter()
+                    .map(|d| 4 + d.batches.len())
+                    .sum::<usize>();
+        }
         // M2, S0, FS1, FS2, S0, M0. Additional items need FS, D0, L*, D1 and two S.
         6 + self
             .downloads
@@ -144,10 +162,10 @@ impl Run {
     pub fn ui_phase(&self) -> crate::factory_mpt::Phase {
         use crate::factory_mpt::Phase as Ui;
         match self.phase {
-            Phase::Enter | Phase::StopAll => Ui::Enter,
+            Phase::Enter | Phase::StopAll | Phase::Identity => Ui::Enter,
             Phase::Set | Phase::Begin | Phase::List | Phase::End | Phase::Start => Ui::Start,
-            Phase::Stop => Ui::Status,
-            Phase::Result => Ui::Result,
+            Phase::Collect | Phase::Stop => Ui::Status,
+            Phase::Evaluate | Phase::Result => Ui::Result,
             Phase::Environment => Ui::Environment,
             Phase::Cleanup => Ui::Stop,
             Phase::Exit => Ui::Exit,
@@ -177,14 +195,18 @@ impl Run {
         if self.phase != Phase::Finished {
             return None;
         }
-        serde_json::to_vec_pretty(&serde_json::json!({
+        let mut report = serde_json::json!({
             "schema":1, "source":"engineering_rpc_mcu","run_id":self.owner.run_id,
             "started_unix_ms":self.started_unix_ms,"elapsed_ms":self.now,
             "profile":self.profile,"downloads":self.downloads,"rows":self.rows,
             "fault":self.fault(),"failed_phase":self.failed_phase,"recovery":self.recovery,
             "cleanup_error":self.cleanup_error,"last_rejection":self.last_rejection
-        }))
-        .ok()
+        });
+        if self.is_app() {
+            report["source"] = "engineering_rpc_app".into();
+            report["measurements"] = serde_json::to_value(self.app_measurements()).ok()?;
+        }
+        serde_json::to_vec_pretty(&report).ok()
     }
     fn advance(&mut self, owner: &Owner, now: u64) -> bool {
         if owner != &self.owner || now < self.now || self.phase == Phase::Finished {
@@ -236,7 +258,11 @@ impl Run {
         if self.phase != Phase::Environment {
             return false;
         }
-        self.phase = Phase::Set;
+        self.phase = if self.is_app() {
+            Phase::Begin
+        } else {
+            Phase::Set
+        };
         true
     }
     pub fn cancel(&mut self, owner: &Owner, now: u64) {
@@ -259,7 +285,11 @@ impl Run {
             Phase::Enter => self.phase = Phase::Finished,
             // D0 opened a transaction. Never submit D1 to commit a partial table.
             Phase::List | Phase::End => self.uncertain(Fault::Transport),
-            Phase::Stop => self.wait_until = self.now,
+            Phase::Identity => self.abort_identity(Fault::Cancelled),
+            Phase::Collect | Phase::Stop => {
+                self.phase = Phase::Stop;
+                self.wait_until = self.now
+            }
             Phase::Finished | Phase::Cleanup | Phase::Exit => {}
             _ => self.phase = Phase::Cleanup,
         }
@@ -272,7 +302,11 @@ impl Run {
         if self.pending.is_some() || now < self.next_command {
             return;
         }
+        if self.phase == Phase::Identity && self.app.as_ref().unwrap().poll_expired(now) {
+            self.abort_identity(Fault::IdleTimeout);
+        }
         let cmd = match self.phase {
+            Phase::Identity => self.app.as_ref().unwrap().command(),
             Phase::Enter => Cmd::WorkMode { mode: 2 },
             Phase::StopAll | Phase::Cleanup => Cmd::StopAll,
             Phase::Set => Cmd::FactorySet {
@@ -306,7 +340,7 @@ impl Run {
             }
             return;
         };
-        if self.phase == Phase::Set {
+        if self.phase == Phase::Set || self.is_app() && self.phase == Phase::Begin {
             self.item_start = now
         }
         self.pending = Some(Pending {
@@ -336,7 +370,9 @@ impl Run {
             self.last_rejection = status.value.clone();
             // A rejected FS did not open a register transaction or start TEST1.
             // Download errors quarantine the stream at the transaction layer.
-            if self.phase == Phase::Set {
+            if self.phase == Phase::Identity && !self.app.as_ref().unwrap().restoring() {
+                self.abort_identity(Fault::Rejected)
+            } else if self.phase == Phase::Set {
                 self.cleanup(Fault::Rejected)
             } else {
                 self.uncertain(Fault::Rejected)
@@ -351,7 +387,7 @@ impl Run {
             self.uncertain(Fault::InvalidReply);
             return;
         };
-        if self.phase != Phase::Result && !data.is_empty() {
+        if !matches!(self.phase, Phase::Result | Phase::Identity) && !data.is_empty() {
             self.uncertain(Fault::InvalidReply);
             return;
         }
@@ -360,6 +396,11 @@ impl Run {
                 self.recovery = Recovery::Required;
                 self.phase = Phase::StopAll
             }
+            Phase::StopAll if self.is_app() => {
+                self.item_start = now;
+                self.phase = Phase::Identity
+            }
+            Phase::Identity => self.identity_reply(data),
             Phase::StopAll => self.phase = Phase::Set,
             Phase::Set if self.index < 2 => {
                 self.phase = Phase::Result;
@@ -377,6 +418,15 @@ impl Run {
                 }
             }
             Phase::End => self.phase = Phase::Start,
+            Phase::Start if self.is_app() => {
+                self.phase = Phase::Collect;
+                self.wait_until = now.saturating_add(u64::from(
+                    self.profile.steps[self.index]
+                        .compute
+                        .timeout_ms
+                        .unwrap_or(10000),
+                ));
+            }
             Phase::Start => {
                 self.phase = Phase::Stop;
                 self.wait_until = now.saturating_add(u64::from(
@@ -386,6 +436,7 @@ impl Run {
                         .unwrap_or(3000),
                 ));
             }
+            Phase::Stop if self.is_app() => self.phase = Phase::Evaluate,
             Phase::Stop => {
                 self.phase = Phase::Result;
                 self.wait_until = now.saturating_add(1000);
@@ -452,6 +503,9 @@ impl Run {
             fault,
             elapsed_ms: self.now.saturating_sub(self.item_start),
         });
+        self.next_step(fault)
+    }
+    fn next_step(&mut self, fault: Option<Fault>) {
         if let Some(f) = fault
             && (f != Fault::Threshold || self.profile.fail_action == FailAction::Stop)
         {
@@ -465,6 +519,7 @@ impl Run {
                 self.wait_until = self.now.saturating_add(ENVIRONMENT_MS);
                 Phase::Environment
             }
+            Some(_) if self.is_app() && self.index >= 2 => Phase::Begin,
             Some(_) => Phase::Set,
         };
     }

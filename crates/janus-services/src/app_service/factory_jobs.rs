@@ -128,7 +128,7 @@ impl AppService {
         binding: StreamBinding,
         yaml: &[u8],
     ) -> Result<Owner, Error> {
-        self.reserve_factory(binding, yaml, None)
+        self.reserve_factory(binding, yaml, None, false)
     }
     pub fn start_factory_rpc(
         &mut self,
@@ -136,13 +136,23 @@ impl AppService {
         yaml: &[u8],
         tables: &[Table],
     ) -> Result<Owner, Error> {
-        self.reserve_factory(binding, yaml, Some(tables))
+        self.reserve_factory(binding, yaml, Some(tables), false)
+    }
+    /// Explicit, operator-confirmed GH3036 App branch. MCU errors never enter this path.
+    pub fn start_factory_rpc_app(
+        &mut self,
+        binding: StreamBinding,
+        yaml: &[u8],
+        tables: &[Table],
+    ) -> Result<Owner, Error> {
+        self.reserve_factory(binding, yaml, Some(tables), true)
     }
     fn reserve_factory(
         &mut self,
         binding: StreamBinding,
         yaml: &[u8],
         rpc: Option<&[Table]>,
+        app_mode: bool,
     ) -> Result<Owner, Error> {
         let busy = || Error::Operation("factory session unavailable".into());
         let session = self.session_key(binding.device_id).ok_or_else(busy)?;
@@ -169,19 +179,36 @@ impl AppService {
         };
         self.require_idle_csv(binding.device_id)?;
         let run = if let Some(tables) = rpc {
-            let run = factory_rpc::Run::new(owner.clone(), yaml, tables)
-                .map_err(Error::InvalidConfiguration)?;
+            let run = if app_mode {
+                factory_rpc::Run::new_app(owner.clone(), yaml, tables)
+            } else {
+                factory_rpc::Run::new(owner.clone(), yaml, tables)
+            }
+            .map_err(Error::InvalidConfiguration)?;
             let profile = self.bound_profile(binding)?;
             // Validate the whole command set and invoke budget before M2, even
             // on a custom binding that omits later capabilities.
             use crate::GhRpcCommand::*;
-            for cmd in [
-                WorkMode { mode: 2 },
-                StopAll,
-                FactorySet { mode: 1 },
-                FactoryGet { mode: 1 },
-                WorkMode { mode: 0 },
-            ] {
+            let mut commands = vec![WorkMode { mode: 2 }, StopAll, WorkMode { mode: 0 }];
+            if app_mode {
+                commands.extend([
+                    LinkStatus { kind: 0 },
+                    RegRead {
+                        addr: 0x20,
+                        count: 1,
+                    },
+                    RegRead {
+                        addr: 0x59e,
+                        count: 4,
+                    },
+                    RegWrite {
+                        regs: vec![(0x20, 0x2919)],
+                    },
+                ]);
+            } else {
+                commands.extend([FactorySet { mode: 1 }, FactoryGet { mode: 1 }]);
+            }
+            for cmd in commands {
                 janus_protocols::capabilities::preview_gh_rpc(&profile, &cmd, 1)
                     .map_err(Error::InvalidConfiguration)?;
             }
@@ -282,7 +309,11 @@ impl AppService {
                         run.cleanup_error(),
                     ),
                     FactoryTask::Rpc(run) => (
-                        "engineering_rpc_mcu",
+                        if run.is_app() {
+                            "engineering_rpc_app"
+                        } else {
+                            "engineering_rpc_mcu"
+                        },
                         run.profile().steps.len(),
                         run.cleanup_error(),
                     ),
@@ -373,15 +404,50 @@ impl AppService {
                         if let Some(status) = status {
                             run.observe(owner, now, &status)
                         }
+                        use factory_rpc::Phase as Rpc;
+                        if run.phase() == Rpc::Collect
+                            && let Some(item) = run.app_item()
+                        {
+                            let state = self
+                                .checked_stream(b)
+                                .map_err(|_| ())
+                                .and_then(|s| s.history.capture_ready(owner, item));
+                            run.collected(owner, now, state);
+                        }
+                        if run.phase() == Rpc::Evaluate {
+                            let result = self
+                                .checked_stream(b)
+                                .ok()
+                                .and_then(|s| s.history.retire_capture(owner))
+                                .and_then(|a| a.finish().ok());
+                            run.evaluated(owner, now, result);
+                        }
                         if ready {
+                            let mut start = None;
                             run.poll(owner, now, |cmd| {
-                                self.submit_factory(b, true, |app| app.prepare_gh_rpc(b, cmd))
+                                let request =
+                                    self.submit_factory(b, true, |app| app.prepare_gh_rpc(b, cmd))?;
+                                if matches!(cmd, crate::GhRpcCommand::Switch { mask: 64, on: true })
+                                {
+                                    start = Some(request);
+                                }
+                                Some(request)
                             });
+                            // Even if arming fails, wait for the exact ACK and stop TEST1.
+                            // Already enqueued bytes cannot be rolled back.
+                            if let (Some(request), Some(item)) = (start, run.app_item())
+                                && let Ok(s) = self.checked_stream(b)
+                            {
+                                let _ = s.history.arm_capture(owner, item, request, run.profile());
+                            }
                         }
                     }
                 }
             }
             if job.run.phase() == Phase::Finished {
+                if let Ok(s) = self.checked_stream(b) {
+                    s.history.retire_capture(owner);
+                }
                 if job.run.recovery() != Recovery::Unknown
                     && self.session_key(b.device_id) == Some(key)
                     && let Ok(s) = self.checked_stream(b)

@@ -109,7 +109,7 @@ pub struct Step {
     pub thresholds: Vec<Threshold>,
     pub needs_environment: bool,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Channel {
     pub index: usize,
     pub value: Option<f64>,
