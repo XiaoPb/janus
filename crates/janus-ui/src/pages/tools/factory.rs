@@ -60,6 +60,7 @@ pub(super) struct Workspace {
     active: Option<Active>,
     report: Option<Report>,
     history_picker: Option<Rc<()>>,
+    history_archive: Option<history::State>,
 }
 
 impl Workspace {

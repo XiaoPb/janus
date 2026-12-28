@@ -1,6 +1,227 @@
-//! Local process history for completed engineering runs. No transport operations.
+//! Completed engineering runs and explicitly selected archives. No transport operations.
 use super::*;
 use janus_services::factory_mpt::{Fault, Recovery};
+use janus_services::{
+    FactoryTask,
+    factory::archive::{ArchiveSummary, Provenance, Recovery as ArchivedRecovery, ReportSource},
+};
+
+pub(super) struct State {
+    directory: PathBuf,
+    records: Vec<ArchiveSummary>,
+}
+
+#[derive(Clone, Copy)]
+enum ArchivedAction {
+    Export(Format),
+    Daily,
+    Sync,
+}
+
+fn enabled(app: &JanusApp) -> bool {
+    available(!app.is_mock())
+        && app.route == crate::Route::Tools
+        && app.toolbox.active == Factory
+        && app.toolbox.factory.history_picker.is_none()
+}
+
+fn archivable(source: &str) -> bool {
+    matches!(source, "engineering_mpt" | "engineering_rpc_mcu")
+}
+
+fn begin(app: &mut JanusApp, cx: &mut Context<JanusApp>) -> Rc<()> {
+    let ticket = Rc::new(());
+    app.toolbox.factory.history_picker = Some(ticket.clone());
+    cx.notify();
+    ticket
+}
+
+fn finish(
+    app: &mut JanusApp,
+    cx: &mut Context<JanusApp>,
+    ticket: &Rc<()>,
+    window: AnyWindowHandle,
+    result: Result<Option<State>, ()>,
+) {
+    let page = &mut app.toolbox.factory;
+    if !page
+        .history_picker
+        .as_ref()
+        .is_some_and(|p| Rc::ptr_eq(p, ticket))
+    {
+        return;
+    }
+    page.history_picker = None;
+    match result {
+        Ok(Some(state)) => page.history_archive = Some(state),
+        Ok(None) => {}
+        Err(()) => operation_failure(
+            app,
+            window,
+            ("工程归档", "Engineering archive"),
+            word(
+                app.language == janus_services::Language::English,
+                "无法处理工程归档",
+                "Could not process engineering archive",
+            ),
+            None,
+        ),
+    }
+    cx.notify();
+}
+
+fn choose(
+    app: &mut JanusApp,
+    window: &Window,
+    cx: &mut Context<JanusApp>,
+    save: Option<(u64, Provenance)>,
+) {
+    if !enabled(app) {
+        return;
+    }
+    let origin = window.window_handle();
+    let ticket = begin(app, cx);
+    let snapshot = match save {
+        Some((run_id, provenance)) => {
+            match app.service.factory_archive_snapshot(run_id, provenance) {
+                Ok(snapshot) => Some(snapshot),
+                Err(_) => return finish(app, cx, &ticket, origin, Err(())),
+            }
+        }
+        None => None,
+    };
+    let picker = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: None,
+    });
+    cx.spawn(async move |this, cx| {
+        let result = match picker.await {
+            Ok(Ok(None)) => Ok(None),
+            Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                let directory = paths.remove(0);
+                cx.background_spawn(async move {
+                    if let Some(snapshot) = snapshot {
+                        FactoryTask::archive_save(&directory, &snapshot).map_err(|_| ())?;
+                    }
+                    let records = FactoryTask::archive_history(&directory).map_err(|_| ())?;
+                    Ok(Some(State { directory, records }))
+                })
+                .await
+            }
+            _ => Err(()),
+        };
+        let _ = this.update(cx, |app, cx| finish(app, cx, &ticket, origin, result));
+    })
+    .detach();
+}
+
+fn archived(
+    app: &mut JanusApp,
+    window: &Window,
+    cx: &mut Context<JanusApp>,
+    selected: ArchiveSummary,
+    action: ArchivedAction,
+) {
+    if !enabled(app) {
+        return;
+    }
+    let Some(state) = &app.toolbox.factory.history_archive else {
+        return;
+    };
+    if !state.records.contains(&selected) {
+        return;
+    }
+    let directory = state.directory.clone();
+    let origin = window.window_handle();
+    let ticket = begin(app, cx);
+    cx.spawn(async move |this, cx| {
+        let data = cx
+            .background_spawn(async move {
+                match action {
+                    ArchivedAction::Sync => {
+                        FactoryTask::archive_sync_daily(&directory, &selected).map_err(|_| ())?;
+                        Ok(None)
+                    }
+                    ArchivedAction::Daily => FactoryTask::archive_daily_csv(&directory, &selected)
+                        .map(Some)
+                        .map_err(|_| ()),
+                    ArchivedAction::Export(format) => {
+                        let bytes =
+                            FactoryTask::archive_read(&directory, &selected).map_err(|_| ())?;
+                        let bytes = match format {
+                            Format::Json => bytes,
+                            Format::Csv => FactoryTask::engineering_csv(&bytes).ok_or(())?,
+                        };
+                        let name = format!("factory-{}.{}", selected.key.id(), format.extension());
+                        Ok(Some((name, bytes)))
+                    }
+                }
+            })
+            .await;
+        let result = match data {
+            Ok(Some((name, bytes))) => {
+                let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into()))
+                else {
+                    let _ = this.update(cx, |app, cx| finish(app, cx, &ticket, origin, Err(())));
+                    return;
+                };
+                let ext = match action {
+                    ArchivedAction::Export(format) => format.extension(),
+                    _ => "csv",
+                };
+                let picker = this.update(cx, |app, cx| {
+                    app.toolbox
+                        .factory
+                        .history_picker
+                        .as_ref()
+                        .filter(|p| Rc::ptr_eq(p, &ticket))
+                        .map(|_| cx.prompt_for_new_path(&dir, Some(&name)))
+                });
+                let Ok(Some(picker)) = picker else { return };
+                match picker.await {
+                    Ok(Ok(Some(path))) => {
+                        cx.background_spawn(async move {
+                            crate::pages::protocols::publish_local(&path, &bytes, ext)
+                                .map(|_| None)
+                                .map_err(|_| ())
+                        })
+                        .await
+                    }
+                    Ok(Ok(None)) => Ok(None),
+                    _ => Err(()),
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(()) => Err(()),
+        };
+        let _ = this.update(cx, |app, cx| {
+            if matches!(action, ArchivedAction::Sync)
+                && result.is_ok()
+                && app
+                    .toolbox
+                    .factory
+                    .history_picker
+                    .as_ref()
+                    .is_some_and(|p| Rc::ptr_eq(p, &ticket))
+            {
+                use crate::operation_notice::{Notice, NoticeKind, NoticeScope};
+                let en = app.language == janus_services::Language::English;
+                app.enqueue_notice(
+                    Notice::new(
+                        NoticeKind::Success,
+                        word(en, "工程归档", "Engineering archive"),
+                        word(en, "每日 CSV 已同步", "Daily CSV synchronized"),
+                    )
+                    .scope(NoticeScope::Window(origin)),
+                );
+            }
+            finish(app, cx, &ticket, origin, result)
+        });
+    })
+    .detach();
+}
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -29,11 +250,7 @@ fn export(
 ) {
     // Identical trust boundary as the online Engineering UI. In mock mode
     // and in ordinary builds there is no history/export action.
-    if !available(!app.is_mock())
-        || app.route != crate::Route::Tools
-        || app.toolbox.active != Factory
-        || app.toolbox.factory.history_picker.is_some()
-    {
+    if !enabled(app) {
         return;
     }
     let en = app.language == janus_services::Language::English;
@@ -57,9 +274,7 @@ fn export(
         format.extension()
     );
     let picker = cx.prompt_for_new_path(&dir, Some(&name));
-    let ticket = Rc::new(());
-    app.toolbox.factory.history_picker = Some(ticket.clone());
-    cx.notify();
+    let ticket = begin(app, cx);
     cx.spawn(async move |this, cx| {
         let failed = match picker.await {
             Ok(Ok(Some(path))) => {
@@ -114,11 +329,127 @@ fn state_label(fault: Option<Fault>, en: bool) -> &'static str {
     }
 }
 
+fn archive_view(
+    page: &Workspace,
+    t: Tokens,
+    en: bool,
+    utc: bool,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let w = |z, e| word(en, z, e);
+    let pending = page.history_picker.is_some();
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(div().text_sm().text_color(rgb(t.ink_muted)).child(w(
+            "仅选择本机私有目录。记录含原始 UID。",
+            "Choose a private local folder. Records include raw UID.",
+        )))
+        .child(
+            regular_button(Button::new("factory-archive-open"))
+                .label(w("打开工程归档", "Open engineering archive"))
+                .neutral_outline()
+                .disabled(pending)
+                .on_click(JanusApp::window_listener(cx, |app, _, window, cx| {
+                    choose(app, window, cx, None)
+                })),
+        );
+    let Some(state) = &page.history_archive else {
+        return body;
+    };
+    body = body.child(div().child(state.directory.display().to_string()));
+    if state.records.is_empty() {
+        body = body.child(div().child(w("没有已结束的产测记录", "No completed factory records")));
+    }
+    for record in &state.records {
+        let id = record.key.id();
+        let source = match record.source {
+            ReportSource::Mpt => "GH3220",
+            ReportSource::RpcMcu => "GH3036",
+        };
+        let provenance = match record.provenance {
+            Provenance::Simulator => w("仿真", "Simulator"),
+            Provenance::EngineeringUnverified => w("未核实", "Unverified"),
+        };
+        let recovery = match record.recovery {
+            ArchivedRecovery::Confirmed => Recovery::Confirmed,
+            ArchivedRecovery::Unknown => Recovery::Unknown,
+            ArchivedRecovery::NotEntered => Recovery::NotEntered,
+        };
+        let time = if utc {
+            janus_core::time::utc_zoned_unix_ms(record.started_unix_ms)
+        } else {
+            janus_core::time::system_zoned_unix_ms(record.started_unix_ms)
+        }
+        .map(|t| t.strftime("%Y-%m-%d %H:%M:%S%.3f %:z").to_string())
+        .unwrap_or_default();
+        let mut row = div()
+            .flex()
+            .w_full()
+            .items_center()
+            .flex_wrap()
+            .gap(px(space::SM))
+            .child(div().child(format!("{source} · {provenance} · {time} · #{id}")))
+            .child(div().child(format!(
+                "{}: {}",
+                w("恢复", "Recovery"),
+                recovery_label(recovery, en)
+            )));
+        if let Some(fault) = &record.fault {
+            row = row.child(div().text_color(rgb(t.warn)).child(fault.clone()));
+        }
+        if let Some(cleanup) = &record.cleanup_error {
+            row = row.child(
+                div()
+                    .text_color(rgb(t.warn))
+                    .child(format!("{}: {cleanup}", w("清理", "Cleanup"))),
+            );
+        }
+        for (action, name, label) in [
+            (
+                ArchivedAction::Export(Format::Json),
+                "json",
+                w("导出 JSON", "Export JSON"),
+            ),
+            (
+                ArchivedAction::Export(Format::Csv),
+                "csv",
+                w("导出 CSV", "Export CSV"),
+            ),
+            (
+                ArchivedAction::Daily,
+                "daily",
+                w("导出每日 CSV", "Export daily CSV"),
+            ),
+            (
+                ArchivedAction::Sync,
+                "sync",
+                w("同步每日 CSV", "Sync daily CSV"),
+            ),
+        ] {
+            let record = record.clone();
+            row = row.child(
+                regular_button(Button::new(format!("factory-archive-{id}-{name}")))
+                    .label(label)
+                    .neutral_outline()
+                    .disabled(pending)
+                    .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                        archived(app, window, cx, record.clone(), action)
+                    })),
+            );
+        }
+        body = body.child(row.border_b_1().border_color(rgb(t.line)).py(px(space::XS)));
+    }
+    body
+}
+
 pub(in super::super) fn view(
     page: &Workspace,
     service: &janus_services::AppService,
     t: Tokens,
     en: bool,
+    utc: bool,
     cx: &mut Context<JanusApp>,
 ) -> Div {
     let w = |z, e| word(en, z, e);
@@ -182,8 +513,34 @@ pub(in super::super) fn view(
                     })),
             );
         }
+        for (origin, name, label) in [
+            (
+                Provenance::Simulator,
+                "simulator",
+                w("归档（仿真）", "Archive (simulator)"),
+            ),
+            (
+                Provenance::EngineeringUnverified,
+                "unverified",
+                w("归档（未核实）", "Archive (unverified)"),
+            ),
+        ]
+        .into_iter()
+        .filter(|_| archivable(record.source))
+        {
+            row = row.child(
+                regular_button(Button::new(format!("factory-save-{run_id}-{name}")))
+                    .label(label)
+                    .neutral_outline()
+                    .disabled(page.history_picker.is_some())
+                    .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                        choose(app, window, cx, Some((run_id, origin)))
+                    })),
+            );
+        }
         body = body.child(row.border_b_1().border_color(rgb(t.line)).py(px(space::XS)));
     }
+    body = body.child(archive_view(page, t, en, utc, cx));
     card(
         &t,
         Some(w("工程产测历史", "Engineering factory history").into()),
@@ -206,5 +563,9 @@ mod tests {
         );
         assert_eq!(recovery_label(Recovery::Unknown, true), "Unconfirmed");
         assert_eq!(recovery_label(Recovery::Confirmed, true), "Confirmed");
+        assert!(archivable("engineering_mpt"));
+        assert!(archivable("engineering_rpc_mcu"));
+        assert!(!archivable("engineering_rpc_app"));
+        assert!(!archivable("offline"));
     }
 }
