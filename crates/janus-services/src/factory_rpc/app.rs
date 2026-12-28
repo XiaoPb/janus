@@ -90,6 +90,13 @@ impl Run {
         run.app.as_mut().unwrap().sample = Some(item);
         Ok(run)
     }
+    pub fn planned_steps(&self) -> &[crate::factory::profile::Step] {
+        if self.sample_item().is_some() {
+            std::slice::from_ref(&self.profile.steps[self.index])
+        } else {
+            &self.profile.steps
+        }
+    }
     pub fn sample_item(&self) -> Option<Item> {
         self.app.as_ref()?.sample
     }

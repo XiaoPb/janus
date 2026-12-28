@@ -256,6 +256,9 @@ fn check(case: Case) {
     );
     if case == Case::Single {
         assert_eq!(run.rows().len(), 1);
+        let steps = run.planned_steps();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].item, tables[0].item);
         let json: serde_json::Value =
             serde_json::from_slice(&run.engineering_report().unwrap()).unwrap();
         assert_eq!(json["source"], "engineering_rpc_sample");

@@ -1370,6 +1370,13 @@ mod protocol_transaction {
     }
     #[test]
     fn reserved_capture_includes_first_sample_coalesced_with_ack() {
+        reserved_capture(false);
+    }
+    #[test]
+    fn reserved_capture_deadline_is_not_an_invalid_response() {
+        reserved_capture(true);
+    }
+    fn reserved_capture(expired: bool) {
         use crate::factory_mpt::Owner;
         use janus_tools::factory::{
             Item,
@@ -1426,8 +1433,16 @@ tests:
             .unwrap()
         };
         let ack = janus_protocols::gh3220::encode_command(12, &[0]).unwrap();
-        peer.write_all(&[sample(90), ack, sample(1), sample(2)].concat())
-            .unwrap();
+        peer.write_all(
+            &[
+                sample(90),
+                ack,
+                sample(1),
+                if expired { vec![] } else { sample(2) },
+            ]
+            .concat(),
+        )
+        .unwrap();
         wait(&mut app, |app| {
             app.typed_status(b).unwrap().phase == TypedPhase::Matched
         });
@@ -1437,6 +1452,23 @@ tests:
             ..owner.clone()
         };
         assert!(h.retire_capture(&stale).is_none());
+        if expired {
+            let stamp = h.ingress.stamp(b.device_id, b.generation, u64::MAX);
+            let Session::Structured(mut decoder) =
+                janus_protocols::session::SessionRegistry::open("gh-uprotocol", 1, None).unwrap()
+            else {
+                panic!()
+            };
+            let event = decoder
+                .feed(&sample(2))
+                .into_iter()
+                .find(|e| matches!(e, StructuredEvent::GhSample(_)))
+                .unwrap();
+            h.capture_raw(stamp, &owner.route, &event);
+            assert_eq!(h.capture_ready(&owner, Item::Lpctr), Ok(false));
+            assert!(h.retire_capture(&owner).unwrap().finish().is_err());
+            return;
+        }
         assert_eq!(h.capture_ready(&owner, Item::Lpctr), Ok(true));
         let analysis = h.retire_capture(&owner).unwrap().finish().unwrap();
         assert_eq!(analysis.analysis.frames, 2);

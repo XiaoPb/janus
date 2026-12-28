@@ -333,11 +333,7 @@ impl AppService {
                         } else {
                             "engineering_rpc_mcu"
                         },
-                        if run.sample_item().is_some() {
-                            1
-                        } else {
-                            run.profile().steps.len()
-                        },
+                        run.planned_steps().len(),
                         run.cleanup_error(),
                     ),
                 };

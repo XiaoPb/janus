@@ -185,6 +185,7 @@ struct Live {
     profile: Profile,
     adapter: Option<Adapter>,
     failed: bool,
+    expired: bool,
 }
 impl History {
     pub(in crate::app_service) fn arm_capture(
@@ -205,6 +206,7 @@ impl History {
             profile: profile.clone(),
             adapter: None,
             failed: false,
+            expired: false,
         });
         Ok(())
     }
@@ -219,7 +221,7 @@ impl History {
         };
         if stamp.is_none() || !self.transactions.factory_reserved {
             live.failed = true;
-        } else if !live.failed {
+        } else if !live.failed && !live.expired {
             if self.ingress.start.is_some() {
                 match self.ingress.take(
                     &self.transactions,
@@ -232,9 +234,16 @@ impl History {
                     Err(_) => live.failed = true,
                 }
             } else if let (Some(a), Some(stamp)) = (&mut live.adapter, stamp) {
-                live.failed = a
-                    .offer(&live.owner, live.item, stamp, route, event)
-                    .is_err();
+                // A late observation cannot reopen the window. Keep it incomplete
+                // until the job clock requests stop with IdleTimeout. A completed
+                // window stays frozen while the stop acknowledgement is in flight.
+                if stamp.time_ms >= a.capture.deadline_ms() && !a.capture.ready() {
+                    live.expired = true;
+                } else {
+                    live.failed = a
+                        .offer(&live.owner, live.item, stamp, route, event)
+                        .is_err();
+                }
             }
         }
         self.ingress.live = Some(live);
