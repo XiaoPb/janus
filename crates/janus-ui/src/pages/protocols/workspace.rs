@@ -242,7 +242,7 @@ pub(super) struct Desk {
     next: u64,
     confirm: Option<StreamBinding>,
     active: Option<u64>,
-    tabs: Vec<Tab>,
+    pub(super) tabs: Vec<Tab>,
     csv_polled_at: Option<std::time::Instant>,
     csv_observed:
         std::collections::HashMap<u64, (StreamBinding, janus_core::diagnostic::DiagnosticId)>,
@@ -314,7 +314,7 @@ impl Desk {
         }
     }
 
-    fn lookup(&mut self, id: u64) -> Option<&mut Tab> {
+    pub(super) fn lookup(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
     fn close(&mut self, id: u64) {

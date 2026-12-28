@@ -286,7 +286,7 @@ fn choose(app: &mut JanusApp, id: u64, lease: Lease, cx: &mut Context<JanusApp>)
     })
     .detach();
 }
-fn name(item: Item, en: bool) -> &'static str {
+pub(in super::super) fn name(item: Item, en: bool) -> &'static str {
     match item {
         Item::ChipInit => {
             if en {
@@ -608,25 +608,37 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                     );
                 }
             }
-            let status = match r.phase() {
-                Phase::Environment => tr("等待环境确认", "Awaiting environment confirmation"),
-                Phase::Exit | Phase::Stop | Phase::Settling => tr("结束", "Cleanup"),
-                Phase::Finished if r.recovery() == Recovery::Unknown => {
-                    tr("设备恢复未确认", "Device recovery unconfirmed")
-                }
-                Phase::Finished
-                    if r.fault() == Some(janus_services::factory_mpt::Fault::Cancelled) =>
-                {
-                    "CANCEL"
-                }
-                Phase::Finished if r.fault().is_some() => "FAIL",
-                Phase::Finished => tr("完成", "Done"),
-                _ => tr("运行中", "Running"),
-            };
-            controls = controls.child(plain(status));
+            controls = controls.child(plain(task_status(r, en)));
         }
     }
     stack().gap(px(space::SM)).child(controls).child(body)
+}
+impl Queries {
+    pub(in super::super) fn dashboard_task<'a>(
+        &'a self,
+        service: &'a janus_services::AppService,
+    ) -> Option<(&'a Plan, &'a janus_services::FactoryTask)> {
+        let draft = &self.factory;
+        let task = service.factory_task(draft.owner.as_ref()?)?;
+        Some((&draft.input.as_ref()?.plan, task))
+    }
+}
+
+pub(in super::super) fn task_status(task: &janus_services::FactoryTask, en: bool) -> &'static str {
+    let tr = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
+    match task.phase() {
+        Phase::Environment => tr("等待环境确认", "Awaiting environment confirmation"),
+        Phase::Exit | Phase::Stop | Phase::Settling => tr("结束", "Cleanup"),
+        Phase::Finished if task.recovery() == Recovery::Unknown => {
+            tr("设备恢复未确认", "Device recovery unconfirmed")
+        }
+        Phase::Finished if task.fault() == Some(janus_services::factory_mpt::Fault::Cancelled) => {
+            "CANCEL"
+        }
+        Phase::Finished if task.fault().is_some() => "FAIL",
+        Phase::Finished => tr("完成", "Done"),
+        _ => tr("运行中", "Running"),
+    }
 }
 #[cfg(test)]
 mod tests {
