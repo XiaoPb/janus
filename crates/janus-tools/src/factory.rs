@@ -11,6 +11,7 @@ pub mod capture;
 pub mod compute;
 pub mod profile;
 pub mod registers;
+pub mod threshold_edit;
 
 pub const SCHEMA_VERSION: u16 = 1;
 pub const MAX_CHANNELS: usize = 64;
