@@ -1,6 +1,6 @@
 # GH3220 与 GH3036 接口核查
 
-核查基线为 Janus `acf5905`。对照[原计划第 8.2 节及第 4 节](janus-gh3036-parity-dashboard-plan.md)，逐项检查 Janus 的界面、Lua、服务、编码与匹配路径。GH3220 共 36 个应用接口，GH3036 共 14 个短命令。操作码用十六进制，其余数值默认十进制。这里记录接口覆盖程度，旧程序的 IPC 名称仅用于检索。
+首次核查基线为 Janus `acf5905`，本地采集与统计更新至 `f26c5e5`。对照[原计划第 8.2 节及第 4 节](janus-gh3036-parity-dashboard-plan.md)，逐项检查 Janus 的界面、Lua、服务、编码与匹配路径。GH3220 共 36 个应用接口，GH3036 共 14 个短命令。操作码用十六进制，其余数值默认十进制。这里记录接口覆盖程度，旧程序的 IPC 名称仅用于检索。
 
 **证据范围**　代码链接指向实际入口或校验逻辑。软件证据包括构造帧测试、TCP 对端和独立 MCU 模拟器。模拟器的历史结果见[产测执行手册](48-gh-factory.md)及[GH3220 单步和整轮夹具](../../crates/janus-services/tests/gh3220_mcu_sim.rs)、[GH3036 单步夹具](../../crates/janus-services/tests/gh3036_single_sim.rs)、[GH3036 整轮夹具](../../crates/janus-services/tests/gh3036_mcu_sim.rs)。历史虚拟串口单步为 GH3220 7 笔、GH3036 16 笔，另有双芯片整轮及异常用例。只将这些结果归到实际覆盖的动作。未标注回环的项目以代码和离线测试为依据。本文没有新增真机验收，工程结果不可作为生产放行依据。
 
@@ -47,13 +47,13 @@
 
 |序号|参考接口|Janus 当前入口与软件证据|限制及待验收|
 |---:|---|---|---|
-|20|capture_start|[组合行](../../crates/janus-protocols/src/gh3220/schema.yaml)禁用。普通 10、0C 和[协议 CSV 启动](../../crates/janus-services/src/app_service/protocol/capture.rs)可分别执行。|没有自动模式、开采和录制的一体化提交。缺少部分失败回滚、采样所有权和通道覆盖验证。|
+|20|capture_start|[组合行](../../crates/janus-protocols/src/gh3220/schema.yaml)禁用。普通 10、0C 和[协议 CSV 启动](../../crates/janus-services/src/app_service/protocol/capture.rs)可分别执行。|[离线状态机](../../crates/janus-services/src/gh3220_capture.rs)已测启动拒绝和录制失败回滚。在线缺少独占证据，不支持覆盖通道数。|
 |21|capture_stop|组合行禁用。停止指定功能和 `stop_protocol_csv` 各有独立入口。|未建立自动收尾与外部采样的归属判定，不能代停其他任务。|
 |22|get_capture_status|[本地只读项](../../crates/janus-ui/src/pages/protocols/local_readout.rs)读取当前绑定的 `protocol_csv_status`。|只表示本机录制状态，需另查设备是否在采样。|
-|23|get_stats|本地只读项使用 [devices_stats](../../crates/janus-services/src/app_service.rs)展示会话 RX/TX 字节数；[protocol_summary](../../crates/janus-services/src/app_service/protocol.rs)另有协议统计。|与旧接口计数范围、重连和清零语义尚未逐字段对照。|
-|24|clear_stats|[只读项测试](../../crates/janus-ui/src/pages/protocols/local_readout.rs)明确排除。|没有 GH3220 专属清零操作。清空波形不能代替统计清零。|
-|25|get_preferences|[通用设置](../../crates/janus-services/src/settings.rs)及[设置页](../../crates/janus-ui/src/pages/settings.rs)读取应用偏好，协议行仅声明。|未形成旧版 GH3220 专属偏好快照。|
-|26|update_preferences|应用设置支持修改与保存。协议页没有此接口的执行按钮。|旧字段映射、持久化范围和跨设备隔离未对齐。|
+|23|get_stats|[协议页](../../crates/janus-ui/src/pages/protocols/local_readout.rs)从会话 RX/TX 字节数扣除当前标签的显示基线。|不代表帧数、丢包数或固件统计。|
+|24|clear_stats|仅重设本标签的显示基线，校验连接代际、绑定和路由。|不发命令，不重设状态栏、其他标签、协议计数或波形。|
+|25|get_preferences|读取 [GH3220 自动录制偏好](../../crates/janus-ui/src/pages/protocols/csv_preference.rs)及设置页已应用的录制目录。|只支持 csv.enabled 与只读目录。没有独立目录、空闲关闭、强制通道数、自动停采或调试 TCP 设置。|
+|26|update_preferences|本地切换后续 GH3220 绑定的自动录制，应用范围内共享。版本 1，文件加锁，重新比对原内容后原子保存。|不改当前录制或采样。内存模式不落盘，损坏或未知版本禁用自动录制并保留原文件。|
 |27|get_command_codes|[内置目录](../../crates/janus-ui/src/pages/protocols/local_readout.rs)按两位十六进制码和标签展示，保留共用码，排除组合操作。|目录包含接收和受限项。需结合可执行行及当前绑定判断权限。|
 |28|factory_test_validate_config|[配置导入](../../crates/janus-ui/src/pages/protocols/factory_job.rs)调用 [Profile::parse](../../crates/janus-tools/src/factory/profile.rs)及本地文件检查。测试覆盖 MCU 跳过寄存器目录。|GH3220 须明示 compute_mode。App 要求禁用 UID，验证配置不启动设备。|
 |29|parse_ini|[registers::parse 与 load](../../crates/janus-tools/src/factory/registers.rs)校验 GH3220 App 的 .ini、SensorType、寄存器表和声明数量。|无独立协议发送。MCU 不读取 INI，App 的真实下载与回读尚缺。|
