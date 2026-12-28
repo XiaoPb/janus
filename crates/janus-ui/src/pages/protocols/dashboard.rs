@@ -958,6 +958,7 @@ fn card_header(tab: &Tab, index: usize, grid: Grid, span: usize, t: Tokens) -> D
     let label = text.clone();
     let title = hint(text.clone(), t)
         .id(format!("card-move-{id}-{index}"))
+        .debug_selector(|| format!("card-move-{index}"))
         .truncate()
         .flex_1()
         .min_w_0()
@@ -975,6 +976,7 @@ fn card_header(tab: &Tab, index: usize, grid: Grid, span: usize, t: Tokens) -> D
         let label = text.clone();
         div()
             .id(format!("card-size-{id}-{index}-{left}"))
+            .debug_selector(|| format!("card-size-{index}-{left}"))
             .cursor_col_resize()
             .flex()
             .flex_none()
@@ -1215,6 +1217,10 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             }
         })
 }
+
+#[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+#[path = "dashboard/gesture_tests.rs"]
+mod gesture_tests;
 
 #[cfg(test)]
 mod tests {
