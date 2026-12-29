@@ -98,6 +98,10 @@ fn same_project_parallel_cancel_capture_retry_and_archive() {
     pump(&mut app, |app| {
         app.protocol_csv_status(b).unwrap().queued == 1
     });
+    let mut second = Feed::attach(&app, b).unwrap();
+    let other = dashboard::Group::Rpc(Some(6));
+    assert_eq!(second.points(other, Field::Frame).count(), 1);
+    second.set_paused(true);
     assert!(app.cancel_factory(&x));
     right.write_all(&sample(2)).unwrap();
     pump(&mut app, |app| {
@@ -127,9 +131,11 @@ fn same_project_parallel_cancel_capture_retry_and_archive() {
             && app.protocol_summary(a).unwrap().records > 0
     });
     let first = Feed::attach(&app, a).unwrap();
-    let second = Feed::attach(&app, b).unwrap();
+    assert!(second.refresh(&app));
+    assert_eq!(second.points(other, Field::Frame).count(), 1);
+    second.set_paused(false);
+    assert!(second.refresh(&app));
     let group = dashboard::group(first.rows().find(|r| r.gh.is_some()).unwrap());
-    let other = dashboard::Group::Rpc(Some(6));
     assert_eq!(
         first
             .points(group, Field::Frame)
