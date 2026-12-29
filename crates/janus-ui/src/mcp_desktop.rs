@@ -3169,6 +3169,47 @@ mod tests {
     }
 
     #[test]
+    fn factory_report_is_passive_and_expiry_revokes_pending_run() {
+        let now = Instant::now();
+        let (task, _events, decisions, stopped) = channel(now);
+        let mut desktop = Desktop {
+            enabled: true,
+            factory_scope: true,
+            phase: Phase::Connected,
+            generation: 9,
+            factory_until: Some(now + GRANT_TTL),
+            task: Some(task),
+            connection: Some(Connection::Fixture(Arc::new(AtomicBool::new(true)))),
+            ..Desktop::default()
+        };
+        let read = || match decisions.try_recv() {
+            Ok(Directive::Answer(wire::ReplyBody::FactoryOffline(status))) => status.phase(),
+            _ => panic!("expected offline status only"),
+        };
+        desktop.factory_action(FactoryCall::Report, now);
+        assert_eq!(read(), wire::FactoryPhase::NotOpen);
+        desktop.factory_action(FactoryCall::Open, now);
+        assert_eq!(read(), wire::FactoryPhase::Ready);
+        desktop.factory_action(FactoryCall::Run, now);
+        let ticket = desktop.factory_pending().unwrap();
+        assert!(decisions.try_recv().is_err());
+        desktop.factory_action(FactoryCall::Report, now);
+        assert_eq!(read(), wire::FactoryPhase::Ready);
+        assert_eq!(desktop.factory_pending(), Some(ticket));
+        desktop.factory_action(FactoryCall::Report, now + GRANT_TTL);
+        assert!(decisions.try_recv().is_err());
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(desktop.factory_pending().is_none());
+        desktop.respond_factory(9, ticket, true, now + GRANT_TTL);
+        assert!(decisions.try_recv().is_err());
+        assert_eq!(desktop.phase(), Phase::Idle);
+        assert_eq!(
+            desktop.factory.status().unwrap().phase(),
+            wire::FactoryPhase::NotOpen
+        );
+    }
+
+    #[test]
     fn factory_run_approval_cannot_override_revoked_or_closed_scope() {
         let now = Instant::now();
         let (task, events, decisions, stopped) = channel(now);
