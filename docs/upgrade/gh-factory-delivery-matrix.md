@@ -23,11 +23,11 @@
 |V1|[`gh3036_native_mcu`](../../crates/janus-services/tests/gh3036_mcu_sim.rs)|虚拟串口回归已记录。真机、灰度、独立开关和回退演练尚未验收。|
 |J32-1|[`gh3220_native_single`、`gh3220_native_mcu`](../../crates/janus-services/tests/gh3220_mcu_sim.rs)|单步与六项有模拟器帧。INI、A1、0B 另有离线夹具，缺同一真实固件的全链样本。|
 |J32-2|[`mpt_receipts_and_results_follow_item_contract`](../../crates/janus-protocols/src/capabilities/operations.rs)|六操作要求匹配应答，FF 00 表示停止。空闲停止拒绝与活动停止均有模拟器记录。Lua 与 UI 全入口现场复核待补。|
-|J32-3|[`preflight_requires_matching_complete_tables_and_disabled_uid`、`batches_are_frozen_and_rejection_stops_before_mode`](../../crates/janus-services/src/factory_app3220/tests.rs)|MCU 不读 INI。App 离线预检与拆批，1A 回显、A1 端序和读回待确认。手工 A1 固定大端。|
+|J32-3|[`preflight_requires_matching_complete_tables_and_disabled_uid`、`batches_are_frozen_and_rejection_stops_before_mode`](../../crates/janus-services/src/factory_app3220/tests.rs)|MCU 不读 INI。App 离线预检与拆批，1A FF 回显隔离、A1 大端和独立模拟读回通过。实机读回未验。|
 |J32-4|[`uid_retries_once_and_late_environment_confirmation_is_rejected`、`idle_and_publication_deadlines_do_not_slide`、`rejected_start_exits_but_lost_exit_does_not_claim_recovery`](../../crates/janus-services/src/factory_mpt.rs)|全零 UID 仅重试一次，未发布有期限，退出丢应答不宣称恢复。|
 |J32-5|[`function_zero_capture_is_only_published_after_stop`、`capture_deadline_cancel_and_failed_cleanup_preserve_cause`](../../crates/janus-services/src/factory_app3220/tests.rs)|离线只收功能 0，停采后发布。要求 UID 的项目拒绝执行。在线采集和物理校准未验收。|
 |J32-6|[`mpt_threshold_failure_retains_zeros_and_unreported_channels`、`daily_projection_preserves_width_and_rotates_by_day_project_and_origin`](../../crates/janus-services/src/app_service/factory_jobs/engineering_csv.rs)|保留 MPT 计数、错误、采样时长和未上报空列。GH3220 App 完整在线报告及任务页待接入。|
-|J32-7|[`selected_csv_is_only_finished_after_the_real_writer_publishes`、`reconnect_cannot_send_old_stop_or_consume_old_request`](../../crates/janus-services/src/gh3220_capture.rs)|组合启停仅离线，单独录制可用。统计与偏好为本机操作。36 项差异见接口核查，14、2B、1A 禁止主动查询，2C 仅接收。|
+|J32-7|[`selected_csv_is_only_finished_after_the_real_writer_publishes`、`reconnect_cannot_send_old_stop_or_consume_old_request`](../../crates/janus-services/src/gh3220_capture.rs)|组合启停仅离线，单独录制可用。统计与偏好为本机操作。36 项差异见接口核查，14、2B 禁止主动查询，1A 仅手工且须先验空闲，2C 仅接收。|
 |J32-8|[`stale_replies_disconnect_and_timeouts_never_advance_a_new_run`](../../crates/janus-services/src/factory_app3220/tests.rs)|旧应答和断线有离线回归。四路径现场比对、偏差签认及独立灰度未完成。|
 
 ### 补充入口
@@ -44,7 +44,38 @@
 |GH3036 MCU|[虚拟串口](48-gh-factory.md#2026-12-28-windows-原生软件模拟器回归) c25aec7 单步 16 笔，六项 1/16/2/16/16/16。短包、取消、超限和无应答有记录。[状态机](../../crates/janus-services/src/factory_rpc.rs) `empty_short_and_failed_results_never_switch_to_app` 验证 FG 失败不切换。|实物 FG 长度、配置生效、全停和恢复。|
 |GH3036 App|[隔离窗口](48-gh-factory.md#windows-隔离窗口--断帧复测与归档) acf5905 与 a4c7504 单项试采取得连续 152 帧，另测取消、断流、窗口不足及重连。完整流程仅 TCP 夹具。|真实 eFuse、寄存器读回、多通道增益及 LED 电流校验。|
 |GH3220 MCU|同一虚拟串口矩阵单步 7 笔，六项 1/16/4/24/24/24，无下载。短包、非零拒绝、空结果及取消有记录。|真实固件即时项、环境确认、迟到应答、重连及退出。|
-|GH3220 App|[计算](../../crates/janus-tools/src/factory/compute.rs) `raw_0b_function_zero_window_calibration_and_truncation` 与 J32-3、J32-5 离线夹具。|1A 无回显证据、A1 端序与读回、AGC 和停采复位。在线编排保持关闭。|
+|GH3220 App|[计算](../../crates/janus-tools/src/factory/compute.rs) `raw_0b_function_zero_window_calibration_and_truncation` 与 J32-3、J32-5 离线夹具。|实机电源状态、A1 全表读回、AGC 和停采复位。在线编排保持关闭。|
+
+### GH3220 原生处理函数与 Janus 联调
+
+Janus 17ccbea 与独立模拟器 9bc8e22，2026-12-29。操作方法见[手工链路检查与寄存器加载](48-gh-factory.md#gh3220-手工链路检查与加载寄存器)。模拟器在构建时从哈希固定的本地文件提取原始 25、1A、A1、03 处理函数和交换字节函数。通信确认、寄存器后端和休眠错误由夹具控制。原始固件不进入 Janus。
+
+[独立联调测试](../../crates/janus-services/tests/gh3220_native_probe.rs)从 AppService 的本机 TCP 连接取完整请求，先向 Janus 回送原帧，再把同一请求交给独立探针标准输入，将其标准输出的完整应答回注。每次 1A、A1 前单独查询 25。未使用串口或实际硬件。
+
+|情形|实测结果|
+|---|---|
+|正常|1A FF → 00，A1 02 34 AB CD → 00，03 单字读回 AB CD|
+|确认失败|回显未完成事务，1A 返回 01，拒绝且没有加载|
+|加载失败|A1 返回 01，03 读回 00 00，未写入模拟寄存器|
+|休眠失败|后端计数 3 次，仍收到成功应答。不能据此确认休眠或恢复|
+|采样中|25 返回 00 12 34 56 78，Janus 拒绝准备两条指令，后端调用均为零|
+
+[事务回归](../../crates/janus-services/src/app_service/protocol/transactions.rs)覆盖错会话先成功、目标拒绝、错路由、过早与迟到应答、重查期限、采样和外部发送使预览失效。离线 App 核对拆批、拒绝、错误顺序和缺失读回。模拟器 CTest 17/17 通过。采样中的模拟器防护属于夹具，不代表实机固件自带互锁。原生界面点击未复测。未开放在线 App、2C 主动发送或 eFuse 操作。
+
+复现时将 JANUS_GH3220_PROBE 指向独立仓库本地 Release 构建的 native3220_command_probe.exe。该变量仅供以下显式测试使用。
+
+```powershell
+cargo test --locked -p janus-services --test gh3220_native_probe -- --ignored --exact native_link_load_readback --nocapture
+cargo test --locked -p janus-services --lib -- gh3220_link_and_table gh3220_idle factory_app3220
+cargo test --locked -p janus-protocols --test gh3220_restricted
+```
+
+本轮 Windows 复测日志在 target/factory-checks/link-final。Lua 枚举首次失败，修复后 last-service.log 记录服务 374 通过。协议 125、工具 102、普通与工程 UI 各 995 通过，两种组合各 1596 通过、14 忽略、零失败。另有协议及回放 16 项、服务协议 6 项、UART 字节向量 1 项及上述五场景联调 1 项通过。未运行两个要求虚拟串口独占的用例。19 张手册图解析通过。令牌检查仍报其他文件 22 处既有问题。
+
+|本轮构建|SHA-256|
+|---|---|
+|普通 Release|`8889BF6738E783A281E2D4154C38A4ECB48E3493E814C3F1F40EFB1BB4833D72`|
+|工程开发版|`135B3F4D29ED3E6EB8B83780A3DD07CFAF620249A2D6735649EEF650AAA0CB21`|
 
 ### 联合验收
 
@@ -76,7 +107,7 @@ cargo test --locked -p janus-ui --features factory-engineering,mcp-local-dev --l
 - [archive_restart_isolates_runs_and_rejects_incompatible_reports](../../crates/janus-services/src/app_service/factory_jobs/archive.rs) 在临时目录将已有日表设为 Windows 只读，验证拒写，再测试文件锁冲突。失败后原表字节不变，两份 JSON 仍可读，解除冲突后同步并核对预期内容。没有填满系统盘、模拟断电或验证真实介质损坏。
 - 代码 30cbaab，Windows 可写临时目录。分别执行 `cargo test --locked -p 包名 --lib`，协议 124、工具 102、服务 364、普通 UI 993，通过 1583，忽略 14。UI 加 `--features factory-engineering` 同为 993 通过、13 忽略。两种组合均零失败，不把重复用例相加。另跑 codec_fixtures、gh3220_restricted、rpc_frames、factory_replay 共 20 项，protocol_service 6 项，双面板 1 项、MCP 3 项，全部通过。手册 18 张 Mermaid 图解析通过。日志在本机 target/factory-checks/app-round-2 的 current-*、extra-*。
 
-代码 30cbaab 的普通 Release 与 factory-engineering 开发构建均完成，有编译警告。后续仅更新本文和执行手册。以下为本机 SHA-256，原生操作使用前述独立候选，未启动这两个新产物。
+代码 30cbaab 的普通 Release 与 factory-engineering 开发构建均完成，有编译警告。该轮交付时仅追加文档，最新产物见上方 GH3220 联调记录。以下为本机 SHA-256，原生操作使用前述独立候选，未启动这两个新产物。
 
 |构建|SHA-256|
 |---|---|
