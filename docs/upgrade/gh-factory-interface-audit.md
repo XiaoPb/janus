@@ -19,7 +19,7 @@
 |1|connect|[AppService::connect 与绑定](../../crates/janus-services/src/app_service.rs)建立传输后由用户[绑定协议](../../crates/janus-services/src/app_service/binding.rs)。虚拟串口夹具实际连接并绑定。|串口、原生 BLE、BLE AT 的物理端点、通知和写入路由仍须分开验证。|
 |2|disconnect|[AppService::disconnect](../../crates/janus-services/src/app_service.rs)关闭具体设备，任务经 [Jobs::disconnected](../../crates/janus-services/src/app_service/factory_jobs.rs)处理。回环测试覆盖断连后的历史保留。|断连时未确认的恢复状态须人工核对，重连不能继承旧确认。|
 |3|get_status|[本地只读项](../../crates/janus-ui/src/pages/protocols/local_readout.rs)只在有效绑定显示本机会话已连接。|不查询 1A。物理链路与芯片状态需独立证据。|
-|4|get_device_info|[设备概览行](../../crates/janus-protocols/src/gh3220/schema.yaml)禁用。19、A0、25 可分别查询，[离线 App 状态机](../../crates/janus-services/src/factory_app3220.rs)按 19 的类型 1、14、17、16，再按 A0、25、1A 处理。|1A 的 00 可与请求回显重合，且可能影响唤醒状态。缺少可靠区分和实际聚合返回。|
+|4|get_device_info|[设备概览行](../../crates/janus-protocols/src/gh3220/schema.yaml)禁用。19、A0、25 可分别查询，[离线 App 状态机](../../crates/janus-services/src/factory_app3220.rs)按 19 的类型 1、14、17、16，再按 A0、25、1A 处理。|1A 改为手工 FF 请求，先核对 25 全零。通信确认可能写寄存器，无聚合入口。|
 |5|read_version|协议页和 Lua 的 `version` 使用 19，类型 1、10、11、12、14–18。[查询匹配](../../crates/janus-protocols/src/capabilities/mod.rs)校验类型及返回。虚拟串口核对类型 1。|其余版本类型、有效长度及编码需按固件核验。|
 |6|get_version_types|[本地目录](../../crates/janus-ui/src/pages/protocols/local_readout.rs)从内置版本选项生成双语十六进制列表，测试核对 01 Firmware。|没有设备发现或动态能力探测。|
 
@@ -35,7 +35,7 @@
 |10|switch_slot_func|1C，slot、extra、mask、on，使用已知非零功能位。|固件对槽位组合、附加字段和切换顺序的响应待核对。|
 |11|reg_read|03，十六进制地址，1–114 字。[查询夹具](../../crates/janus-protocols/src/capabilities/typed_command.rs)检查方向、长度及 CRC。|需实测地址边界、短包和迟到应答。|
 |12|reg_write|03，1–114 字，Lua 使用 send。编码测试明确不等待同形回包。|需独立读回；发出和回显均不能证明写入。|
-|13|load_reg_list|A1 单批 1–50 对。手工表单和 Lua 可构造请求，按大端写每个 16 位字。|参考辅助库对 1234=ABCD 产生 `34 12 CD AB`，Janus 为 `12 34 AB CD`。手工路径无固件版本选序，需确认实际解析与读回。离线分批不能证明在线 App 可用。|
+|13|load_reg_list|A1 单批 1–50 对。手工表单和 Lua 可构造请求，按大端写每个 16 位字。|参考辅助库对 1234=ABCD 产生 `34 12 CD AB`，Janus 为 `12 34 AB CD`。原 SDK 处理函数已验证大端解析，另在模拟后端通过 03 读回 0234。每次加载前需 25 全零。离线分批不能证明在线 App 可用。|
 |14|chip_ctrl|17，限 5A、C2、C3、C4。服务在已知采样期间拒绝。|复位影响、丢失应答和恢复后的状态需按固件验证。|
 |15|set_fifo_thr|`fifo_thr`，12，3–800。越界拒绝，不做钳制。|需验证上下界实际生效及 FIFO 行为。|
 |16|set_report_event|`report_event`，13，允许掩码 0x7F77 内的位。|订阅确认不能证明 16 事件实际发出。需逐位核验。|
@@ -72,7 +72,7 @@
 |35|factory_test_status|`factory_task` 提供阶段、测项、异常和恢复。[仪表盘](../../crates/janus-ui/src/pages/protocols/reference.rs)读取同一任务。|无跨进程在线续跑。需验证断线、重绑和真实进度显示。|
 |36|factory_test_get_result|终态 `engineering_report`、[单轮 CSV](../../crates/janus-services/src/app_service/factory_jobs/engineering_csv.rs)、[工程历史](../../crates/janus-ui/src/pages/tools/factory_history.rs)及[显式归档](../../crates/janus-services/src/app_service/factory_jobs/archive.rs)。服务测试覆盖复测隔离、重启及前缀冲突。|进程历史保留 32 轮，重启须重新打开私有目录。日表 24 通道后留 8 个空列，无独立采样计时则留空。工装、固件与真实数据一致性待验。|
 
-**附加命令**　A0、25 和 26 有独立入口。26 的级联控制只发送。1A、14、2B 禁止主动查询，2C、0B、16 为接收方向。[受限命令测试](../../crates/janus-protocols/tests/gh3220_restricted.rs)覆盖禁用标记被改动以及受限帧不能满足版本查询。2C 只在布局已知时显示名称和通道数。六个 MPT 单步另见[表单](../../crates/janus-ui/src/pages/protocols/factory_form.rs)与[状态机](../../crates/janus-services/src/factory_mpt.rs)。10 07 进入，80 选项，83 等 FF 00，81 按本轮测项和字数取值，必要时 82 停止，10 03 退出。单步夹具覆盖空闲停止拒绝和活动停止，完整结果由整轮夹具核对。
+**附加命令**　A0、25 和 26 有独立入口。26 的级联控制只发送。1A 仅界面手工操作，14、2B 禁止主动查询，2C、0B、16 为接收方向。[受限命令测试](../../crates/janus-protocols/tests/gh3220_restricted.rs)覆盖禁用标记被改动以及受限帧不能满足版本查询。2C 只在布局已知时显示名称和通道数。六个 MPT 单步另见[表单](../../crates/janus-ui/src/pages/protocols/factory_form.rs)与[状态机](../../crates/janus-services/src/factory_mpt.rs)。10 07 进入，80 选项，83 等 FF 00，81 按本轮测项和字数取值，必要时 82 停止，10 03 退出。单步夹具覆盖空闲停止拒绝和活动停止，完整结果由整轮夹具核对。
 
 ## GH3036 · 14 个参考短命令
 
