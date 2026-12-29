@@ -1,8 +1,8 @@
 # GH3036 与 GH3220 产测交付矩阵
 
-按[实施计划](janus-gh3036-parity-dashboard-plan.md#62-按依赖排列的任务清单) §6.2、§9.2、§9.3 核对 db2ed1f。每行列出代表性用例，链接指向测试所在源码。具体命令、支持范围和保留限制见[接口核查](gh-factory-interface-audit.md)的 GH3036 14 项及 GH3220 36 项。
+按[实施计划](janus-gh3036-parity-dashboard-plan.md#62-按依赖排列的任务清单) §6.2、§9.2、§9.3 以 db2ed1f 为基线，补入 2026-12-29 的增量验证。每行列出代表性用例，链接指向测试所在源码。具体命令、支持范围和保留限制见[接口核查](gh-factory-interface-audit.md)的 GH3036 14 项及 GH3220 36 项。
 
-[执行手册](48-gh-factory.md#本轮软件验证范围)记录 Windows f26c5e5 的协议 124、服务 361、工具 102、工程 UI 992 项通过，合计 1579 项，零失败，另忽略 14 项。默认 Release 和工程开发构建成功。下表引用既有记录，未重新执行。虚拟串口、TCP、离屏事件和离线样本均属软件证据。
+[执行手册](48-gh-factory.md#本轮软件验证范围)记录 Windows f26c5e5 的协议 124、服务 361、工具 102、工程 UI 992 项通过，合计 1579 项，零失败，另忽略 14 项。默认 Release 和工程开发构建成功。基线未重复全量执行。新增定向测试单列，不与基线相加。虚拟串口、TCP、离屏事件和离线样本均属软件证据。
 
 ## §6.2 与 §9.2
 
@@ -35,7 +35,7 @@
 - B2 [离屏拖动](../../crates/janus-ui/src/pages/protocols/dashboard/gesture_tests.rs) `dashboard_drag_uses_actual_hitboxes_and_commits_only_on_release`，松开后才提交。
 - P1 [服务门禁](../../crates/janus-services/src/app_service/protocol/transactions.rs) `restricted_rpc_writes_are_not_dispatchable_by_direct_service_call` 验证零写入。[版本契约](../../crates/janus-protocols/src/capabilities/rpc_operations.rs) `algorithm_version_queries_share_the_bounded_version_contract` 检查算法版本。
 - P2 [参考源](../../crates/janus-services/src/app_service/protocol/dashboard/reference.rs) `two_connections_use_host_time_and_retire_old_samples` 验证双源与旧样本隔离。[MCP 演练](../../crates/janus-ui/src/mcp_factory.rs) `built_in_factory_waits_for_both_local_decisions_and_cancels_once` 要求本机确认。参考值不参与判定。
-- J32-7 [受限命令](../../crates/janus-protocols/tests/gh3220_restricted.rs) `restricted_rows_cannot_become_queries_by_editing_profile_metadata` 防止改配置绕过禁用。隔离窗口 f26c5e5 已核对清零和后续录制偏好，重启后第二次原生绑定因前台不可用未完成。输入为普通 TCP 字节，未产生有效 0B 记录。
+- J32-7 [受限命令](../../crates/janus-protocols/tests/gh3220_restricted.rs) `restricted_rows_cannot_become_queries_by_editing_profile_metadata` 防止改配置绕过禁用。隔离窗口 f26c5e5 已核对清零和后续录制偏好，首次重启遇到前台故障，08:13 再次独立启动已验证新绑定不自动录制，手工启停正常，TX 0 B。输入为普通 TCP 字节，未产生有效 0B 记录。
 
 ## §9.3 四条路径
 
@@ -48,7 +48,26 @@
 
 ### 联合验收
 
-现有独立证据见 B1、F2、F3 和 J32-8。双芯片同屏、同名字段及项目、单侧取消与另一侧持续录制须按同一场景核对旧确认、旧回包及运行 ID。
+[双芯片 TCP 集成测试](../../crates/janus-services/src/app_service/factory_jobs/dual_chip.rs)与[执行时序](48-gh-factory.md#同名项目并行单侧取消与复测)使用合成协议对端。两路采用独立动态端口，不复用同一虚拟串口。
+
+|检查点|证据与结论|
+|---|---|
+|同屏任务归属|[two_factory_panels_keep_their_own_tasks](../../crates/janus-ui/src/pages/protocols/factory_job.rs) 用 GPUI 测试宿主在 1200 × 900 离屏窗口绘制两张真实产测面板，检查边界不重叠、切换标签仍按各自 owner 取任务。两者均为 station 项目。选中 GH3036 时通过服务取消 GH3220，前者仍运行，后者显示 CANCEL。正式页面按标签切换，此测试未操作原生双设备窗口或点击真实确认按钮。|
+|同名项目、同名字段、取消和归档|`same_project_parallel_cancel_capture_retry_and_archive` 同时启动 job，分别核对 GH3220 和 GH3036 的 Frame 数据组。前者在第五项后取消，后者完成初始化与 UID 后的 CSV 持续录制。暂停时保留 1 条显示，恢复后 3 条，入队、写入、同步均为 3。复测拒绝旧确认和取消。三轮 JSON 逐字节读回，日表文件名含芯片，行内 archive_id 不跨芯片。|
+|同地址重连、只录已有采样|`reconnect_same_endpoint_ignores_old_enter_ack_and_keeps_external_stream_running` 在新一轮 10 等待中通过服务事件入口注入旧连接与绑定前成功 ACK，新连接的真实 TCP 拒绝应答生效。再建连接，录制前、中、后各收一条 0B，只同步中间一条，对端未收到命令。没有开放 10/0C 自动组合调度。|
+|B2 坏模板|[board_restart_isolates_same_names_and_keeps_damaged_layout_on_edit](../../crates/janus-ui/src/pages/protocols/dashboard_template.rs) 在真实文件重开时区分同名 RPC 流。截断文件后回退空布局，内存仍可编辑，损坏文件原样保留。|
+|P2 读与操作|[factory_report_is_passive_and_expiry_revokes_pending_run](../../crates/janus-ui/src/mcp_desktop.rs) 验证读取不创建演练、不消费待确认票据，授权截止时关闭并拒绝旧确认。另测撤销和两次本机决定。仅 Windows 的 mcp-local-dev 离线接口。在线工程历史由本机选取，现有演练授权不允许读取在线报告或控制真机。|
+
+在仓库根目录使用可写临时目录运行下列增量用例。Windows 验收使用 target/factory-checks 作为 TEMP 与 TMP。GPUI 用例需要 debug 测试构建。
+
+```powershell
+cargo test --locked -p janus-services --lib -- dual_chip full_mcu_run_is_command_only
+cargo test --locked -p janus-ui --features factory-engineering --lib -- board_restart_isolates factory_picker_mcu_ignores factory_picker_3036_uses
+cargo test --locked -p janus-ui --features factory-engineering,fixture-driver --lib two_factory_panels
+cargo test --locked -p janus-ui --features factory-engineering,mcp-local-dev --lib -- factory_report_is_passive factory_run_approval_cannot built_in_factory_waits
+```
+
+本轮定向结果为服务 3 项（含抽取共用对端后的原六项回归）、布局恢复 1 项、离屏双面板 1 项、MCP 授权 3 项、普通工程版配置选择 2 项，合计 10 项均通过。并行场景加入暂停断言后单独重跑通过，不重复计数。UI 令牌检查仍报告其他文件的 22 处旧问题。
 
 ### 放行条件
 
