@@ -64,6 +64,7 @@ enum Case {
     Normal,
     Single,
     Gap,
+    Disconnect,
     Cancel,
     NotReady,
     WrongChip,
@@ -154,12 +155,17 @@ fn peer(mut stream: TcpStream, case: Case) -> TcpStream {
             body.append(&mut reply);
             reply = body;
             for i in [0, 1, 2, 3] {
-                if !(case == Case::Gap && i == 2 || case == Case::Cancel) {
+                if !(case == Case::Gap && i == 2 || matches!(case, Case::Cancel | Case::Disconnect))
+                {
                     reply.extend(sample(i))
                 }
             }
         }
         stream.write_all(&reply).unwrap();
+        if start && case == Case::Disconnect {
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+            return stream;
+        }
         if exit {
             assert_eq!(triggered, restored);
             assert_eq!(
@@ -237,6 +243,14 @@ fn check(case: Case) {
         thread::sleep(Duration::from_millis(3));
     }
     let run = app.factory_rpc_run(&owner).unwrap();
+    if case == Case::Disconnect {
+        worker.join().unwrap();
+        assert_eq!(run.recovery(), Recovery::Unknown);
+        assert_eq!(run.fault(), Some(Fault::Disconnected));
+        assert!(run.app_measurements().is_empty());
+        assert!(run.engineering_report().is_some());
+        return;
+    }
     assert_eq!(
         run.recovery(),
         Recovery::Confirmed,
@@ -250,6 +264,7 @@ fn check(case: Case) {
         match case {
             Case::WrongChip => Some(Fault::Initialization),
             Case::NotReady | Case::Gap => Some(Fault::IdleTimeout),
+            Case::Disconnect => unreachable!(),
             Case::Cancel => Some(Fault::Cancelled),
             Case::Normal | Case::Single => None,
         }
@@ -293,6 +308,10 @@ fn app_normal() {
 #[test]
 fn app_gap() {
     check(Case::Gap)
+}
+#[test]
+fn app_disconnect_after_start_ack() {
+    check(Case::Disconnect);
 }
 #[test]
 fn app_cancel() {
