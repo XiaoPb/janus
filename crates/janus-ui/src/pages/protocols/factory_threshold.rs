@@ -521,57 +521,59 @@ pub(super) fn render(
     }
     let scope_lease = lease.clone();
     let scope_token = token.clone();
-    body = body.child(div().max_w(px(RULE_SELECTOR_MAX_WIDTH)).child(crate::pages::choice::select(
-        format!("factory-threshold-scope-{id}-{item:?}"),
-        tr("规则", "Rule"),
-        tr("选择规则", "Choose rule"),
-        Some(editor.scope),
-        choices,
-        move |app, scope, win, cx| {
-            if !editable(app, id, &scope_lease, item, Some(&scope_token)) {
-                return;
-            }
-            let e = app
-                .protocol_panel
-                .live
-                .desk
-                .lookup(id)
-                .unwrap()
-                .queries
-                .factory
-                .threshold
-                .as_mut()
-                .unwrap();
-            let (op, value, upper) = match scope {
-                Scope::Replace(index) => {
-                    let Some(rule) = e.rules.get(index) else {
-                        return;
-                    };
-                    let (op, value, upper) = operands(rule.threshold);
-                    (Some(op), value, upper)
+    body = body.child(div().max_w(px(RULE_SELECTOR_MAX_WIDTH)).child(
+        crate::pages::choice::select(
+            format!("factory-threshold-scope-{id}-{item:?}"),
+            tr("规则", "Rule"),
+            tr("选择规则", "Choose rule"),
+            Some(editor.scope),
+            choices,
+            move |app, scope, win, cx| {
+                if !editable(app, id, &scope_lease, item, Some(&scope_token)) {
+                    return;
                 }
-                Scope::Remove(index) => {
-                    if index >= e.rules.len() {
-                        return;
+                let e = app
+                    .protocol_panel
+                    .live
+                    .desk
+                    .lookup(id)
+                    .unwrap()
+                    .queries
+                    .factory
+                    .threshold
+                    .as_mut()
+                    .unwrap();
+                let (op, value, upper) = match scope {
+                    Scope::Replace(index) => {
+                        let Some(rule) = e.rules.get(index) else {
+                            return;
+                        };
+                        let (op, value, upper) = operands(rule.threshold);
+                        (Some(op), value, upper)
                     }
-                    (None, String::new(), String::new())
-                }
-                _ => (None, String::new(), String::new()),
-            };
-            e.scope = scope;
-            // Invalidate callbacks rendered for the previous action.
-            e.token = Rc::new(());
-            e.operator = op;
-            e.value
-                .update(cx, |input, cx| input.set_value(value, win, cx));
-            e.upper
-                .update(cx, |input, cx| input.set_value(upper, win, cx));
-            e.channels
-                .update(cx, |input, cx| input.set_value("", win, cx));
-            cx.notify();
-        },
-        cx,
-    )));
+                    Scope::Remove(index) => {
+                        if index >= e.rules.len() {
+                            return;
+                        }
+                        (None, String::new(), String::new())
+                    }
+                    _ => (None, String::new(), String::new()),
+                };
+                e.scope = scope;
+                // Invalidate callbacks rendered for the previous action.
+                e.token = Rc::new(());
+                e.operator = op;
+                e.value
+                    .update(cx, |input, cx| input.set_value(value, win, cx));
+                e.upper
+                    .update(cx, |input, cx| input.set_value(upper, win, cx));
+                e.channels
+                    .update(cx, |input, cx| input.set_value("", win, cx));
+                cx.notify();
+            },
+            cx,
+        ),
+    ));
     if editor.scope == Scope::Append {
         body = body.child(
             row()
@@ -611,33 +613,35 @@ pub(super) fn render(
     let mut fields = row().flex_wrap();
     if !matches!(editor.scope, Scope::Remove(_)) {
         fields = fields.child(
-            div().w(px(OPERATOR_WIDTH)).child(crate::pages::choice::select(
-                format!("factory-threshold-op-{id}-{item:?}"),
-                tr("运算符", "Operator"),
-                tr("选择运算符", "Choose operator"),
-                editor.operator,
-                Operator::ALL
-                    .into_iter()
-                    .map(|op| (op, op.label(en).to_string()))
-                    .collect(),
-                move |app, op, _, cx| {
-                    if editable(app, id, &option_lease, item, Some(&option_token)) {
-                        app.protocol_panel
-                            .live
-                            .desk
-                            .lookup(id)
-                            .unwrap()
-                            .queries
-                            .factory
-                            .threshold
-                            .as_mut()
-                            .unwrap()
-                            .operator = Some(op);
-                        cx.notify();
-                    }
-                },
-                cx,
-            )),
+            div()
+                .w(px(OPERATOR_WIDTH))
+                .child(crate::pages::choice::select(
+                    format!("factory-threshold-op-{id}-{item:?}"),
+                    tr("运算符", "Operator"),
+                    tr("选择运算符", "Choose operator"),
+                    editor.operator,
+                    Operator::ALL
+                        .into_iter()
+                        .map(|op| (op, op.label(en).to_string()))
+                        .collect(),
+                    move |app, op, _, cx| {
+                        if editable(app, id, &option_lease, item, Some(&option_token)) {
+                            app.protocol_panel
+                                .live
+                                .desk
+                                .lookup(id)
+                                .unwrap()
+                                .queries
+                                .factory
+                                .threshold
+                                .as_mut()
+                                .unwrap()
+                                .operator = Some(op);
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                )),
         );
     }
     if !matches!(editor.scope, Scope::Remove(_))

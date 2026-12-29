@@ -504,7 +504,9 @@ fn gh3220_pair() {
         app.prepare_gh3220(binding, &Gh3220Command::MptStatus)
             .is_err()
     );
-    let idle = app.prepare_typed(binding, "gh3220.opened_func", None).unwrap();
+    let idle = app
+        .prepare_typed(binding, "gh3220.opened_func", None)
+        .unwrap();
     app.submit_typed(idle).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !app.gh3220_idle_confirmed(binding) {

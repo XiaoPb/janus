@@ -180,7 +180,9 @@ fn close_dialog(
 
 impl JanusApp {
     fn request_primary_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.guard_factory_close(window,cx){return false}
+        if self.guard_factory_close(window, cx) {
+            return false;
+        }
         if !self.preferences.mcp_resident.running() {
             return true;
         }

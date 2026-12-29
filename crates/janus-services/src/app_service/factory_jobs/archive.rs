@@ -200,7 +200,11 @@ tests:
                 if error.kind() == std::io::ErrorKind::PermissionDenied));
             assert_eq!(fs::read(&path).unwrap(), csv);
         }
-        let locked = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         locked.try_lock().unwrap();
         assert!(FactoryTask::archive_sync_daily(&dir, other.summary()).is_err());
         drop(locked);

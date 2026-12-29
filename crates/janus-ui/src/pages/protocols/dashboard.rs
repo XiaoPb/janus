@@ -8,10 +8,10 @@ use gpui_kit::{
 };
 use janus_services::dashboard::{Feed, Field as Key, Group, Value, group};
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
-#[path = "dashboard_template.rs"]
-mod template;
 #[path = "reference.rs"]
 mod reference;
+#[path = "dashboard_template.rs"]
+mod template;
 
 const LIMIT: usize = 16;
 const PAGE: usize = 8;
