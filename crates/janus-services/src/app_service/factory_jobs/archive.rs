@@ -187,6 +187,30 @@ tests:
         let (name, csv) = FactoryTask::archive_daily_csv(&dir, first.summary()).unwrap();
         assert_eq!(fs::read(dir.join(&name)).unwrap(), csv);
         FactoryTask::archive_save(&dir, &other).unwrap();
+        let path = dir.join(&name);
+        #[cfg(windows)]
+        {
+            let original = fs::metadata(&path).unwrap().permissions();
+            let mut readonly = original.clone();
+            readonly.set_readonly(true);
+            fs::set_permissions(&path, readonly).unwrap();
+            let result = FactoryTask::archive_sync_daily(&dir, other.summary());
+            fs::set_permissions(&path, original).unwrap();
+            assert!(matches!(result, Err(ArchiveError::Io(error))
+                if error.kind() == std::io::ErrorKind::PermissionDenied));
+            assert_eq!(fs::read(&path).unwrap(), csv);
+        }
+        let locked = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        locked.try_lock().unwrap();
+        assert!(FactoryTask::archive_sync_daily(&dir, other.summary()).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&path).unwrap(), csv);
+        for record in [&first, &other] {
+            assert_eq!(
+                FactoryTask::archive_read(&dir, record.summary()).unwrap(),
+                record.report()
+            );
+        }
         FactoryTask::archive_sync_daily(&dir, other.summary()).unwrap();
         let (other_name, expected) = FactoryTask::archive_daily_csv(&dir, other.summary()).unwrap();
         assert_eq!(name, other_name);
