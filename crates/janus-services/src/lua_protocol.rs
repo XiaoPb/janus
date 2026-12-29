@@ -172,8 +172,8 @@ fn commands(id: &str, opts: &Value) -> Result<Value, String> {
                 };
                 if matches!(row.state, Unavailable | Receive | Local)
                     || (row.state == Preview && cap != "gh3036.version")
-                    // Work mode is a GUI-confirmed action, not a Lua grant.
-                    || cap == "gh3036.work_mode"
+                    // Manual device actions do not automatically grant Lua access.
+                    || matches!(cap, "gh3036.work_mode" | "gh3220.conn_status")
                     || opts.get("command_id").is_some_and(|v| v != cap)
                 {
                     continue;
