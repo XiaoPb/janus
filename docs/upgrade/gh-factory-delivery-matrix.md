@@ -76,6 +76,13 @@ cargo test --locked -p janus-ui --features factory-engineering,mcp-local-dev --l
 - [archive_restart_isolates_runs_and_rejects_incompatible_reports](../../crates/janus-services/src/app_service/factory_jobs/archive.rs) 在临时目录将已有日表设为 Windows 只读，验证拒写，再测试文件锁冲突。失败后原表字节不变，两份 JSON 仍可读，解除冲突后同步并核对预期内容。没有填满系统盘、模拟断电或验证真实介质损坏。
 - 代码 30cbaab，Windows 可写临时目录。分别执行 `cargo test --locked -p 包名 --lib`，协议 124、工具 102、服务 364、普通 UI 993，通过 1583，忽略 14。UI 加 `--features factory-engineering` 同为 993 通过、13 忽略。两种组合均零失败，不把重复用例相加。另跑 codec_fixtures、gh3220_restricted、rpc_frames、factory_replay 共 20 项，protocol_service 6 项，双面板 1 项、MCP 3 项，全部通过。手册 18 张 Mermaid 图解析通过。日志在本机 target/factory-checks/app-round-2 的 current-*、extra-*。
 
+代码 30cbaab 的普通 Release 与 factory-engineering 开发构建均完成，有编译警告。后续仅更新本文和执行手册。以下为本机 SHA-256，原生操作使用前述独立候选，未启动这两个新产物。
+
+|构建|SHA-256|
+|---|---|
+|target/release/janus-ui.exe|`1A153B6198C9BBFC6ED4C6D86B44B0A223A84180EF773F4DE94E20FC67324EDD`|
+|target/debug/janus-ui.exe|`55B24CD2FBC03B22867D1FEE6BCC637A4B297668F22C2DF7ADEE69C170A2E0DD`|
+
 ### 仪表盘连续运行记录
 
 Windows 下从仓库根目录运行 `pwsh -NoProfile -File scripts/test-dashboard-soak.ps1`。默认 1800 秒，`-Smoke` 仅 8 秒。本轮使用 [80e1de3 的测试](../../crates/janus-ui/src/pages/protocols/dashboard/soak.rs)，2026-12-29 08:57 结束，test.log 记录 1 项通过、耗时 1806.76 秒，数据窗口 1800.015 秒。本机原始记录位于 target/factory-checks/dashboard-30min-20261229-082704-642。

@@ -823,4 +823,4 @@ flowchart TD
 
 复核 ComBridge 的四份 GH3220 测试 INI 时使用了切换为 App 且关闭 UID 的临时 YAML。底噪、PPG Noise、LPCTR、LPLCTR 分别取到 48、107、96、90 对，拆批为 48、50+50+7、50+46、50+40。GH3036 仅使用合成 Register_List 验证。本轮未向硬件发送配置。
 
-[仪表盘读取层](../../crates/janus-services/src/app_service/protocol/dashboard.rs) 按会话、绑定与路由共享有界记录。未识别功能 ID 单独分组。趋势使用记录序号，缺测和帧号跳变产生断点。暂停只冻结显示窗口，恢复时记录已被淘汰的行数。双连接测试使用本机 TCP，未测原生界面、硬件吞吐或显示延迟。
+[仪表盘读取层](../../crates/janus-services/src/app_service/protocol/dashboard.rs) 按会话、绑定与路由共享有界记录。未识别功能 ID 单独分组。趋势使用记录序号，缺测和帧号跳变产生断点。暂停只冻结显示窗口，恢复时记录已被淘汰的行数。此项读取层测试使用本机 TCP，未测原生界面、硬件吞吐或显示延迟。另见[原生双设备操作](#windows-双设备窗口与单侧取消)和[离屏绘制长测](gh-factory-delivery-matrix.md#仪表盘连续运行记录)。
