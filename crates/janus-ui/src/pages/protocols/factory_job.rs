@@ -751,6 +751,142 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
     const YAML: &str = "project: station\nversion: '1'\nchip: gh3220\ncompute_mode: mcu\nglobal: {default_operator: lt, fail_action: stop}\ntests:\n  chip_init: {enabled: true, mode: 1}\n  chip_uid: {enabled: true, mode: 2}\n  base_noise: {enabled: true, mode: 4, channels: 4, global_threshold: {value: 80}}\n";
+    // The product uses tabs. Render both real panels in one offscreen host
+    // to catch accidental reads from the selected tab in either panel.
+    #[cfg(all(
+        feature = "factory-engineering",
+        feature = "fixture-driver",
+        debug_assertions
+    ))]
+    #[gpui_kit::test]
+    fn two_factory_panels_keep_their_own_tasks(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{InteractiveElement, IntoElement, Render, size};
+        use janus_services::{AppService, ServiceMode};
+        use std::net::TcpListener;
+        struct Pair(Entity<JanusApp>);
+        impl Render for Pair {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |app, cx| {
+                    let tabs = &app.protocol_panel.live.desk.tabs;
+                    stack().children(tabs.iter().map(|tab| {
+                        let protocol = tab.lease.binding.protocol.id;
+                        render(app, tab, Tokens::LIGHT, cx)
+                            .debug_selector(move || format!("factory-panel-{protocol}"))
+                    }))
+                })
+            }
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let (host, visual) = cx.add_window_view(|window, cx| {
+            Pair(cx.new(|cx| {
+                JanusApp::new(
+                    window,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            }))
+        });
+        let owner = visual.update(|_, cx| host.read(cx).0.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let mut peers = Vec::new();
+        let mut jobs = Vec::new();
+        visual.update(|_, cx| {
+            owner.update(cx, |app, cx| {
+                app.service = AppService::new();
+                app.goto(Route::Protocols);
+                for (chip, protocol) in [(Chip::Gh3220, "gh-uprotocol"), (Chip::Gh3036, "gh-rpc")] {
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let device = app
+                        .service
+                        .connect_tcp(listener.local_addr().unwrap())
+                        .unwrap();
+                    peers.push(listener.accept().unwrap().0);
+                    let binding = app
+                        .service
+                        .bind_protocol(
+                            app.service.stream_binding(device).unwrap(),
+                            protocol,
+                            1,
+                            None,
+                        )
+                        .unwrap();
+                    let lease = Lease::read(app, binding).unwrap();
+                    let path = dir.path().join(format!("{protocol}.yaml"));
+                    let plan = YAML.split("  base_noise:").next().unwrap();
+                    let bytes = if chip == Chip::Gh3220 {
+                        plan.to_owned()
+                    } else {
+                        plan.replace("gh3220", "gh3036").replace("mcu", "probe")
+                    };
+                    std::fs::write(&path, bytes).unwrap();
+                    let input = load(&path, chip).ok().unwrap();
+                    let job = if chip == Chip::Gh3220 {
+                        app.service.start_factory_mcu(binding, &input.bytes)
+                    } else {
+                        app.service
+                            .start_factory_rpc(binding, &input.bytes, &input.tables)
+                    }
+                    .unwrap();
+                    let desk = &mut app.protocol_panel.live.desk;
+                    desk.open(lease, None);
+                    let id = desk.current().unwrap().id;
+                    let draft = &mut desk.lookup(id).unwrap().queries.factory;
+                    draft.input = Some(input);
+                    draft.owner = Some(job.clone());
+                    jobs.push((id, job));
+                }
+                cx.notify();
+            })
+        });
+        visual.simulate_resize(size(px(1200.), px(900.)));
+        for cancelled in [false, true] {
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let top = visual.debug_bounds("factory-panel-gh-uprotocol").unwrap();
+            let bottom = visual.debug_bounds("factory-panel-gh-rpc").unwrap();
+            assert!(top.size.height > px(0.) && bottom.size.height > px(0.));
+            assert!(top.bottom() <= bottom.top() && bottom.bottom() <= px(900.));
+            visual.update(|_, cx| {
+                owner.update(cx, |app, cx| {
+                    for (index, (id, job)) in jobs.iter().enumerate() {
+                        app.protocol_panel.select_protocol(Some(*id));
+                        let tab = app.protocol_panel.live.desk.current().unwrap();
+                        let (plan, task) = tab.queries.dashboard_task(&app.service).unwrap();
+                        assert_eq!(plan.project, "station");
+                        assert_eq!(
+                            plan.chip,
+                            if index == 0 {
+                                Chip::Gh3220
+                            } else {
+                                Chip::Gh3036
+                            }
+                        );
+                        assert!(std::ptr::eq(task, app.service.factory_task(job).unwrap()));
+                        assert_eq!(running(app, tab), !(cancelled && index == 0));
+                    }
+                    if !cancelled {
+                        // The RPC tab is selected. Cancelling the MPT owner must
+                        // leave RPC active even when the project name is identical.
+                        assert!(app.service.cancel_factory(&jobs[0].1));
+                        app.service.pump();
+                        cx.notify();
+                    } else {
+                        assert_eq!(
+                            task_status(app.service.factory_task(&jobs[0].1).unwrap(), true),
+                            "CANCEL"
+                        );
+                        for (_, job) in &jobs {
+                            app.service.disconnect(job.binding.device_id).unwrap();
+                        }
+                    }
+                })
+            });
+        }
+    }
+
     #[test]
     fn factory_picker_mcu_ignores_invalid_register_files() {
         let dir = tempfile::tempdir().unwrap();
