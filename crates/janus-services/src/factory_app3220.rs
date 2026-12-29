@@ -336,8 +336,11 @@ impl Run {
                 self.info.versions[n] = text.to_owned();
             }
             (Action::MaxLength, [length]) if *length != 0 => self.info.max_length = *length,
-            (Action::Opened, [_, a, b, c, d]) => {
-                self.info.opened_mask = u32::from_be_bytes([*a, *b, *c, *d])
+            (Action::Opened, [0, a, b, c, d]) => {
+                self.info.opened_mask = u32::from_be_bytes([*a, *b, *c, *d]);
+                if self.info.opened_mask != 0 {
+                    return false;
+                }
             }
             (Action::Link, [code]) => {
                 self.info.link = Some(*code);
@@ -376,6 +379,7 @@ impl Run {
             || op != request.action.op()
             || ordinal <= self.ordinal
             || request.payload() == Some(data)
+            || (request.action == Action::Link && !matches!(data, [0] | [1]))
         {
             return false;
         }
@@ -452,6 +456,9 @@ impl Run {
         true
     }
     /// Compare a complete, ordered simulator register snapshot for this batch.
+    /// This is independent backend evidence, not a 03 response. An address
+    /// outside the readable range (e.g. virtual 0x1234) cannot be verified
+    /// by 03. Missing evidence must leave the batch pending until timeout.
     pub fn readback(
         &mut self,
         owner: &Owner,

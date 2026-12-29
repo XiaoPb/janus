@@ -89,7 +89,7 @@ fn init(run: &mut Run) {
         send(run, 0, Action::Version(version), &[version, 1, b'v']);
     }
     send(run, 0, Action::MaxLength, &[233]);
-    send(run, 0, Action::Opened, &[233, 0, 0, 0, 3]);
+    send(run, 0, Action::Opened, &[0; 5]);
     send(run, 0, Action::Link, &[0]);
 }
 fn start(run: &mut Run) {
@@ -170,7 +170,7 @@ fn query_requires_exact_firmware_and_link_evidence() {
         send(&mut run, 0, Action::Version(version), &[version, 1, b'v']);
     }
     send(&mut run, 0, Action::MaxLength, &[233]);
-    send(&mut run, 0, Action::Opened, &[233, 0, 0, 0, 3]);
+    send(&mut run, 0, Action::Opened, &[0; 5]);
     send(&mut run, 0, Action::Link, &[1]);
     assert_eq!(run.fault(), Some(Fault::Initialization));
     assert!(run.next(&owner(), 0).is_none());
@@ -287,7 +287,7 @@ fn link_echo_cannot_consume_pending_request() {
         send(&mut run, 0, Action::Version(version), &[version, 1, b'v']);
     }
     send(&mut run, 0, Action::MaxLength, &[233]);
-    send(&mut run, 0, Action::Opened, &[233, 0, 0, 0, 3]);
+    send(&mut run, 0, Action::Opened, &[0; 5]);
     let req = run.next(&owner(), 0).unwrap();
     assert_eq!(req.payload(), Some(&[0xff][..]));
     assert!(!run.reply(&owner(), 1, &req, 0x1a, &[0xff], 7));
@@ -368,5 +368,47 @@ fn high_address_and_invalid_ack_do_not_alias_success() {
     assert!(run.reply(&owner(), 1, &req, 0xa1, &[2], 8));
     assert_eq!(run.fault(), Some(Fault::InvalidReply));
     assert_eq!(run.recovery(), Recovery::Unknown);
+    assert!(run.finished());
+
+    let mut run = Run::offline(owner(), YAML.as_bytes(), dir.path()).unwrap();
+    init(&mut run);
+    let req = run.next(&owner(), 0).unwrap();
+    assert!(run.reply(&owner(), 1, &req, 0xa1, &[0], 8));
+    assert!(!run.reply(&owner(), 2, &req, 0x03, &[0xab, 0xcd], 9));
+    assert!(run.next(&owner(), 2000).is_none());
+    assert!(run.next(&owner(), 2001).is_none());
+    assert_eq!(run.fault(), Some(Fault::Timeout));
+    assert_eq!(run.recovery(), Recovery::Unknown);
+}
+
+#[test]
+fn opened_requires_zero_status_and_idle_mask() {
+    for data in [[1, 0, 0, 0, 0], [0, 0, 0, 0, 3], [0, 0x80, 0, 0, 0]] {
+        let mut run = setup(1);
+        for version in [1, 14, 17, 16] {
+            send(&mut run, 0, Action::Version(version), &[version, 1, b'v']);
+        }
+        send(&mut run, 0, Action::MaxLength, &[233]);
+        send(&mut run, 0, Action::Opened, &data);
+        assert!(run.next(&owner(), 1).is_none());
+        assert_eq!(run.fault(), Some(Fault::Initialization));
+        assert_eq!(run.recovery(), Recovery::NotEntered);
+    }
+}
+
+#[test]
+fn link_ignores_unknown_status_until_rejection() {
+    let mut run = setup(1);
+    for version in [1, 14, 17, 16] {
+        send(&mut run, 0, Action::Version(version), &[version, 1, b'v']);
+    }
+    send(&mut run, 0, Action::MaxLength, &[233]);
+    send(&mut run, 0, Action::Opened, &[0; 5]);
+    let req = run.next(&owner(), 0).unwrap();
+    for data in [&[2][..], &[0xff], &[], &[0, 0]] {
+        assert!(!run.reply(&owner(), 1, &req, 0x1a, data, 7));
+    }
+    assert!(run.reply(&owner(), 2, &req, 0x1a, &[1], 8));
+    assert_eq!(run.fault(), Some(Fault::Initialization));
     assert!(run.finished());
 }
