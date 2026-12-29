@@ -60,7 +60,7 @@ Janus 17ccbea 与独立模拟器 9bc8e22，2026-12-29。操作方法见[手工�
 |休眠失败|后端计数 3 次，仍收到成功应答。不能据此确认休眠或恢复|
 |采样中|25 返回 00 12 34 56 78，Janus 拒绝准备两条指令，后端调用均为零|
 
-[事务回归](../../crates/janus-services/src/app_service/protocol/transactions.rs)覆盖错会话先成功、目标拒绝、错路由、过早与迟到应答、重查期限、采样和外部发送使预览失效。离线 App 核对拆批、拒绝、错误顺序和缺失读回。模拟器 CTest 17/17 通过。采样中的模拟器防护属于夹具，不代表实机固件自带互锁。原生界面点击未复测。未开放在线 App、2C 主动发送或 eFuse 操作。
+[事务回归](../../crates/janus-services/src/app_service/protocol/transactions.rs)覆盖错会话先成功、目标拒绝、错路由、过早与迟到应答、重查期限、采样和外部发送使预览失效。离线 App 核对拆批、拒绝、错误顺序和缺失读回。模拟器 CTest 17/17 通过。采样中的模拟器防护属于夹具，不代表实机固件自带互锁。原生界面启动限制见下文。未开放在线 App、2C 主动发送或 eFuse 操作。
 
 复现时将 JANUS_GH3220_PROBE 指向独立仓库本地 Release 构建的 native3220_command_probe.exe。该变量仅供以下显式测试使用。
 
@@ -70,7 +70,20 @@ cargo test --locked -p janus-services --lib -- gh3220_link_and_table gh3220_idle
 cargo test --locked -p janus-protocols --test gh3220_restricted
 ```
 
-本轮 Windows 复测日志在 target/factory-checks/link-final。Lua 枚举首次失败，修复后 last-service.log 记录服务 374 通过。协议 125、工具 102、普通与工程 UI 各 995 通过，两种组合各 1596 通过、14 忽略、零失败。另有协议及回放 16 项、服务协议 6 项、UART 字节向量 1 项及上述五场景联调 1 项通过。未运行两个要求虚拟串口独占的用例。19 张手册图解析通过。令牌检查仍报其他文件 22 处既有问题。
+本轮 Windows 复测日志在 target/factory-checks/link-final。Lua 枚举首次失败，修复后 last-service.log 记录服务 374 通过。协议 125、工具 102、普通与工程 UI 各 995 通过，两种组合各 1596 通过、14 忽略、零失败。另有协议及回放 16 项、服务协议 6 项、UART 字节向量 1 项及上述五场景联调 1 项通过。两项默认忽略的串口用例后续单独执行，结果如下。19 张手册图解析通过。令牌检查仍报其他文件 22 处既有问题。
+
+#### 8f2e5d0 补验 · 虚拟串口与原生窗口
+
+2026-12-29 核实 ELTIMA COM9↔COM10 双向虚拟设备身份和独占可用性。设置 `JANUS_TEST_PAIR=COM9:COM10`，分别运行 [gh3220_uart](../../crates/janus-services/tests/gh3220_uart.rs) 的两个忽略用例。串行执行，结束后再次独占打开并释放两端。日志位于 target/factory-checks/link-final。
+
+|用例|结果|证据|
+|---|---|---|
+|gh3220_pair|通过，4.18 秒|uart-pair.log 中包含停止采样后重查 25 全零、A1 双地址大端写入和 00 应答|
+|gh3220_peer|通过，180.11 秒|uart-peer.log 与 uart-client.log 中的独立客户端核对 25、A1、两次 03 共四组完整请求应答及 CRC，读回 1234=5678、9ABC=FEDC|
+
+此 UART 对端使用 Rust 内存表，允许任意测试地址。上述读回不能证明 SDK 支持虚拟地址，亦未覆盖 1A。原生处理函数的 1A 回显与 0234 读回证据仅来自上面的独立 TCP 联调。
+
+原生 GUI 仅尝试一次。隔离普通版文件哈希与下表 Release 相同。Windows 显示“打开文件 - 安全警告”，桌面工具无法访问该对话框。已取消启动，未绕过提示。没有创建 Janus 窗口，临时本机转接端未收到协议帧且已退出。1A 和 A1 的按钮启用、实际点击以及应答显示仍未通过原生窗口验收。未重复启动工程版。
 
 |本轮构建|SHA-256|
 |---|---|
