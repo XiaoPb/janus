@@ -1,6 +1,7 @@
 //! GH3220 App offline state machine. Actions are trace markers, not device
 //! requests. No wire encoder, live scheduler or authorization path exists here.
-//! The 1A zero reply aliases TX; A1 byte order lacks verified firmware readback.
+//! Link and load carry offline payload fixtures only. Readback is independent
+//! evidence supplied by the simulator, never inferred from an ACK.
 use crate::{
     factory::{
         FailAction, Item,
@@ -63,9 +64,15 @@ impl Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     owner: Owner,
+    payload: Option<Vec<u8>>,
     pub serial: u64,
     pub action: Action,
     pub item: Item,
+}
+impl Request {
+    pub fn payload(&self) -> Option<&[u8]> {
+        self.payload.as_deref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +92,7 @@ enum Phase {
     Query(usize),
     Environment,
     Load(usize),
+    Readback(usize),
     Mode,
     Start,
     Capture,
@@ -288,6 +296,21 @@ impl Run {
         self.deadline = now.saturating_add(REQUEST_MS);
         let request = Request {
             owner: owner.clone(),
+            payload: match action {
+                Action::Link => Some(vec![0xff]),
+                Action::Load { batch, .. } => Some(
+                    self.tables[self.index]
+                        .batches()
+                        .nth(batch)
+                        .unwrap()
+                        .iter()
+                        .flat_map(|(address, value)| {
+                            address.to_be_bytes().into_iter().chain(value.to_be_bytes())
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            },
             serial: self.serial,
             action,
             item: self.item(),
@@ -349,8 +372,10 @@ impl Run {
     ) -> bool {
         if !self.advance(owner, now)
             || self.pending.as_ref() != Some(request)
+            || matches!(self.phase, Phase::Readback(_))
             || op != request.action.op()
             || ordinal <= self.ordinal
+            || request.payload() == Some(data)
         {
             return false;
         }
@@ -362,6 +387,10 @@ impl Run {
             } else if !self.query(n, data) {
                 self.cleanup(Fault::Initialization);
             }
+            return true;
+        }
+        if matches!(self.phase, Phase::Load(_)) && !matches!(data, [0] | [1]) {
+            self.uncertain(Fault::InvalidReply);
             return true;
         }
         if data != [0] {
@@ -389,11 +418,9 @@ impl Run {
         }
         match self.phase {
             Phase::Load(batch) => {
-                self.phase = if batch + 1 == self.tables[self.index].batch_sizes.len() {
-                    Phase::Mode
-                } else {
-                    Phase::Load(batch + 1)
-                }
+                self.phase = Phase::Readback(batch);
+                self.pending = Some(request.clone());
+                self.deadline = now.saturating_add(REQUEST_MS);
             }
             Phase::Mode => self.phase = Phase::Start,
             Phase::Start => {
@@ -421,6 +448,38 @@ impl Run {
                 };
             }
             _ => unreachable!("pending requests exist only for command phases"),
+        }
+        true
+    }
+    /// Compare a complete, ordered simulator register snapshot for this batch.
+    pub fn readback(
+        &mut self,
+        owner: &Owner,
+        now: u64,
+        request: &Request,
+        pairs: &[(u16, u16)],
+        ordinal: u64,
+    ) -> bool {
+        if !self.advance(owner, now)
+            || self.pending.as_ref() != Some(request)
+            || ordinal <= self.ordinal
+        {
+            return false;
+        }
+        let Phase::Readback(batch) = self.phase else {
+            return false;
+        };
+        self.pending = None;
+        self.ordinal = ordinal;
+        let table = &self.tables[self.index];
+        if table.batches().nth(batch) != Some(pairs) {
+            self.cleanup(Fault::InvalidReply);
+        } else if self.terminal.is_some() {
+            self.phase = Phase::Reset;
+        } else if batch + 1 == table.batch_sizes.len() {
+            self.phase = Phase::Mode;
+        } else {
+            self.phase = Phase::Load(batch + 1);
         }
         true
     }

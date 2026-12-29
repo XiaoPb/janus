@@ -75,6 +75,14 @@ fn send(run: &mut Run, at: u64, action: Action, data: &[u8]) {
     assert_eq!(req.action, action);
     let ordinal = run.ordinal + 1;
     assert!(run.reply(&owner(), at, &req, action.op(), data, ordinal));
+    if let Action::Load { batch, count } = action {
+        if data == [0] {
+            let pairs: Vec<_> = (0..count)
+                .map(|n| ((batch * 50 + n) as u16, 0xabcd))
+                .collect();
+            assert!(run.readback(&owner(), at, &req, &pairs, ordinal + 1));
+        }
+    }
 }
 fn init(run: &mut Run) {
     for version in [1, 14, 17, 16] {
@@ -98,8 +106,7 @@ fn sample(function: u8, id: u8) -> StructuredEvent {
         ],
     )
     .unwrap();
-    let Session::Structured(mut decoder) =
-        SessionRegistry::open("gh-uprotocol", 1, None).unwrap()
+    let Session::Structured(mut decoder) = SessionRegistry::open("gh-uprotocol", 1, None).unwrap()
     else {
         panic!("structured protocol");
     };
@@ -180,7 +187,7 @@ fn batches_are_frozen_and_rejection_stops_before_mode() {
                 &mut run,
                 0,
                 Action::Load { batch, count },
-                if batch == 1 { &[3] } else { &[0] },
+                if batch == 1 { &[1] } else { &[0] },
             );
             if batch == 1 {
                 break;
@@ -201,11 +208,11 @@ fn function_zero_capture_is_only_published_after_stop() {
     start(&mut run);
     let mut other = owner();
     other.session.epoch += 1;
-    assert!(!run.sample(&other, 1, 11, &sample(0, 1)));
-    assert!(run.sample(&owner(), 1, 11, &sample(1, 1)));
-    assert!(run.sample(&owner(), 2, 12, &sample(0, 255)));
+    assert!(!run.sample(&other, 1, 12, &sample(0, 1)));
+    assert!(run.sample(&owner(), 1, 12, &sample(1, 1)));
+    assert!(run.sample(&owner(), 2, 13, &sample(0, 255)));
     assert!(run.next(&owner(), 2).is_none());
-    assert!(run.sample(&owner(), 3, 13, &sample(0, 0)));
+    assert!(run.sample(&owner(), 3, 14, &sample(0, 0)));
     assert!(run.results().is_empty());
     send(&mut run, 3, Action::Stop, &[0]);
     assert_eq!(run.results()[0].analysis.frames, 2);
@@ -236,6 +243,8 @@ fn stale_replies_disconnect_and_timeouts_never_advance_a_new_run() {
     init(&mut run);
     let first = run.next(&owner(), 0).unwrap();
     assert!(run.reply(&owner(), 0, &first, 0xa1, &[0], first.serial));
+    let pairs: Vec<_> = (0..50).map(|n| (n, 0xabcd)).collect();
+    assert!(run.readback(&owner(), 0, &first, &pairs, first.serial + 1));
     let second = run.next(&owner(), 0).unwrap();
     assert!(!run.reply(&owner(), 1, &first, 0xa1, &[0], second.serial));
     assert!(!run.reply(&owner(), 1, &second, 0xa1, &[0], first.serial));
@@ -269,4 +278,95 @@ fn lplctr_only_requires_confirmation_and_uses_configured_timeout() {
     send(&mut run, 8, Action::Stop, &[0]);
     send(&mut run, 9, Action::Reset, &[0]);
     assert_eq!(run.fault(), Some(Fault::Timeout));
+}
+
+#[test]
+fn link_echo_cannot_consume_pending_request() {
+    let mut run = setup(1);
+    for version in [1, 14, 17, 16] {
+        send(&mut run, 0, Action::Version(version), &[version, 1, b'v']);
+    }
+    send(&mut run, 0, Action::MaxLength, &[233]);
+    send(&mut run, 0, Action::Opened, &[233, 0, 0, 0, 3]);
+    let req = run.next(&owner(), 0).unwrap();
+    assert_eq!(req.payload(), Some(&[0xff][..]));
+    assert!(!run.reply(&owner(), 1, &req, 0x1a, &[0xff], 7));
+    assert!(run.reply(&owner(), 2, &req, 0x1a, &[0], 8));
+}
+
+#[test]
+fn load_echo_cannot_consume_pending_request() {
+    let mut run = setup(1);
+    init(&mut run);
+    let req = run.next(&owner(), 0).unwrap();
+    assert_eq!(req.payload(), Some(&[0, 0, 0xab, 0xcd][..]));
+    assert!(!run.reply(&owner(), 1, &req, 0xa1, &[0, 0, 0xab, 0xcd], 8));
+    assert!(run.reply(&owner(), 2, &req, 0xa1, &[0], 9));
+    assert!(!run.reply(&owner(), 3, &req, 0xa1, &[0], 10));
+    assert!(run.next(&owner(), 3).is_none());
+    assert!(run.readback(&owner(), 3, &req, &[(0, 0xabcd)], 10));
+    assert_eq!(run.next(&owner(), 3).unwrap().action, Action::Mode);
+}
+
+#[test]
+fn ordered_batches_and_readback_fail_closed() {
+    let mut run = setup(101);
+    init(&mut run);
+    for batch in 0..3 {
+        let req = run.next(&owner(), 0).unwrap();
+        let pairs: Vec<(u16, u16)> = (batch * 50..(batch * 50 + 50).min(101))
+            .map(|n| (n, 0xabcd))
+            .collect();
+        let payload = req.payload().unwrap();
+        assert_eq!(payload.len(), pairs.len() * 4);
+        for (chunk, &(address, value)) in payload.chunks_exact(4).zip(&pairs) {
+            assert_eq!(chunk[..2], address.to_be_bytes());
+            assert_eq!(chunk[2..], value.to_be_bytes());
+        }
+        let ordinal = run.ordinal + 1;
+        assert!(run.reply(&owner(), 0, &req, 0xa1, &[0], ordinal));
+        assert!(run.readback(&owner(), 0, &req, &pairs, ordinal + 1));
+    }
+    assert_eq!(run.next(&owner(), 0).unwrap().action, Action::Mode);
+    for pairs in [
+        &[][..],
+        &[(1, 0xabcd)],
+        &[(0, 0xcdab)],
+        &[(0, 0xabcd), (1, 0xabcd)],
+    ] {
+        let mut run = setup(1);
+        init(&mut run);
+        let req = run.next(&owner(), 0).unwrap();
+        assert!(run.reply(&owner(), 0, &req, 0xa1, &[0], 8));
+        assert!(run.readback(&owner(), 1, &req, pairs, 9));
+        assert_eq!(run.fault(), Some(Fault::InvalidReply));
+        assert_eq!(run.next(&owner(), 1).unwrap().action, Action::Reset);
+    }
+    let mut run = setup(1);
+    init(&mut run);
+    let req = run.next(&owner(), 0).unwrap();
+    assert!(run.reply(&owner(), 0, &req, 0xa1, &[0], 8));
+    assert!(!run.readback(&owner(), 2000, &req, &[(0, 0xabcd)], 9));
+    assert_eq!(run.fault(), Some(Fault::Timeout));
+    assert_eq!(run.recovery(), Recovery::Unknown);
+}
+
+#[test]
+fn high_address_and_invalid_ack_do_not_alias_success() {
+    let dir = Dir::new();
+    ini(dir.path(), "lpctr", 1);
+    let path = dir.path().join("lpctr.ini");
+    let input = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, input.replace("0,ABCD", "1234,ABCD")).unwrap();
+    let mut run = Run::offline(owner(), YAML.as_bytes(), dir.path()).unwrap();
+    init(&mut run);
+    let req = run.next(&owner(), 0).unwrap();
+    assert_eq!(req.payload(), Some(&[0x12, 0x34, 0xab, 0xcd][..]));
+    let mut stale = owner();
+    stale.session.epoch += 1;
+    assert!(!run.reply(&stale, 1, &req, 0xa1, &[0], 8));
+    assert!(run.reply(&owner(), 1, &req, 0xa1, &[2], 8));
+    assert_eq!(run.fault(), Some(Fault::InvalidReply));
+    assert_eq!(run.recovery(), Recovery::Unknown);
+    assert!(run.finished());
 }
