@@ -94,9 +94,10 @@ fn read<'a>(row: &'a ProtocolRecord, field: Field<'_>) -> Option<Value<'a>> {
         Field::Agc(i) => rpc?.agc_info.get(i).map(|&(a, b)| Value::Words(a, b)),
     }
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Window {
     rows: VecDeque<Arc<ProtocolRecord>>,
+    filtered_breaks: std::collections::BTreeSet<u64>,
     cursor: u64,
     lost: u64,
     errors: u64,
@@ -148,7 +149,10 @@ impl Window {
                 let point = Point {
                     seq: row.seq,
                     time_ms: row.time_ms,
-                    gap_before: gap || discontinuity || value.is_none(),
+                    gap_before: gap
+                        || discontinuity
+                        || value.is_none()
+                        || self.filtered_breaks.contains(&row.seq),
                     value,
                 };
                 gap = point.value.is_none();
@@ -156,9 +160,10 @@ impl Window {
             })
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Feed {
     session: SessionKey,
+    started: std::time::Instant,
     binding: StreamBinding,
     route: String,
     window: Window,
@@ -169,8 +174,14 @@ impl Feed {
     pub fn attach(app: &AppService, binding: StreamBinding) -> Option<Self> {
         let session = app.session_key(binding.device_id)?;
         let route = app.protocol_route(binding).ok()?;
+        let super::super::Connection::Hardware { stream, .. } =
+            app.connections.get(&binding.device_id)?
+        else {
+            return None;
+        };
         let mut feed = Self {
             session,
+            started: stream.started,
             binding,
             route,
             window: Window::default(),
@@ -196,6 +207,41 @@ impl Feed {
     }
     pub fn session(&self) -> SessionKey {
         self.session
+    }
+    /// Host clock shared by independent connections. Preserve duplicate timestamps.
+    pub fn host_time(&self, time_ms: u64) -> Option<std::time::Instant> {
+        self.started
+            .checked_add(std::time::Duration::from_millis(time_ms))
+    }
+    pub fn watermark(&self) -> (u64, u64, u64) {
+        (self.window.cursor, self.window.errors, self.window.lost)
+    }
+    /// A frozen display-only selection. Keep unrelated groups untouched and
+    /// break lines after each excluded run without copying any row payload.
+    pub fn select_rows(
+        &self,
+        source: Group,
+        key: Field<'_>,
+        mut keep: impl FnMut(Option<Value<'_>>) -> bool,
+    ) -> Self {
+        let mut view = self.clone();
+        view.paused = true;
+        let mut skipped = false;
+        view.window.rows.retain(|r| {
+            if group(r) != source {
+                return true;
+            }
+            if !keep(read(r, key)) {
+                skipped = true;
+                return false;
+            }
+            if skipped {
+                view.window.filtered_breaks.insert(r.seq);
+                skipped = false
+            }
+            true
+        });
+        view
     }
     pub fn refresh(&mut self, app: &AppService) -> bool {
         if self.closed {
