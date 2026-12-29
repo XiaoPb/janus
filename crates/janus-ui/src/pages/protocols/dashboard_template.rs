@@ -496,6 +496,41 @@ mod tests {
     }
 
     #[test]
+    fn board_restart_isolates_same_names_and_keeps_damaged_layout_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Board::default();
+        first.open_persistence(Some(dir.path()), "gh-rpc");
+        let mut selected = field(1);
+        selected.group = Group::Rpc(Some(1));
+        first.edit(Edit::Add(selected.clone()));
+        assert!(!first.persistence_error);
+        let path = first.persistence.as_ref().unwrap().path.clone();
+        drop(first);
+
+        let mut other = selected.clone();
+        other.group = Group::Rpc(Some(2));
+        let mut restarted = Board::default();
+        restarted.open_persistence(Some(dir.path()), "gh-rpc");
+        restarted.choices = vec![other.clone(), selected.clone()];
+        restarted.restore();
+        assert_eq!(restarted.layout.cards, [selected]);
+        drop(restarted);
+
+        let mut damaged = std::fs::read(&path).unwrap();
+        damaged.truncate(damaged.len() / 2);
+        std::fs::write(&path, &damaged).unwrap();
+        let mut fallback = Board::default();
+        fallback.open_persistence(Some(dir.path()), "gh-rpc");
+        fallback.choices = vec![other.clone()];
+        fallback.restore();
+        assert!(fallback.persistence_error);
+        assert!(fallback.layout.cards.is_empty());
+        fallback.edit(Edit::Add(other.clone()));
+        assert_eq!(fallback.layout.cards, [other]);
+        assert_eq!(std::fs::read(path).unwrap(), damaged);
+    }
+
+    #[test]
     fn template_file_roundtrip_and_limits() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("看板.json");
