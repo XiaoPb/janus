@@ -2,7 +2,7 @@
 
 按[实施计划](janus-gh3036-parity-dashboard-plan.md#62-按依赖排列的任务清单) §6.2、§9.2、§9.3 以 db2ed1f 为基线，补入 2026-12-29 的增量验证。每行列出代表性用例，链接指向测试所在源码。具体命令、支持范围和保留限制见[接口核查](gh-factory-interface-audit.md)的 GH3036 14 项及 GH3220 36 项。
 
-[执行手册](48-gh-factory.md#本轮软件验证范围)记录 Windows f26c5e5 的协议 124、服务 361、工具 102、工程 UI 992 项通过，合计 1579 项，零失败，另忽略 14 项。默认 Release 和工程开发构建成功。基线未重复全量执行。新增定向测试单列，不与基线相加。虚拟串口、TCP、离屏事件和离线样本均属软件证据。
+[执行手册](48-gh-factory.md#本轮软件验证范围)记录 Windows f26c5e5 的协议 124、服务 361、工具 102、工程 UI 992 项通过，合计 1579 项，零失败，另忽略 14 项。默认 Release 和工程开发构建成功。该数字仅作历史对照。新增定向测试单列，不与基线相加。虚拟串口、TCP、离屏事件和离线样本均属软件证据。
 
 ## §6.2 与 §9.2
 
@@ -26,7 +26,7 @@
 |J32-3|[`preflight_requires_matching_complete_tables_and_disabled_uid`、`batches_are_frozen_and_rejection_stops_before_mode`](../../crates/janus-services/src/factory_app3220/tests.rs)|MCU 不读 INI。App 离线预检与拆批，1A 回显、A1 端序和读回待确认。手工 A1 固定大端。|
 |J32-4|[`uid_retries_once_and_late_environment_confirmation_is_rejected`、`idle_and_publication_deadlines_do_not_slide`、`rejected_start_exits_but_lost_exit_does_not_claim_recovery`](../../crates/janus-services/src/factory_mpt.rs)|全零 UID 仅重试一次，未发布有期限，退出丢应答不宣称恢复。|
 |J32-5|[`function_zero_capture_is_only_published_after_stop`、`capture_deadline_cancel_and_failed_cleanup_preserve_cause`](../../crates/janus-services/src/factory_app3220/tests.rs)|离线只收功能 0，停采后发布。要求 UID 的项目拒绝执行。在线采集和物理校准未验收。|
-|J32-6|[`mpt_threshold_failure_retains_zeros_and_unreported_channels`、`daily_projection_preserves_width_and_rotates_by_day_project_and_origin`](../../crates/janus-services/src/app_service/factory_jobs/engineering_csv.rs)|保留 MPT 计数、错误、采样时长和未上报空列。完整 App 在线报告及任务页待接入。|
+|J32-6|[`mpt_threshold_failure_retains_zeros_and_unreported_channels`、`daily_projection_preserves_width_and_rotates_by_day_project_and_origin`](../../crates/janus-services/src/app_service/factory_jobs/engineering_csv.rs)|保留 MPT 计数、错误、采样时长和未上报空列。GH3220 App 完整在线报告及任务页待接入。|
 |J32-7|[`selected_csv_is_only_finished_after_the_real_writer_publishes`、`reconnect_cannot_send_old_stop_or_consume_old_request`](../../crates/janus-services/src/gh3220_capture.rs)|组合启停仅离线，单独录制可用。统计与偏好为本机操作。36 项差异见接口核查，14、2B、1A 禁止主动查询，2C 仅接收。|
 |J32-8|[`stale_replies_disconnect_and_timeouts_never_advance_a_new_run`](../../crates/janus-services/src/factory_app3220/tests.rs)|旧应答和断线有离线回归。四路径现场比对、偏差签认及独立灰度未完成。|
 
@@ -53,8 +53,8 @@
 |检查点|证据与结论|
 |---|---|
 |同屏任务归属|[two_factory_panels_keep_their_own_tasks](../../crates/janus-ui/src/pages/protocols/factory_job.rs) 用 GPUI 测试宿主在 1200 × 900 离屏窗口绘制两张真实产测面板，检查边界不重叠、切换标签仍按各自 owner 取任务。两者均为 station 项目。选中 GH3036 时通过服务取消 GH3220，前者仍运行，后者显示 CANCEL。正式页面按标签切换，此测试未操作原生双设备窗口或点击真实确认按钮。|
-|同名项目、同名字段、取消和归档|`same_project_parallel_cancel_capture_retry_and_archive` 同时启动 job，分别核对 GH3220 和 GH3036 的 Frame 数据组。前者在第五项后取消，后者完成初始化与 UID 后的 CSV 持续录制。暂停时保留 1 条显示，恢复后 3 条，入队、写入、同步均为 3。复测拒绝旧确认和取消。三轮 JSON 逐字节读回，日表文件名含芯片，行内 archive_id 不跨芯片。|
-|同地址重连、只录已有采样|`reconnect_same_endpoint_ignores_old_enter_ack_and_keeps_external_stream_running` 在新一轮 10 等待中通过服务事件入口注入旧连接与绑定前成功 ACK，新连接的真实 TCP 拒绝应答生效。再建连接，录制前、中、后各收一条 0B，只同步中间一条，对端未收到命令。没有开放 10/0C 自动组合调度。|
+|同名项目、同名字段、取消和归档|`same_project_parallel_cancel_capture_retry_and_archive` 在同一服务依次启动同名 job，两轮执行重叠，分别核对 GH3220 和 GH3036 的 Frame 数据组。前者在第五项后取消，后者完成初始化与 UID 后的 CSV 持续录制。暂停时保留 1 条显示，恢复后 3 条，入队、写入、同步均为 3。复测拒绝旧确认和取消。三轮 JSON 逐字节读回，日表文件名含芯片，行内 archive_id 不跨芯片。|
+|同地址重连、只录已有采样|`reconnect_same_endpoint_ignores_old_enter_ack_and_keeps_external_stream_running` 在新一轮 10 等待中通过服务事件入口注入旧连接与绑定前成功 ACK，新连接的真实 TCP 拒绝应答生效。再建连接，录制前、中、后各收一条 0B，同步计数为 1，未逐字节比对该行，对端未收到命令。没有开放 10/0C 自动组合调度。|
 |B2 坏模板|[board_restart_isolates_same_names_and_keeps_damaged_layout_on_edit](../../crates/janus-ui/src/pages/protocols/dashboard_template.rs) 在真实文件重开时区分同名 RPC 流。截断文件后回退空布局，内存仍可编辑，损坏文件原样保留。|
 |P2 读与操作|[factory_report_is_passive_and_expiry_revokes_pending_run](../../crates/janus-ui/src/mcp_desktop.rs) 验证读取不创建演练、不消费待确认票据，授权截止时关闭并拒绝旧确认。另测撤销和两次本机决定。仅 Windows 的 mcp-local-dev 离线接口。在线工程历史由本机选取，现有演练授权不允许读取在线报告或控制真机。|
 
@@ -69,6 +69,39 @@ cargo test --locked -p janus-ui --features factory-engineering,mcp-local-dev --l
 
 本轮定向结果为服务 3 项（含抽取共用对端后的原六项回归）、布局恢复 1 项、离屏双面板 1 项、MCP 授权 3 项、普通工程版配置选择 2 项，合计 10 项均通过。并行场景加入暂停断言后单独重跑通过，不重复计数。UI 令牌检查仍报告其他文件的 22 处旧问题。
 
+### 增量验收与故障恢复
+
+- [原生双设备操作](48-gh-factory.md#windows-双设备窗口与单侧取消)在同一窗口对比两个不同字段。GH3220 取消后复测，GH3036 录制继续，最终 2064 条逐行核对通过。同名字段隔离另见服务联合测试与下节 CH1–CH32 验证。原生界面未并排运行两个完整产测向导。
+- [app_disconnect_after_start_ack](../../crates/janus-services/src/app_service/factory_jobs/gh3036_app.rs) 的 TCP 对端写出启动应答后断开。服务报告断线、恢复未知，测量为空，仍能生成工程报告。未断言主机断线前已消费该应答。
+- [archive_restart_isolates_runs_and_rejects_incompatible_reports](../../crates/janus-services/src/app_service/factory_jobs/archive.rs) 在临时目录将已有日表设为 Windows 只读，验证拒写，再测试文件锁冲突。失败后原表字节不变，两份 JSON 仍可读，解除冲突后同步并核对预期内容。没有填满系统盘、模拟断电或验证真实介质损坏。
+- 代码 30cbaab，Windows 可写临时目录。分别执行 `cargo test --locked -p 包名 --lib`，协议 124、工具 102、服务 364、普通 UI 993，通过 1583，忽略 14。UI 加 `--features factory-engineering` 同为 993 通过、13 忽略。两种组合均零失败，不把重复用例相加。另跑 codec_fixtures、gh3220_restricted、rpc_frames、factory_replay 共 20 项，protocol_service 6 项，双面板 1 项、MCP 3 项，全部通过。手册 18 张 Mermaid 图解析通过。日志在本机 target/factory-checks/app-round-2 的 current-*、extra-*。
+
+### 仪表盘连续运行记录
+
+Windows 下从仓库根目录运行 `pwsh -NoProfile -File scripts/test-dashboard-soak.ps1`。默认 1800 秒，`-Smoke` 仅 8 秒。本轮使用 [80e1de3 的测试](../../crates/janus-ui/src/pages/protocols/dashboard/soak.rs)，2026-12-29 08:57 结束，test.log 记录 1 项通过、耗时 1806.76 秒，数据窗口 1800.015 秒。本机原始记录位于 target/factory-checks/dashboard-30min-20261229-082704-642。
+
+双路本机 TCP 各以 100 Hz 输入 32 个同名 JustFloat 通道，分别用正负序号编码，经 AppService、解码、Feed 刷新、逐通道核值和 GPUI 离屏绘制。1920 × 1600 的两个面板各有最新值、趋势、统计、表格、范围和第二条趋势。按计划发送时刻至覆盖该批次的首次 draw 返回计时，包含发送抖动，按最近秩取分位。验收要求每路 180000 帧、5760000 个数值、零错误、Feed 无丢失、P95 ≤ 200 ms。
+
+|路|帧数|字段数|丢失 / 错误|P50 ms|P95 ms|P99 ms|最大 ms|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|0|180000|5760000|0 / 0|17.649|25.937|28.457|48.234|
+|1|180000|5760000|0 / 0|17.112|25.489|28.035|48.234|
+
+共 110321 次离屏绘制，约 61.3 次/秒。每路 69679 帧与后续帧合并绘制，历史环形缓冲淘汰 179744 条，保留最近 256 条。这两项均未计作采集丢失。没有测量 GPU 帧率、桌面合成或屏幕点亮时间。
+
+以首个进程资源样本为零点，每五分钟取工作集和私有内存中位数。CPU 为窗口首末累计 CPU 毫秒差除以实际经过毫秒，单位为逻辑核。资源采样包含初始化、发送线程和测试校验，与数据窗口起点略有偏差。
+
+|分钟|工作集 MiB|私有 MiB|平均 CPU|
+|---|---:|---:|---:|
+|0–5|78.492|53.434|0.6845|
+|5–10|79.621|53.443|0.7141|
+|10–15|80.496|53.457|0.5692|
+|15–20|81.297|53.449|0.4975|
+|20–25|82.211|53.379|0.4994|
+|25–30|83.051|53.363|0.4938|
+
+全部 1772 个采样点的工作集峰值 110.523 MiB、私有峰值 91.816 MiB，平均占用 0.5762 核。第 5–10 分钟与最后五分钟相比，私有中位数下降 0.080 MiB，工作集中位数上升 3.430 MiB。测试本身逐帧写入预分配的延迟与抖动数组，未分离其驻留开销。延迟和完整性达标，私有内存稳定，尚不能认定工作集完全趋平。没有关闭仪表盘的同负载对照。
+
 ### 放行条件
 
-四路径均未完成真机签认。按 §6.3 仍需同一 DUT 与工装对照、实际链路与重连、每模式连续 30 轮、分阶段取消及磁盘失败、测量容差签认。显示性能待测双路各 100 Hz、各 32 通道、12 个组件连续 30 分钟的资源、丢帧和 P95 延迟。软件演练结果不能用于生产放行。
+四路径均未完成真机签认。按 §6.3 仍需同一 DUT 与工装对照、实际链路与重连、每模式连续 30 轮、分阶段取消及磁盘失败、测量容差签认。双路合成负载结果见上节，最高实际速率、原生显示延迟及现场仪表盘开关对照仍需实测。软件演练结果不能用于生产放行。
