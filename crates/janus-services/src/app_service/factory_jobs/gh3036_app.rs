@@ -26,13 +26,13 @@ tests:
   chip_uid: {enabled: true, mode: 2}
   base_noise: {mode: 4, enabled: true, channels: 1, unit: uV, compute: {skip_number: 0, min_number: 4, timeout_ms: 750, gain_k: 100.0}, global_threshold: {value: 200}}
 "#;
-fn packet(body: &[u8]) -> Vec<u8> {
+pub(super) fn packet(body: &[u8]) -> Vec<u8> {
     let mut bytes = vec![170, 17, body.len() as u8];
     bytes.extend(body);
     bytes.push(body.iter().copied().fold(0, u8::wrapping_add));
     bytes
 }
-fn sample(n: u8) -> Vec<u8> {
+pub(super) fn sample(n: u8) -> Vec<u8> {
     packet(&[
         0x9a,
         b'G',
