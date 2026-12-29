@@ -4,6 +4,7 @@ use super::*;
 use gh_uprotocol::{cmd::Request, mpt};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gh3220Command {
+    LinkCheck,
     RegRead {
         addr: u16,
         count: u8,
@@ -61,6 +62,7 @@ impl Gh3220Command {
     pub fn id(&self) -> &'static str {
         use Gh3220Command::*;
         match self {
+            LinkCheck => "gh3220.conn_status",
             RegRead { .. } => "gh3220.reg_read",
             RegWrite { .. } => "gh3220.reg_write",
             LoadRegList { .. } => "gh3220.load_reg_list",
@@ -139,7 +141,8 @@ impl Response {
             {
                 values
             }
-            (Self::Status, [0 | 1 | 0xff]) => p,
+            (Self::Status, [0 | 1]) => p,
+            (Self::Status, [0xff]) if !matches!(op, 0x1a | 0xa1) => p,
             (Self::MptAck, [_]) => p,
             (Self::Data(data), _) if data == p => p,
             (Self::Result, [0xff, 0]) => p,
@@ -171,6 +174,9 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
         |mask: u32| mask != 0 && crate::function_mask::selected(profile.protocol, mask).1 == 0;
     let mut response = Response::Status;
     let req = match *cmd {
+        // The SDK requires a nonempty frame but ignores this byte. Keep
+        // request echo disjoint from both legal responses.
+        LinkCheck => Request::new(0x1a, vec![0xff]),
         RegRead {
             addr,
             count: count @ 1..=114,
@@ -272,6 +278,16 @@ mod tests {
         }
     }
     #[test]
+    fn link_ignores_echo_and_requires_binary_status() {
+        let r = run(LinkCheck);
+        assert_eq!(r.bytes, gh3220::encode_command(0x1a, &[0xff]).unwrap());
+        for byte in 0..=255 {
+            assert_eq!(r.matcher.matches(&msg(0x1a, &[byte])).is_some(), byte < 2);
+        }
+        assert!(r.matcher.matches(&msg(0x1a, &[0, 0])).is_none());
+        assert!(r.matcher.matches(&msg(0xa1, &[0])).is_none());
+    }
+    #[test]
     fn register_wire_and_evidence() {
         let r = run(RegRead {
             addr: 0x1234,
@@ -305,6 +321,7 @@ mod tests {
             [170, 17, 161, 8, 18, 52, 86, 120, 154, 188, 254, 220, 163]
         );
         assert!(t.matcher.is_status());
+        assert!(t.matcher.matches(&msg(0xa1, &[0xff])).is_none());
         assert_eq!(t.matcher.matches(&msg(0xa1, &[1])).unwrap().value, [1]);
         assert!(t.matcher.matches(&msg(0xa1, &[0, 0])).is_none());
     }

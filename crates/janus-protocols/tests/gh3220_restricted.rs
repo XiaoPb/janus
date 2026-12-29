@@ -14,7 +14,7 @@ fn restricted_rows_cannot_become_queries_by_editing_profile_metadata() {
         ("ecg_classification", "14", RowState::Unavailable),
         ("bp_transfer", "2B", RowState::Unavailable),
         ("function_info", "2C", RowState::Receive),
-        ("conn_status", "1A", RowState::Unavailable),
+        ("conn_status", "1A", RowState::DeviceAction),
     ] {
         let id = format!("gh3220.{name}");
         let row = schema
@@ -72,11 +72,11 @@ fn restricted_frames_cannot_satisfy_a_pending_version_query() {
     let [
         StructuredEvent::Unknown(BinaryMessage::UProtocol { cmd: 0x14, .. }),
         StructuredEvent::Unknown(BinaryMessage::UProtocol { cmd: 0x2b, .. }),
-        StructuredEvent::Unknown(BinaryMessage::UProtocol {
+        StructuredEvent::Reply(BinaryMessage::UProtocol {
             cmd: 0x1a,
             payload: zero,
         }),
-        StructuredEvent::Unknown(BinaryMessage::UProtocol {
+        StructuredEvent::Reply(BinaryMessage::UProtocol {
             cmd: 0x1a,
             payload: nonzero,
         }),

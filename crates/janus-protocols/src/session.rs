@@ -260,6 +260,7 @@ impl StructuredDecoder {
                                 | 0x12
                                 | 0x13
                                 | 0x17
+                                | 0x1a
                                 | 0x1c
                                 | 0x25
                                 | 0x80..=0x83

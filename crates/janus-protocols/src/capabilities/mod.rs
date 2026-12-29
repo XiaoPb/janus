@@ -64,7 +64,7 @@ pub(crate) fn catalog(chip: Chip) -> Vec<CommandSpec> {
             );
             add("max_len", "A0", "Query", None, &[]);
             add("opened_func", "25", "Query", None, &[]);
-            add("conn_status", "1A", "Query", Some("Ambiguous echo"), &[]);
+            add("conn_status", "1A", "Query", Some("Requires typed idle check"), &[]);
             add(
                 "debug_status",
                 "A2",
