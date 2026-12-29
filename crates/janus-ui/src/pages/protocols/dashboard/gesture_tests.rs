@@ -153,3 +153,6 @@ fn dashboard_drag_uses_actual_hitboxes_and_commits_only_on_release(cx: &mut Test
     assert_eq!(state(visual).0, moved);
     drop(peer);
 }
+
+#[path = "soak.rs"]
+mod soak;
