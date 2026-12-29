@@ -1,13 +1,23 @@
 use super::*;
 use janus_services::Gh3220Command;
 
-pub(super) fn allowed(r: &CommandRow, p: &Profile, gate: bool, started: Option<u32>) -> bool {
+pub(super) fn allowed(
+    r: &CommandRow,
+    p: &Profile,
+    gate: bool,
+    started: Option<u32>,
+    idle_confirmed: impl FnOnce() -> bool,
+) -> bool {
     gate && r.state == RowState::DeviceAction
         && p.protocol == "gh-uprotocol"
         && p.commands
             .iter()
             .any(|spec| Some(&spec.id) == r.capability.as_ref())
-        && (started.is_none() || r.id != "chip_ctrl")
+        && match r.id.as_str() {
+            "conn_status" | "load_reg_list" => started.is_none() && idle_confirmed(),
+            "chip_ctrl" => started.is_none(),
+            _ => true,
+        }
 }
 fn packet(raw: &str) -> Option<Vec<u8>> {
     let hex = raw
@@ -84,6 +94,7 @@ pub(super) fn draft(
             .ok_or_else(invalid)
     };
     Ok(match r.id.as_str() {
+        "conn_status" => Gh3220Command::LinkCheck,
         "load_reg_list" => Gh3220Command::LoadRegList {
             regs: batch(&text("regs")).ok_or_else(|| {
                 tr(

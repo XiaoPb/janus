@@ -181,7 +181,14 @@ fn readout(
         .chain(q.previous.iter().map(|(s, _)| s))
         .find(|s| {
             s.request_id == *rid
-                && s.phase == TypedPhase::Matched
+                && if s.id == "gh3220.conn_status" {
+                    matches!(
+                        (&s.phase, s.value.as_deref()),
+                        (TypedPhase::Matched, Some([0])) | (TypedPhase::Rejected, Some([1]))
+                    )
+                } else {
+                    s.phase == TypedPhase::Matched
+                }
                 && Some(&s.id) == r.capability.as_ref()
         })?;
     if r.state == RowState::RpcAction {
@@ -249,7 +256,9 @@ fn activate(
         || (!factory
             && (register_form::allowed(r, &profile, gate)
                 || sampling_form::allowed(r, &profile, gate)
-                || device_form::allowed(r, &profile, gate, started)));
+                || device_form::allowed(r, &profile, gate, started, || {
+                    app.service.gh3220_idle_confirmed(b)
+                })));
     let en = app.language == Language::English;
     let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
         return;
@@ -539,7 +548,13 @@ impl Form<'_> {
                 || (!factory
                     && (register_form::allowed(r, self.p, self.register_allowed)
                         || sampling_form::allowed(r, self.p, self.register_allowed)
-                        || device_form::allowed(r, self.p, self.register_allowed, self.started)));
+                        || device_form::allowed(
+                            r,
+                            self.p,
+                            self.register_allowed,
+                            self.started,
+                            || self.app.service.gh3220_idle_confirmed(binding),
+                        )));
         let count = self.app.service.gh_rpc_config_count(binding);
         let rpc = rpc_form::allowed(
             q,
@@ -587,6 +602,15 @@ impl Form<'_> {
                     .is_some_and(|s| s.id == "gh3220.start" && s.phase == TypedPhase::Rejected),
                 self.en,
             ))
+        } else if matches!(
+            r.capability.as_deref(),
+            Some("gh3220.conn_status" | "gh3220.load_reg_list")
+        ) {
+            if self.en {
+                r.note_en.clone()
+            } else {
+                r.note.clone()
+            }
         } else {
             None
         };
@@ -832,6 +856,18 @@ mod tests {
         }
     }
     #[test]
+    fn idle_only_actions_require_current_confirmation_at_both_gates() {
+        let profile = janus_services::profile::builtin("gh-uprotocol").unwrap();
+        for id in ["conn_status", "load_reg_list"] {
+            let row = find("gh-uprotocol", id);
+            assert!(!Queries::default().eligible(row, &profile));
+            assert!(!device_form::allowed(row, &profile, true, None, || false));
+            assert!(!device_form::allowed(row, &profile, true, Some(1), || true));
+            assert!(!device_form::allowed(row, &profile, false, None, || true));
+            assert!(device_form::allowed(row, &profile, true, None, || true));
+        }
+    }
+    #[test]
     fn choices_and_page_switches_scope_preview_to_one_device() {
         let r = find("gh-uprotocol", "version");
         let c = r
@@ -888,6 +924,31 @@ mod tests {
         s.id = "gh3220.version".into();
         q.output.insert(r.id.clone(), (12, Some(10)));
         assert!(readout(&q, r, output, Some(&s), "gh-uprotocol", true).is_none());
+    }
+
+    #[test]
+    fn link_readout_requires_exact_status_and_request() {
+        let row = find("gh-uprotocol", "conn_status");
+        let mut q = Queries::default();
+        q.output.insert(row.id.clone(), (12, None));
+        let mut status = TypedStatus {
+            id: "gh3220.conn_status".into(),
+            request_id: 12,
+            phase: TypedPhase::Matched,
+            elapsed_ms: 9,
+            value: Some(vec![0]),
+        };
+        let output =
+            |s: &TypedStatus| readout(&q, row, &row.controls[0], Some(s), "gh-uprotocol", true);
+        assert_eq!(output(&status).as_deref(), Some("00"));
+        status.phase = TypedPhase::Rejected;
+        status.value = Some(vec![1]);
+        assert_eq!(output(&status).as_deref(), Some("01"));
+        status.request_id = 13;
+        assert!(output(&status).is_none());
+        status.request_id = 12;
+        status.value = Some(vec![0xff]);
+        assert!(output(&status).is_none());
     }
 
     #[test]

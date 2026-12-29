@@ -66,19 +66,19 @@ pages:
         label_en: "Link status"
         capability: "gh3220.conn_status"
         wire: "1A"
-        state: "unavailable"
-        note: "无法可靠区分回显和应答。"
-        note_en: "Echo and reply cannot be reliably distinguished."
+        state: "device_action"
+        note: "请先查询已开启功能，确认全部关闭后在 60 秒内操作。"
+        note_en: "Query Active functions first. Confirm all are off and act within 60 seconds."
         controls:
-          - {id: "code", widget: "read_only", label: "链路码", label_en: "Link code", bind: "code", format: "hex8"}
+          - {id: "code", widget: "read_only", label: "链路码", label_en: "Link code", bind: "code", format: "hex8", source: {offset: 0, length: 1, encoding: hex}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "device_info"
         label: "设备概览"
         label_en: "Device overview"
         wire: "19 × 4 + A0 + 25 + 1A"
         state: "unavailable"
-        note: "旧版组合查询包含未开放的连接状态。"
-        note_en: "Legacy sequence includes the disabled link status query."
+        note: "旧版组合查询包含需要单独确认空闲的连接状态检查。"
+        note_en: "The legacy sequence includes a link check that requires separate idle confirmation."
         controls:
           - {id: "info", widget: "read_only", label: "设备信息", label_en: "Device information", bind: "info", format: "json"}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
@@ -117,6 +117,8 @@ pages:
         capability: "gh3220.load_reg_list"
         wire: "A1"
         state: "device_action"
+        note: "请先查询已开启功能，确认全部关闭后在 60 秒内操作。"
+        note_en: "Query Active functions first. Confirm all are off and act within 60 seconds."
         controls:
           - {id: "regs", widget: "input", label: "地址=值（十六进制，逗号分隔）", label_en: "Address=value (hex, comma separated)", bind: "regs", format: "list"}
           - {id: "action", widget: "button", label: "加载", label_en: "Load"}

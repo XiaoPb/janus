@@ -405,6 +405,15 @@ impl WorkspaceSchema {
                         ("load_reg_list", [table, _]) => {
                             table.widget == Widget::Input && table.id == "regs"
                         }
+                        ("conn_status", [code, _]) => {
+                            code.widget == Widget::ReadOnly
+                                && code.id == "code"
+                                && code.source.as_ref().is_some_and(|source| {
+                                    source.offset == 0
+                                        && source.length == Some(1)
+                                        && source.encoding == OutputEncoding::Hex
+                                })
+                        }
                         ("chip_ctrl", [ctrl, _]) => {
                             ctrl.widget == Widget::Select
                                 && ctrl.id == "ctrl"
