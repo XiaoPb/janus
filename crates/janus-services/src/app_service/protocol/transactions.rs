@@ -128,6 +128,7 @@ struct Pending {
     route: String,
     started: Instant,
     local_disconnect: Option<Instant>,
+    idle_invalidated: bool,
     sampling_change: Option<Option<u32>>,
     // Only exact start commands, never aggregate post-command masks or STOP.
     measurement_start: Option<(StreamBinding, u32)>,
@@ -276,6 +277,9 @@ impl Transactions {
     }
     pub(in crate::app_service) fn before_external(&mut self) -> Result<(), Error> {
         self.check_external()?;
+        if let Some(p) = &mut self.pending {
+            p.idle_invalidated = true;
+        }
         self.serial += 1;
         Ok(())
     }
@@ -375,6 +379,11 @@ impl Transactions {
         received: Instant,
         event: &StructuredEvent,
     ) -> Option<super::factory_ingress::StartAck> {
+        if matches!(event, StructuredEvent::GhSample(_))
+            && let Some(p) = &mut self.pending
+        {
+            p.idle_invalidated = true;
+        }
         let StructuredEvent::Reply(message) = event else {
             return None;
         };
@@ -541,6 +550,28 @@ impl AppService {
             .gh3220_mode
     }
 
+    /// Only the most recent typed 25 transaction can attest to an idle mask.
+    /// A sample, external write, rebind or subsequent request consumes that evidence.
+    pub fn gh3220_idle_confirmed(&self, binding: StreamBinding) -> bool {
+        if !self.can_prepare_gh3220(binding) {
+            return false;
+        }
+        self.protocol_history(binding).is_ok_and(|h| {
+            let tx = &h.transactions;
+            !tx.busy()
+                && !tx.factory_active
+                && tx.sampling_mask.is_none()
+                && tx.pending.as_ref().is_some_and(|p| {
+                    p.status.id == "gh3220.opened_func"
+                        && p.status.phase == TypedPhase::Matched
+                        && p.status.value.as_deref() == Some(&[0; 5][..])
+                        && !p.idle_invalidated
+                        && p.local_disconnect.is_none()
+                        && p.started.elapsed() < Duration::from_secs(60)
+                })
+        })
+    }
+
     pub fn gh3220_started_mask(&self, binding: StreamBinding) -> Option<u32> {
         if !self.can_prepare_gh3220(binding) {
             return None;
@@ -600,6 +631,12 @@ impl AppService {
         }
         if matches!(command, MptResult) && tx.factory_item.is_none() {
             return Err(denied());
+        }
+        if matches!(command, LinkCheck | LoadRegList { .. }) && !self.gh3220_idle_confirmed(binding)
+        {
+            return Err(Error::InvalidConfiguration(
+                "query opened functions and confirm idle first".into(),
+            ));
         }
         if matches!(command, MptEnter | ChipCtrl { .. }) && tx.sampling_mask.is_some() {
             return Err(Error::InvalidConfiguration("stop sampling first".into()));
@@ -824,6 +861,7 @@ impl AppService {
         // Register before enqueue. Transport notifications cannot be pumped until
         // this exclusive borrow returns, including a reply racing TX completion.
         tx.pending = Some(Pending {
+            idle_invalidated: false,
             observed: OnceLock::new(),
             diagnostic: OnceLock::new(),
             session: ticket.session,
@@ -1065,6 +1103,97 @@ mod protocol_transaction {
             thread::sleep(Duration::from_millis(2));
         }
     }
+    #[test]
+    fn gh3220_idle_required_before_link_or_load() {
+        let (mut app, b, _peer) = connect("gh-uprotocol");
+        for command in [
+            Gh3220Command::LinkCheck,
+            Gh3220Command::LoadRegList {
+                regs: vec![(0x1234, 0xabcd)],
+            },
+        ] {
+            assert!(app.prepare_gh3220(b, &command).is_err());
+        }
+    }
+    fn confirm_idle(app: &mut AppService, b: StreamBinding, peer: &mut TcpStream) {
+        let q = app.prepare_typed(b, "gh3220.opened_func", None).unwrap();
+        app.submit_typed(q).unwrap();
+        let mut wire = [0; 6];
+        peer.read_exact(&mut wire).unwrap();
+        peer.write_all(&janus_protocols::gh3220::encode_command(0x25, &[0; 5]).unwrap())
+            .unwrap();
+        wait(app, |a| a.gh3220_idle_confirmed(b));
+        thread::sleep(Duration::from_millis(110));
+    }
+
+    #[test]
+    fn gh3220_idle_snapshot_expires_and_is_revoked_before_submission() {
+        for reason in ["sample", "age", "external"] {
+            let (mut app, b, mut peer) = connect("gh-uprotocol");
+            confirm_idle(&mut app, b, &mut peer);
+            let ticket = app.prepare_gh3220(b, &Gh3220Command::LinkCheck).unwrap();
+            match reason {
+                "sample" => {
+                    let sample = janus_protocols::gh3220::encode_command(
+                        11,
+                        &[1, 0, 0, 0, 0, 1, 0, 6, 7, 0, 1, 2, 3, 0],
+                    )
+                    .unwrap();
+                    peer.write_all(&sample).unwrap();
+                    wait(&mut app, |a| a.protocol_summary(b).unwrap().records == 1);
+                }
+                "age" => {
+                    app.checked_stream(b)
+                        .unwrap()
+                        .history
+                        .transactions
+                        .pending
+                        .as_mut()
+                        .unwrap()
+                        .started -= Duration::from_secs(60)
+                }
+                _ => {
+                    app.send(b.device_id, b"marker").unwrap();
+                }
+            }
+            assert!(!app.gh3220_idle_confirmed(b), "{reason}");
+            assert!(app.submit_typed(ticket).is_err());
+        }
+    }
+
+    #[test]
+    fn gh3220_link_and_table_reject_wrong_route_echo_and_late_status() {
+        for command in [
+            Gh3220Command::LinkCheck,
+            Gh3220Command::LoadRegList {
+                regs: vec![(0x234, 0xabcd)],
+            },
+        ] {
+            let (mut app, b, mut peer) = connect("gh-uprotocol");
+            confirm_idle(&mut app, b, &mut peer);
+            let ticket = app.prepare_gh3220(b, &command).unwrap();
+            let cmd = ticket.bytes()[2];
+            let echo = BinaryMessage::UProtocol {
+                cmd,
+                payload: ticket.bytes()[4..ticket.bytes().len() - 1].to_vec(),
+            };
+            app.submit_typed(ticket).unwrap();
+            let tx = &mut app.checked_stream(b).unwrap().history.transactions;
+            let msg = BinaryMessage::UProtocol {
+                cmd,
+                payload: vec![0],
+            };
+            tx.reply("other", Instant::now(), &msg);
+            tx.reply("tcp/rx", Instant::now() - Duration::from_secs(1), &msg);
+            tx.reply("tcp/rx", Instant::now(), &echo);
+            assert!(tx.pending.as_ref().unwrap().live());
+            tx.pending.as_mut().unwrap().started -= Duration::from_secs(3);
+            tx.reply("tcp/rx", Instant::now(), &msg);
+            assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
+            assert!(app.prepare_typed(b, "gh3220.opened_func", None).is_err());
+        }
+    }
+
     fn version(app: &mut AppService, b: StreamBinding) -> TypedPreview {
         app.prepare_typed(b, "gh3220.version", Some(1)).unwrap()
     }

@@ -244,7 +244,10 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
             let request: Vec<_> = pending.drain(..len).collect();
             let payload = &request[4..len - 1];
             assert_eq!(request, wire(request[2], payload));
-            let reply = if request[2] == 0x0c {
+            let reply = if request == wire(0x25, &[0]) && (interactive || count >= CASES.len()) {
+                assert!(running.is_none());
+                wire(0x25, &[0; 5])
+            } else if request[2] == 0x0c {
                 // Pinned Request::start_ctrl: 0=start, 1=stop, mode, slots, LE function bits.
                 let [op, 0, slots, a, b, c, d] = payload else {
                     panic!("bad sampling request")
@@ -344,7 +347,7 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
             }
             count += 1;
         }
-        if !interactive && count == CASES.len() + 5 + extra().len() {
+        if !interactive && count == CASES.len() + 6 + extra().len() {
             break;
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -353,7 +356,7 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     server.disconnect(device).unwrap();
     assert!(pending.is_empty());
     if !interactive {
-        assert_eq!(count, CASES.len() + 5 + extra().len());
+        assert_eq!(count, CASES.len() + 6 + extra().len());
         assert_eq!(running, None);
         assert!(!reject_once);
         assert!(!factory);
@@ -500,6 +503,15 @@ fn gh3220_pair() {
         app.prepare_gh3220(binding, &Gh3220Command::MptStatus)
             .is_err()
     );
+    let idle = app.prepare_typed(binding, "gh3220.opened_func", None).unwrap();
+    app.submit_typed(idle).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !app.gh3220_idle_confirmed(binding) {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    std::thread::sleep(Duration::from_millis(120));
     for v in extra() {
         let preview = app.prepare_gh3220(binding, &v.cmd).unwrap();
         assert_eq!(preview.bytes(), wire(v.op, v.tx));
