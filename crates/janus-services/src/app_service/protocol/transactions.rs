@@ -1162,6 +1162,46 @@ mod protocol_transaction {
     }
 
     #[test]
+    fn gh3220_link_and_table_cannot_consume_another_sessions_success() {
+        use janus_protocols::gh3220::encode_command;
+        for command in [
+            Gh3220Command::LinkCheck,
+            Gh3220Command::LoadRegList {
+                regs: vec![(0x234, 0xabcd)],
+            },
+        ] {
+            let (mut app, b, mut peer) = connect("gh-uprotocol");
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+            let (mut other, _) = listener.accept().unwrap();
+            let second = app
+                .bind_protocol(app.stream_binding(id).unwrap(), "gh-uprotocol", 1, None)
+                .unwrap();
+            confirm_idle(&mut app, b, &mut peer);
+            assert!(app.prepare_gh3220(second, &command).is_err());
+            let p = app.prepare_gh3220(b, &command).unwrap();
+            let mut bytes = vec![0; p.bytes().len()];
+            app.submit_typed(p).unwrap();
+            peer.read_exact(&mut bytes).unwrap();
+            // A subsequent version reply on the same second stream fences its
+            // preceding status before the real target returns a rejection.
+            let q = version(&mut app, second);
+            app.submit_typed(q).unwrap();
+            other
+                .write_all(&[encode_command(bytes[2], &[0]).unwrap(), wire(1)].concat())
+                .unwrap();
+            wait(&mut app, |a| {
+                a.typed_status(second).unwrap().phase == TypedPhase::Matched
+            });
+            assert!(app.typed_status(b).unwrap().value.is_none());
+            peer.write_all(&encode_command(bytes[2], &[1]).unwrap())
+                .unwrap();
+            wait(&mut app, |a| {
+                a.typed_status(b).unwrap().phase == TypedPhase::Rejected
+            });
+        }
+    }
+    #[test]
     fn gh3220_link_and_table_reject_wrong_route_echo_and_late_status() {
         for command in [
             Gh3220Command::LinkCheck,

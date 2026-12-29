@@ -219,7 +219,7 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     let mut count = 0;
     let mut factory = false;
     let mut item = None;
-    let mut running = None;
+    let mut running: Option<u32> = None;
     let mut reject_once = !interactive;
     let mut bank = std::collections::BTreeMap::new();
     let until = Instant::now() + Duration::from_secs(if interactive { 180 } else { 45 });
@@ -245,8 +245,9 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
             let payload = &request[4..len - 1];
             assert_eq!(request, wire(request[2], payload));
             let reply = if request == wire(0x25, &[0]) && (interactive || count >= CASES.len()) {
-                assert!(running.is_none());
-                wire(0x25, &[0; 5])
+                let mut status = [0; 5];
+                status[1..].copy_from_slice(&running.unwrap_or_default().to_be_bytes());
+                wire(0x25, &status)
             } else if request[2] == 0x0c {
                 // Pinned Request::start_ctrl: 0=start, 1=stop, mode, slots, LE function bits.
                 let [op, 0, slots, a, b, c, d] = payload else {
