@@ -729,6 +729,41 @@
               }
             },
             {
+              "id": "dashboard-gallery-overview",
+              "alt": {
+                "zh-CN": "多组件在线仪表盘总览",
+                "en": "Multi-widget online dashboard overview"
+              }
+            },
+            {
+              "id": "dashboard-gallery-analysis",
+              "alt": {
+                "zh-CN": "实时频谱与统计分析组件",
+                "en": "Live spectrum and statistical analysis widgets"
+              }
+            },
+            {
+              "id": "dashboard-gallery-motion",
+              "alt": {
+                "zh-CN": "指南针及三轴姿态组件",
+                "en": "Compass and three-axis orientation widgets"
+              }
+            },
+            {
+              "id": "dashboard-gallery-data",
+              "alt": {
+                "zh-CN": "六轴姿态、位置轨迹、表格及接收日志",
+                "en": "Six-axis orientation, position tracks, data grid and RX log"
+              }
+            },
+            {
+              "id": "dashboard-lamp-reopen",
+              "alt": {
+                "zh-CN": "重新打开布局后单灯状态",
+                "en": "Single-lamp state after reopening layout"
+              }
+            },
+            {
               "id": "dashboard-invalid-held",
               "alt": {
                 "zh-CN": "无效值保持对比",
@@ -740,6 +775,13 @@
               "alt": {
                 "zh-CN": "深色模式区间过滤对比",
                 "en": "Dark-theme interval-filter comparison"
+              }
+            },
+            {
+              "id": "dashboard-heatmap-filter",
+              "alt": {
+                "zh-CN": "热力图整列无效值过滤对比",
+                "en": "Heatmap full-column invalid-value filtering comparison"
               }
             }
           ]

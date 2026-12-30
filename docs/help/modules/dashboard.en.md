@@ -64,6 +64,28 @@ The picker groups display modes into families, such as Numeric card, Gauge, Stat
 | 3D trajectory | Same-record X/Y/Z position fields, equal units (e.g. `m`) or all blank | Up to 128 real position points with a common scale and interactive orientation/zoom. No displacement derived by integrating accelerometer data. |
 | Read-only terminal | One logical source; HEX, timestamps, Follow | Actual RX bytes, not reconstructed numeric values. Ordinary serial/TCP, default RTT channel or selected BLE receive characteristic. Does not mix auxiliary RTT channels, MQTT topics or UDP peers, and cannot send. Up to 256 cached chunks, most recent 64 displayed, each at most 1024 bytes; truncated/omitted data is indicated. |
 
+The following final Windows Release captures use independent local TCP synthetic sources; device labels and readings are examples, not hardware measurements. The UI captures are in Chinese (English fixture/card labels are shown where provided); this English guide uses translated captions, not separately captured English screens.
+
+![Multi-widget online dashboard overview](../images/dashboard-gallery-overview.jpg)
+
+*Combine large and multi-row values, auto/fixed gauges, four-trace trends, a mini trend and state lamps in the same layout.*
+
+![Live spectrum and statistical analysis widgets](../images/dashboard-gallery-analysis.jpg)
+
+*The same online source provides live FFT, waterfall, statistics, histogram and radar; the XY and bar areas are visible at the bottom.*
+
+![Compass and three-axis orientation widgets](../images/dashboard-gallery-motion.jpg)
+
+*Compass, Euler angles and gravity tilt use explicitly selected angle/physical units; other motion and position widgets are visible below.*
+
+![Six-axis orientation, position tracks, data grid and RX log](../images/dashboard-gallery-data.jpg)
+
+*Six-axis orientation, offline GPS, actual XYZ trajectory, same-record data grid and actual raw RX bytes in one workspace.*
+
+![Single-lamp state after reopening layout](../images/dashboard-lamp-reopen.jpg)
+
+*After reopening the saved layout, inspect the single-lamp bit/state using synthetic frame 10; no device control is sent.*
+
 ## Invalid-value filtering
 
 Filtering is **off by default**. Zero, negative numbers and other finite values can be valid measurements. Enter an explicit rule under **Properties → Display settings → Invalid values** and enable it. The rule affects only that widget's presentation, not original protocol records, receive logs, other widgets, CSV output or target data.
@@ -89,6 +111,10 @@ If no valid sample exists, the display is a placeholder/No valid value. Once a v
 ![Dark-theme interval-filter comparison](../images/dashboard-invalid-partial.jpg)
 
 *When CH1 becomes 0.5, the exact-zero card resumes while the closed interval [0,1] still holds 42; independent row filters make their own decisions.*
+
+![Heatmap full-column invalid-value filtering comparison](../images/dashboard-heatmap-filter.jpg)
+
+*The same synthetic channel family: unfiltered on the left, entire matching record columns excluded on the right. Actual samples resume when valid input returns.*
 
 ## Pause, resume and troubleshooting
 

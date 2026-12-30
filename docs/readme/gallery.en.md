@@ -42,6 +42,29 @@
   </tr>
 </table>
 
+## Online dashboard
+
+![Online dashboard artwork](images/dashboard-en.jpg)
+
+*Actual Windows Release UI with independent local TCP synthetic data, not device measurements. English artwork and captions reuse the Chinese UI captures; they are not English-UI screenshots.*
+
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-overview.jpg"><img src="../help/images/dashboard-gallery-overview.jpg" alt="Values, trends, gauges and status" width="100%"></a><br>Values, trends, gauges and status</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-analysis.jpg"><img src="../help/images/dashboard-gallery-analysis.jpg" alt="Spectrum, waterfall, statistics and radar" width="100%"></a><br>Spectrum, waterfall, statistics and radar</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-motion.jpg"><img src="../help/images/dashboard-gallery-motion.jpg" alt="Compass, Euler angles and gravity tilt" width="100%"></a><br>Compass, Euler angles and gravity tilt</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-data.jpg"><img src="../help/images/dashboard-gallery-data.jpg" alt="Six-axis orientation, tracks, table and read-only terminal" width="100%"></a><br>Six-axis orientation, tracks, table and read-only terminal</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-heatmap-filter.jpg"><img src="../help/images/dashboard-heatmap-filter.jpg" alt="Independent heatmap invalid-value filtering" width="100%"></a><br>Independent heatmap invalid-value filtering</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-lamp-reopen.jpg"><img src="../help/images/dashboard-lamp-reopen.jpg" alt="State lamps after reopening the layout" width="100%"></a><br>State lamps after reopening the layout</td>
+  </tr>
+</table>
+
+[Complete dashboard guide](../help/modules/dashboard.en.md)
+
 ## Tools, firmware, and settings
 
 <table>

@@ -72,6 +72,10 @@ RTT 首次打开自动枚举 USB 探针，不自动连接目标。原厂模式�
 | [工作区与外观](docs/help/modules/workspace.md) | 多会话标签、独立窗口、搜索、浅色/深色与整窗背景 | 窗口材质、组件透明度、折叠栏提示；桌面使用 GPUI Kit 1.0（[组件版本](docs/screens/settings/README.md)） |
 | [设置与诊断](docs/help/modules/settings.md) | 本地存储配置、统一通知、应用诊断日志 | 操作原因与诊断编号、Windows J-Link 只读驱动检测 |
 
+![Janus 在线仪表盘](docs/readme/images/dashboard.jpg)
+
+*在线仪表盘：真实 Windows Release 界面、本机 TCP 合成数据，按字段组合多种组件。[更多实际界面与设置说明](docs/readme/gallery.md#在线仪表盘)。*
+
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 
 *绘图工作区：打开示例 CSV 后，按通道查看波形。也可从设备协议打开实时绘图。*

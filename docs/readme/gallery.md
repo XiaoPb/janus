@@ -42,6 +42,29 @@
   </tr>
 </table>
 
+## 在线仪表盘
+
+![在线仪表盘宣传图](images/dashboard.jpg)
+
+*真实 Windows Release 界面，独立本机 TCP 合成数据，不代表真机测量。*
+
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-overview.jpg"><img src="../help/images/dashboard-gallery-overview.jpg" alt="数值、趋势、仪表与状态" width="100%"></a><br>数值、趋势、仪表与状态</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-analysis.jpg"><img src="../help/images/dashboard-gallery-analysis.jpg" alt="频谱、瀑布、统计与雷达" width="100%"></a><br>频谱、瀑布、统计与雷达</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-motion.jpg"><img src="../help/images/dashboard-gallery-motion.jpg" alt="指南针、欧拉角与重力倾角" width="100%"></a><br>指南针、欧拉角与重力倾角</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gallery-data.jpg"><img src="../help/images/dashboard-gallery-data.jpg" alt="六轴姿态、定位轨迹、表格与只读终端" width="100%"></a><br>六轴姿态、定位轨迹、表格与只读终端</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-heatmap-filter.jpg"><img src="../help/images/dashboard-heatmap-filter.jpg" alt="独立热力图无效值过滤" width="100%"></a><br>独立热力图无效值过滤</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-lamp-reopen.jpg"><img src="../help/images/dashboard-lamp-reopen.jpg" alt="重新打开布局后的状态灯" width="100%"></a><br>重新打开布局后的状态灯</td>
+  </tr>
+</table>
+
+[仪表盘完整使用说明](../help/modules/dashboard.md)
+
 ## 工具、固件与设置
 
 <table>

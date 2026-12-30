@@ -32,6 +32,7 @@ FEATURES = {
     "help": (("帮助", "随时查阅操作", "双语指南与设备 API 参考"), ("Help", "Find guidance quickly", "Bilingual guides and device API references")),
     "rfc2217": (("RFC 2217", "远程串口参数", "本地端口与网络转发"), ("RFC 2217", "Remote serial control", "Local port and network forwarding")),
     "updates": (("关于与更新", "版本与更新", "发行信息、隐私和反馈"), ("About and updates", "Find release information", "Updates, privacy and feedback")),
+    "dashboard": (("在线仪表盘", "组合实时数据", "多设备、组件、过滤与布局"), ("Online dashboard", "Combine live data", "Multiple sources, widgets, filters and layouts")),
 }
 REQUIRED = tuple(FEATURES)[:18]
 CANVAS = (1920, 1080)

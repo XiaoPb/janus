@@ -72,6 +72,10 @@ On first opening, RTT enumerates USB probes without automatically connecting to 
 | [Workspace and appearance](../help/modules/workspace.en.md) | Session tabs, detached windows, search, light/dark themes and full-window artwork | Window materials, component opacity, collapsed-sidebar tooltips; GPUI Kit 1.0 ([component versions](../screens/settings/README.md)) |
 | [Settings and diagnostics](../help/modules/settings.en.md#diagnose-an-error) | Local storage configuration, unified notifications and application logs | Operation causes and diagnostic IDs, read-only Windows J-Link driver check |
 
+![Janus online dashboard](images/dashboard-en.jpg)
+
+*Online dashboard: actual Windows Release UI with local TCP synthetic data. English artwork uses the same Chinese UI capture. [More real screens and settings](gallery.en.md#online-dashboard).*
+
 ![Janus waveform workspace](images/waveform-en.jpg)
 
 *Plot workspace: view channels from a sample CSV, or open a live plot from a device protocol.*
