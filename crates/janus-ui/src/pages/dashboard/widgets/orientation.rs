@@ -16,6 +16,15 @@ const ROW: f32 = 18.;
 const ESTIMATE_ROWS: usize = 8;
 const MAX_GRAPH: f32 = 256.;
 const MIN_GRAPH: f32 = 76.;
+// A stable, centered block: live data never controls the slot widths. Leave
+// room for longer labels than the cube itself without stretching out to the
+// edges of a wide card.
+fn readout_width(width: f32) -> f32 {
+    width.max(0.).min(MAX_GRAPH + 2. * space::XXL)
+}
+fn status_hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
+    hint(text, t).w_full().min_w_0().text_center().truncate()
+}
 fn graph_size(width: f32, height: f32, rows: usize) -> f32 {
     width
         .max(0.)
@@ -233,12 +242,17 @@ fn value_row(
     units: &[&str],
     t: Tokens,
     en: bool,
+    width: f32,
 ) -> Div {
     let p = t.channel_palette();
+    let block = readout_width(width);
     let mut out = row()
-        .w_full()
+        .w(px(block))
+        .max_w_full()
+        .min_w_0()
+        .justify_center()
         .line_height(px(ROW))
-        .gap(px(space::SM))
+        .gap(px(space::SM.min(block / 2.)))
         .flex_none();
     for i in 0..3 {
         let value = values.get(i).copied().flatten();
@@ -254,9 +268,12 @@ fn value_row(
             stack()
                 .flex_1()
                 .min_w_0()
+                .text_center()
                 .gap(px(space::XS))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(crate::theme::typography::FONT_SIZE_SM))
                         .text_color(rgb(p[i].0))
                         .truncate()
@@ -274,7 +291,7 @@ fn value_row(
     }
     out
 }
-fn raw_rows(values: &[Option<Value<'_>>], units: &[&str], t: Tokens, en: bool) -> Div {
+fn raw_rows(values: &[Option<Value<'_>>], units: &[&str], t: Tokens, en: bool, width: f32) -> Div {
     let (a, b) = (
         values.get(..3).unwrap_or(&[]),
         values.get(3..6).unwrap_or(&[]),
@@ -286,8 +303,9 @@ fn raw_rows(values: &[Option<Value<'_>>], units: &[&str], t: Tokens, en: bool) -
     stack()
         .gap(px(space::XS))
         .w_full()
-        .child(value_row("acc", ["AX", "AY", "AZ"], a, au, t, en))
-        .child(value_row("gyro", ["GX", "GY", "GZ"], b, bu, t, en))
+        .items_center()
+        .child(value_row("acc", ["AX", "AY", "AZ"], a, au, t, en, width))
+        .child(value_row("gyro", ["GX", "GY", "GZ"], b, bu, t, en, width))
 }
 pub(super) fn render_euler(
     values: &[Option<Value<'_>>],
@@ -324,9 +342,18 @@ pub(super) fn render_euler(
                 &["°", "°", ""],
                 t,
                 en,
+                width,
             ))
-            .child(value_row("acc", ["AX", "AY", "AZ"], values, units, t, en))
-            .child(hint(status, t).truncate());
+            .child(value_row(
+                "acc",
+                ["AX", "AY", "AZ"],
+                values,
+                units,
+                t,
+                en,
+                width,
+            ))
+            .child(status_hint(status, t));
     }
     let q = explicit_euler(values, units);
     let status = if !angle_mode(units) {
@@ -352,8 +379,9 @@ pub(super) fn render_euler(
             units,
             t,
             en,
+            width,
         ))
-        .child(hint(status, t).truncate())
+        .child(status_hint(status, t))
 }
 fn vector_view(value: Option<Vec3>, d: f32, color: u32, t: Tokens) -> Div {
     let direction = value.and_then(math::direction);
@@ -446,18 +474,16 @@ pub(super) fn render_motion6(
             .gap(px(space::XS))
             .child(hint(label, t))
             .child(vector_view(value, d, color, t))
-            .child(
-                hint(
-                    value
-                        .and_then(math::magnitude)
-                        .map_or_else(|| "—".into(), |n| format!("{} {unit}", format::compact(n))),
-                    t,
-                )
-                .truncate(),
-            )
+            .child(status_hint(
+                value
+                    .and_then(math::magnitude)
+                    .map_or_else(|| "—".into(), |n| format!("{} {unit}", format::compact(n))),
+                t,
+            ))
     };
     stack()
         .w_full()
+        .items_center()
         .line_height(px(ROW))
         .gap(px(space::XS))
         .child(
@@ -467,8 +493,11 @@ pub(super) fn render_motion6(
                 .child(panel("ACC", acc, "m/s²", t.accent))
                 .child(panel("GYRO", gyro, "rad/s", t.ink_muted)),
         )
-        .child(raw_rows(values, units, t, en))
-        .child(hint(word(en, "六轴原值 · 未融合", "Six raw axes · no fusion"), t).truncate())
+        .child(raw_rows(values, units, t, en, width))
+        .child(status_hint(
+            word(en, "六轴原值 · 未融合", "Six raw axes · no fusion"),
+            t,
+        ))
 }
 
 /// Paint an immutable orientation estimate from an exact source/group/record.
@@ -519,10 +548,25 @@ pub(super) fn render_estimated(
             &["°"; 3],
             t,
             en,
+            width,
         ))
-        .child(raw_rows(values, units, t, en))
-        .child(hint(status, t).truncate())
-        .child(hint(word(en, "相对航向可能漂移", "Relative yaw may drift"), t).truncate())
+        .child(raw_rows(values, units, t, en, width))
+        .child(status_hint(status, t))
+        .child(status_hint(
+            word(en, "相对航向可能漂移", "Relative yaw may drift"),
+            t,
+        ))
+}
+
+#[test]
+fn readout_block_uses_viewport_only_and_stays_bounded() {
+    let max = MAX_GRAPH + 2. * space::XXL;
+    for width in [0., 1., 120., 180., 256., max, 720., 1200.] {
+        let block = readout_width(width);
+        assert_eq!(block, width.min(max));
+        assert!(block >= 0. && block <= width);
+    }
+    assert_eq!(readout_width(-1.), 0.);
 }
 
 #[test]
