@@ -69,12 +69,15 @@ impl Workspace {
     pub(crate) fn refresh_sources(&mut self, s: &janus_services::AppService) {
         self.hub.refresh(s, self.editing);
     }
-    pub(super) fn open(&mut self, b: Board) {
+    pub(super) fn open(&mut self, mut b: Board) {
         if self.busy || self.others.len() >= 64 {
             self.failed = true;
             return;
         }
         self.mark_pending();
+        // Legacy sparse boards open compact in memory, with no automatic disk
+        // rewrite solely for viewing. Explicit edits/saves persist the layout.
+        b.compact_layout();
         let old = std::mem::replace(&mut self.doc, b);
         if self.saved.contains_key(&old.board_id)
             || self.dirty
@@ -150,12 +153,16 @@ impl Workspace {
             self.auto_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(750));
         }
     }
-    pub(super) fn commit(&mut self, b: Board) -> bool {
-        if self.busy || self.doc == b {
+    pub(super) fn commit(&mut self, mut b: Board) -> bool {
+        if self.busy {
             return false;
         }
         if !b.valid() {
             self.error = Some(Problem::Invalid);
+            return false;
+        }
+        b.compact_layout();
+        if self.doc == b {
             return false;
         }
         self.undo.push(std::mem::replace(&mut self.doc, b));
@@ -181,6 +188,77 @@ impl Workspace {
         }
     }
 }
+#[test]
+fn sparse_saved_layout_opens_compact_and_edit_undo_redo_retain_section_geometry() {
+    let mut w = Workspace::default();
+    let mut b = Board::default();
+    b.slots.push(Slot {
+        id: 1,
+        label: "A".into(),
+        protocol: "justfloat".into(),
+        protocol_version: Some(1),
+        max_age_ms: None,
+    });
+    b.sections.push(Section {
+        id: 2,
+        title: "Second".into(),
+        collapsed: false,
+        filter: None,
+        rule: None,
+    });
+    let card = Card {
+        source: fields::Source::Signal("CH1".into()),
+        kind: Kind::Trend,
+        span: 24,
+        group: janus_services::dashboard::Group::Generic,
+    };
+    let a = b.append(1, 1, &card);
+    let next = b.append(1, 1, &card);
+    let other = b.append(2, 1, &card);
+    b.widget(next).unwrap().rect.y += 10;
+    b.widget(other).unwrap().rect.y = 20;
+    assert!(b.valid());
+    let bytes = serde_json::to_vec(&b).unwrap();
+    w.saved.insert(b.board_id, bytes.clone());
+    w.open(b.clone());
+    assert_eq!(w.saved[&b.board_id], bytes);
+    assert!(!w.dirty && w.auto_at.is_none());
+    assert_eq!(
+        w.doc.get(next).unwrap().rect.y,
+        w.doc.get(a).unwrap().rect.h
+    );
+    assert_eq!(w.doc.get(other).unwrap().rect.y, 0);
+    let opened = w.doc.clone();
+    let mut resized = opened.clone();
+    let rect = resized.get(a).unwrap().rect;
+    assert!(resized.arrange(
+        a,
+        1,
+        layout::Rect {
+            h: rect.h - 1,
+            ..rect
+        }
+    ));
+    assert!(w.commit(resized));
+    assert_eq!(w.doc.get(next).unwrap().rect.y, rect.h - 1);
+    let mut deleted = w.doc.clone();
+    deleted.widgets.retain(|x| x.id != a);
+    assert!(w.commit(deleted));
+    assert_eq!(w.doc.get(next).unwrap().rect.y, 0);
+    assert_eq!(
+        w.doc.get(other).unwrap().rect,
+        opened.get(other).unwrap().rect
+    );
+    let deleted = w.doc.clone();
+    w.history(false);
+    assert_eq!(w.doc.get(next).unwrap().rect.y, rect.h - 1);
+    w.history(false);
+    assert_eq!(w.doc, opened);
+    w.history(true);
+    w.history(true);
+    assert_eq!(w.doc, deleted);
+}
+
 impl JanusApp {
     pub(crate) fn poll_board(&mut self, cx: &mut Context<Self>) -> bool {
         if self.route == crate::Route::Dashboard && !self.dashboard.initialized {

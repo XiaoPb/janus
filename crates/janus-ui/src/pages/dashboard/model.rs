@@ -422,6 +422,18 @@ impl Board {
                     })
             })
     }
+    // Normalize only valid sections at the edit/open boundary. Do not reorder
+    // widget storage or alter bindings; undo records retain exact geometry.
+    pub fn compact_layout(&mut self) {
+        let sections = self.sections.iter().map(|s| s.id).collect::<Vec<_>>();
+        for section in sections {
+            if let Some(areas) = layout::compact(&self.areas(section)) {
+                for (id, rect) in areas {
+                    self.widget(id).unwrap().rect = rect;
+                }
+            }
+        }
+    }
     pub fn arrange(&mut self, id: Id, section: Id, rect: Rect) -> bool {
         if !self.sections.iter().any(|s| s.id == section) {
             return false;
@@ -437,6 +449,7 @@ impl Board {
             c.rect = r;
             c.section = section;
         }
+        self.compact_layout();
         true
     }
     pub fn append(&mut self, section: Id, slot: Id, c: &Card) -> Id {
@@ -488,6 +501,7 @@ impl Board {
         widget.rect.x = x;
         widget.rect.y = y;
         self.widgets.push(widget);
+        self.compact_layout();
         id
     }
 }

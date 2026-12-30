@@ -54,6 +54,35 @@ pub(super) fn valid(items: &[(u32, Rect)]) -> bool {
         .enumerate()
         .all(|(i, (id, r))| r.valid() && items[..i].iter().all(|(k, s)| id != k && !r.overlaps(*s)))
 }
+// Pack a section vertically without changing any column or span. Ordering by
+// original row/column/id preserves the relative order of intersecting columns.
+// Disjoint columns can rise independently; the fixed 24-track skyline avoids
+// hole scans and never allocates in proportion to the number of empty rows.
+pub(super) fn compact(items: &[(u32, Rect)]) -> Option<Areas> {
+    if !valid(items) {
+        return None;
+    }
+    pack(items.to_vec())
+}
+
+fn pack(mut items: Areas) -> Option<Areas> {
+    items.sort_by_key(|(id, r)| (r.y, r.x, *id));
+    let mut bottom = [0; TRACKS as usize];
+    for (_, r) in &mut items {
+        if r.w == 0 || r.x > TRACKS || r.w > TRACKS - r.x {
+            return None;
+        }
+        let columns = &mut bottom[r.x as usize..(r.x + r.w) as usize];
+        r.y = columns.iter().copied().max().unwrap_or_default();
+        if !r.valid() {
+            return None;
+        }
+        columns.fill(r.y + r.h);
+    }
+    items.sort_by_key(|(id, r)| (r.y, r.x, *id));
+    Some(items)
+}
+
 pub(super) fn place(original: &[(u32, Rect)], target: u32, rect: Rect) -> Option<Areas> {
     if !rect.valid() || !valid(original) {
         return None;
@@ -78,7 +107,7 @@ pub(super) fn place(original: &[(u32, Rect)], target: u32, rect: Rect) -> Option
         }
         out.push((id, r));
     }
-    Some(out)
+    pack(out)
 }
 
 #[derive(Clone, Copy)]
@@ -121,7 +150,9 @@ impl Metrics {
             }
         }
         if !reflow && !taller {
-            return (result, false);
+            // Filtered views and older sparse templates must not reserve hidden
+            // rows. Only an actual size projection locks desktop gestures.
+            return (pack(result).unwrap_or_else(|| items.to_vec()), false);
         }
         result.sort_by_key(|(id, r)| (r.y, r.x, *id));
         if reflow {
@@ -136,17 +167,11 @@ impl Metrics {
                 x += r.w;
                 end = end.max(y + r.h);
             }
-        } else {
-            // A legacy short card must not repack the entire desktop. Advance only
-            // the columns it occupies, preserving gaps and independent neighbours.
-            let mut bottom = [0; TRACKS as usize];
-            for (_, r) in &mut result {
-                let columns = &mut bottom[r.x as usize..(r.x + r.w) as usize];
-                r.y = r.y.max(columns.iter().copied().max().unwrap_or_default());
-                columns.fill(r.y + r.h);
-            }
         }
-        (result, true)
+        // Minimum-size projection may introduce overlaps; pack the widened or
+        // taller rectangles using the same deterministic per-column order.
+        let display = pack(result).unwrap_or_else(|| items.to_vec());
+        (display, true)
     }
 }
 #[cfg(test)]
@@ -184,11 +209,11 @@ mod tests {
         }
     }
     #[test]
-    fn no_swap_or_hole_filling() {
+    fn placement_pushes_collisions_then_fills_vertical_holes() {
         let a = [(1, r(0, 0, 12)), (2, r(0, 4, 12))];
         assert_eq!(
             place(&a, 1, r(0, 4, 12)),
-            Some(vec![(1, r(0, 4, 12)), (2, r(0, 8, 12))])
+            Some(vec![(1, r(0, 0, 12)), (2, r(0, 4, 12))])
         );
         let mut b = [(1, r(0, 0, 12)), (2, r(12, 0, 12)), (3, r(0, 4, 24))];
         let result = place(&b, 1, r(0, 0, 16)).unwrap();
@@ -214,14 +239,14 @@ mod tests {
             if projected {
                 assert!(display[0].1.w > 12)
             } else {
-                assert_eq!(display, a)
+                assert_eq!(display, compact(&a).unwrap())
             }
         }
         assert_eq!(a[0].1, r(0, 4, 12));
     }
 
     #[test]
-    fn old_height_projects_without_mutating_or_repacking_unrelated_cards() {
+    fn old_height_projects_compact_without_mutating_desktop() {
         let old = Rect {
             x: 0,
             y: 0,
@@ -242,8 +267,8 @@ mod tests {
             display,
             vec![
                 (1, Rect { h: 5, ..old }),
+                (2, r(12, 0, 12)),
                 (3, r(0, 5, 12)),
-                (2, r(12, 3, 12)),
                 (4, r(0, 9, 24))
             ]
         );
@@ -253,6 +278,67 @@ mod tests {
         assert!(projected && valid(&narrow));
         assert_eq!(narrow[0].1.h, 5);
         assert_eq!(a[2].1, old);
+    }
+
+    #[test]
+    fn sparse_mixed_height_section_compacts_without_moving_columns() {
+        let items = vec![
+            (
+                1,
+                Rect {
+                    h: 6,
+                    ..r(0, 0, 12)
+                },
+            ),
+            (2, r(12, 0, 12)),
+            (
+                3,
+                Rect {
+                    h: 8,
+                    ..r(0, 16, 8)
+                },
+            ),
+            (
+                4,
+                Rect {
+                    h: 8,
+                    ..r(8, 16, 8)
+                },
+            ),
+            (
+                5,
+                Rect {
+                    h: 8,
+                    ..r(16, 16, 8)
+                },
+            ),
+            (6, r(0, 24, 24)),
+        ];
+        let compacted = compact(&items).unwrap();
+        assert!(valid(&compacted));
+        for (id, rect) in &compacted {
+            let old = items.iter().find(|(key, _)| key == id).unwrap().1;
+            assert_eq!((rect.x, rect.w, rect.h), (old.x, old.w, old.h));
+            assert!(rect.y <= old.y);
+        }
+        let y = |id| compacted.iter().find(|(key, _)| *key == id).unwrap().1.y;
+        assert_eq!((y(3), y(4), y(5), y(6)), (6, 6, 4, 14));
+        assert_eq!(compact(&compacted).unwrap(), compacted);
+        let reversed = items.iter().rev().copied().collect::<Vec<_>>();
+        assert_eq!(compact(&reversed).unwrap(), compacted);
+        assert_eq!(
+            compact(&[(1, r(0, BOTTOM - 4, 24))]).unwrap(),
+            vec![(1, r(0, 0, 24))]
+        );
+        assert!(compact(&[(1, r(0, BOTTOM, 24))]).is_none());
+        let without_top = compacted
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id != 1)
+            .collect::<Vec<_>>();
+        let filled = compact(&without_top).unwrap();
+        assert_eq!(filled.iter().find(|(id, _)| *id == 3).unwrap().1.y, 0);
+        assert!(valid(&filled));
     }
 
     #[test]
