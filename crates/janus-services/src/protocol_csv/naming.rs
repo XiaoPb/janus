@@ -532,6 +532,162 @@ mod tests {
     }
 
     #[test]
+    fn native_frame_cobs_and_slip_golden_tcp_records_and_csv() {
+        use crate::{AppService, ProtocolConfig, line_rules::LineRule};
+        use std::{
+            net::{Ipv4Addr, TcpListener},
+            time::{Duration, Instant},
+        };
+        fn wait(app: &mut AppService, done: impl Fn(&AppService) -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.pump();
+                if done(app) {
+                    return;
+                }
+                assert!(Instant::now() < end, "native-frame golden TCP timeout");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        // Literal wire bytes independently produced by the external Python fixture.
+        // SLIP split crosses an escape sequence (DB DC).
+        let vectors = [
+            (
+                "cobs",
+                "msgpack;ax:x;ay:y;x>scaled:0.5:1;x>dx:1:0:diff;y>dy:1:0:diff",
+                [
+                    "0a 82 a2 61 78 02 a2 61 79 05 00",
+                    "0b 82 a2 61 78 cc",
+                    "c0 a2 61 79 04 00",
+                    "0a 82 a2 61 78 c0 a2 61 79 08 00",
+                    "0a 82 a2 61 78 02 a2 61 79 05 00",
+                    "05 01 00",
+                    "0a 82 a2 61 78 08 a2 61 79 09 00",
+                    "0a 82 a2 61 78 0c a2 61 79 0b 00",
+                ],
+            ),
+            (
+                "slip",
+                "tlv-be;1/u16:x;2/i16:y;x>scaled:0.5:1;x>dx:1:0:diff;y>dy:1:0:diff",
+                [
+                    "01 02 00 02 02 02 00 05 c0",
+                    "01 02 00 db",
+                    "dc 02 02 00 04 c0",
+                    "02 02 00 08 c0",
+                    "01 02 00 02 02 02 00 05 c0",
+                    "01 02 db 01 c0",
+                    "01 02 00 08 02 02 00 09 c0",
+                    "01 02 00 0c 02 02 00 0b c0",
+                ],
+            ),
+        ];
+        let expected: [&[(&str, f64)]; 6] = [
+            &[("x", 2.), ("y", 5.), ("scaled", 2.)],
+            &[
+                ("x", 192.),
+                ("y", 4.),
+                ("scaled", 97.),
+                ("dx", 190.),
+                ("dy", -1.),
+            ],
+            &[("y", 8.), ("dy", 4.)],
+            &[("x", 2.), ("y", 5.), ("scaled", 2.), ("dy", -3.)],
+            &[("x", 8.), ("y", 9.), ("scaled", 5.)],
+            &[
+                ("x", 12.),
+                ("y", 11.),
+                ("scaled", 7.),
+                ("dx", 4.),
+                ("dy", 2.),
+            ],
+        ];
+        let checkpoints = [
+            (1, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+        ];
+        for (framing, mapping, wire) in vectors {
+            let root = Temp::new();
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut app = AppService::new();
+            let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let binding = app
+                .bind_protocol_config(
+                    app.stream_binding(id).unwrap(),
+                    ProtocolConfig {
+                        id: "native-frame".into(),
+                        version: 1,
+                        line: Some(LineRule::NativeFrame {
+                            framing: framing.into(),
+                            mapping: mapping.into(),
+                        }),
+                    },
+                )
+                .unwrap();
+            app.start_simple_protocol_csv(binding, &root.0, "Golden")
+                .unwrap();
+            for (hex, (records, errors)) in wire.into_iter().zip(checkpoints) {
+                let prior = app.protocol_summary(binding).unwrap().last_rx_ms;
+                // Ensure a distinct elapsed receive tick on a fast local peer.
+                std::thread::sleep(Duration::from_millis(20));
+                let bytes: Vec<u8> = hex
+                    .split_ascii_whitespace()
+                    .map(|b| u8::from_str_radix(b, 16).unwrap())
+                    .collect();
+                peer.write_all(&bytes).unwrap();
+                wait(&mut app, |a| {
+                    let s = a.protocol_summary(binding).unwrap();
+                    s.last_rx_ms != prior && s.records >= records && s.errors >= errors
+                });
+                let s = app.protocol_summary(binding).unwrap();
+                assert_eq!((s.records, s.errors), (records, errors), "{framing}: {hex}");
+            }
+            let snap = app.protocol_snapshot(binding, 0).unwrap();
+            assert_eq!(snap.records.len(), expected.len(), "{framing}");
+            for (actual, fields) in snap.records.iter().zip(expected) {
+                let actual: Vec<_> = actual
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                assert_eq!(actual, fields, "{framing}");
+            }
+            app.stop_protocol_csv(binding).unwrap();
+            wait(&mut app, |a| {
+                a.protocol_csv_status(binding).unwrap().finished
+            });
+            let status = app.protocol_csv_status(binding).unwrap();
+            assert!(
+                status.error.is_none() && !status.publish_failed,
+                "{status:?}"
+            );
+            assert_eq!((status.queued, status.written, status.synced), (22, 22, 22));
+            assert_eq!(status.files.len(), 1);
+            let csv = fs::read_to_string(&status.files[0]).unwrap();
+            let mut lines = csv.lines();
+            assert_eq!(lines.next(), Some("TimeMs,Field,Value,Text"));
+            let expected_csv: Vec<String> = expected
+                .iter()
+                .flat_map(|fields| fields.iter().map(|(key, value)| format!("{key},{value},")))
+                .collect();
+            assert_eq!(
+                lines
+                    .map(|line| line.split_once(',').unwrap().1)
+                    .collect::<Vec<_>>(),
+                expected_csv.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{framing}"
+            );
+            app.disconnect(id).unwrap();
+        }
+    }
+
+    #[test]
     fn device_names_preserve_labels_hide_ids_and_share_collision_sequence() {
         let dir = Temp::new();
         let make = |id, name| {
