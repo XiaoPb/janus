@@ -150,11 +150,6 @@ fn default_charts(doc: &mut Document, id: u8) {
             .enumerate()
             .map(|(i, cols)| Chart::new(data, cols.iter().copied()).numbered(3 + i)),
     );
-    for chart in &mut doc.charts {
-        for (i, trace) in chart.lines.iter_mut().enumerate() {
-            trace.color = i;
-        }
-    }
 }
 
 impl FunctionTab {

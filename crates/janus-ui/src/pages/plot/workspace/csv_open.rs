@@ -459,6 +459,40 @@ pub(super) fn charts(data: &(impl PlotMetadata + ?Sized)) -> Vec<super::Chart> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn csv_default_grouping_chooses_separated_colors_not_column_ordinals() {
+        let mut file = Import::picked(
+            "rawdata0,a,b,c,d,e,rawdata1,accx,f,g,h,i,rawdata2,accy,j,k,l,m,rawdata3,accz
+1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20"
+                .into(),
+        );
+        let data = prepare(&mut file).unwrap();
+        let groups = charts(&data);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0].lines.iter().map(|l| l.col).collect::<Vec<_>>(),
+            [0, 6, 12, 18]
+        );
+        assert_eq!(groups[1].lines.len(), 3);
+        for chart in &groups {
+            let colors: Vec<_> = chart.lines.iter().map(|l| l.color).collect();
+            super::super::super::assert_distinct_chart_colors(&colors);
+        }
+
+        let mut ordinary = Import::picked(
+            "a,b,c,d,e,f,g,h
+1,2,3,4,5,6,7,8"
+                .into(),
+        );
+        let groups = charts(&prepare(&mut ordinary).unwrap());
+        assert_eq!(groups.len(), 2);
+        for chart in groups {
+            let colors: Vec<_> = chart.lines.iter().map(|l| l.color).collect();
+            assert_eq!(colors.len(), 4);
+            super::super::super::assert_distinct_chart_colors(&colors);
+        }
+    }
+
     use super::*;
 
     #[test]

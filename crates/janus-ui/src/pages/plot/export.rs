@@ -551,10 +551,13 @@ mod tests {
             assert_eq!(traces[0].color, channel_color(&Tokens::LIGHT, 3));
         }
         assert!(other.lines[0].visible);
-        assert_eq!(other.lines[1].color, 1);
+        assert_eq!(
+            other.lines[1].color,
+            super::super::auto_channel_color(std::iter::once(0)).unwrap()
+        );
         assert!(c.draft_replacement(1, 2, 3));
         assert!(c.apply_replacement(3));
-        assert_eq!(c.lines[0].color, 2);
+        assert_eq!(c.lines[0].color, other.lines[1].color);
     }
     #[test]
     fn png_pixel_matches_shift_and_never_connects_missing_samples() {

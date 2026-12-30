@@ -1169,12 +1169,12 @@ pub(super) struct Line {
     pub(super) y_group: Option<usize>,
 }
 impl Line {
-    fn new(col: usize) -> Self {
+    fn new(col: usize, color: usize) -> Self {
         Self {
             #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
             mcp_id: Self::next_mcp_id(),
             col,
-            color: col,
+            color,
             visible: true,
             delta: 0,
             y_group: None,
@@ -1257,10 +1257,15 @@ impl Chart {
         }
     }
     pub fn new(data: &(impl PlotMetadata + ?Sized), cols: impl Iterator<Item = usize>) -> Self {
+        let mut lines: Vec<Line> = Vec::new();
+        for col in cols.take(MAX_TRACES) {
+            let color = super::auto_channel_color(lines.iter().map(|l| l.color)).unwrap_or(0);
+            lines.push(Line::new(col, color));
+        }
         Self {
             number: 1,
             trace_limit: MAX_TRACES,
-            lines: cols.take(MAX_TRACES).map(Line::new).collect(),
+            lines,
             range: data.extent(),
             offsets: false,
             configure: false,
@@ -1339,10 +1344,13 @@ impl Chart {
         if new >= total || self.lines.iter().any(|l| l.col == new) {
             return false;
         }
+        let color =
+            super::auto_channel_color(self.lines.iter().filter(|l| l.col != old).map(|l| l.color))
+                .unwrap_or(0);
         let Some(slot) = self.lines.iter_mut().find(|l| l.col == old) else {
             return false;
         };
-        *slot = Line::new(new);
+        *slot = Line::new(new, color);
         if self.read_y_col == Some(old) {
             self.read_y_col = None;
         }
@@ -1410,7 +1418,8 @@ impl Chart {
                 self.trace_limit
             ))
         } else {
-            self.lines.push(Line::new(col))
+            let color = super::auto_channel_color(self.lines.iter().map(|l| l.color)).unwrap_or(0);
+            self.lines.push(Line::new(col, color))
         }
     }
     pub fn edit(&mut self, axis: &Axis, col: usize, input: &str) -> Result<(), String> {
@@ -1984,6 +1993,49 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arbitrary_columns_get_distinct_colors_and_retained_choices_are_stable() {
+        let data = Import::picked(
+            "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s
+1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19"
+                .into(),
+        )
+        .parse()
+        .unwrap();
+        // Every one of these column indices used to wrap to the same color.
+        for cols in [vec![0, 6, 12], vec![0, 6, 12, 18]] {
+            let mut chart = Chart::new(&data, cols.into_iter());
+            let colors: Vec<_> = chart.lines.iter().map(|l| l.color).collect();
+            super::super::assert_distinct_chart_colors(&colors);
+
+            // A manual color is never changed by edits to other traces.
+            chart.lines[0].color = 5;
+            chart.lines[0].visible = false;
+            chart.lines[0].delta = 123;
+            let old = chart.lines.last().unwrap().col;
+            assert!(chart.draft_replacement(old, 1, data.names.len()));
+            assert!(chart.apply_replacement(data.names.len()));
+            assert_eq!(chart.lines[0].color, 5);
+            assert!(!chart.lines[0].visible);
+            assert_eq!(chart.lines[0].delta, 123);
+            assert!(
+                !chart.lines[..chart.lines.len() - 1]
+                    .iter()
+                    .any(|l| l.color == chart.lines.last().unwrap().color)
+            );
+            chart.assign(1);
+            chart.assign(2);
+            assert_eq!(chart.lines[0].color, 5);
+            assert!(
+                !chart.lines[..chart.lines.len() - 1]
+                    .iter()
+                    .any(|l| l.color == chart.lines.last().unwrap().color)
+            );
+            chart.promote(2);
+            assert_eq!(chart.lines.iter().find(|l| l.col == 0).unwrap().color, 5);
+        }
+    }
+
     use super::*;
     fn fixture() -> Import {
         Import {
@@ -2288,7 +2340,7 @@ mod tests {
         doc.stop();
         assert_eq!(doc.charts[0].range, (0, 3));
         assert!(doc.begin_chart());
-        doc.draft.as_mut().unwrap().lines.push(Line::new(4));
+        doc.draft.as_mut().unwrap().lines.push(Line::new(4, 0));
         assert!(doc.commit_chart());
         assert_eq!(doc.charts[2].range, (0, 3));
         // A protocol sample must never become a fabricated indexed row.

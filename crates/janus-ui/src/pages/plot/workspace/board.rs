@@ -1022,7 +1022,7 @@ pub(crate) fn render(
         let color = if v.hidden[i] {
             t.ink_muted
         } else {
-            channel_color(&t, i)
+            channel_color(&t, c.lines[i].color)
         };
         let name = legend_name(&s.data.names[0]);
         let slots = LegendSlots::new(content_width, inputs.len(), &name);
@@ -1282,7 +1282,7 @@ mod tests {
             [(10, 1., true), (10, 2., true)]
         );
         assert_eq!(docs[1].data.x, [15]);
-        assert_eq!(docs[1].charts[0].lines[0].color, 2);
+        assert_eq!(docs[1].charts[0].lines[0].color, c.lines[2].color);
         assert_eq!(docs[1].charts[0].lines[0].col, 0);
         let board = project_inputs(&inputs, &c, Tokens::LIGHT, c.range, false, 256).0;
         let plot = project_snapshot(&d.data, snap, &d.charts[0], Tokens::LIGHT, false);

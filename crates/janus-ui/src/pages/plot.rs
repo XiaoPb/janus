@@ -155,8 +155,7 @@ impl PlotChannels {
         if palette_len == 0 {
             return 0;
         }
-        let used = |index: &usize| self.channels.values().any(|series| series.color == *index);
-        if let Some(index) = (0..palette_len).find(used) {
+        if let Some(index) = auto_channel_color(self.channels.values().map(|series| series.color)) {
             return index;
         }
         (channel_hash(channel) as usize) % palette_len
@@ -265,6 +264,118 @@ fn channel_hash(channel: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     channel.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Assign a stable palette index only when a trace is introduced. Select the
+/// unused swatch with the largest *worst-case* perceptual OKLab distance from
+/// all existing traces across light, dark and dark-gray token palettes. Hue
+/// angle alone overestimates the distinction between blue and violet.
+/// Existing selections (including manual colors and hidden traces) are never
+/// changed. The foreground contrast gate rejects low-visibility swatches when
+/// alternatives exist; the second pass remains safe if themes change.
+fn auto_channel_color(used: impl Iterator<Item = usize>) -> Option<usize> {
+    use std::sync::OnceLock;
+    static METRICS: OnceLock<(Vec<bool>, Vec<Vec<f64>>)> = OnceLock::new();
+    let (legible, distances) = METRICS.get_or_init(|| {
+        let themes = [Tokens::LIGHT, Tokens::DARK, Tokens::DARK_GRAY];
+        let len = themes[0].channel_palette().len();
+        let legible = (0..len)
+            .map(|i| {
+                themes.iter().all(|t| {
+                    crate::ui::contrast(channel_color(t, i), t.surface) >= 3.
+                        && crate::ui::contrast(channel_color(t, i), t.background) >= 3.
+                })
+            })
+            .collect();
+        let distances = (0..len)
+            .map(|i| {
+                (0..len)
+                    .map(|j| {
+                        themes
+                            .iter()
+                            .map(|t| perceptual_distance(channel_color(t, i), channel_color(t, j)))
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .collect()
+            })
+            .collect();
+        (legible, distances)
+    });
+    let len = distances.len();
+    let mut occupied = vec![false; len];
+    for i in used {
+        occupied[i % len] = true;
+    }
+    let choose = |require_legible: bool| {
+        let mut best = None;
+        let mut best_score = -1.;
+        for i in 0..len {
+            if occupied[i] || (require_legible && !legible[i]) {
+                continue;
+            }
+            let score = occupied
+                .iter()
+                .enumerate()
+                .filter(|(_, used)| **used)
+                .map(|(j, _)| distances[i][j])
+                .fold(f64::INFINITY, f64::min);
+            if score > best_score {
+                best = Some(i);
+                best_score = score;
+            }
+        }
+        best
+    };
+    choose(true).or_else(|| choose(false))
+}
+
+// Convert sRGB into OKLab: Euclidean distance approximates perceived color
+// differences including lightness and chroma, not only nominal hue angles.
+// The matrices are the standard OKLab linear-sRGB/LMS transforms.
+fn perceptual_distance(a: u32, b: u32) -> f64 {
+    fn oklab(rgb: u32) -> [f64; 3] {
+        let [r, g, b] = [16, 8, 0].map(|shift| {
+            let c = ((rgb >> shift) & 255) as f64 / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        [
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ]
+    }
+    let a = oklab(a);
+    let b = oklab(b);
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+#[cfg(test)]
+fn assert_distinct_chart_colors(colors: &[usize]) {
+    for theme in [Tokens::LIGHT, Tokens::DARK, Tokens::DARK_GRAY] {
+        for (i, &index) in colors.iter().enumerate() {
+            let rgb = channel_color(&theme, index);
+            assert!(crate::ui::contrast(rgb, theme.surface) >= 3.);
+            assert!(crate::ui::contrast(rgb, theme.background) >= 3.);
+            for &prior in &colors[..i] {
+                assert!(
+                    perceptual_distance(rgb, channel_color(&theme, prior))
+                        >= if colors.len() <= 3 { 0.15 } else { 0.11 },
+                    "trace indices {prior} and {index} are too similar"
+                );
+            }
+        }
+    }
 }
 
 /// 通道的调色板颜色；索引越界按调色板长度回绕。
@@ -457,6 +568,16 @@ mod tests {
             channels.ingest(&format!("ch{index}"), index as f64, 1., 64);
         }
         let first_pass: Vec<usize> = channels.channels().iter().map(|(_, s)| s.color()).collect();
+        assert!(
+            first_pass
+                .iter()
+                .enumerate()
+                .all(|(i, c)| !first_pass[..i].contains(c))
+        );
+
+        // Current token colors: blue, amber, green, rose. Blue/violet,
+        // green/teal and similar-hue pairings are not default neighbors.
+        assert_eq!(&first_pass[..4], &[0, 2, 1, 4]);
 
         let mut expected = PlotChannels::new();
         for index in 0..palette_len {
