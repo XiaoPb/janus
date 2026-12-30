@@ -20,3 +20,23 @@ COBS and SLIP delimit independently of transport read boundaries. The payload is
 - Normal Release with Lua Worker enabled built successfully (optimized, 1m 26s); SHA256 BE3F3470C865AD9FDBDDFDDDF1974D1262202C1BD8F9B45DE98CF5C76AFC7CE6, 96720896 bytes. Native external fixture data and manual visual checks are separate from automated regressions; no physical-device or screenshot acceptance is claimed yet.
 - External test fixtures are in the ignored build tree `target/dashboard-p1-check/invalid-visual-1548`. JustFloat at TCP localhost 41397, COBS MessagePack 41398, SLIP TLV 41399. The phase files control deterministic invalid, valid, hold, partial/recovery, split, missing and malformed records; the expected-phase and expected-CSV files serve as independent visual/data oracles. When validating, use a normal production Release and an isolated user profile. Do not enable internal Mock mode. No physical targets or cloud/map access are required.
 - Remaining: actual Release UI screenshots and external stream verification; main 6.3 review after quota recovery. Image component remains excluded by request, no push or release.
+
+## Actual Windows Release acceptance, 16:07–16:12 (2026-12-30)
+
+Normal Janus UI, no internal Mock. Connected the real localhost TCP peer 41397, selected JustFloat, imported the template and explicitly bound its S1 logical slot. Fixture logged all five phases at 20Hz; application received real binary data. The following displayed values matched the independent oracle:
+
+| Phase | CH1 default | CH1 invalid 0 | CH1 invalid [0,1] | independent CH2 / CH3 / CH4 |
+| --- | --- | --- | --- | --- |
+| no_valid | 0 | no valid | no valid | no valid / no valid / no valid |
+| valid | 42 | 42 | 42 | 25 / 31 / 10 |
+| hold | 0 | 42 held | 42 held | 25 held / 33 / 10 held |
+| partial | 0.5 | 0.5 | 42 held | 40 / 33 held / 12 |
+| recover | 84 | 84 | 84 | 55 / 35 / 14 |
+
+Hold was still correct after more than 256 incoming records; the retained sequence 2778 and timestamp remained fixed. While paused, changing the external source to partial did not change any displayed value; resuming applied the partial state. Dark and light themes checked. After recovery, saved the test layout; explicitly disconnected TCP and verified all six values remained, with every card marked disconnected. No physical device was used. Evidence PNGs under the ignored acceptance directory (captured from actual normal UI; top blank margin from screenshot save workflow):
+- 01-hold-light.png SHA256 89F8A74FC00638153506C50BCDE87B744A2D6317BD691890B2EAF3DDB66C3F35
+- 02-partial-dark.png SHA256 5F84854D92BCC3AB012020310DEF397A1D3BB1F52C76C0F995A9D2477706F292
+
+Both images delivered privately. Native-frame graphical live acceptance is still separate; the normal application was minimized before the next test. No simulated fixture was claimed to be physical data.
+
+Additional golden TCP/CSV regression 2fadb49 exercises both COBS MessagePack and SLIP TLV through real local TCP sockets, with fragmented input (including escaped SLIP delimiter), missing fields, malformed frame and recovery. Each mode: 6 records, 1 error, exact 22 CSV field rows. Passed once via cargo test and three direct repeat runs (4/4); no application Mock, no physical hardware. UI-only acceptance of native streams remains pending.
