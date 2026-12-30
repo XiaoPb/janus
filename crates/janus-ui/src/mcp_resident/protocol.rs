@@ -138,15 +138,31 @@ pub(super) fn tools(global: Permissions, mask: u32) -> Vec<Value> {
     list
 }
 
+// Registering a decoder in the workspace does not add an MCP binding contract.
+// Both discovery and admission use the same explicit v1 set.
+fn rule_required(id: &str) -> Option<bool> {
+    match id {
+        "plain-text" | "gh-uprotocol" | "gh-rpc" | "wave-text" | "justfloat" => Some(false),
+        "json-lines" | "line-regex" | "line-delimited" | "wave-regex" | "wave-binary" => Some(true),
+        _ => None,
+    }
+}
+
 pub(super) fn catalog(app: &AppService) -> Value {
-    output(
-        json!({"protocols":app.protocol_catalog().iter().filter(|d| d.id!="rpc")
-        .map(|d|json!({"id":d.id,"version":d.version,"name":d.name,
-            "mqtt_topic":MessageProtocol::supports(d.id),
-            "rule_required":matches!(d.id,"json-lines"|"line-regex"|"line-delimited"|"wave-regex"|"wave-binary")}))
-        .collect::<Vec<_>>(),
-        "transports":["uart","tcp","ble","mqtt"]}),
-    )
+    let protocols = app
+        .protocol_catalog()
+        .iter()
+        .filter(|d| d.version == 1)
+        .filter_map(|d| {
+            let required = rule_required(d.id)?;
+            Some(json!({
+                "id": d.id, "version": d.version, "name": d.name,
+                "mqtt_topic": MessageProtocol::supports(d.id),
+                "rule_required": required
+            }))
+        })
+        .collect::<Vec<_>>();
+    output(json!({"protocols": protocols, "transports":["uart","tcp","ble","mqtt"]}))
 }
 
 type Args = serde_json::Map<String, Value>;
@@ -157,17 +173,9 @@ fn only(args: &Args, keys: &[&str]) -> bool {
 
 fn config(args: &Args) -> Option<ProtocolConfig> {
     let id = direct_string(args, "protocol", None, 32)?;
-    if matches!(id, "raw" | "rpc") {
-        return None;
-    }
+    let required = rule_required(id)?;
     let rule = match args.get("rule") {
-        None if matches!(
-            id,
-            "json-lines" | "line-regex" | "line-delimited" | "wave-regex" | "wave-binary"
-        ) =>
-        {
-            return None;
-        }
+        None if required => return None,
         None => None,
         Some(data) => {
             let obj = data.as_object()?;
@@ -946,6 +954,88 @@ mod tests {
             "protocol_query"
         ));
         assert!(!queries("gh-uprotocol").contains(&"gh3220.reg_write"));
+    }
+
+    #[test]
+    fn catalog_advertises_only_mcp_decoders_with_their_required_rules() {
+        let app = AppService::new();
+        // A workspace decoder can still exist without an MCP binding contract.
+        assert!(
+            app.protocol_catalog()
+                .iter()
+                .any(|d| d.id == "native-frame")
+        );
+        let response = body(catalog(&app));
+        let entries = response["protocols"].as_array().unwrap();
+        let expected = [
+            ("plain-text", false),
+            ("json-lines", true),
+            ("gh-uprotocol", false),
+            ("gh-rpc", false),
+            ("line-delimited", true),
+            ("line-regex", true),
+            ("wave-text", false),
+            ("justfloat", false),
+            ("wave-regex", true),
+            ("wave-binary", true),
+        ];
+        for (id, required) in expected {
+            let item = entries.iter().find(|p| p["id"] == id).unwrap();
+            assert_eq!(item["rule_required"], required, "{id}");
+            assert_eq!(item["mqtt_topic"], MessageProtocol::supports(id), "{id}");
+            let args = json!({"protocol":id});
+            assert_eq!(
+                config(args.as_object().unwrap()).is_none(),
+                required,
+                "{id}"
+            );
+        }
+        assert!(!entries.iter().any(|p| p["id"] == "native-frame"));
+        assert_eq!(entries.len(), expected.len());
+    }
+
+    #[test]
+    fn native_frame_refusal_preserves_seed_and_existing_decoder() {
+        let (mut app, mut state, mut peer) = tcp();
+        let seed = state.protocol_seed.unwrap();
+        let denied = json!({"protocol":"native-frame"});
+        assert_eq!(
+            call(&mut app, &mut state, "protocol_bind", denied.clone())["isError"],
+            true
+        );
+        assert_eq!(state.protocol_seed, Some(seed));
+        assert_eq!(app.stream_binding(seed.device_id).unwrap(), seed);
+        let accepted = body(call(
+            &mut app,
+            &mut state,
+            "protocol_bind",
+            json!({"protocol":"json-lines","rule":{"pointer":"/volts","channel":"V"}}),
+        ));
+        let binding = state.protocol.as_ref().unwrap().binding;
+        for args in [
+            denied,
+            json!({"protocol":"native-frame","rule":{"framing":"cobs","mapping":"msgpack;ax:x"}}),
+            json!({"protocol":"native-frame","rule":{"layout":"i16","sync":"AA"}}),
+        ] {
+            assert!(config(args.as_object().unwrap()).is_none(), "{args}");
+            assert_eq!(
+                call(&mut app, &mut state, "protocol_bind", args)["isError"],
+                true
+            );
+            assert_eq!(state.protocol.as_ref().unwrap().binding, binding);
+            assert_eq!(app.stream_binding(seed.device_id).unwrap(), binding);
+        }
+        peer.write_all(b"{\"volts\":1.25}\n").unwrap();
+        wait(&mut app, |app| {
+            app.protocol_summary(binding).unwrap().records == 1
+        });
+        let read = body(call(
+            &mut app,
+            &mut state,
+            "protocol_read",
+            json!({"generation":accepted["generation"]}),
+        ));
+        assert_eq!(read["records"][0]["fields"], json!([["V", 1.25]]));
     }
 
     #[test]
