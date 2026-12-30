@@ -1,0 +1,88 @@
+# Janus 仪表盘 v0.7.0 后续审计
+
+审计基线为 `master` 的 `e5d631dff9ec03e77019bbe5fc5affd46e0153b3`。对照[原计划第 10、11 章](dashboard-workspace-plan.md)逐项核查该提交的源码、测试断言、[正式版说明](../releases/v0.7.0.md)及已入库记录。下方路径相对本文件，行号按该提交定位。后续改动请另记提交和复测结果，保留基线结论。
+
+**审计范围**　本轮只做静态复核。没有运行 Cargo、创建窗口或访问设备。已提交的 Windows 正常 Release 窗口记录、GPUI 测试窗口、软件回环和历史压测分开引用。工作目录中的未跟踪交接稿、未提交的三端清单与本轮在途实现均不计入基线。
+
+## 优先补齐的三个场景
+
+| 顺序 | 基线行为与影响 | 后续通过条件 |
+|---|---|---|
+| 1　切板复验绑定 | [Workspace::open](../../crates/janus-ui/src/pages/dashboard/state.rs#L81) 在 A → B 时释放 Hub，回 A 后无法识别先前的准确来源。用户需要再次选源，旧视口和暂停状态也已清空。 | 只在同一进程内保存可复验的绑定意图。回到 A 逐槽核对 session、epoch、binding 代际、协议与 RX 路由。原连接仍有效才恢复，历史缺口可辨。仅重连 A 时 B 不受影响。同名、失效、重启和外部导入均不得凭名称自动绑定。 |
+| 2　跨分区拖动 | [Drag::snap 与 drop_card](../../crates/janus-ui/src/pages/dashboard/canvas.rs#L47) 拒绝原区外落点。已有属性里的“所属分区”可移动，但拖标题不能直接移入另一区。 | 以滚动后的目标区域换算落点，预览期间两区原样，成功只记一次撤销。目标过滤、折叠、越界、失焦、Esc、宽度或修订变化均不留下半次移动。保留属性入口，并验证图内手势不会移卡。 |
+| 3　单卡放大与还原 | [工具栏](../../crates/janus-ui/src/pages/dashboard/controls.rs) 只切换窗口全屏。[卡片渲染](../../crates/janus-ui/src/pages/dashboard/canvas.rs) 没有原地放大单卡的状态。进入 Plot 会生成独立快照。 | 原窗口复用同一卡和同一来源，保留缩放、选区、图例、暂停及滚动锚。返回时不改桌面几何、布局历史、侧栏或原全屏状态。验证按 Esc 先退出菜单或取消手势，再退出聚焦。 |
+
+现有组件截图不能证明这三项通过。切板复验优先，因为它涉及来源归属。后两项可在同一手势回归中验证。
+
+## 26 项核对
+
+基线共 **11 项已实现、5 项有差异、4 项待完善、6 项待补证**。“已实现”表示有可定位的实现和对应断言或使用记录。“有差异”列出与设计或验收口径不同的实际行为。“待完善”指基线缺少用户操作路径。“待补证”表示已找到机制，但尚缺该项要求的完整对照。各行只取一个主要结论，不能用行数推算测试通过率。
+
+### P0　入口与技术验证
+
+| 任务 | 结论 | 基线依据与剩余范围 |
+|---|---|---|
+| 0.1 | 已实现 | [图标映射](../../crates/janus-ui/src/components/app_icon.rs)、[资源清单](../../assets/icons/tabler/manifest.json)与[双语动作白名单](../specs/ui-copy-whitelist.md)覆盖仪表盘入口。 |
+| 0.2 | 已实现 | [路由](../../crates/janus-ui/src/pages/mod.rs#L104)与[外壳](../../crates/janus-ui/src/shell.rs#L350)分派独立页面和底栏。进入空板无需创建连接或打开 CSV。 |
+| 0.3 | 已实现 | [首页入口](../../crates/janus-ui/src/pages/home.rs#L472)、[搜索](../../crates/janus-ui/src/shell/search.rs)、[导航契约](../../crates/janus-ui/tests/ui_contracts.rs)覆盖 11 项路由及双语名称。设置仍在固定项。 |
+| 0.4 | 已实现 | [页面](../../crates/janus-ui/src/pages/dashboard.rs)按有效宽度切换双栏和单侧覆盖。[几何测试](../../crates/janus-ui/src/pages/dashboard/native.rs#L23)覆盖普通编辑双收起、开合、完成和双语切换。主动添加时打开数据源是单独入口。 |
+| 0.5 | 待补证 | [水位检查](../../crates/janus-ui/src/pages/dashboard/state.rs#L64)独立观察协议与原始 RX，[趋势测试](../../crates/janus-ui/src/pages/plot/workspace/board.rs#L1241)处理重复时间与缺口。还需记录纯文本单帧唤醒、四轴临界宽度的字体实测和抽取前后对照。 |
+| 0.6 | 有差异 | [画布](../../crates/janus-ui/src/pages/dashboard/canvas.rs)复用 Kit 的只读 GridLayoutState，关闭内置拖动、缩放与压紧，Janus 计算布局和提交。未见计划所列原生 Change/Select 完整事件顺序实测，不应将适配层测试算作 Kit 对拍。 |
+
+### P1　布局、数据与文件
+
+| 任务 | 结论 | 基线依据与剩余范围 |
+|---|---|---|
+| 1.1 | 有差异 | [布局算法](../../crates/janus-ui/src/pages/dashboard/layout.rs#L68)在碰撞下推后按列压紧。[打开与提交](../../crates/janus-ui/src/pages/dashboard/state.rs#L90)也会压紧，测试明确期望旧稀疏板紧凑打开。原稿“刻意保留空行”不能作为现行承诺。窄窗投影另测，不能借机改写桌面布局。 |
+| 1.2 | 待完善 | [交互回归](../../crates/janus-ui/src/pages/dashboard/integration.rs#L339)验证图内拖动不记布局历史，标题和角柄各记一次。跨区直接拖放缺口见上表。 |
+| 1.3 | 已实现 | [服务 Feed](../../crates/janus-services/src/app_service/protocol/dashboard.rs)复用有界记录、单调主机时间和路由游标。测试覆盖 RPC 分组、序号回绕、缺测断点、慢游标和独立重绑。 |
+| 1.4 | 待补证 | [来源 Hub](../../crates/janus-ui/src/pages/dashboard/sources.rs)与[刷新节奏](../../crates/janus-ui/src/pages/dashboard/state.rs)按水位合并。[Query::trace](../../crates/janus-ui/src/pages/dashboard/query.rs#L76)仍会复制轨迹向量。需要同源 12 卡的取批次数、分配量和空闲唤醒计数。 |
+| 1.5 | 待完善 | [来源面板](../../crates/janus-ui/src/pages/dashboard/controls.rs)使用连接、组和字段的逐级选择。暂停前已失效与暂停后才失效有[分别断言](../../crates/janus-ui/src/pages/dashboard/sources.rs#L576)。同进程切板后逐槽复验仍缺。 |
+| 1.6 | 待完善 | [连接页](../../crates/janus-ui/src/pages/connect/terminal_toolbar.rs)可打开仪表盘，[协议快捷操作](../../crates/janus-ui/src/pages/dashboard/sources.rs#L403)复核目标再绑定到当前板，之后选字段。计划中的目标板和字段确认后一次添加、原标签关闭及设备分窗回调仍需核对。 |
+| 1.7 | 已实现 | [分区查询](../../crates/janus-ui/src/pages/dashboard/query.rs)限制槽与组，过滤处保留断点。[统计](../../crates/janus-ui/src/pages/dashboard/widgets/stats.rs)与[组件无效值过滤](../../crates/janus-ui/src/pages/dashboard/invalid.rs)分离。原生 CSV 对照见下文。 |
+| 1.8 | 已实现 | [v2 模型](../../crates/janus-ui/src/pages/dashboard/model.rs)用 UUID 和逻辑槽，限制每板 16 槽、32 区、64 卡。[解码](../../crates/janus-ui/src/pages/dashboard/storage.rs#L14)限制 512 KiB，检查对象格式和重复键。许可目录属于本地构建产物。 |
+| 1.9 | 有差异 | [迁移测试](../../crates/janus-ui/src/pages/dashboard/storage.rs#L942)覆盖七类、8/12/24 跨度与 RPC 空 ID。有效但无卡的 v1 文档会被[显式拒绝](../../crates/janus-ui/src/pages/dashboard/storage.rs#L38)。需单独决定空模板是否允许，不应放宽损坏文件校验。 |
+| 1.10 | 已实现 | [本地库与关闭保护](../../crates/janus-ui/src/pages/dashboard/storage.rs)包含自动保存、另存成功后换身份、锁与原文件比对、导出不覆盖、损坏邻板隔离。仍需把断电和磁盘写满演练与单元测试区分。 |
+
+### P2　趋势与 Plot
+
+| 任务 | 结论 | 基线依据与剩余范围 |
+|---|---|---|
+| 2.1 | 已实现 | [Plot 工作区](../../crates/janus-ui/src/pages/plot/workspace.rs#L3789)和[内存数据](../../crates/janus-ui/src/pages/plot/memory.rs)处理快照断点、窗口和投影。PNG 走同一快照投影分支。颜色已有[正式版调整](../releases/v0.7.0.md)，不承诺旧图逐像素相同。 |
+| 2.2 | 有差异 | [趋势适配层](../../crates/janus-ui/src/pages/plot/workspace/board.rs)共享 Plot 绘制原语，但保留自己的 Camera、View 和交互历史。两套交互仍需同输入对比键盘、缩略轴和框选。 |
+| 2.3 | 待补证 | [序列校验](../../crates/janus-ui/src/pages/dashboard/model.rs#L230)包含隐藏线在内最多四线，独立 Y 轴可显式分组。[图表测试](../../crates/janus-ui/src/pages/plot/workspace/board.rs#L1316)核对断点、精确读数与极值。12 卡逐个切焦点与快捷键归属尚缺原生记录。 |
+| 2.4 | 已实现 | [快照构造和提交](../../crates/janus-ui/src/pages/plot/workspace/board.rs#L377)按相同 X 合并，错相拆标签。一次接纳或拒绝整批，最多 8 份、样本载荷 16 MiB。该上限不含整个进程内存。 |
+| 2.5 | 待补证 | [搜索定位](../../crates/janus-ui/src/session_windows.rs#L256)复核目标窗口，[Plot 分窗](../../crates/janus-ui/src/pages/plot/workspace/detached.rs)承接现有标签。缺快照专属的分出、搜索命中、接回、关闭和迟到手势完整往返记录。 |
+
+### P3　组件、权限与验收
+
+| 任务 | 结论 | 基线依据与剩余范围 |
+|---|---|---|
+| 3.1 | 有差异 | [组件家族](../../crates/janus-ui/src/pages/dashboard/families.rs)已覆盖旧七类及灯组。[表格](../../crates/janus-ui/src/pages/dashboard/widgets/table.rs)及[同帧取样](../../crates/janus-ui/src/pages/dashboard/widgets/mod.rs)只构造最近 12 行，未提供可回看全部历史的虚拟长表。 |
+| 3.2 | 已实现 | [参考与产测投影](../../crates/janus-ui/src/pages/protocols/reference.rs#L535)按功能开关和精确归属读取，[任务测试](../../crates/janus-ui/src/pages/protocols/factory_job.rs#L782)覆盖不同 owner。参考不判 PASS，导入模板不给予任务操作权限。 |
+| 3.3 | 待完善 | 窗口全屏可用，单卡聚焦与退出还原缺口见上表。整板独立分窗按原计划为可选项，不计入这一轮阻塞。 |
+| 3.4 | 待补证 | [回环程序](../../crates/janus-ui/src/pages/protocols/dashboard/soak.rs#L97)和[显式入口](../../scripts/test-dashboard-soak.ps1)区分无板、旧板、新板、四线、混合、扩展负载。历史长测与最终短测均有记录，仍缺同提交同机轮换的 A/B/C 对照。 |
+| 3.5 | 待补证 | [正常窗口验收](dashboard-invalid-native-20261230.md#L64)与[双语帮助](../help/modules/dashboard.md)提供实际画面。六材质、双语切换有测试窗口几何检查，原生逐材质像素、高对比、分窗与非 Windows 桌面仍需逐项记录。 |
+
+## 验收证据与复测次序
+
+1. [正式窗口与 CSV 对照](dashboard-invalid-native-20261230.md#L64)使用 Windows 常规 Release 和外部 localhost 数据。22 卡、4 区画面，热力图过滤前后 36/18 条，原 CSV 保持 36 条、120 个字段。单灯与灯组独立保存和重绑另测。候选窗口程序哈希以 `E2FDFA7D` 开头，[嵌入最终帮助的程序](dashboard-invalid-native-20261230.md#L78)以 `AAB1A0A2` 开头，不能把前一程序的原生截图标作后一程序的重新实测。
+2. [扩展负载 30 分钟](dashboard-expanded-soak-20261230.md#L16)的双路分别收到 180000 帧、5760000 字段，零错误和游标丢失。两路 P95 为 24.316 / 24.231 ms，P99 为 29.012 / 28.967 ms，共同最大值 968.724 ms 的原因未定。[最终 8 秒烟测](dashboard-invalid-native-20261230.md#L74)各 800 帧，P95 为 24.991 / 24.751 ms。两轮都按计划发送至首次覆盖该帧的 GPUI draw 返回计时，不能换算为 GPU FPS。
+3. 闭合前三项后，先复跑布局、来源代际、快照和手势专项，再用普通 Release 与隔离的本机回环复核两种语言、宽窄窗、失焦、暂停及 CSV。保留同一版本 A 无板、B 旧双板、C 新双源 12 卡各 30 分钟的原始采样。按[原计划](dashboard-workspace-plan.md#L494)核对每路 P95 ≤ 50 ms、P99 ≤ 100 ms，单列相对 B 的延迟倍数、C−A 和 C−B 的 CPU 核数差、两个五分钟窗口的内存中位数。建议上限 C−B 为 0.25 核，现有扩展组不能替代这项对照。
+
+## 扩展暂缓与边界
+
+- [扩展路线图](dashboard-expansion-roadmap.md)的 P0/P1 与原计划同名阶段范围不同。[帮助中的 17 类](../help/modules/dashboard.md)按可选字段和模式组织。只读终端从来源添加，工程任务另受构建及 owner 限制。已落地的离线 GPS、XYZ、瀑布不抵扣上述基线缺口。
+- 优先排在主路径之后的扩展有表格复制与 CSV、只读终端跳回连接、单卡多路 FFT、时间与样本轴切换和布局预设。[JSON Lines](../../crates/janus-protocols/src/json_lines/mod.rs)仍是单指针映射，[原生帧](../../crates/janus-protocols/src/waveform/native/mod.rs)派生支持 affine 和 diff。通用多字段 JSON、移动平均、明确单位换算和仅展示限幅需另定数据契约。
+- 通用图像、脚本解析器、在线地图和整板分窗不在这三项补齐范围内。[解析器基准](dashboard-telemetry-benchmark-20261230.md)仅说明软件解帧与解码，不代表设备吞吐、录制速度或原生窗口帧率。本轮未验证真实硬件、跨平台桌面或签名发布链。
+
+## 2026-12-31 01:38 本地修复与回归（正式版发布之后）
+
+实现提交 `30b337b`（尚未发布）。本次承接限额中断的原 6.3 实现，完整复核并补齐：
+
+- 同进程切板只保存逻辑槽及精确会话、代际、路由的运行时意图；返回时重建 Feed 并核验，旧连接、旧 schema 或重连不会自动继承。外部导入不继承运行时状态，另存分离身份；不把原始记录、会话 ID 或凭据写入模板。
+- 跨分区标题拖动按照目标区域计算预览；移动只产生一次撤销记录，取消/折叠/筛选/修订失效不修改原板。单卡放大使用同一视图，不改变布局历史或图表范围、框选、隐藏图例。
+- 协议快捷入口使用独立待确认意图，验证原标签、会话和代际，在目标板/分区/字段选择完成后一次提交。取消不变更板结构，失效原标签不得凭同名设备复活。
+- 数据表虚拟滚动保持同帧多列精确对齐，最多 128 个近期记录。红灯：滚至 49~54 行时重复显示最新帧 150 而非 101；修正多字段逆序后的起始偏移。软件 TCP 夹具须先发送 JustFloat 同步帧尾，之后严格核对 150 帧、首/中/末窗口及越界。
+
+本地日志：`target/dashboard-p1-check/post070-0120/dashboard-debug-final.log` 187 通过、6 忽略、0 失败（含 GPUI 交互测试窗）；`origin-debug-final.log` 1 通过；`ui-full-release-final.log` 1223 通过、20 忽略、0 失败（优化 Release 全 UI 库）。格式与 diff 检查通过。普通 Release 实际界面复测、A/B/C 同机比较、其余原计划补证尚待完成；不得把测试窗或软件数据当作物理测量或正式发布。
