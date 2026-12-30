@@ -1,7 +1,12 @@
 //! Offline trajectory view. Ordered latitude/longitude from one exact row
-//! only; no geocoder, map tiles, network, location inference or write actions.
+//! only; physical Natural Earth geography embedded locally, no network.
 use super::*;
-use gpui_kit::{Bounds, PathBuilder, canvas, component::tooltip::Tooltip, fill, point, size};
+use gpui_kit::{
+    Bounds, PathBuilder, Pixels, canvas, component::tooltip::Tooltip, fill, point, rgba, size,
+};
+#[path = "gps_basemap.rs"]
+mod basemap;
+use basemap::{Geo, Viewport, VisibleLand};
 use janus_services::dashboard::SampleRow;
 
 const LIMIT: usize = 128;
@@ -94,81 +99,138 @@ fn collect(rows: &[SampleRow<'_>]) -> Track {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Extents {
-    x_min: f64,
-    x_max: f64,
-    y_min: f64,
-    y_max: f64,
-    lon_origin: f64,
-    longitude_factor: f64,
+const CONTEXT_MIN_W: f32 = 300.;
+const CONTEXT_MIN_H: f32 = 96.;
+
+fn geographic(p: TrackPoint) -> Geo {
+    (p.lon_unwrapped, p.coord.lat)
 }
-impl Extents {
-    fn from_points(points: &[TrackPoint]) -> Option<Self> {
-        let first = points.first()?;
-        let (lat_min, lat_max, lon_min, lon_max) = points.iter().fold(
-            (
-                first.coord.lat,
-                first.coord.lat,
-                first.lon_unwrapped,
-                first.lon_unwrapped,
-            ),
-            |(a, b, c, d), p| {
-                (
-                    a.min(p.coord.lat),
-                    b.max(p.coord.lat),
-                    c.min(p.lon_unwrapped),
-                    d.max(p.lon_unwrapped),
-                )
-            },
-        );
-        // Equirectangular LOCAL approximation. The view intentionally does
-        // not claim a geodesic distance, navigation accuracy or map scale.
-        let longitude_factor = ((lat_min + lat_max) * 0.5).to_radians().cos().max(0.);
-        let lon_origin = (lon_min + lon_max) * 0.5;
-        Some(Self {
-            x_min: (lon_min - lon_origin) * longitude_factor,
-            x_max: (lon_max - lon_origin) * longitude_factor,
-            y_min: lat_min,
-            y_max: lat_max,
-            lon_origin,
-            longitude_factor,
-        })
+
+fn draw_map(
+    b: Bounds<Pixels>,
+    view: Viewport,
+    points: &[TrackPoint],
+    current: bool,
+    t: Tokens,
+    win: &mut Window,
+) {
+    let (left, top, w, h) = view.plot_box(f32::from(b.size.width), f32::from(b.size.height));
+
+    if w <= 0. || h <= 0. {
+        return;
     }
-    fn project(self, p: TrackPoint, width: f64, height: f64) -> (f32, f32) {
-        let x_span = self.x_max - self.x_min;
-        let y_span = self.y_max - self.y_min;
-        let scale = match (x_span > 0., y_span > 0.) {
-            (true, true) => (width / x_span).min(height / y_span),
-            (true, false) => width / x_span,
-            (false, true) => height / y_span,
-            (false, false) => 0.,
-        };
-        let x_mid = (self.x_min + self.x_max) * 0.5;
-        let y_mid = (self.y_min + self.y_max) * 0.5;
-        let x = (p.lon_unwrapped - self.lon_origin) * self.longitude_factor;
-        let scaled = |delta: f64| if delta == 0. { 0. } else { delta * scale };
-        // For subnormal coordinate differences, division could overflow:
-        // fall back to bounded fractions on the dominant axis.
-        let (dx, dy) = if scale.is_finite() {
-            (scaled(x - x_mid), scaled(p.coord.lat - y_mid))
-        } else {
-            let safe_fraction = |value: f64, lo: f64, hi: f64| {
-                if hi > lo {
-                    (value - lo) / (hi - lo) - 0.5
+    let b = Bounds {
+        origin: point(b.origin.x + px(left), b.origin.y + px(top)),
+        size: size(px(w), px(h)),
+    };
+    let at = |coord| {
+        let (x, y) = view.rect.screen(coord, w, h);
+        point(b.origin.x + px(x), b.origin.y + px(y))
+    };
+    let geo = VisibleLand::collect(view);
+    win.paint_quad(fill(b, rgb(t.accent_soft)));
+    let mut land_builder = PathBuilder::fill();
+    let mut has_land = false;
+    for polygon in &geo.polygons {
+        for ring in polygon {
+            for (i, &p) in ring.iter().enumerate() {
+                if i == 0 {
+                    land_builder.move_to(at(p));
                 } else {
-                    0.
+                    land_builder.line_to(at(p));
                 }
-            };
-            (
-                safe_fraction(x, self.x_min, self.x_max) * width,
-                safe_fraction(p.coord.lat, self.y_min, self.y_max) * height,
+            }
+            land_builder.close();
+            has_land = true;
+        }
+    }
+    if has_land {
+        if let Ok(path) = land_builder.build() {
+            win.paint_path(path, rgb(t.surface));
+        }
+    }
+    let mut coast = PathBuilder::stroke(px(space::HAIRLINE));
+    for &(a, b) in &geo.coast {
+        coast.move_to(at(a));
+        coast.line_to(at(b));
+    }
+    if !geo.coast.is_empty() {
+        if let Ok(path) = coast.build() {
+            win.paint_path(path, rgba((t.ink_muted << 8) | 0x99));
+        }
+    }
+    for i in 0..=4 {
+        let f = i as f32 / 4.;
+        win.paint_quad(fill(
+            Bounds {
+                origin: point(b.origin.x + b.size.width * f, b.origin.y),
+                size: size(px(space::HAIRLINE), b.size.height),
+            },
+            rgba((t.ink_muted << 8) | 0x20),
+        ));
+        win.paint_quad(fill(
+            Bounds {
+                origin: point(b.origin.x, b.origin.y + b.size.height * f),
+                size: size(b.size.width, px(space::HAIRLINE)),
+            },
+            rgba((t.ink_muted << 8) | 0x20),
+        ));
+    }
+    let mut route = PathBuilder::stroke(px(2.));
+    let mut halo = PathBuilder::stroke(px(4.));
+    let mut has_route = false;
+    for pair in points.windows(2) {
+        if pair[1].segment_start {
+            continue;
+        }
+        for (a, b) in view.segment(geographic(pair[0]), geographic(pair[1])) {
+            route.move_to(at(a));
+            route.line_to(at(b));
+            halo.move_to(at(a));
+            halo.line_to(at(b));
+            has_route = true;
+        }
+    }
+    if has_route {
+        if let Ok(path) = halo.build() {
+            win.paint_path(path, rgb(t.surface));
+        }
+        if let Ok(path) = route.build() {
+            win.paint_path(path, rgb(t.accent));
+        }
+    }
+    for (i, &p) in points.iter().enumerate() {
+        let is_current = current && i + 1 == points.len();
+        if !p.segment_start && !is_current {
+            continue;
+        }
+        let coord = view.map_point(geographic(p));
+        if !view.rect.contains(coord) {
+            continue;
+        }
+        let q = at(coord);
+        let d = if is_current { space::SM } else { space::XS };
+        let outer = d + space::XS * 0.5;
+        win.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(q.x - px(outer / 2.), q.y - px(outer / 2.)),
+                    size: size(px(outer), px(outer)),
+                },
+                rgb(t.surface),
             )
-        };
-        (
-            (width * 0.5 + dx).clamp(0., width) as f32,
-            (height * 0.5 - dy).clamp(0., height) as f32,
-        )
+            .corner_radii(px(outer / 2.)),
+        );
+        win.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(q.x - px(d / 2.), q.y - px(d / 2.)),
+                    size: size(px(d), px(d)),
+                },
+                rgb(if is_current { t.accent } else { t.ink_muted }),
+            )
+            .corner_radii(px(d / 2.)),
+        );
     }
 }
 
@@ -194,7 +256,7 @@ pub(super) fn render(
     widget: &Widget,
     t: Tokens,
     en: bool,
-    _width: f32,
+    width: f32,
     height: f32,
 ) -> Div {
     let [lat_line, lon_line] = widget.series.as_slice() else {
@@ -209,7 +271,32 @@ pub(super) fn render(
     let current = track.current;
     let latest_seq = track.current_seq;
     let graph_h = (height - LABEL_H * 3. - space::XS * 3.).max(GRAPH_MIN);
-    let extents = Extents::from_points(&track.points);
+    let coordinates = track
+        .points
+        .iter()
+        .copied()
+        .map(geographic)
+        .collect::<Vec<_>>();
+    let available_w = (width - GRAPH_PAD * 2.).max(0.);
+    let available_h = (graph_h - GRAPH_PAD * 2.).max(0.);
+    let planned_view = Viewport::fit(&coordinates, available_w, available_h, false);
+    let wider_context = planned_view.local_detail()
+        && available_w >= CONTEXT_MIN_W
+        && available_h >= CONTEXT_MIN_H
+        && !coordinates.is_empty();
+    let map_label = if planned_view.regional {
+        word(
+            en,
+            "Natural Earth 1:50m · 离线",
+            "Natural Earth 1:50m · offline",
+        )
+    } else {
+        word(
+            en,
+            "Natural Earth 1:110m · 离线",
+            "Natural Earth 1:110m · offline",
+        )
+    };
     let graph = canvas(
         |_, _, _| (),
         move |b, _, win, _| {
@@ -220,64 +307,41 @@ pub(super) fn render(
             }
             let left = b.origin.x + px(GRAPH_PAD);
             let top = b.origin.y + px(GRAPH_PAD);
-            // Material-friendly reference grid only, not a basemap.
-            for i in 0..=4 {
-                let f = i as f32 / 4.;
-                win.paint_quad(fill(
-                    Bounds {
-                        origin: point(left + px(w * f), top),
-                        size: size(px(space::HAIRLINE), px(h)),
-                    },
-                    rgb(t.line),
-                ));
-                win.paint_quad(fill(
-                    Bounds {
-                        origin: point(left, top + px(h * f)),
-                        size: size(px(w), px(space::HAIRLINE)),
-                    },
-                    rgb(t.line),
-                ));
-            }
-            let Some(extents) = extents else {
-                return;
+            let context_width = if wider_context && w >= CONTEXT_MIN_W {
+                (w * 0.30).min(112.)
+            } else {
+                0.
             };
-            let at = |p| {
-                let (x, y) = extents.project(p, f64::from(w), f64::from(h));
-                point(left + px(x), top + px(y))
+            let main_w = if context_width > 0. {
+                w - context_width - space::SM
+            } else {
+                w
             };
-            let mut lines = PathBuilder::stroke(px(2.));
-            let mut has_segment = false;
-            for (i, &p) in track.points.iter().enumerate() {
-                if i == 0 || p.segment_start {
-                    lines.move_to(at(p));
-                } else {
-                    lines.line_to(at(p));
-                    has_segment = true;
-                }
-            }
-            if has_segment {
-                if let Ok(path) = lines.build() {
-                    win.paint_path(path, rgb(t.accent));
-                }
-            }
-            for (i, &p) in track.points.iter().enumerate() {
-                // Retain segment starts and single-point segments. Latest
-                // marker exists only for a valid newest record.
-                let is_current = current.is_some() && i + 1 == count;
-                if p.segment_start || is_current {
-                    let d = if is_current { space::SM } else { space::XS };
-                    let q = at(p);
-                    win.paint_quad(
-                        fill(
-                            Bounds {
-                                origin: point(q.x - px(d * 0.5), q.y - px(d * 0.5)),
-                                size: size(px(d), px(d)),
-                            },
-                            rgb(if is_current { t.accent } else { t.ink_muted }),
-                        )
-                        .corner_radii(px(d * 0.5)),
-                    );
-                }
+            let view = Viewport::fit(&coordinates, main_w, h, false);
+            draw_map(
+                Bounds {
+                    origin: point(left, top),
+                    size: size(px(main_w), px(h)),
+                },
+                view,
+                &track.points,
+                current.is_some(),
+                t,
+                win,
+            );
+            if context_width > 0. {
+                let context = Viewport::fit(&coordinates, context_width, h, true);
+                draw_map(
+                    Bounds {
+                        origin: point(left + px(main_w + space::SM), top),
+                        size: size(px(context_width), px(h)),
+                    },
+                    context,
+                    &track.points,
+                    current.is_some(),
+                    t,
+                    win,
+                );
             }
         },
     )
@@ -349,15 +413,7 @@ pub(super) fn render(
                 .h(px(LABEL_H))
                 .items_center()
                 .gap(px(space::XS))
-                .child(
-                    hint(
-                        word(en, "离线路径 · 无底图", "Offline track · no basemap"),
-                        t,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .truncate(),
-                )
+                .child(hint(map_label, t).flex_1().min_w_0().truncate())
                 .child(hint("N ↑   E →", t).flex_none()),
         )
         .child(graph)
@@ -366,7 +422,26 @@ pub(super) fn render(
                 .id("gps-coordinates")
                 .tooltip(move |win, cx| Tooltip::new(tip.clone()).build(win, cx)),
         )
-        .child(hint(status, t).h(px(LABEL_H)).truncate());
+        .child(
+            hint(
+                format!(
+                    "{} · {}",
+                    status,
+                    if wider_context {
+                        word(
+                            en,
+                            "右侧概览 / 无街道细节",
+                            "Context at right / no street detail",
+                        )
+                    } else {
+                        word(en, "无街道细节", "No street detail")
+                    }
+                ),
+                t,
+            )
+            .h(px(LABEL_H))
+            .truncate(),
+        );
     stack().size_full().justify_center().child(
         div()
             .id("gps-track-scroll")
@@ -434,8 +509,9 @@ mod tests {
         assert_eq!(track.points[0].seq, 72);
         assert!(track.points[0].segment_start);
         assert!(track.current.is_some());
-        let extents = Extents::from_points(&track.points).unwrap();
-        assert_eq!(extents.project(track.points[0], 160., 80.), (80., 40.));
+        let p = geographic(track.points[0]);
+        let view = Viewport::fit(&[p], 160., 80., false);
+        assert_eq!(view.rect.screen(p, 160., 80.), (80., 40.));
     }
     #[test]
     fn north_up_and_aspect_preserving_local_projection() {
@@ -444,8 +520,16 @@ mod tests {
             sample(2, Some(0.5), Some(0.5), false),
         ];
         let track = collect(&rows);
-        let extents = Extents::from_points(&track.points).unwrap();
-        assert_eq!(extents.project(track.points[0], 200., 100.), (50., 100.));
-        assert_eq!(extents.project(track.points[1], 200., 100.), (150., 0.));
+        let points = track
+            .points
+            .iter()
+            .copied()
+            .map(geographic)
+            .collect::<Vec<_>>();
+        let view = Viewport::fit(&points, 200., 100., false);
+        let a = view.rect.screen(points[0], 200., 100.);
+        let b = view.rect.screen(points[1], 200., 100.);
+        assert!(a.0 < b.0 && a.1 > b.1);
+        assert!(((b.0 - a.0) - (a.1 - b.1)).abs() < 0.001);
     }
 }
