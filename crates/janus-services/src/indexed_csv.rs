@@ -538,8 +538,19 @@ fn numeric_x(text: &str) -> Option<i64> {
     let ticks = value.checked_mul(10_i128.checked_pow(u32::try_from(power).ok()?)?)?;
     i64::try_from(sign.checked_mul(ticks)?).ok()
 }
+/// A declared header fixes field positions. Only omitted Y cells and
+/// genuinely empty extra fields are compatible; preserve whitespace,
+/// quotes and any other nonempty decoded overflow as a width error.
+pub fn plot_row_fits(cells: &[String], width: usize, header: bool, x: Option<usize>) -> bool {
+    cells.len() == width
+        || (header
+            && x.is_none_or(|i| i < cells.len())
+            && cells.iter().skip(width).all(String::is_empty))
+}
+
 #[derive(Clone, Debug)]
 struct Schema {
+    header: bool,
     width: usize,
     time: Option<usize>,
     selected: Vec<usize>,
@@ -623,6 +634,7 @@ impl Schema {
         let source_x = o.time_column.map(|i| names[i].clone());
         let names = selected.iter().map(|&i| names[i].clone()).collect();
         Ok(Self {
+            header: o.header,
             width,
             time,
             selected,
@@ -634,7 +646,7 @@ impl Schema {
         })
     }
     fn parse(&self, rec: &Record, ordinal: u64) -> Result<(CsvRow, u64, u64, Option<i64>), String> {
-        if rec.cells.len() != self.width {
+        if !plot_row_fits(&rec.cells, self.width, self.header, self.time) {
             return Err(format!(
                 "CSV physical line {} (data row {}): expected {} columns, found {}.",
                 rec.line,
@@ -673,7 +685,7 @@ impl Schema {
         let mut values = Vec::with_capacity(self.selected.len());
         let (mut blank, mut na) = (0, 0);
         for &i in &self.selected {
-            let s = rec.cells[i].trim();
+            let s = rec.cells.get(i).map_or("", |cell| cell.trim());
             let v = if s.is_empty() {
                 blank += 1;
                 None
@@ -970,7 +982,7 @@ impl IndexedCsv {
                 return Err("CSV exceeds the indexed row limit.".into());
             }
             total_cells = total_cells
-                .checked_add(rec.cells.len() as u64)
+                .checked_add(rec.cells.len().max(schema.width) as u64)
                 .ok_or("CSV cell limit.")?;
             if total_cells > limits.cells {
                 return Err("CSV exceeds the indexed cell limit.".into());
@@ -1422,6 +1434,54 @@ mod tests {
         IndexedCsv::with_limits(&f.0, o, &AtomicBool::new(false), |_, _| {}, two_rows()).unwrap()
     }
     #[test]
+    fn csv_tail_requery_keeps_gaps_selected_columns_and_raw_x() {
+        let f = Fixture::new(b"x,a,b,c\r\n 1 ,2,,4,,\"\"\r\n2,5\r\n3,7,8,9,");
+        let o = CsvOptions {
+            time_column: Some(0),
+            numeric_x: true,
+            columns: vec![2, 3],
+            ..Default::default()
+        };
+        let c = AtomicBool::new(false);
+        let s = open_small(&f, &o);
+        assert_eq!(s.metadata().blank_cells, 3);
+        assert_eq!(s.metadata().names, ["b", "c"]);
+        let first = s.row(0, &c).unwrap().unwrap();
+        assert_eq!(first.raw_x.as_deref(), Some(" 1 "));
+        assert_eq!(first.values, [None, Some(4.)]);
+        assert_eq!(s.row(1, &c).unwrap().unwrap().values, [None, None]);
+        assert_eq!(s.row(2, &c).unwrap().unwrap().values, [Some(8.), Some(9.)]);
+        let q = s.query(&[1], s.metadata().extent, 32, &c).unwrap();
+        assert_eq!(q[0].stats.n, 2);
+        assert!(q[0].points[1].gap);
+        let limits = Limits {
+            cells: 18,
+            ..two_rows()
+        };
+        assert!(
+            IndexedCsv::with_limits(&f.0, &o, &c, |_, _| {}, limits)
+                .unwrap_err()
+                .contains("cell limit")
+        );
+        let missing = Fixture::new(b"a,time\n1");
+        assert!(IndexedCsv::open(&missing.0, &CsvOptions::default(), &c, |_, _| {}).is_err());
+        let extra = Fixture::new(b"x,a,b,c\n1,2,3,4,,5,");
+        assert!(IndexedCsv::open(&extra.0, &o, &c, |_, _| {}).is_err());
+        let plain = Fixture::new(b"1,2\n3");
+        assert!(
+            IndexedCsv::open(
+                &plain.0,
+                &CsvOptions {
+                    header: false,
+                    ..Default::default()
+                },
+                &c,
+                |_, _| {}
+            )
+            .is_err()
+        );
+    }
+    #[test]
     fn exact_numeric_duplicates_across_blocks_and_predecessor_tie() {
         let f = Fixture::new(
             b"x,a,b\r\n 1.0 ,0,10\r\n1,2,20\r\n1e0,3,30\r\n3,4,40\r\n3,5,50\r\n5,6,60",
@@ -1526,7 +1586,11 @@ mod tests {
             ),
             ("a,A\n1,2", CsvOptions::default(), "duplicate header"),
             ("a,b\n1,\"oops", CsvOptions::default(), "unclosed quote"),
-            ("a,b\n1,2\n3", CsvOptions::default(), "expected 2 columns"),
+            (
+                "a,b\n1,2\n3,4,5",
+                CsvOptions::default(),
+                "expected 2 columns",
+            ),
             ("a\nN/A", CsvOptions::default(), "invalid number"),
         ] {
             let f = Fixture::new(text.as_bytes());

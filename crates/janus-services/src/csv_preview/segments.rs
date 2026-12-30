@@ -140,7 +140,13 @@ impl IndexBuilder {
         }
     }
 
-    fn record(&mut self, start: u64, end: u64, cells: usize) -> Result<(), String> {
+    fn record(
+        &mut self,
+        start: u64,
+        end: u64,
+        cells: usize,
+        last_value: usize,
+    ) -> Result<(), String> {
         if cells > MAX_PLOT_COLUMNS {
             return Err(format!(
                 "CSV data record {} exceeds {} columns.",
@@ -159,12 +165,13 @@ impl IndexBuilder {
             return Ok(());
         }
         let expected = *self.width.get_or_insert(cells);
-        if expected != cells {
+        if expected != cells && (self.header_cells == 0 || last_value > expected) {
             return Err(format!(
                 "CSV data record {}: expected {expected} columns, found {cells}.",
                 self.data_records + 1
             ));
         }
+        let cells = cells.max(expected);
         let record_bytes = end - start;
         if self.prefix_end + record_bytes > MAX_PLOT_CSV_BYTES as u64
             || self.header_cells + cells > MAX_PLOT_CELLS
@@ -231,6 +238,9 @@ pub fn index_plot_csv(
     let mut builder = IndexBuilder::new(header, offset);
     let mut field = Field::Start;
     let mut cells = 1usize;
+    // Width screening must not rewrite source bytes or split quoted records.
+    // A doubled quote contributes one value byte, an empty quoted field none.
+    let mut last_value = 0;
     let mut after_cr = false;
     let mut buffer = [0u8; 32 * 1024];
     loop {
@@ -267,7 +277,8 @@ pub fn index_plot_csv(
                 if byte == b'\n' {
                     offset += 1;
                 }
-                builder.record(record_start, offset, cells)?;
+                builder.record(record_start, offset, cells, last_value)?;
+                last_value = 0;
                 record_start = offset;
                 cells = 1;
                 field = Field::Start;
@@ -279,8 +290,11 @@ pub fn index_plot_csv(
             offset += 1;
             match (field, byte) {
                 (Field::Quoted, b'"') => field = Field::AfterQuote,
-                (Field::Quoted, _) => {}
-                (Field::AfterQuote, b'"') => field = Field::Quoted,
+                (Field::Quoted, _) => last_value = cells,
+                (Field::AfterQuote, b'"') => {
+                    last_value = cells;
+                    field = Field::Quoted;
+                }
                 (_, b',') => {
                     cells += 1;
                     if cells > MAX_PLOT_COLUMNS {
@@ -294,7 +308,8 @@ pub fn index_plot_csv(
                 }
                 (_, b'\r') => after_cr = true,
                 (_, b'\n') => {
-                    builder.record(record_start, offset, cells)?;
+                    builder.record(record_start, offset, cells, last_value)?;
+                    last_value = 0;
                     record_start = offset;
                     cells = 1;
                     field = Field::Start;
@@ -303,7 +318,10 @@ pub fn index_plot_csv(
                 (Field::AfterQuote, _) | (_, b'"') => {
                     return Err(format!("CSV misplaced quote near byte {}.", offset));
                 }
-                (_, _) => field = Field::Unquoted,
+                (_, _) => {
+                    last_value = cells;
+                    field = Field::Unquoted;
+                }
             }
             if offset - record_start > MAX_PLOT_CSV_BYTES as u64 {
                 return Err(format!(
@@ -323,7 +341,7 @@ pub fn index_plot_csv(
         return Err("CSV contains an unclosed quote.".into());
     }
     if after_cr || record_start < offset {
-        builder.record(record_start, offset, cells)?;
+        builder.record(record_start, offset, cells, last_value)?;
     }
     check_cancel(cancel)?;
     if builder.segments.is_empty() {
@@ -404,6 +422,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+    #[test]
+    fn csv_tail_legacy_segments_preserve_bytes_and_budget() {
+        let c = AtomicBool::new(false);
+        let (f, mut file) = Fixture::new();
+        let raw = "x,y,z\r\n1,,3,\"\",\r\n2,4\r3,5,6,";
+        file.write_all(raw.as_bytes()).unwrap();
+        drop(file);
+        let index = index_plot_csv(&f.0, 0, true, &c).unwrap();
+        assert_eq!(read_plot_csv_segment(&index, 0, &c).unwrap(), raw);
+        for raw in ["x,y\n1,2,,3,", "x,y\n1,2,\"\"\"\"", "x,y\n1,2,\"\r\n\""] {
+            let (f, mut file) = Fixture::new();
+            file.write_all(raw.as_bytes()).unwrap();
+            drop(file);
+            assert!(index_plot_csv(&f.0, 0, true, &c).is_err());
+        }
+        let (f, mut file) = Fixture::new();
+        let width = MAX_PLOT_COLUMNS;
+        let rows = MAX_PLOT_CELLS / width;
+        writeln!(
+            file,
+            "{}",
+            (0..width)
+                .map(|i| format!("C{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+        .unwrap();
+        file.write_all("1\n".repeat(rows).as_bytes()).unwrap();
+        drop(file);
+        let index = index_plot_csv(&f.0, 0, true, &c).unwrap();
+        assert_eq!(index.segments.len(), 2);
+        assert_eq!(index.segments[1].records, 1);
     }
     #[test]
     fn old_recording_over_8_mib_remains_readable_in_order() {

@@ -7215,9 +7215,9 @@ mod csv_tab_tests {
                 "Row 4, column 1: time went backwards",
             ),
             (
-                "time,IR\n1",
-                "第 3 行：需要 2 列，实际 1 列",
-                "Row 3: expected 2 columns, found 1",
+                "time,IR\n1,2,3",
+                "第 3 行：需要 2 列，实际 3 列",
+                "Row 3: expected 2 columns, found 3",
             ),
             (
                 "IR,ir\n1,2",

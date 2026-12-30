@@ -750,6 +750,16 @@ impl Import {
             return Err("预览最多 100000 个样本".into());
         }
         let width = head.len();
+        // Count both physical overflow and implicit missing cells. Do not
+        // materialize a padded matrix until this shared import budget fits.
+        if rows
+            .iter()
+            .map(|(_, row)| width.max(row.len()))
+            .sum::<usize>()
+            > MAX_PLOT_CELLS
+        {
+            return Err("预览最多 2000000 个单元格".into());
+        }
         let mut names = if self.header {
             head.clone()
         } else {
@@ -839,7 +849,7 @@ impl Import {
         let mut values = vec![Vec::new(); names.len()];
         let (mut blank_cells, mut na_cells) = (0, 0);
         for (line, row) in rows.into_iter().skip(usize::from(self.header)) {
-            if row.len() != width {
+            if !janus_services::indexed_csv::plot_row_fits(&row, width, self.header, time) {
                 return Err(CsvIssue::Width {
                     line,
                     expected: width,
@@ -848,12 +858,13 @@ impl Import {
             }
             let mut ts = x.len() as i64;
             let mut col = 0;
-            for (i, cell) in row.iter().enumerate() {
+            for (i, &used) in use_col.iter().enumerate() {
+                let cell = row.get(i).map_or("", String::as_str);
                 let s = cell.trim();
                 let err = || CsvIssue::InvalidNumber(line, i + 1);
                 if time == Some(i) {
                     if source_name.is_some() {
-                        source_cells.push(cell.clone());
+                        source_cells.push(cell.to_owned());
                     }
                     ts = if self.numeric_x {
                         numeric_x(s).ok_or(CsvIssue::NumericValue(line, i + 1))?
@@ -874,7 +885,7 @@ impl Import {
                             CsvIssue::TimeOrder(line, i + 1)
                         });
                     }
-                } else if use_col[i] {
+                } else if used {
                     let value = if s.is_empty() {
                         blank_cells += 1;
                         None
@@ -1988,6 +1999,72 @@ mod tests {
         }
     }
     #[test]
+    fn csv_tail_176_columns_preserve_positions_and_time() {
+        let mut names = ["TimeStamp", "FRAME_ID", "ACCX", "ACCY", "ACCZ"]
+            .map(str::to_string)
+            .to_vec();
+        for (prefix, n) in [
+            ("Ipd", 32),
+            ("FLAG", 8),
+            ("REF_RESULT", 16),
+            ("ALGO_RESULT", 16),
+            ("Rawdata", 32),
+            ("AGC_INFO_CH", 32),
+            ("LED_INFO_CH", 32),
+        ] {
+            names.extend((0..n).map(|i| format!("{prefix}{i}")));
+        }
+        names.extend(["GYRO_X", "GYRO_Y", "GYRO_Z"].map(str::to_string));
+        assert_eq!(names.len(), 176);
+        let mut row = (0..176).map(|i| i.to_string()).collect::<Vec<_>>();
+        row[2].clear();
+        let first = row.join(",");
+        row[0] = "1".into();
+        let second = row[..174].join(",");
+        let raw = format!("{}\r\n{first},,\"\"\r\n{second}\r\n2", names.join(","));
+        let mut file = Import::picked(raw.clone());
+        let d = file.parse().unwrap();
+        assert_eq!(d.x, [0, NS, NS * 2]);
+        assert_eq!(d.names, names[1..]);
+        assert_eq!(d.values[1], [None, None, None]);
+        assert_eq!(d.values[2], [Some(3.), Some(3.), None]);
+        assert_eq!(d.values[172], [Some(173.), Some(173.), None]);
+        assert_eq!(d.values[173], [Some(174.), None, None]);
+        assert_eq!(d.values[174], [Some(175.), None, None]);
+        assert_eq!(d.blank_cells, 179);
+        assert_eq!(file.raw, raw);
+        file.columns = "2,175,176".into();
+        let selected = file.parse().unwrap();
+        assert_eq!(selected.names, ["FRAME_ID", "GYRO_Y", "GYRO_Z"]);
+        assert_eq!(selected.blank_cells, 5);
+        file.raw = format!("{}\n{first},,7,", names.join(","));
+        assert!(matches!(file.parse(), Err(CsvIssue::Width { line: 2, .. })));
+    }
+    #[test]
+    fn csv_tail_keeps_x_headerless_and_cell_limits_strict() {
+        let mut file = Import::picked("y,time,z\n1,2,3\n4".into());
+        assert!(file.parse().is_err());
+        file.time_column = Some(1);
+        file.numeric_x = true;
+        assert!(file.parse().is_err());
+        file.header = false;
+        file.numeric_x = false;
+        file.time_column = None;
+        file.raw = "1,2\n3".into();
+        assert!(file.parse().is_err());
+        file.header = true;
+        file.raw = (0..MAX_PLOT_COLUMNS)
+            .map(|i| format!("C{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        file.raw
+            .push_str(&"\n1".repeat(MAX_PLOT_CELLS / MAX_PLOT_COLUMNS));
+        assert_eq!(
+            file.parse().unwrap_err(),
+            CsvIssue::from("预览最多 2000000 个单元格")
+        );
+    }
+    #[test]
     fn na_is_a_reversible_gap_only_in_selected_channels() {
         for (heading, rate) in [("id", ""), ("id", "100"), ("time", "")] {
             let mut file = Import::picked(format!(
@@ -2020,8 +2097,8 @@ mod tests {
     #[test]
     fn na_never_relaxes_time_structure_or_other_invalid_values() {
         for row in [
-            "2,bad", "2,NaN", "2,Inf", "2,-inf", "2,n/a", "2,NA", "2,N/A!", "2,N/A,3", "2",
-            "2,\"N/A", ",1", "N/A,1", "0,1", "bad,1",
+            "2,bad", "2,NaN", "2,Inf", "2,-inf", "2,n/a", "2,NA", "2,N/A!", "2,N/A,3", "2,\"N/A",
+            ",1", "N/A,1", "0,1", "bad,1",
         ] {
             let mut file = Import::picked(format!("time,IR\n1,2\n{row}"));
             for allow in [false, true] {
