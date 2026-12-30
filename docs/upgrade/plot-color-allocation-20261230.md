@@ -1,0 +1,9 @@
+# Plot color allocation and desktop acceptance (2026-12-30)
+
+- Implementation commit: `a38eb6a`. The former column-index modulo palette could assign identical or close colors to sparse CSV columns; the legacy allocator also incorrectly selected an already-used color.
+- New auto-assignment works per chart, maximizing the worst-case OKLab distance across supported light and dark palettes among unused colors, while preserving manually selected and retained colors. Default first four: blue, orange, green, rose. Applies to new CSV and live plot channels, grouping, additions and replacements, while retaining legend/axis/export consistency. No existing saved manual colors are silently rewritten.
+- Regression: 197 passed, 0 failed, 1 ignored (`plot-colors-final.log`). Optimized normal Release build SHA-256 `867D8C19059BA02E98C63161BABF2C5D674A8128C13A3F570C92A47F5937BE7F` (`release-plot-colors-final.log`).
+- Native desktop acceptance: actual normal Release app opened synthetic `plot-colors-8channels.csv` (400 rows, 8 channels), automatically assigned 3 differentiated colors, manually added fourth channel, then changed light/dark theme. All four traces, legend and individual axes matched. No physical device or personal data used. Both PNG captures delivered in chat, under `target/dashboard-p1-check/widget-extension-1210/`.
+- `07-final-csv-four-colors-light.png`: 41FC4F0A433C0B8AF239D428E261698F887FE7ED3E0CD74E4207C25EAE59581D
+- `08-final-csv-four-colors-dark.png`: 3F9BD27967A70B4F8E164F90EA55E86F5761E428A6AB518B47A4045C58D11A11
+- Local only; no push or published release. Original dashboard coordinator should review alongside previously completed eight widgets.
