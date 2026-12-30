@@ -4,7 +4,10 @@ use super::{AppService, History, ProtocolRecord, StreamBinding};
 use crate::{SessionKey, TransportState};
 use std::{collections::VecDeque, sync::Arc};
 
+mod raw;
 pub mod reference;
+pub use raw::RawRx;
+pub(crate) use raw::RawWindow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
@@ -147,7 +150,7 @@ impl Window {
         // A single extra row establishes whether the oldest displayed record
         // follows a real predecessor even when the presentation is truncated.
         let limit = limit.min(128);
-        if limit == 0 || fields.is_empty() || fields.len() > 6 {
+        if limit == 0 || fields.is_empty() || fields.len() > 16 {
             return Vec::new();
         }
         let rows = self
@@ -218,9 +221,38 @@ pub struct Feed {
     binding: StreamBinding,
     route: String,
     window: Window,
+    raw: RawWindow,
+    raw_supported: bool,
     paused: bool,
     closed: bool,
 }
+impl AppService {
+    /// Check that a live exact binding has a concrete RX route understood by
+    /// the raw history. Does not construct a Feed or clone any history rows.
+    pub fn dashboard_raw_supported(&self, binding: StreamBinding) -> bool {
+        let Some(session) = self.session_key(binding.device_id) else {
+            return false;
+        };
+        if !self
+            .live_session(session)
+            .is_some_and(|s| s.state == TransportState::Open)
+            || self.stream_binding(binding.device_id).ok() != Some(binding)
+        {
+            return false;
+        }
+        matches!(
+            self.connections.get(&binding.device_id),
+            Some(super::super::Connection::Hardware { stream, .. })
+                if stream.dashboard_raw_route().is_some()
+        )
+    }
+
+    /// Cheap indication of exact binding RX progress for the dashboard scheduler.
+    pub fn dashboard_raw_watermark(&self, binding: StreamBinding) -> Option<(u64, u64)> {
+        Some(self.protocol_history(binding).ok()?.dashboard_raw.mark())
+    }
+}
+
 impl Feed {
     pub fn attach(app: &AppService, binding: StreamBinding) -> Option<Self> {
         let session = app.session_key(binding.device_id)?;
@@ -236,6 +268,8 @@ impl Feed {
             binding,
             route,
             window: Window::default(),
+            raw: RawWindow::default(),
+            raw_supported: stream.dashboard_raw_route().is_some(),
             paused: false,
             closed: false,
         };
@@ -263,6 +297,18 @@ impl Feed {
     pub fn host_time(&self, time_ms: u64) -> Option<std::time::Instant> {
         self.started
             .checked_add(std::time::Duration::from_millis(time_ms))
+    }
+    pub fn raw_supported(&self) -> bool {
+        self.raw_supported
+    }
+    pub fn raw_watermark(&self) -> (u64, u64) {
+        self.raw.mark()
+    }
+    pub fn raw_last_time_ms(&self) -> Option<u64> {
+        self.raw.rows().next_back().map(|r| r.time_ms)
+    }
+    pub fn raw_rows(&self) -> impl DoubleEndedIterator<Item = &RawRx> {
+        self.raw.rows()
     }
     pub fn watermark(&self) -> (u64, u64, u64) {
         (self.window.cursor, self.window.errors, self.window.lost)
@@ -313,6 +359,9 @@ impl Feed {
                 return false;
             };
             self.window.update(history, &self.route);
+            if self.raw.mark() != history.dashboard_raw.mark() {
+                self.raw = history.dashboard_raw.clone();
+            }
         }
         true
     }
@@ -323,7 +372,7 @@ impl Feed {
     ) -> impl Iterator<Item = Point<'a>> + 'a {
         self.window.points(source, field)
     }
-    /// Up to 128 recent exact-group records, oldest first, for one to six
+    /// Up to 128 recent exact-group records, oldest first, for one to sixteen
     /// fields. Each cell refers to that original record, including missing
     /// cells and exact integer values. No sampling or alignment by time.
     pub fn recent_samples<'a>(
@@ -437,15 +486,15 @@ mod tests {
         assert!(rows[1].gap_before);
         assert!(w.recent_samples(Group::Rpc(Some(1)), &[], 12).is_empty());
         assert!(
-            w.recent_samples(Group::Rpc(Some(1)), &[Field::Frame; 7], 12)
+            w.recent_samples(Group::Rpc(Some(1)), &[Field::Frame; 17], 12)
                 .is_empty()
         );
         assert!(w.recent_samples(Group::Rpc(Some(1)), &fields, 0).is_empty());
         assert_eq!(
-            w.recent_samples(Group::Rpc(Some(1)), &[Field::Frame; 6], 1)[0]
+            w.recent_samples(Group::Rpc(Some(1)), &[Field::Frame; 16], 1)[0]
                 .values
                 .len(),
-            6
+            16
         );
         w.filtered_breaks.insert(3);
         assert!(w.recent_samples(Group::Rpc(Some(1)), &fields, 2)[0].gap_before);

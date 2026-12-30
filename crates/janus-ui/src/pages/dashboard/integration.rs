@@ -272,10 +272,18 @@ fn section_filter_preserves_gaps_and_reconnect_requires_explicit_target(cx: &mut
             peer.write_all(&f32::INFINITY.to_le_bytes()).unwrap();
             write(&mut peer, 19.);
             w.refresh_sources(&a.service);
-            assert!(w.hub.slots[&1].shown().is_none());
+            assert!(w.hub.slots[&1].invalid && w.hub.slots[&1].disconnected);
+            assert_eq!(
+                query::Query::new(w, &w.doc.sections[0]).trace(&first),
+                original
+            );
             w.attach(&a.service, other.clone(), Some(1));
             w.attach(&a.service, old, Some(1));
-            assert!(w.hub.slots[&1].shown().is_none());
+            assert!(w.hub.slots[&1].invalid && w.hub.slots[&1].disconnected);
+            assert_eq!(
+                query::Query::new(w, &w.doc.sections[0]).trace(&first),
+                original
+            );
             w.attach(&a.service, next.clone(), Some(1));
             receive(a, 1);
             let w = &a.dashboard;
@@ -392,7 +400,8 @@ fn online_board_pause_rebind_projection_and_pointer_ownership(cx: &mut TestAppCo
             let old = w.hub.slots[&1].target.clone();
             a.service.disconnect(old.binding.device_id).unwrap();
             w.refresh_sources(&a.service);
-            assert!(w.hub.slots[&1].shown().is_none());
+            assert!(w.hub.slots[&1].invalid && w.hub.slots[&1].disconnected);
+            assert_eq!(w.hub.slots[&1].shown().unwrap().watermark().0, 3);
             assert!(w.hub.slots[&2].shown().is_some());
             assert!(sources::Target::read(&a.service, old.binding).is_none());
             cx.notify()
@@ -734,4 +743,241 @@ fn six_axis_motion_uses_nominal_interval_and_pause_gap_reset(cx: &mut TestAppCon
     });
     draw(v);
     assert!(snapshot(v).unwrap().1[2].abs() < 1e-6); // no fabricated yaw across gap
+}
+
+// Real socket bytes enter the normal service and dashboard feed; every new
+// card uses that same source. The separate raw connection has no decoder.
+#[gpui_kit::test]
+fn new_dashboard_cards_retain_exact_disconnect_snapshot_and_portable_layout(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, v) = cx.add_window_view(|win, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                win,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let owner = v.update(|_, cx| probe.read(cx).0.clone());
+    let (mut peers, waterfall_id, raw_slot) = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let mut peers = setup(a);
+            for i in 0..16 {
+                // Positive, varying values across all four independent fields.
+                let n = 12. + 3. * (std::f64::consts::TAU * 2. * i as f64 / 16.).sin() as f32;
+                write(&mut peers[0], n);
+                write(&mut peers[1], -n);
+            }
+            receive(a, 18);
+
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let raw_id = a
+                .service
+                .connect_tcp(listener.local_addr().unwrap())
+                .unwrap();
+            let (mut raw_peer, _) = listener.accept().unwrap();
+            let raw_binding = a
+                .service
+                .unbind_protocol(a.service.stream_binding(raw_id).unwrap())
+                .unwrap();
+            let target = sources::Target::read(&a.service, raw_binding).unwrap();
+            a.dashboard.attach(&a.service, target, None);
+            let raw_slot = a.dashboard.slot.unwrap();
+            raw_peer.write_all(b"janus-raw-retention\0\xff\n").unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                a.service.pump();
+                a.dashboard.refresh_sources(&a.service);
+                let bytes = a.dashboard.hub.slots[&raw_slot]
+                    .terminal_feed()
+                    .unwrap()
+                    .raw_rows()
+                    .flat_map(|r| r.bytes().iter().copied())
+                    .collect::<Vec<_>>();
+                if bytes.as_slice() == b"janus-raw-retention\0\xff\n" {
+                    break;
+                }
+                assert!(b"janus-raw-retention\0\xff\n".starts_with(&bytes));
+                assert!(Instant::now() < until, "raw loopback deadline");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            peers.push(raw_peer);
+            let w = &mut a.dashboard;
+            let mut board = w.doc.clone();
+            board.widgets.clear();
+            let kinds = [
+                Kind::Sparkline,
+                Kind::FixedGauge,
+                Kind::Bar,
+                Kind::Histogram,
+                Kind::Radar,
+                Kind::LedPanel,
+                Kind::Waterfall,
+            ];
+            let mut waterfall = 0;
+            for kind in kinds {
+                let mut card = Card {
+                    group: janus_services::dashboard::Group::Generic,
+                    source: fields::Source::Signal("CH1".into()),
+                    kind: Kind::Latest,
+                    span: 12,
+                };
+                let id = board.append(1, 1, &card);
+                let widget = board.widget(id).unwrap();
+                widget.reset_kind(kind);
+                widget.rect.h = Widget::height(kind);
+                if matches!(kind, Kind::Bar | Kind::Radar | Kind::LedPanel) {
+                    for n in 2..=4 {
+                        card.source = fields::Source::Signal(format!("CH{n}"));
+                        widget.push_line(Line::new(1, &card));
+                    }
+                    assert_eq!(widget.series.len(), 4);
+                }
+                if kind == Kind::Waterfall {
+                    widget.spectrum = Some(widgets::SpectrumSettings {
+                        rate_hz: "32".into(),
+                        samples: 16,
+                        hann: false,
+                        density: false,
+                    });
+                    waterfall = id;
+                }
+            }
+            board.append_terminal(1, raw_slot);
+            board.compact_layout();
+            assert!(board.valid());
+            assert_eq!(board.widgets.len(), 8);
+            let serialized = serde_json::to_vec(&board).unwrap();
+            assert!(
+                !serialized
+                    .windows(b"janus-raw-retention".len())
+                    .any(|v| v == b"janus-raw-retention")
+            );
+            let portable: Board = serde_json::from_slice(&serialized).unwrap();
+            assert!(portable.valid());
+            assert_eq!(portable, board);
+            // Restoring the portable layout validates options but cannot reconnect
+            // or manufacture runtime bindings/snapshots.
+            let mut restored = Workspace::default();
+            restored.open(portable.clone());
+            assert_eq!(restored.doc, portable);
+            assert!(restored.hub.slots.is_empty());
+            assert!(w.commit(board));
+            w.finish_edit();
+            cx.notify();
+            (peers, waterfall, raw_slot)
+        })
+    });
+    v.simulate_resize(size(px(1600.), px(1800.)));
+    draw(v);
+    v.run_until_parked();
+    let estimate = |v: &mut VisualTestContext| {
+        v.update(|_, cx| {
+            owner
+                .read(cx)
+                .dashboard
+                .spectra
+                .borrow()
+                .test_snapshot(waterfall_id)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let spectrum = loop {
+        draw(v);
+        v.run_until_parked();
+        if let Some((seq, Some(peak))) = estimate(v) {
+            break (seq, Some(peak));
+        }
+        assert!(Instant::now() < deadline, "waterfall worker not rendered");
+        std::thread::sleep(Duration::from_millis(20));
+        v.executor().advance_clock(Duration::from_millis(20));
+    };
+    assert_eq!(spectrum.0, 18);
+    let snapshot = |w: &Workspace| {
+        let query = query::Query::new(w, &w.doc.sections[0]);
+        w.doc
+            .widgets
+            .iter()
+            .filter(|c| c.kind != Kind::Terminal)
+            .map(|c| {
+                (
+                    c.id,
+                    c.series
+                        .iter()
+                        .map(|line| {
+                            let (feed, card) =
+                                query.field(line, c.kind).expect("exact retained field");
+                            let points = feed
+                                .points(card.group, card.source.key())
+                                .map(|p| (p.seq, p.time_ms, fields::numeric(p.value), p.gap_before))
+                                .collect::<Vec<_>>();
+                            assert_eq!(points.len(), 18);
+                            assert_eq!(points.last().unwrap().0, 18);
+                            points
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = v.update(|_, cx| snapshot(&owner.read(cx).dashboard));
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let numeric = a.dashboard.hub.slots[&1].target.clone();
+            let raw = a.dashboard.hub.slots[&raw_slot].target.clone();
+            let raw_before = a.dashboard.hub.slots[&raw_slot]
+                .terminal_feed()
+                .unwrap()
+                .raw_watermark();
+            a.service.disconnect(numeric.binding.device_id).unwrap();
+            a.service.disconnect(raw.binding.device_id).unwrap();
+            a.dashboard.refresh_sources(&a.service);
+            let w = &a.dashboard;
+            assert_eq!(snapshot(w), before);
+            for slot in [1, raw_slot] {
+                assert!(w.hub.slots[&slot].invalid && w.hub.slots[&slot].disconnected);
+                assert_eq!(w.hub.slots[&slot].warning(true), Some("Disconnected"));
+            }
+            let log = &w.hub.slots[&raw_slot];
+            assert_eq!(
+                log.terminal_status(false),
+                widgets::TerminalStatus::Disconnected
+            );
+            assert_eq!(log.terminal_feed().unwrap().raw_watermark(), raw_before);
+            assert_eq!(
+                log.terminal_feed()
+                    .unwrap()
+                    .raw_rows()
+                    .flat_map(|r| r.bytes().iter().copied())
+                    .collect::<Vec<_>>(),
+                b"janus-raw-retention\0\xff\n".to_vec()
+            );
+            assert!(sources::Target::read(&a.service, numeric.binding).is_none());
+            assert!(sources::Target::read(&a.service, raw.binding).is_none());
+            cx.notify();
+        })
+    });
+    // Activity on the independent live connection must not change any old slot.
+    write(&mut peers[1], 12345.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let other = a.dashboard.hub.slots[&2].target.binding;
+            let until = Instant::now() + Duration::from_secs(3);
+            while a.service.protocol_summary(other).unwrap().records < 19 {
+                a.service.pump();
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            a.dashboard.refresh_sources(&a.service);
+            assert_eq!(snapshot(&a.dashboard), before);
+            cx.notify();
+        })
+    });
+    draw(v);
+    v.run_until_parked();
+    assert_eq!(estimate(v), Some(spectrum));
 }

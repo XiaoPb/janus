@@ -63,6 +63,9 @@ impl Workspace {
             !v.invalid
                 && s.protocol_summary(v.target.binding)
                     .is_ok_and(|r| r.records != seq || r.errors != errors)
+                || (!v.invalid
+                    && s.dashboard_raw_watermark(v.target.binding)
+                        .is_some_and(|mark| mark != v.feed.raw_watermark()))
         })
     }
     #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
@@ -97,6 +100,7 @@ impl Workspace {
         self.grids.get_mut().clear();
         self.spectra.get_mut().clear();
         self.motion.get_mut().clear();
+        self.terminal_views.get_mut().clear();
         self.cadence = Default::default();
         self.charts = Default::default();
         self.error = None;
@@ -115,6 +119,7 @@ impl Workspace {
     fn changed(&mut self, redo: bool) {
         self.spectra.get_mut().clear();
         self.motion.get_mut().clear();
+        self.terminal_views.get_mut().clear();
         self.grids
             .get_mut()
             .retain(|id, _| self.doc.sections.iter().any(|s| s.id == *id));

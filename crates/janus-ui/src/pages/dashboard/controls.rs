@@ -336,6 +336,33 @@ pub(super) fn sources_panel(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
             )
         }
     }
+    if live.feed.raw_supported() {
+        result = result.child(action(
+            "add-terminal",
+            say("添加只读终端", "Add read-only terminal"),
+            cx,
+            move |w| {
+                if w.revision != rev
+                    || !w.editing
+                    || w.paused
+                    || w.busy
+                    || w.doc.widgets.len() >= 64
+                    || !w
+                        .hub
+                        .slots
+                        .get(&id)
+                        .is_some_and(|s| !s.invalid && s.feed.raw_supported())
+                {
+                    return;
+                }
+                let mut b = w.doc.clone();
+                let key = b.append_terminal(w.section, id);
+                if w.commit(b) {
+                    w.selected = Some(key);
+                }
+            },
+        ));
+    }
     // Keep the full stream revision in the menu key. Display labels alone
     // cannot distinguish RPC without an ID from RPC 0, or a retired GH mask.
     use janus_services::dashboard::Group;
@@ -404,7 +431,12 @@ pub(super) fn sources_panel(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
     let multi_selected = selected.is_some_and(|c| {
         matches!(
             c.kind,
-            Kind::NumberRows | Kind::Orientation3 | Kind::Motion6
+            Kind::NumberRows
+                | Kind::Orientation3
+                | Kind::Motion6
+                | Kind::Bar
+                | Kind::Radar
+                | Kind::LedPanel
         )
     });
     let add = |append: bool| {
@@ -475,6 +507,121 @@ struct Name {
     value: String,
 }
 #[derive(Debug, Clone, Copy)]
+enum ExtraField {
+    FixedRange,
+    HistogramBins,
+    HistogramHistory,
+    RadarRange(usize),
+    LedLabel(usize),
+    LedBit(usize),
+}
+
+fn led_entry(card: &mut Widget, i: usize) -> Option<&mut widgets::LedEntry> {
+    if card.kind != Kind::LedPanel || i >= card.series.len() {
+        return None;
+    }
+    let s = card.led_panel.as_mut()?;
+    s.entries.resize(card.series.len(), Default::default());
+    s.entries.get_mut(i)
+}
+fn extra_value(card: &Widget, field: ExtraField) -> Option<String> {
+    match field {
+        ExtraField::FixedRange => card
+            .fixed_gauge
+            .as_ref()
+            .map(|s| format!("{},{},{},{}", s.min, s.max, s.warning_low, s.warning_high)),
+        ExtraField::HistogramBins => card.histogram.as_ref().map(|s| s.bins.to_string()),
+        ExtraField::HistogramHistory => card.histogram.as_ref().map(|s| s.history.to_string()),
+        ExtraField::RadarRange(i) if i < card.series.len() => card.radar.as_ref().map(|s| {
+            let r = s.ranges.get(i).cloned().unwrap_or_default();
+            format!("{},{}", r.min, r.max)
+        }),
+        ExtraField::LedLabel(i) if i < card.series.len() => card.led_panel.as_ref().map(|s| {
+            s.entries
+                .get(i)
+                .map(|e| e.label.clone())
+                .unwrap_or_default()
+        }),
+        ExtraField::LedBit(i) if i < card.series.len() => card.led_panel.as_ref().map(|s| {
+            s.entries
+                .get(i)
+                .and_then(|e| e.bit)
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+        }),
+        _ => None,
+    }
+}
+fn apply_extra(card: &mut Widget, field: ExtraField, text: &str) -> bool {
+    match field {
+        ExtraField::FixedRange => {
+            let Some(s) = card.fixed_gauge.as_mut() else {
+                return false;
+            };
+            let parts = text.split(',').map(str::trim).collect::<Vec<_>>();
+            if parts.len() != 2 && parts.len() != 4 {
+                return false;
+            }
+            s.min = parts[0].into();
+            s.max = parts[1].into();
+            s.warning_low = parts.get(2).copied().unwrap_or_default().into();
+            s.warning_high = parts.get(3).copied().unwrap_or_default().into();
+            s.valid()
+        }
+        ExtraField::HistogramBins | ExtraField::HistogramHistory => {
+            let (Some(s), Ok(n)) = (card.histogram.as_mut(), text.parse::<u16>()) else {
+                return false;
+            };
+            if matches!(field, ExtraField::HistogramBins) {
+                s.bins = n;
+            } else {
+                s.history = n;
+            }
+            s.valid()
+        }
+        ExtraField::RadarRange(i) => {
+            let Some(s) = card.radar.as_mut() else {
+                return false;
+            };
+            if i >= card.series.len() {
+                return false;
+            }
+            let Some((min, max)) = text.split_once(',') else {
+                return false;
+            };
+            s.ranges.resize(card.series.len(), Default::default());
+            s.ranges[i] = widgets::RadarRange {
+                min: min.trim().into(),
+                max: max.trim().into(),
+            };
+            s.valid_for(card.series.len())
+        }
+        ExtraField::LedLabel(i) => {
+            if let Some(e) = led_entry(card, i) {
+                e.label = text.into();
+                e.valid()
+            } else {
+                false
+            }
+        }
+        ExtraField::LedBit(i) => {
+            if let Some(e) = led_entry(card, i) {
+                e.bit = if text.is_empty() {
+                    None
+                } else {
+                    let Ok(bit) = text.parse::<u8>() else {
+                        return false;
+                    };
+                    Some(bit)
+                };
+                e.valid()
+            } else {
+                false
+            }
+        }
+    }
+}
+#[derive(Debug, Clone, Copy)]
 enum NameField {
     Board,
     Section(u32),
@@ -486,6 +633,7 @@ enum NameField {
     SpectrumRate(u32),
     NumberLabel(u32, usize),
     MotionRate(u32),
+    Extra(u32, ExtraField),
 }
 impl RenderOnce for Name {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -604,6 +752,22 @@ impl RenderOnce for Name {
                                     }
                                     return;
                                 }
+                                NameField::Extra(id, extra) => {
+                                    if let Some(card) = b.widget(id) {
+                                        if extra_value(card, extra).as_deref()
+                                            != Some(value.as_str())
+                                        {
+                                            return;
+                                        }
+                                        if apply_extra(card, extra, &text) && b.valid() {
+                                            w.commit(b);
+                                        } else {
+                                            w.error = Some(Problem::Invalid);
+                                        }
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
                                 NameField::Age(id) => {
                                     if let Some(slot) = b.slots.iter_mut().find(|s| s.id == id) {
                                         if text.is_empty() {
@@ -649,6 +813,14 @@ fn kind(k: Kind, en: bool) -> &'static str {
         Kind::Compass => w("指南针", "Compass"),
         Kind::Orientation3 => w("3D 姿态", "3D orientation"),
         Kind::Motion6 => w("六轴运动", "6-axis motion"),
+        Kind::Bar => w("柱状图", "Bar chart"),
+        Kind::FixedGauge => w("固定量程仪表", "Fixed gauge"),
+        Kind::LedPanel => w("LED 面板", "LED panel"),
+        Kind::Histogram => w("直方图", "Histogram"),
+        Kind::Waterfall => w("频谱瀑布", "Waterfall"),
+        Kind::Radar => w("雷达图", "Radar"),
+        Kind::Sparkline => w("趋势数字", "Trend value"),
+        Kind::Terminal => w("只读终端", "Read-only terminal"),
     }
 }
 pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
@@ -810,7 +982,7 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                     })),
             )
         }
-    } else {
+    } else if c.kind != Kind::Terminal {
         panel = panel.child(select(
             "board-kind",
             say("组件", "Widget"),
@@ -828,11 +1000,7 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                 if w.revision == rev
                     && let Some(c) = b.widget(id)
                 {
-                    c.kind = k;
-                    c.indicator = None;
-                    c.spectrum = (k == Kind::Spectrum).then(Default::default);
-                    c.number_labels.clear();
-                    c.motion_rate_hz.clear();
+                    c.reset_kind(k);
                     let mut r = c.rect;
                     r.h = Widget::height(k);
                     if b.arrange(id, section, r) {
@@ -932,6 +1100,68 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                 ))),
         )
     }
+    if c.kind == Kind::FixedGauge {
+        if let Some(text) = extra_value(c, ExtraField::FixedRange) {
+            panel = panel
+                .child(say(
+                    "最小, 最大, 低警戒, 高警戒",
+                    "Min, max, low warn, high warn",
+                ))
+                .child(name(NameField::Extra(id, ExtraField::FixedRange), &text))
+                .child(say("警戒值可留空", "Warning limits optional"));
+        }
+    }
+    if c.kind == Kind::Histogram {
+        for (field, label) in [
+            (
+                ExtraField::HistogramBins,
+                say("分箱数 (4–64)", "Bins (4–64)"),
+            ),
+            (
+                ExtraField::HistogramHistory,
+                say("历史条数 (16–256)", "History (16–256)"),
+            ),
+        ] {
+            if let Some(text) = extra_value(c, field) {
+                panel = panel
+                    .child(label)
+                    .child(name(NameField::Extra(id, field), &text));
+            }
+        }
+    }
+    if c.kind == Kind::Terminal {
+        for (idx, label, selected) in [
+            (0, "HEX", c.terminal.as_ref().is_some_and(|s| s.hex)),
+            (
+                1,
+                say("时间戳", "Timestamp"),
+                c.terminal.as_ref().is_some_and(|s| s.timestamps),
+            ),
+            (
+                2,
+                say("自动滚动", "Follow"),
+                c.terminal.as_ref().is_some_and(|s| s.follow),
+            ),
+        ] {
+            panel = panel.child(
+                action(format!("terminal-option-{idx}"), label, cx, move |w| {
+                    if w.revision != rev {
+                        return;
+                    }
+                    let mut b = w.doc.clone();
+                    if let Some(s) = b.widget(id).and_then(|c| c.terminal.as_mut()) {
+                        match idx {
+                            0 => s.hex = !s.hex,
+                            1 => s.timestamps = !s.timestamps,
+                            _ => s.follow = !s.follow,
+                        }
+                        w.commit(b);
+                    }
+                })
+                .selected(selected),
+            );
+        }
+    }
     if c.kind == Kind::Orientation3 {
         panel = panel
             .child(say("三轴角度或加速度", "Three angle or acceleration axes"))
@@ -947,7 +1177,7 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
             ))
             .child(say("单位例：512LSB/G", "Unit example: 512LSB/G"));
     }
-    if c.kind == Kind::Spectrum {
+    if matches!(c.kind, Kind::Spectrum | Kind::Waterfall) {
         let settings = c.spectrum.clone().unwrap_or_default();
         panel = panel
             .child(say("采样率 Hz", "Sample rate Hz"))
@@ -1076,7 +1306,14 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
     if c.series.len() == 1
         && !matches!(
             c.kind,
-            Kind::Trend | Kind::Xy | Kind::NumberRows | Kind::Orientation3 | Kind::Motion6
+            Kind::Trend
+                | Kind::Xy
+                | Kind::NumberRows
+                | Kind::Orientation3
+                | Kind::Motion6
+                | Kind::Bar
+                | Kind::Radar
+                | Kind::LedPanel
         )
     {
         panel = panel
@@ -1086,7 +1323,13 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
     if (c.kind == Kind::Table && c.series.len() > 1)
         || matches!(
             c.kind,
-            Kind::Xy | Kind::NumberRows | Kind::Orientation3 | Kind::Motion6
+            Kind::Xy
+                | Kind::NumberRows
+                | Kind::Orientation3
+                | Kind::Motion6
+                | Kind::Bar
+                | Kind::Radar
+                | Kind::LedPanel
         )
     {
         for (i, line) in c.series.iter().enumerate() {
@@ -1124,10 +1367,7 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                                     if w.revision == rev {
                                         let mut b = w.doc.clone();
                                         if let Some(c) = b.widget(id) {
-                                            c.series.remove(i);
-                                            if i < c.number_labels.len() {
-                                                c.number_labels.remove(i);
-                                            }
+                                            c.remove_line(i);
                                             w.commit(b);
                                         }
                                     }
@@ -1147,6 +1387,74 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                     NameField::NumberLabel(id, i),
                     c.number_labels.get(i).map(String::as_str).unwrap_or(""),
                 ));
+            }
+            if c.kind == Kind::Radar {
+                let field = ExtraField::RadarRange(i);
+                if let Some(text) = extra_value(c, field) {
+                    panel = panel
+                        .child(say("轴量程 (最小, 最大)", "Axis range (min, max)"))
+                        .child(name(NameField::Extra(id, field), &text));
+                }
+            }
+            if c.kind == Kind::LedPanel {
+                let e = c
+                    .led_panel
+                    .as_ref()
+                    .and_then(|s| s.entries.get(i))
+                    .cloned()
+                    .unwrap_or_default();
+                let bit = e.bit.map(|bit| bit.to_string()).unwrap_or_default();
+                panel = panel
+                    .child(say("标签", "Label"))
+                    .child(name(
+                        NameField::Extra(id, ExtraField::LedLabel(i)),
+                        &e.label,
+                    ))
+                    .child(say("位号 (空=非零判断)", "Bit (blank = nonzero)"))
+                    .child(name(NameField::Extra(id, ExtraField::LedBit(i)), &bit))
+                    .child(select(
+                        format!("board-led-color-{i}"),
+                        say("颜色", "Color"),
+                        "",
+                        Some(e.color),
+                        vec![
+                            (widgets::LampColor::Green, say("绿色", "Green").into()),
+                            (widgets::LampColor::Accent, say("主题色", "Accent").into()),
+                            (widgets::LampColor::Amber, say("黄色", "Amber").into()),
+                            (widgets::LampColor::Red, say("红色", "Red").into()),
+                        ],
+                        move |a, color, _, cx| {
+                            let w = &mut a.dashboard;
+                            if w.revision != rev {
+                                return;
+                            }
+                            let mut b = w.doc.clone();
+                            if let Some(e) = b.widget(id).and_then(|c| led_entry(c, i)) {
+                                e.color = color;
+                                w.commit(b);
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(
+                        action(
+                            format!("board-led-invert-{i}"),
+                            say("反相", "Invert"),
+                            cx,
+                            move |w| {
+                                if w.revision != rev {
+                                    return;
+                                }
+                                let mut b = w.doc.clone();
+                                if let Some(e) = b.widget(id).and_then(|c| led_entry(c, i)) {
+                                    e.invert = !e.invert;
+                                    w.commit(b);
+                                }
+                            },
+                        )
+                        .selected(e.invert),
+                    );
             }
         }
     }
@@ -1231,7 +1539,7 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                     action(format!("remove-{i}"), "−", cx, move |w| {
                         if w.revision == rev {
                             let mut b = w.doc.clone();
-                            b.widget(id).unwrap().series.remove(i);
+                            b.widget(id).unwrap().remove_line(i);
                             w.commit(b);
                         }
                     })

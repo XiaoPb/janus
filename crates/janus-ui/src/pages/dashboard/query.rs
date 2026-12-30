@@ -104,6 +104,27 @@ impl<'a> Query<'a> {
         )
     }
 
+    pub fn terminal(&self, c: &Widget, t: Tokens, language: Language) -> Div {
+        let en = language == Language::English;
+        let settings = c.terminal.clone().unwrap_or_default();
+        let live = c
+            .terminal_slot
+            .and_then(|slot| self.workspace.hub.slots.get(&slot));
+        let status = live.map_or(widgets::TerminalStatus::Missing, |l| {
+            l.terminal_status(self.workspace.paused)
+        });
+        let feed = live.and_then(|l| l.terminal_feed());
+        let mark = feed.map_or((0, 0), Feed::raw_watermark);
+        let mut views = self.workspace.terminal_views.borrow_mut();
+        let view = views.entry(c.id).or_default();
+        if settings.follow && (mark != view.mark || !view.following) {
+            view.scroll.scroll_to_bottom();
+        }
+        view.mark = mark;
+        view.following = settings.follow;
+        widgets::terminal_render(feed, &settings, status, c.id, t, en, Some(&view.scroll))
+    }
+
     pub fn value(
         &self,
         c: &Widget,
@@ -132,7 +153,12 @@ impl<'a> Query<'a> {
         }
         if matches!(
             c.kind,
-            Kind::NumberRows | Kind::Compass | Kind::Orientation3
+            Kind::NumberRows
+                | Kind::Compass
+                | Kind::Orientation3
+                | Kind::Bar
+                | Kind::Radar
+                | Kind::LedPanel
         ) {
             let anchor = c.series.iter().find_map(|line| self.field(line, c.kind));
             let source = anchor.as_ref().map(|(feed, card)| (*feed, card));
@@ -218,6 +244,12 @@ impl JanusApp {
                 spectrum: None,
                 number_labels: Vec::new(),
                 motion_rate_hz: String::new(),
+                fixed_gauge: None,
+                led_panel: None,
+                histogram: None,
+                radar: None,
+                terminal: None,
+                terminal_slot: None,
             });
             if !w.commit(doc) {
                 return;

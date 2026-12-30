@@ -96,6 +96,13 @@ impl Line {
                 Kind::Compass,
                 Kind::Orientation3,
                 Kind::Motion6,
+                Kind::Bar,
+                Kind::FixedGauge,
+                Kind::LedPanel,
+                Kind::Histogram,
+                Kind::Waterfall,
+                Kind::Radar,
+                Kind::Sparkline,
             ]);
         }
         kinds
@@ -119,6 +126,18 @@ pub struct Widget {
     pub number_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub motion_rate_hz: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_gauge: Option<super::widgets::FixedGaugeSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub led_panel: Option<super::widgets::LedPanelSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub histogram: Option<super::widgets::HistogramSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radar: Option<super::widgets::RadarSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<super::widgets::TerminalSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_slot: Option<Id>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,7 +153,50 @@ pub struct Panel {
 }
 impl Widget {
     pub fn uses(&self, slot: Id) -> bool {
-        self.panel.is_some_and(|p| p.slot == slot) || self.series.iter().any(|l| l.slot == slot)
+        self.terminal_slot == Some(slot)
+            || self.panel.is_some_and(|p| p.slot == slot)
+            || self.series.iter().any(|l| l.slot == slot)
+    }
+    pub fn reset_kind(&mut self, kind: Kind) {
+        self.kind = kind;
+        self.indicator = None;
+        self.spectrum = matches!(kind, Kind::Spectrum | Kind::Waterfall).then(Default::default);
+        self.number_labels.clear();
+        self.motion_rate_hz.clear();
+        self.fixed_gauge = (kind == Kind::FixedGauge).then(Default::default);
+        self.led_panel = (kind == Kind::LedPanel).then(Default::default);
+        self.histogram = (kind == Kind::Histogram).then(Default::default);
+        self.radar = (kind == Kind::Radar).then(|| super::widgets::RadarSettings {
+            ranges: vec![Default::default(); self.series.len()],
+        });
+        self.terminal = (kind == Kind::Terminal).then(Default::default);
+        if kind != Kind::Terminal {
+            self.terminal_slot = None;
+        }
+    }
+    pub fn push_line(&mut self, line: Line) {
+        self.series.push(line);
+        if let Some(settings) = &mut self.radar {
+            settings
+                .ranges
+                .resize(self.series.len(), Default::default());
+        }
+    }
+    pub fn remove_line(&mut self, index: usize) {
+        self.series.remove(index);
+        if index < self.number_labels.len() {
+            self.number_labels.remove(index);
+        }
+        if let Some(settings) = &mut self.radar {
+            if index < settings.ranges.len() {
+                settings.ranges.remove(index);
+            }
+        }
+        if let Some(settings) = &mut self.led_panel {
+            if index < settings.entries.len() {
+                settings.entries.remove(index);
+            }
+        }
     }
     // Waveforms may use independent explicit sources. Grid columns instead
     // represent the very same record: no cross-source/time pairing.
@@ -144,6 +206,8 @@ impl Widget {
             Kind::Xy => 2,
             Kind::Orientation3 => 3,
             Kind::Motion6 => 6,
+            Kind::Bar | Kind::Radar => 8,
+            Kind::LedPanel => 16,
             _ => 1,
         };
         !series.is_empty()
@@ -157,6 +221,9 @@ impl Widget {
                             | Kind::NumberRows
                             | Kind::Orientation3
                             | Kind::Motion6
+                            | Kind::Bar
+                            | Kind::Radar
+                            | Kind::LedPanel
                     ) || (line.slot == series[0].slot && line.group == series[0].group))
             })
     }
@@ -170,6 +237,9 @@ impl Widget {
                     | Kind::NumberRows
                     | Kind::Orientation3
                     | Kind::Motion6
+                    | Kind::Bar
+                    | Kind::Radar
+                    | Kind::LedPanel
             )
             || self
                 .series
@@ -193,7 +263,12 @@ impl Widget {
             | Kind::Xy
             | Kind::Spectrum
             | Kind::Orientation3
-            | Kind::Motion6 => 320.,
+            | Kind::Motion6
+            | Kind::Histogram
+            | Kind::Waterfall
+            | Kind::Radar
+            | Kind::Terminal => 320.,
+            Kind::Bar | Kind::LedPanel | Kind::Sparkline | Kind::FixedGauge => 240.,
             Kind::NumberRows | Kind::Compass => 240.,
             Kind::Stats | Kind::Bits => 240.,
             _ => 160.,
@@ -203,7 +278,8 @@ impl Widget {
         match kind {
             Kind::Latest => 4,
             Kind::Bits => 5,
-            Kind::Gauge => 6,
+            Kind::Gauge | Kind::FixedGauge | Kind::Sparkline => 6,
+            Kind::LedPanel => 8,
             Kind::Compass => 8,
             Kind::Motion6 => 12,
             _ => 9,
@@ -391,15 +467,46 @@ impl Board {
                 safe(&w.title)
                     && self.sections.iter().any(|s| s.id == w.section)
                     && w.rect.h >= 3
-                    && w.panel.map_or(!w.series.is_empty(), |p| {
-                        slot(p.slot)
-                            && w.kind == Kind::Latest
+                    && (if w.kind == Kind::Terminal {
+                        w.terminal_slot.is_some_and(slot)
                             && w.series.is_empty()
-                            && w.indicator.is_none()
+                            && w.panel.is_none()
+                    } else {
+                        w.terminal_slot.is_none()
+                            && w.panel.map_or(!w.series.is_empty(), |p| {
+                                slot(p.slot)
+                                    && w.kind == Kind::Latest
+                                    && w.series.is_empty()
+                                    && w.indicator.is_none()
+                            })
                     })
-                    && (w.panel.is_some() || Widget::supports_series(w.kind, &w.series))
-                    && w.spectrum.as_ref().map_or(w.kind != Kind::Spectrum, |s| {
-                        w.kind == Kind::Spectrum && s.valid()
+                    && (w.kind == Kind::Terminal
+                        || w.panel.is_some()
+                        || Widget::supports_series(w.kind, &w.series))
+                    && w.spectrum
+                        .as_ref()
+                        .map_or(!matches!(w.kind, Kind::Spectrum | Kind::Waterfall), |s| {
+                            matches!(w.kind, Kind::Spectrum | Kind::Waterfall) && s.valid()
+                        })
+                    && w.fixed_gauge
+                        .as_ref()
+                        .map_or(w.kind != Kind::FixedGauge, |s| {
+                            w.kind == Kind::FixedGauge && s.valid()
+                        })
+                    && w.led_panel.as_ref().map_or(w.kind != Kind::LedPanel, |s| {
+                        w.kind == Kind::LedPanel
+                            && s.valid()
+                            && s.entries.len() <= w.series.len()
+                            && s.entries.iter().all(|e| safe(&e.label))
+                    })
+                    && w.histogram.as_ref().map_or(w.kind != Kind::Histogram, |s| {
+                        w.kind == Kind::Histogram && s.valid()
+                    })
+                    && w.radar.as_ref().map_or(w.kind != Kind::Radar, |s| {
+                        w.kind == Kind::Radar && s.valid_for(w.series.len())
+                    })
+                    && w.terminal.as_ref().map_or(w.kind != Kind::Terminal, |s| {
+                        w.kind == Kind::Terminal && s.valid()
                     })
                     && (w.motion_rate_hz.is_empty()
                         || (w.kind == Kind::Motion6
@@ -467,10 +574,43 @@ impl Board {
             },
             series: vec![Line::new(slot, c)],
             indicator: None,
-            spectrum: (c.kind == Kind::Spectrum).then(Default::default),
+            spectrum: matches!(c.kind, Kind::Spectrum | Kind::Waterfall).then(Default::default),
             number_labels: Vec::new(),
             motion_rate_hz: String::new(),
+            fixed_gauge: (c.kind == Kind::FixedGauge).then(Default::default),
+            led_panel: (c.kind == Kind::LedPanel).then(Default::default),
+            histogram: (c.kind == Kind::Histogram).then(Default::default),
+            radar: (c.kind == Kind::Radar).then(Default::default),
+            terminal: None,
+            terminal_slot: None,
             panel: None,
+        })
+    }
+    pub fn append_terminal(&mut self, section: Id, slot: Id) -> Id {
+        self.insert(Widget {
+            id: 0,
+            section,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: Widget::height(Kind::Terminal),
+            },
+            title: String::new(),
+            kind: Kind::Terminal,
+            series: vec![],
+            transparent: false,
+            panel: None,
+            indicator: None,
+            spectrum: None,
+            number_labels: vec![],
+            motion_rate_hz: String::new(),
+            fixed_gauge: None,
+            led_panel: None,
+            histogram: None,
+            radar: None,
+            terminal: Some(Default::default()),
+            terminal_slot: Some(slot),
         })
     }
     pub fn insert(&mut self, mut widget: Widget) -> Id {
@@ -708,6 +848,200 @@ mod tests {
         board.widget(id).unwrap().series[5].group = Channel::Generic;
         board.widget(id).unwrap().motion_rate_hz = "0".into();
         assert!(!board.valid());
+    }
+    fn widget_expansion_fixture() -> (Board, [Id; 8]) {
+        use super::super::widgets::{LampColor, LedEntry};
+        let mut board = Board::default();
+        board.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "Source A".into(),
+            max_age_ms: None,
+        });
+        board.slots.push(Slot {
+            id: 2,
+            label: "Source B".into(),
+            ..board.slots[0].clone()
+        });
+        let kinds = [
+            Kind::Bar,
+            Kind::FixedGauge,
+            Kind::LedPanel,
+            Kind::Histogram,
+            Kind::Waterfall,
+            Kind::Radar,
+            Kind::Sparkline,
+            Kind::Terminal,
+        ];
+        let ids = kinds.map(|kind| {
+            if kind == Kind::Terminal {
+                return board.append_terminal(1, 1);
+            }
+            board.append(
+                1,
+                1,
+                &Card {
+                    group: Group::Generic,
+                    kind,
+                    span: 12,
+                    source: Source::Signal("CH1".into()),
+                },
+            )
+        });
+        for id in [ids[0], ids[2], ids[5]] {
+            let w = board.widget(id).unwrap();
+            let extra = Line {
+                field: Source::Signal("CH2".into()),
+                ..w.series[0].clone()
+            };
+            assert!(w.accepts_line(&extra));
+            w.push_line(extra);
+        }
+        let gauge = board.widget(ids[1]).unwrap().fixed_gauge.as_mut().unwrap();
+        gauge.min = "-5".into();
+        gauge.max = "5".into();
+        gauge.warning_low = "-4".into();
+        gauge.warning_high = "4".into();
+        board
+            .widget(ids[2])
+            .unwrap()
+            .led_panel
+            .as_mut()
+            .unwrap()
+            .entries = vec![
+            LedEntry {
+                label: "Ready".into(),
+                color: LampColor::Accent,
+                bit: None,
+                invert: false,
+            },
+            LedEntry {
+                label: "Error".into(),
+                color: LampColor::Red,
+                bit: Some(7),
+                invert: true,
+            },
+        ];
+        let hist = board.widget(ids[3]).unwrap().histogram.as_mut().unwrap();
+        hist.bins = 24;
+        hist.history = 64;
+        let waterfall = board.widget(ids[4]).unwrap().spectrum.as_mut().unwrap();
+        waterfall.rate_hz = "50".into();
+        waterfall.samples = 64;
+        waterfall.hann = false;
+        waterfall.density = true;
+        let radar = board.widget(ids[5]).unwrap().radar.as_mut().unwrap();
+        radar.ranges[0].min = "-12".into();
+        radar.ranges[0].max = "12".into();
+        radar.ranges[1].max = "10".into();
+        let terminal = board.widget(ids[7]).unwrap().terminal.as_mut().unwrap();
+        terminal.hex = true;
+        terminal.follow = false;
+        terminal.timestamps = false;
+        (board, ids)
+    }
+
+    #[test]
+    fn expanded_widgets_and_settings_roundtrip_one_board() {
+        let (board, ids) = widget_expansion_fixture();
+        assert!(board.valid());
+        assert_eq!(
+            serde_json::from_slice::<Board>(&serde_json::to_vec(&board).unwrap()).unwrap(),
+            board
+        );
+        let terminal = board.get(ids[7]).unwrap();
+        assert!(terminal.uses(1));
+        assert!(!terminal.uses(2));
+        assert!(terminal.series.is_empty());
+
+        // Changing kinds must reset irrelevant settings, not accidentally export
+        // credentials or stale per-series configuration.
+        let mut changed = board.clone();
+        changed.widget(ids[1]).unwrap().reset_kind(Kind::Sparkline);
+        assert!(changed.widget(ids[1]).unwrap().fixed_gauge.is_none());
+        assert!(changed.valid());
+        changed.widget(ids[2]).unwrap().remove_line(0);
+        let led = changed.get(ids[2]).unwrap();
+        assert_eq!(led.led_panel.as_ref().unwrap().entries[0].label, "Error");
+        assert_eq!(led.series[0].field, Source::Signal("CH2".into()));
+        changed.widget(ids[5]).unwrap().remove_line(0);
+        let radar = changed.get(ids[5]).unwrap().radar.as_ref().unwrap();
+        assert_eq!(radar.ranges.len(), 1);
+        assert_eq!(radar.ranges[0].max, "10");
+        assert!(changed.valid());
+    }
+
+    fn reject_widget_change(board: &Board, id: Id, mutation: impl FnOnce(&mut Widget)) {
+        let mut candidate = board.clone();
+        mutation(candidate.widget(id).unwrap());
+        assert!(!candidate.valid(), "{:?}", candidate.get(id));
+    }
+
+    #[test]
+    fn expanded_widget_validation_rejects_invalid_ranges_foreign_fields_and_settings() {
+        let (board, ids) = widget_expansion_fixture();
+        assert!(board.valid());
+        for id in [ids[0], ids[2], ids[5]] {
+            reject_widget_change(&board, id, |w| w.series[1].slot = 2);
+            reject_widget_change(&board, id, |w| w.series[1].group = Channel::Rpc(Some(2)));
+            reject_widget_change(&board, id, |w| w.series[1] = w.series[0].clone());
+        }
+        for id in ids[..7].iter().copied() {
+            reject_widget_change(&board, id, |w| w.series[0].slot = 99);
+            reject_widget_change(&board, id, |w| w.terminal_slot = Some(1));
+            reject_widget_change(&board, id, |w| {
+                w.series[0].field = Source::Text("text".into())
+            });
+        }
+        reject_widget_change(&board, ids[1], |w| {
+            w.fixed_gauge.as_mut().unwrap().max = "-6".into()
+        });
+        reject_widget_change(&board, ids[1], |w| {
+            w.fixed_gauge.as_mut().unwrap().warning_high = "6".into()
+        });
+        reject_widget_change(&board, ids[1], |w| w.fixed_gauge = None);
+        reject_widget_change(&board, ids[2], |w| {
+            w.led_panel.as_mut().unwrap().entries[0].bit = Some(64)
+        });
+        reject_widget_change(&board, ids[2], |w| {
+            w.led_panel.as_mut().unwrap().entries[0].label = "token=abc".into()
+        });
+        reject_widget_change(&board, ids[2], |w| {
+            w.led_panel
+                .as_mut()
+                .unwrap()
+                .entries
+                .push(Default::default())
+        });
+        reject_widget_change(&board, ids[2], |w| w.kind = Kind::Latest);
+        reject_widget_change(&board, ids[3], |w| w.histogram.as_mut().unwrap().bins = 0);
+        reject_widget_change(&board, ids[3], |w| {
+            w.histogram.as_mut().unwrap().history = 257
+        });
+        reject_widget_change(&board, ids[4], |w| {
+            w.spectrum.as_mut().unwrap().rate_hz = "-25".into()
+        });
+        reject_widget_change(&board, ids[4], |w| w.spectrum = None);
+        reject_widget_change(&board, ids[5], |w| {
+            w.radar.as_mut().unwrap().ranges[0].min = "NaN".into()
+        });
+        reject_widget_change(&board, ids[5], |w| {
+            w.radar.as_mut().unwrap().ranges.pop();
+        });
+        reject_widget_change(&board, ids[6], |w| w.fixed_gauge = Some(Default::default()));
+        reject_widget_change(&board, ids[7], |w| w.terminal_slot = Some(99));
+        reject_widget_change(&board, ids[7], |w| w.terminal_slot = None);
+        reject_widget_change(&board, ids[7], |w| w.terminal = None);
+        reject_widget_change(&board, ids[7], |w| {
+            w.panel = Some(Panel {
+                slot: 1,
+                task: false,
+            })
+        });
+        reject_widget_change(&board, ids[7], |w| {
+            w.series.push(board.get(ids[0]).unwrap().series[0].clone())
+        });
     }
     #[test]
     fn strict_layout() {

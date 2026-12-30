@@ -82,7 +82,7 @@ use std::{
 };
 type Watermark = (u64, u64, u64);
 type Answer = Arc<Result<Spectrum, Error>>;
-const CADENCE: Duration = Duration::from_millis(250);
+pub(super) const CADENCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
@@ -93,6 +93,7 @@ struct Identity {
     error_epoch: (u64, u64),
     line: Line,
     settings: Settings,
+    waterfall: bool,
 }
 struct Completed {
     mark: Watermark,
@@ -105,6 +106,28 @@ struct Entry {
     pending: Option<Watermark>,
     wake: bool,
     result: Option<Completed>,
+    waterfall: super::waterfall::History,
+}
+impl Entry {
+    // The waterfall worker is driven by visible dashboard renders. A source
+    // may advance while another page is open, and a final FFT on returning
+    // after disconnection would age the whole previously observed waterfall
+    // out of its fixed horizon. Retain that exact observed history instead.
+    // Error counters may have advanced while hidden; source, schema, settings
+    // and board revision still must match. Never retain across a rebind.
+    fn retain_disconnected(&mut self, identity: &Identity, disconnected: bool) -> bool {
+        if !disconnected || !identity.waterfall || !self.waterfall.has_valid_snapshot() {
+            return false;
+        }
+        let mut previous = self.identity.clone();
+        previous.error_epoch = identity.error_epoch;
+        if &previous != identity {
+            return false;
+        }
+        self.pending = None; // retire an in-flight snapshot, if any
+        self.wake = false;
+        true
+    }
 }
 
 #[derive(Default)]
@@ -152,6 +175,7 @@ impl Cache {
         identity: &Identity,
         mark: Watermark,
         seq: Option<u64>,
+        time_ms: Option<u64>,
         result: Result<Spectrum, Error>,
     ) -> bool {
         let Some(e) = self
@@ -162,6 +186,9 @@ impl Cache {
             return false;
         };
         e.pending = None;
+        if identity.waterfall {
+            e.waterfall.push(seq, time_ms, &result);
+        }
         e.result = Some(Completed {
             mark,
             seq,
@@ -211,6 +238,7 @@ impl Cache {
             error_epoch: (mark.1, mark.2),
             line: line.clone(),
             settings: settings.clone(),
+            waterfall: widget.kind == Kind::Waterfall,
         };
         let now = Instant::now();
         // A removed/rebound card will never receive the previous job result.
@@ -221,21 +249,25 @@ impl Cache {
             pending: None,
             wake: false,
             result: None,
+            waterfall: Default::default(),
         });
-        if e.identity != identity {
+        let retained = e.retain_disconnected(&identity, live.disconnected);
+        if !retained && e.identity != identity {
             *e = Entry {
                 identity: identity.clone(),
                 next: now,
                 pending: None,
                 wake: false,
                 result: None,
+                waterfall: Default::default(),
             };
         }
-        if e.pending.is_none() && !e.result.as_ref().is_some_and(|r| r.mark == mark) {
+        if !retained && e.pending.is_none() && !e.result.as_ref().is_some_and(|r| r.mark == mark) {
             if now >= e.next {
                 let n = usize::from(settings.samples);
                 let rows = feed.recent_samples(card.group, &[card.source.key()], n);
                 let seq = rows.last().map(|r| r.seq);
+                let time_ms = rows.last().map(|r| r.time_ms);
                 let samples = rows
                     .iter()
                     .map(|r| math::Sample {
@@ -256,7 +288,7 @@ impl Cache {
                         .await;
                     let _ = this.update(cx, |app, _| {
                         let cache = app.dashboard.spectra.get_mut();
-                        if cache.complete(id, &key, mark, seq, result)
+                        if cache.complete(id, &key, mark, seq, time_ms, result)
                             && app.route == crate::Route::Dashboard
                         {
                             cache.request_redraw(&app.event_continue);
@@ -298,7 +330,14 @@ impl Cache {
             Some(n) => format!("{} #{n}", word(en, "频谱快照", "Spectrum snapshot")),
             None => word(en, "频谱快照", "Spectrum snapshot").to_owned(),
         };
-        let status = if last.mark != mark {
+        let status = if retained {
+            format!(
+                "{label} · {}",
+                word(en, "已断开 · 保留", "Disconnected · retained")
+            )
+        } else if identity.waterfall && live.disconnected {
+            format!("{label} · {}", word(en, "已断开", "Disconnected"))
+        } else if last.mark != mark {
             format!("{label} · {}", word(en, "更新中", "Updating"))
         } else {
             label
@@ -314,14 +353,25 @@ impl Cache {
                     .flex_none()
                     .truncate(),
             )
-            .child(render(
-                result,
-                settings.mode(),
-                &line.unit,
-                t,
-                en,
-                (height - LABEL_H - space::XS).max(0.),
-            ))
+            .child(if identity.waterfall {
+                super::waterfall::render(
+                    &e.waterfall,
+                    settings.mode(),
+                    &line.unit,
+                    t,
+                    en,
+                    (height - LABEL_H - space::XS).max(0.),
+                )
+            } else {
+                render(
+                    result,
+                    settings.mode(),
+                    &line.unit,
+                    t,
+                    en,
+                    (height - LABEL_H - space::XS).max(0.),
+                )
+            })
     }
 }
 // The snapshot, scale, X labels and peak must all use the same line budget.
@@ -366,6 +416,98 @@ fn spectrum_card_reserves_axis_and_status_rows() {
         let graph = plot_height(body - line);
         assert!(graph >= MIN_PLOT_H && graph + 4. * line <= body);
     }
+}
+
+#[test]
+fn disconnected_waterfall_retains_observed_history_and_retires_pending_job() {
+    use janus_services::{ProtocolDescriptor, SessionKey, StreamBinding, TransportType};
+    let identity = Identity {
+        owner: uuid::Uuid::nil(),
+        revision: 1,
+        target: sources::Target {
+            binding: StreamBinding {
+                device_id: 1,
+                transport: TransportType::Tcp,
+                generation: 1,
+                protocol: ProtocolDescriptor {
+                    id: "test",
+                    name: "Test",
+                    version: 1,
+                    max_frame_bytes: 128,
+                },
+            },
+            session: SessionKey {
+                session_id: 1,
+                epoch: 1,
+            },
+            route: "test".into(),
+        },
+        group: janus_services::dashboard::Group::Generic,
+        error_epoch: (0, 0),
+        line: Line {
+            slot: 1,
+            group: Channel::Generic,
+            field: fields::Source::Signal("CH1".into()),
+            axis: None,
+            unit: "V".into(),
+        },
+        settings: Settings {
+            rate_hz: "25".into(),
+            samples: 16,
+            hann: false,
+            density: false,
+        },
+        waterfall: true,
+    };
+    let mut cache = Cache::default();
+    cache.entries.insert(
+        1,
+        Entry {
+            identity: identity.clone(),
+            next: Instant::now(),
+            pending: None,
+            wake: false,
+            result: None,
+            waterfall: Default::default(),
+        },
+    );
+    let fft = || {
+        math::compute(
+            &[math::Sample {
+                value: Some(1.),
+                gap_before: false,
+            }; 16],
+            16,
+            25.,
+            math::Window::Rectangular,
+            Mode::Amplitude,
+        )
+    };
+    for seq in 1..=64 {
+        let mark = (seq, 0, 0);
+        cache.entries.get_mut(&1).unwrap().pending = Some(mark);
+        assert!(cache.complete(1, &identity, mark, Some(seq), Some(seq * 250), fft()));
+    }
+    let pending = (1000, 0, 0);
+    let e = cache.entries.get_mut(&1).unwrap();
+    e.pending = Some(pending);
+    e.wake = true;
+    assert!(!e.retain_disconnected(&identity, false)); // live navigation continues normally
+    let mut disconnected = identity.clone();
+    disconnected.error_epoch = (2, 1); // while dashboard wasn't visible
+    assert!(e.retain_disconnected(&disconnected, true));
+    assert!(e.pending.is_none() && !e.wake);
+    assert_eq!(e.waterfall.test_cursor(), Some((64, 64)));
+    assert_eq!(e.result.as_ref().unwrap().seq, Some(64));
+    assert!(!cache.complete(1, &identity, pending, Some(1000), Some(120_000), fft()));
+    let e = cache.entries.get_mut(&1).unwrap();
+    assert_eq!(e.waterfall.test_cursor(), Some((64, 64)));
+    let mut changed = disconnected.clone();
+    changed.settings.rate_hz = "50".into();
+    assert!(!e.retain_disconnected(&changed, true));
+    let mut rebound = disconnected;
+    rebound.target.session.epoch += 1;
+    assert!(!e.retain_disconnected(&rebound, true));
 }
 
 pub(super) fn render(

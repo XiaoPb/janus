@@ -78,11 +78,18 @@ pub(crate) struct Workspace {
     grids: canvas::GridCache,
     spectra: std::cell::RefCell<widgets::SpectrumCache>,
     motion: std::cell::RefCell<widgets::MotionCache>,
+    terminal_views: std::cell::RefCell<HashMap<u32, TerminalView>>,
     cadence: state::Cadence,
     focus: Option<gpui_kit::FocusHandle>,
     #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
     probe: Option<native::Probe>,
     error: Option<Problem>,
+}
+#[derive(Default)]
+struct TerminalView {
+    scroll: gpui_kit::ScrollHandle,
+    mark: (u64, u64),
+    following: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Problem {
@@ -155,23 +162,59 @@ impl Workspace {
             )
             .into();
         }
-        let unavailable = self
-            .doc
-            .slots
-            .iter()
-            .filter(|s| self.hub.slots.get(&s.id).is_none_or(|v| v.invalid))
-            .count();
-        if unavailable > 0 {
-            return format!(
-                "{} · {unavailable}",
-                word(en, "来源失效", "Source unavailable")
-            );
+        let mut unavailable = 0;
+        let mut disconnected = 0;
+        for slot in &self.doc.slots {
+            match self.hub.slots.get(&slot.id) {
+                Some(live) if live.disconnected => disconnected += 1,
+                Some(live) if !live.invalid => (),
+                _ => unavailable += 1,
+            }
+        }
+        if unavailable > 0 || disconnected > 0 {
+            let mut status = Vec::with_capacity(2);
+            if unavailable > 0 {
+                status.push(format!(
+                    "{} · {unavailable}",
+                    word(en, "来源失效", "Source unavailable")
+                ));
+            }
+            if disconnected > 0 {
+                status.push(format!(
+                    "{} · {disconnected}",
+                    word(en, "已断开", "Disconnected")
+                ));
+            }
+            return status.join(" · ");
         }
         for slot in &self.doc.slots {
-            if let Some(l) = self.hub.slots.get(&slot.id)
-                && let Some(problem) = l.warning(en)
-            {
-                return format!("{} · {problem}", slot.label);
+            if let Some(live) = self.hub.slots.get(&slot.id) {
+                // A slot used exclusively by terminals does not consume the
+                // protocol decoder's records. Keep real parser diagnostics
+                // for mixed sources and any section-level numeric predicate.
+                let terminal_only = self
+                    .doc
+                    .widgets
+                    .iter()
+                    .any(|c| c.kind == Kind::Terminal && c.terminal_slot == Some(slot.id))
+                    && !self
+                        .doc
+                        .widgets
+                        .iter()
+                        .any(|c| c.kind != Kind::Terminal && c.uses(slot.id))
+                    && !self
+                        .doc
+                        .sections
+                        .iter()
+                        .any(|s| s.rule.as_ref().is_some_and(|r| r.key.slot == slot.id));
+                let problem = if terminal_only {
+                    live.terminal_warning(en, false)
+                } else {
+                    live.warning(en)
+                };
+                if let Some(problem) = problem {
+                    return format!("{} · {problem}", slot.label);
+                }
             }
         }
         self.doc.label(en)

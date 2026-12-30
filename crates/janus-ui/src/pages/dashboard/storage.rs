@@ -330,6 +330,9 @@ fn review_lines(board: &Board, en: bool) -> Vec<String> {
             if let Some(panel) = widget.panel {
                 title.push_str(&format!(" · S{}", panel.slot));
             }
+            if let Some(slot) = widget.terminal_slot {
+                title.push_str(&format!(" · S{slot}"));
+            }
             lines.push(title);
             lines.extend(widget.series.iter().map(Line::caption));
         }

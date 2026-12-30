@@ -86,6 +86,14 @@ pub(crate) enum Kind {
     Compass,
     Orientation3,
     Motion6,
+    Bar,
+    FixedGauge,
+    LedPanel,
+    Histogram,
+    Waterfall,
+    Radar,
+    Sparkline,
+    Terminal,
 }
 impl Kind {
     // Legacy one-field board kinds only.
@@ -99,6 +107,14 @@ impl Kind {
                 | Self::Compass
                 | Self::Orientation3
                 | Self::Motion6
+                | Self::Bar
+                | Self::FixedGauge
+                | Self::LedPanel
+                | Self::Histogram
+                | Self::Waterfall
+                | Self::Radar
+                | Self::Sparkline
+                | Self::Terminal
         )
     }
 }
@@ -136,7 +152,15 @@ impl Card {
             | Kind::NumberRows
             | Kind::Compass
             | Kind::Orientation3
-            | Kind::Motion6 => Kind::Latest,
+            | Kind::Motion6
+            | Kind::Bar
+            | Kind::FixedGauge
+            | Kind::LedPanel
+            | Kind::Histogram
+            | Kind::Waterfall
+            | Kind::Radar
+            | Kind::Sparkline
+            | Kind::Terminal => Kind::Latest,
         }
     }
 }
@@ -737,7 +761,15 @@ pub(crate) fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language
         | Kind::NumberRows
         | Kind::Compass
         | Kind::Orientation3
-        | Kind::Motion6 => body.child(plain("—")),
+        | Kind::Motion6
+        | Kind::Bar
+        | Kind::FixedGauge
+        | Kind::LedPanel
+        | Kind::Histogram
+        | Kind::Waterfall
+        | Kind::Radar
+        | Kind::Sparkline
+        | Kind::Terminal => body.child(plain("—")),
         Kind::Heatmap => heatmap_view(card, feed, t, language),
         Kind::Latest => body.child(plain(display(points.last().and_then(|p| p.value))).text_base()),
         Kind::Bits => {
@@ -1238,7 +1270,15 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 | Kind::NumberRows
                 | Kind::Compass
                 | Kind::Orientation3
-                | Kind::Motion6 => w("最新值", "Latest"),
+                | Kind::Motion6
+                | Kind::Bar
+                | Kind::FixedGauge
+                | Kind::LedPanel
+                | Kind::Histogram
+                | Kind::Waterfall
+                | Kind::Radar
+                | Kind::Sparkline
+                | Kind::Terminal => w("最新值", "Latest"),
             };
             let mut tools = row().flex_wrap();
             for (j, (label, e, disabled)) in [

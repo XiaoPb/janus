@@ -119,6 +119,27 @@ fn legacy_board_rejects_independent_spectrum_widget() {
     let bytes=br#"{"version":1,"protocol":"justfloat","cards":[{"stream":"generic","source":{"signal":"CH1"},"kind":"spectrum","span":12}]}"#;
     assert!(parse_layout("justfloat", bytes).is_err());
 }
+#[test]
+fn legacy_board_rejects_new_independent_widgets() {
+    for kind in [
+        Kind::Bar,
+        Kind::FixedGauge,
+        Kind::LedPanel,
+        Kind::Histogram,
+        Kind::Waterfall,
+        Kind::Radar,
+        Kind::Sparkline,
+        Kind::Terminal,
+    ] {
+        let card = Card {
+            group: Group::Generic,
+            source: Source::Signal("CH1".into()),
+            kind,
+            span: 12,
+        };
+        assert!(encode_layout("justfloat", &[card]).is_err());
+    }
+}
 fn decode(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, ()> {
     let cards = decode_layout(protocol, choices, bytes)?;
     if cards.is_empty() {

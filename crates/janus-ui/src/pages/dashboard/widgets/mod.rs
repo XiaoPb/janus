@@ -16,8 +16,23 @@ mod number_rows;
 mod scatter;
 mod spectrum;
 pub(super) use spectrum::{Cache as SpectrumCache, Settings as SpectrumSettings};
+mod bar;
+mod fixed_gauge;
+mod histogram;
+mod led_panel;
+mod radar;
+mod sparkline;
 mod stats;
 mod table;
+mod terminal;
+mod waterfall;
+pub(super) use fixed_gauge::Settings as FixedGaugeSettings;
+pub(super) use histogram::Settings as HistogramSettings;
+pub(super) use led_panel::{Entry as LedEntry, LampColor, Settings as LedPanelSettings};
+pub(super) use radar::{Range as RadarRange, Settings as RadarSettings};
+pub(super) use terminal::{
+    Settings as TerminalSettings, Status as TerminalStatus, render as terminal_render,
+};
 
 // Dashboard cards use the existing application spacing tokens without
 // overriding the global card style. Keep responsive layout and renderer
@@ -92,7 +107,8 @@ pub(super) fn view(
     if card.kind == Kind::Heatmap {
         return heatmap::render(card, feed, t, en, height);
     }
-    let p = tail(feed.points(card.group, card.source.key()), 128);
+    let limit = widget.histogram.as_ref().map_or(128, |s| s.history_limit());
+    let p = tail(feed.points(card.group, card.source.key()), limit);
     let latest = p.back().and_then(|p| p.value);
     match card.kind {
         Kind::Latest => number::render(latest, &line.unit, t, en, width, height),
@@ -100,6 +116,25 @@ pub(super) fn view(
         Kind::Stats => stats::render(&p, &line.unit, t, en, width),
         Kind::Table => table::render(&p, &line.unit, t, en),
         Kind::Bits => bits::render(latest, widget.indicator, t, en, width),
+        Kind::FixedGauge => fixed_gauge::render(
+            latest,
+            &line.unit,
+            &widget.fixed_gauge.clone().unwrap_or_default(),
+            t,
+            en,
+            width,
+            height,
+        ),
+        Kind::Histogram => histogram::render(
+            &p,
+            &line.unit,
+            widget.histogram.clone().unwrap_or_default(),
+            t,
+            en,
+            width,
+            height,
+        ),
+        Kind::Sparkline => sparkline::render(&p, &line.unit, t, en, width, height),
         _ => empty(t, en),
     }
 }
@@ -171,7 +206,24 @@ pub(super) fn multiview(
     if widget.kind == Kind::NumberRows {
         return number_rows::render(latest, widget, &widget.number_labels, t, en, width, height);
     }
+    if widget.kind == Kind::Bar {
+        return bar::render(&rows, widget, t, en, width, height);
+    }
+    if widget.kind == Kind::Radar {
+        return radar::render(&rows, widget, t, en, width, height);
+    }
     let values = latest.map(|r| r.values.as_slice()).unwrap_or(&[]);
+    if widget.kind == Kind::LedPanel {
+        return led_panel::render(
+            values,
+            widget,
+            &widget.led_panel.clone().unwrap_or_default(),
+            t,
+            en,
+            width,
+            height,
+        );
+    }
     let units = widget
         .series
         .iter()
@@ -206,6 +258,14 @@ pub(super) fn kind_label(kind: Kind, en: bool) -> &'static str {
         Kind::Compass => word(en, "指南针", "Compass"),
         Kind::Orientation3 => word(en, "3D 姿态", "3D orientation"),
         Kind::Motion6 => word(en, "六轴运动", "6-axis motion"),
+        Kind::Bar => word(en, "柱状图", "Bar chart"),
+        Kind::FixedGauge => word(en, "固定量程", "Fixed gauge"),
+        Kind::LedPanel => word(en, "LED 面板", "LED panel"),
+        Kind::Histogram => word(en, "直方图", "Histogram"),
+        Kind::Waterfall => word(en, "频谱瀑布", "Waterfall"),
+        Kind::Radar => word(en, "雷达图", "Radar"),
+        Kind::Sparkline => word(en, "趋势数字", "Trend value"),
+        Kind::Terminal => word(en, "只读终端", "Read-only terminal"),
     }
 }
 

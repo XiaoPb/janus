@@ -188,6 +188,8 @@ fn tile<'a>(
         c.title.clone()
     } else if let Some(p) = c.panel {
         Workspace::panel_title(p, en).into()
+    } else if let Some(slot) = c.terminal_slot {
+        format!("S{} · {}", slot, word(en, "只读终端", "Read-only terminal"))
     } else if c.kind == Kind::Xy {
         format!(
             "S{} · {}",
@@ -211,10 +213,28 @@ fn tile<'a>(
     } else {
         widgets::kind_label(c.kind, en)
     };
-    let state = if w.paused {
+    let disconnected = w
+        .hub
+        .slots
+        .iter()
+        .any(|(slot, live)| c.uses(*slot) && live.disconnected);
+    let state = if disconnected {
+        if w.paused {
+            word(en, "暂停 · 已断开", "Paused · Disconnected")
+        } else {
+            word(en, "已断开", "Disconnected")
+        }
+    } else if w.paused {
         word(en, "暂停", "Paused")
     } else if c.panel.is_some() {
         word(en, "快照", "Snapshot")
+    } else if let Some(slot) = c.terminal_slot {
+        w.hub
+            .slots
+            .get(&slot)
+            .map_or(word(en, "未绑定", "Unbound"), |s| {
+                s.terminal_warning(en, w.paused).unwrap_or("")
+            })
     } else if c.series.iter().any(|l| !w.hub.slots.contains_key(&l.slot)) {
         word(en, "未绑定", "Unbound")
     } else {
@@ -263,7 +283,9 @@ fn tile<'a>(
                     && (w.paused || w.hub.slots.get(&p.slot).is_some_and(|s| !s.invalid))
             })
             .map_or_else(|| div().child("—"), |v| v.render(app.language, t))
-    } else if c.kind == Kind::Spectrum {
+    } else if c.kind == Kind::Terminal {
+        query.terminal(c, t, app.language)
+    } else if matches!(c.kind, Kind::Spectrum | Kind::Waterfall) {
         query.spectrum(c, t, app.language, content_height, cx)
     } else if c.kind == Kind::Trend {
         use super::super::plot::board;
@@ -308,7 +330,8 @@ fn tile<'a>(
                 .w_full()
                 .overflow_hidden()
                 .when(
-                    !matches!(c.kind, Kind::Trend | Kind::Table) || c.panel.is_some(),
+                    !matches!(c.kind, Kind::Trend | Kind::Table | Kind::Terminal)
+                        || c.panel.is_some(),
                     |d| d.overflow_y_scroll(),
                 )
                 .child(body),

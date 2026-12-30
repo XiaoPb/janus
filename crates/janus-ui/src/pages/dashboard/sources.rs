@@ -13,15 +13,15 @@ pub(super) struct Target {
 }
 impl Target {
     pub fn read(app: &AppService, binding: StreamBinding) -> Option<Self> {
-        if binding.protocol.id == "raw" {
-            return None;
-        }
         let session = app.session_key(binding.device_id)?;
         if !app
             .live_session(session)
             .is_some_and(|s| s.state == janus_services::TransportState::Open)
             || app.stream_binding(binding.device_id).ok() != Some(binding)
         {
+            return None;
+        }
+        if binding.protocol.id == "raw" && !app.dashboard_raw_supported(binding) {
             return None;
         }
         Some(Self {
@@ -41,6 +41,7 @@ impl Target {
 struct Frozen {
     feed: Feed,
     stale: bool,
+    raw_stale: bool,
     retired: Vec<Channel>,
     catalog_len: usize,
 }
@@ -50,7 +51,10 @@ pub(super) struct Live {
     pub catalog: Vec<Card>,
     pub target: Target,
     pub invalid: bool,
+    // Terminal exact-session snapshot, never a live or rebindable source.
+    pub disconnected: bool,
     stale: bool,
+    raw_stale: bool,
     lost: bool,
     decode_error: bool,
     retired: Vec<Channel>,
@@ -62,12 +66,54 @@ impl Live {
     pub fn shown(&self) -> Option<&Feed> {
         match &self.frozen {
             Some(f) => (!f.stale).then_some(&f.feed),
-            None => (!self.invalid && !self.stale).then_some(&self.feed),
+            None => ((!self.invalid || self.disconnected) && !self.stale).then_some(&self.feed),
         }
     }
+    pub fn terminal_feed(&self) -> Option<&Feed> {
+        match &self.frozen {
+            Some(f) => (!f.raw_stale).then_some(&f.feed),
+            None => ((!self.invalid || self.disconnected) && !self.raw_stale).then_some(&self.feed),
+        }
+    }
+    pub fn terminal_status(&self, paused: bool) -> widgets::TerminalStatus {
+        use widgets::TerminalStatus as Status;
+        if self.invalid && !self.disconnected && self.frozen.is_none() {
+            return Status::Missing;
+        }
+        if self.frozen.as_ref().map_or(self.raw_stale, |f| f.raw_stale) {
+            return Status::Stale;
+        }
+        if self.disconnected {
+            return Status::Disconnected;
+        }
+        if paused && self.frozen.is_some() {
+            return Status::Paused;
+        }
+        Status::Live
+    }
+    /// The terminal consumes exact transport bytes, not decoded records. A
+    /// parser failure or dropped numeric sample does not invalidate its RX log.
+    pub fn terminal_warning(&self, en: bool, paused: bool) -> Option<&'static str> {
+        use widgets::TerminalStatus as Status;
+        match self.terminal_status(paused) {
+            Status::Live if self.feed.raw_supported() => None,
+            Status::Live => Some(word(en, "不支持原始日志", "RX log unavailable")),
+            Status::Paused => Some(word(en, "暂停", "Paused")),
+            Status::Stale => Some(word(en, "数据过期", "Source stale")),
+            Status::Disconnected if paused => {
+                Some(word(en, "暂停 · 已断开", "Paused · Disconnected"))
+            }
+            Status::Disconnected => Some(word(en, "已断开", "Disconnected")),
+            Status::Missing => Some(word(en, "来源失效", "Source unavailable")),
+        }
+    }
+
     pub fn warning(&self, en: bool) -> Option<&'static str> {
-        if self.invalid {
+        if self.disconnected {
             return Some(word(en, "已断开", "Disconnected"));
+        }
+        if self.invalid {
+            return Some(word(en, "来源失效", "Source unavailable"));
         }
         if self.lost {
             return Some(word(en, "丢帧", "Frames lost"));
@@ -98,13 +144,32 @@ impl Live {
             return false;
         }
         let before = self.feed.watermark();
+        let raw_before = self.feed.raw_watermark();
         if !self.feed.refresh(service) {
+            // A transport ending leaves the last displayed immutable exact
+            // feed available for inspection. A live binding/route change has
+            // different schema meaning and must not expose retired samples.
+            let same_session =
+                service.session_key(self.target.binding.device_id) == Some(self.target.session);
+            let route_closed = !same_session
+                || service
+                    .live_session(self.target.session)
+                    .is_none_or(|s| s.state != janus_services::TransportState::Open);
+            let known_mismatch = same_session
+                && (service
+                    .stream_binding(self.target.binding.device_id)
+                    .is_ok_and(|b| b != self.target.binding)
+                    || service
+                        .protocol_route(self.target.binding)
+                        .is_ok_and(|r| r != self.target.route));
+            self.disconnected = route_closed && !known_mismatch;
             self.invalid = true;
             return true;
         }
         let after = self.feed.watermark();
+        let raw_changed = raw_before != self.feed.raw_watermark();
         if before == after {
-            return false;
+            return raw_changed && self.frozen.is_none();
         }
         self.decode_error |= before.1 != after.1;
         self.lost |= before.2 != after.2;
@@ -160,8 +225,15 @@ impl Hub {
                     .and_then(|r| l.feed.host_time(r.time_ms))
                     .is_some_and(|t| t.elapsed().as_millis() >= u128::from(limit))
             });
-            changed |= l.stale != stale;
+            let raw_stale = slot.max_age_ms.is_some_and(|limit| {
+                l.feed
+                    .raw_last_time_ms()
+                    .and_then(|ms| l.feed.host_time(ms))
+                    .is_some_and(|t| t.elapsed().as_millis() >= u128::from(limit))
+            });
+            changed |= l.stale != stale || l.raw_stale != raw_stale;
             l.stale = stale;
+            l.raw_stale = raw_stale;
         }
         changed
     }
@@ -176,10 +248,11 @@ impl Hub {
         for s in self.slots.values_mut() {
             if !paused {
                 s.frozen = None;
-            } else if !s.invalid && s.frozen.is_none() {
+            } else if (!s.invalid || s.disconnected) && s.frozen.is_none() {
                 s.frozen = Some(Frozen {
                     feed: s.feed.clone(),
                     stale: s.stale,
+                    raw_stale: s.raw_stale,
                     retired: s.retired.clone(),
                     catalog_len: s.catalog.len(),
                 });
@@ -255,7 +328,9 @@ impl Workspace {
                 catalog,
                 target,
                 invalid: false,
+                disconnected: false,
                 stale: false,
+                raw_stale: false,
                 lost: false,
                 decode_error: false,
                 retired: vec![],
@@ -288,7 +363,7 @@ impl Workspace {
             if !w.accepts_line(&line) {
                 return;
             }
-            w.series.push(line);
+            w.push_line(line);
             w.id
         } else {
             doc.append(self.section, id, card)
@@ -430,6 +505,53 @@ mod tests {
     }
 
     #[test]
+    fn terminal_warning_is_independent_of_parser_diagnostics() {
+        with_channels(|hub, _, _| {
+            let live = hub.slots.get_mut(&1).unwrap();
+            assert!(live.feed.raw_supported());
+            live.decode_error = true;
+            assert_eq!(live.warning(true), Some("Decode error"));
+            assert_eq!(live.terminal_warning(true, false), None);
+            live.lost = true;
+            assert_eq!(live.warning(true), Some("Frames lost"));
+            assert_eq!(live.terminal_warning(true, false), None);
+            live.raw_stale = true;
+            assert_eq!(live.terminal_warning(true, false), Some("Source stale"));
+            live.raw_stale = false;
+            live.invalid = true;
+            live.disconnected = true;
+            assert_eq!(live.terminal_warning(true, false), Some("Disconnected"));
+        });
+    }
+
+    #[test]
+    fn terminal_only_footer_does_not_hide_mixed_source_diagnostics() {
+        let mut service = AppService::new();
+        let (target, _peer) = connect(&mut service);
+        let mut w = Workspace {
+            editing: true,
+            ..Workspace::default()
+        };
+        w.attach(&service, target, None);
+        let section = w.doc.sections[0].id;
+        w.doc.append_terminal(section, 1);
+        w.hub.slots.get_mut(&1).unwrap().decode_error = true;
+        assert!(!w.status(true).contains("Decode error"));
+        let card = Card {
+            group: Group::Generic,
+            source: fields::Source::Frame,
+            kind: Kind::Latest,
+            span: 8,
+        };
+        w.doc.append(section, 1, &card);
+        assert!(w.status(true).contains("Decode error"));
+        let live = w.hub.slots.get_mut(&1).unwrap();
+        live.invalid = true;
+        live.disconnected = true;
+        assert_eq!(w.status(true), "Disconnected · 1");
+    }
+
+    #[test]
     fn pause_never_revives_expired_or_retired_channels() {
         with_channels(|hub, first, second| {
             hub.slots
@@ -472,6 +594,125 @@ mod tests {
             assert!(!visible(hub, first));
             assert!(visible(hub, second));
         });
+    }
+
+    #[test]
+    fn disconnect_retains_exact_feed_but_revision_retirement_hides_it() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut service = AppService::new();
+        let (target, mut peer) = connect(&mut service);
+        let (changed, mut other) = connect(&mut service);
+        let mut w = Workspace {
+            editing: true,
+            ..Workspace::default()
+        };
+        w.attach(&service, target.clone(), None);
+        w.attach(&service, changed.clone(), None);
+        let pump = |service: &mut AppService, b: StreamBinding, count: u64| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while service.protocol_summary(b).unwrap().records < count {
+                service.pump();
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        peer.write_all(b"x=1\n").unwrap();
+        other.write_all(b"x=9\n").unwrap();
+        pump(&mut service, target.binding, 1);
+        pump(&mut service, changed.binding, 1);
+        w.hub.refresh(&service, false);
+        let c = w.hub.slots[&1]
+            .catalog
+            .iter()
+            .find(|c| c.source == fields::Source::Signal("x".into()))
+            .unwrap()
+            .clone();
+        let line = Line::new(1, &c);
+        let line_changed = Line::new(2, &c);
+        assert!(visible(&w.hub, &line));
+        w.hub.pause(true);
+        peer.write_all(b"x=2\n").unwrap();
+        pump(&mut service, target.binding, 2);
+        w.hub.refresh(&service, false);
+        assert_eq!(w.hub.slots[&1].shown().unwrap().watermark().0, 1);
+        service.disconnect(target.binding.device_id).unwrap();
+        w.hub.refresh(&service, false);
+        assert!(w.hub.slots[&1].invalid && w.hub.slots[&1].disconnected);
+        assert!(!w.hub.slots[&1].active(&c));
+        assert_eq!(w.hub.slots[&1].warning(true), Some("Disconnected"));
+        assert_eq!(w.hub.slots[&1].shown().unwrap().watermark().0, 1);
+        service.unbind_protocol(changed.binding).unwrap();
+        w.hub.refresh(&service, false);
+        assert!(w.hub.slots[&2].invalid && !w.hub.slots[&2].disconnected);
+        assert!(visible(&w.hub, &line_changed)); // frozen snapshot, not current
+        w.hub.pause(false);
+        assert!(!visible(&w.hub, &line_changed));
+        assert_eq!(w.hub.slots[&1].shown().unwrap().watermark().0, 2);
+        assert!(visible(&w.hub, &line));
+        w.attach(&service, target, Some(1));
+        assert!(w.hub.slots[&1].invalid);
+        w.hub.slots.get_mut(&1).unwrap().stale = true;
+        assert!(!visible(&w.hub, &line));
+        w.hub.pause(true);
+        assert!(!visible(&w.hub, &line));
+    }
+
+    #[test]
+    fn raw_terminal_only_updates_pauses_and_expires_independently() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut service = AppService::new();
+        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        // Explicitly select raw; no decoder is required for the exact RX log.
+        let b = service
+            .unbind_protocol(service.stream_binding(id).unwrap())
+            .unwrap();
+        let target = Target::read(&service, b).unwrap();
+        let mut w = Workspace {
+            editing: true,
+            ..Workspace::default()
+        };
+        w.attach(&service, target, None);
+        let before = w.hub.slots[&1].feed.raw_watermark();
+        peer.write_all(b"raw-only\0").unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while service.dashboard_raw_watermark(b) == Some(before) {
+            service.pump();
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(w.hub.refresh(&service, false));
+        let live = &w.hub.slots[&1];
+        let mark = live.terminal_feed().unwrap().raw_watermark();
+        assert_ne!(mark, before);
+        assert_eq!(live.terminal_status(false), widgets::TerminalStatus::Live);
+        w.hub.pause(true);
+        assert_eq!(
+            w.hub.slots[&1].terminal_status(true),
+            widgets::TerminalStatus::Paused
+        );
+        service.disconnect(id).unwrap();
+        w.hub.refresh(&service, false);
+        let live = &w.hub.slots[&1];
+        assert_eq!(
+            live.terminal_status(true),
+            widgets::TerminalStatus::Disconnected
+        );
+        assert_eq!(live.terminal_feed().unwrap().raw_watermark(), mark);
+        w.hub.pause(false);
+        w.doc.slots[0].max_age_ms = Some(1);
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(w.hub.check_expiry(&w.doc));
+        let live = &w.hub.slots[&1];
+        assert_eq!(live.terminal_status(false), widgets::TerminalStatus::Stale);
+        assert!(live.terminal_feed().is_none());
     }
 
     #[test]

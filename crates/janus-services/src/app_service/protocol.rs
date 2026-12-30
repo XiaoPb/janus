@@ -215,6 +215,7 @@ pub struct ProtocolSnapshot {
 
 #[derive(Default)]
 pub(super) struct History {
+    pub(super) dashboard_raw: dashboard::RawWindow,
     function_info: Option<janus_protocols::session::FunctionInfo>,
     ingress: factory_ingress::Ingress,
     pub(super) csv: Option<crate::protocol_csv::Sink>,

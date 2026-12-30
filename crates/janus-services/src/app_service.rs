@@ -253,6 +253,32 @@ impl PlainStream {
         };
     }
 
+    // Only routes which this ordinary stream binding represents exactly.
+    // MQTT topics, UDP peers and auxiliary RTT streams need separate sources.
+    fn dashboard_raw_route(&self) -> Option<crate::Route> {
+        #[cfg(feature = "ble-native")]
+        if self.source == "ble" {
+            return self.paths.map(|[rx, _]| rx.into());
+        }
+        match self.source {
+            "serial" | "tcp" | "rtt" => Some(crate::Route::Default),
+            _ => None,
+        }
+    }
+
+    fn dashboard_raw_receive(&mut self, packet: &crate::Packet) {
+        if packet.direction == Direction::Rx
+            && packet.timestamp >= self.boundary
+            && self.dashboard_raw_route().as_ref() == Some(&packet.route)
+        {
+            let time_ms = packet
+                .timestamp
+                .saturating_duration_since(self.started)
+                .as_millis() as u64;
+            self.history.dashboard_raw.record(time_ms, packet);
+        }
+    }
+
     fn raw_channel(&self, direction: Direction) -> String {
         let label = match direction {
             Direction::Rx => "rx",
@@ -1313,6 +1339,11 @@ impl AppService {
         };
         match event {
             DeviceEvent::Transport(session, sequence, mut event) => {
+                if self.devices.key(device_id) == Some(session)
+                    && let crate::TransportEvent::Data { packet, .. } = &event
+                {
+                    stream.dashboard_raw_receive(packet);
+                }
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
                     match &event {
                         crate::TransportEvent::Data { packet, .. } => {
@@ -1773,6 +1804,76 @@ mod tests {
     use super::*;
     use crate::AppEventKind;
 
+    #[test]
+    fn dashboard_raw_observes_only_exact_rx_and_binding_boundary() {
+        let started = Instant::now();
+        let packet = |route, direction, timestamp| crate::Packet {
+            timestamp,
+            direction,
+            route,
+            boundary: crate::Boundary::Stream,
+            payload: Arc::from([0xffu8, 0, 42]),
+            retain: false,
+            mqtt_qos: None,
+        };
+        let mut stream = PlainStream::new("rtt", started);
+        stream.dashboard_raw_receive(&packet(crate::Route::Default, Direction::Rx, started));
+        stream.dashboard_raw_receive(&packet(crate::Route::RttUp(3), Direction::Rx, started));
+        stream.dashboard_raw_receive(&packet(crate::Route::Default, Direction::Tx, started));
+        assert_eq!(stream.history.dashboard_raw.mark(), (1, 0));
+        assert_eq!(
+            stream.history.dashboard_raw.rows().next().unwrap().bytes(),
+            &[0xff, 0, 42]
+        );
+        stream.history.clear();
+        stream.boundary = started + Duration::from_millis(10);
+        stream.dashboard_raw_receive(&packet(crate::Route::Default, Direction::Rx, started));
+        assert_eq!(stream.history.dashboard_raw.mark(), (0, 0));
+        stream.dashboard_raw_receive(&packet(
+            crate::Route::Default,
+            Direction::Rx,
+            stream.boundary,
+        ));
+        assert_eq!(
+            stream.history.dashboard_raw.rows().next().unwrap().time_ms,
+            10
+        );
+        for source in ["mqtt", "udp"] {
+            let mut stream = PlainStream::new(source, started);
+            stream.dashboard_raw_receive(&packet(crate::Route::Default, Direction::Rx, started));
+            assert_eq!(stream.history.dashboard_raw.mark(), (0, 0));
+        }
+    }
+
+    #[cfg(feature = "ble-native")]
+    #[test]
+    fn dashboard_raw_excludes_other_ble_characteristics() {
+        let started = Instant::now();
+        let mut stream = PlainStream::new("ble", started);
+        let rx = crate::ble::Path {
+            service: 17,
+            characteristic: 18,
+        };
+        let tx = crate::ble::Path {
+            service: 17,
+            characteristic: 19,
+        };
+        stream.paths = Some([rx, tx]);
+        let mut p = crate::Packet {
+            timestamp: started,
+            direction: Direction::Rx,
+            route: tx.into(),
+            boundary: crate::Boundary::Notification,
+            payload: Arc::from([1u8]),
+            retain: false,
+            mqtt_qos: None,
+        };
+        stream.dashboard_raw_receive(&p);
+        assert_eq!(stream.history.dashboard_raw.mark(), (0, 0));
+        p.route = rx.into();
+        stream.dashboard_raw_receive(&p);
+        assert_eq!(stream.history.dashboard_raw.mark(), (1, 0));
+    }
     #[test]
     fn diagnostic_receipt_tracks_cause_across_close_and_not_identical_unrelated_failures() {
         use janus_core::diagnostic::{Domain, Operation, Reason};
