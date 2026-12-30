@@ -744,6 +744,127 @@ mod tests {
         assert_eq!(values(&w, plain, 0)[0].1, Some(0.));
     }
     #[test]
+    fn filtered_equal_value_recovery_advances_sample_and_clears_held() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let (target, mut tx) = connect(&mut app);
+        let root = tempfile::tempdir().unwrap();
+        app.start_simple_protocol_csv(target.binding, root.path(), "Equal-value")
+            .unwrap();
+        let mut w = Workspace {
+            editing: true,
+            ..Default::default()
+        };
+        w.attach(&app, target.clone(), None);
+        let pump = |w: &mut Workspace, app: &mut AppService, n: u64| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while app.protocol_summary(target.binding).unwrap().records < n {
+                app.pump();
+                assert!(Instant::now() < end, "equal-value TCP timeout");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            w.present(app, Instant::now(), true);
+        };
+        tx.write_all(b"x=42,y=1\n").unwrap();
+        pump(&mut w, &mut app, 1);
+        let mut x = w.hub.slots[&1]
+            .catalog
+            .iter()
+            .find(|c| c.source == fields::Source::Signal("x".into()))
+            .unwrap()
+            .clone();
+        x.kind = Kind::Latest;
+        let mut b = w.doc.clone();
+        let filtered = b.append(1, 1, &x);
+        b.widget(filtered).unwrap().invalid.card = RuleSet {
+            enabled: true,
+            expression: "0".into(),
+        };
+        let plain = b.append(1, 1, &x);
+        assert!(w.commit(b));
+        let point = |w: &Workspace, id: u32| {
+            let source = w.hub.slots[&1].shown().unwrap();
+            let card = w.doc.get(id).unwrap();
+            let view = w.hub.filtered.feed(card, 0, source).unwrap();
+            let p = view
+                .points(Group::Generic, card.series[0].field.key())
+                .last()
+                .unwrap();
+            (p.seq, p.time_ms, fields::numeric(p.value), p.gap_before)
+        };
+        let first = point(&w, filtered);
+        assert_eq!((first.0, first.2), (1, Some(42.)));
+        assert_eq!(
+            w.hub.filtered.status(w.doc.get(filtered).unwrap(), 0, true),
+            None
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        tx.write_all(b"x=0,y=2\n").unwrap();
+        pump(&mut w, &mut app, 2);
+        assert_eq!(point(&w, filtered), first);
+        let held = w
+            .hub
+            .filtered
+            .status(w.doc.get(filtered).unwrap(), 0, true)
+            .unwrap();
+        assert!(held.contains("Held") && held.contains("#1"));
+        let rejected = point(&w, plain);
+        assert_eq!((rejected.0, rejected.2), (2, Some(0.)));
+
+        std::thread::sleep(Duration::from_millis(20));
+        tx.write_all(b"x=42,y=3\n").unwrap();
+        pump(&mut w, &mut app, 3);
+        let actual = point(&w, filtered);
+        assert_eq!((actual.0, actual.2, actual.3), (3, Some(42.), true));
+        assert!(actual.1 > first.1);
+        assert_eq!(
+            w.hub.filtered.status(w.doc.get(filtered).unwrap(), 0, true),
+            None
+        );
+        assert_eq!((point(&w, plain).0, point(&w, plain).2), (3, Some(42.)));
+
+        // Display-only projection must not alter either the source or CSV.
+        let raw = w.hub.slots[&1].feed.recent_samples(
+            Group::Generic,
+            &[janus_services::dashboard::Field::Signal("x")],
+            3,
+        );
+        assert_eq!(
+            raw.iter()
+                .map(|r| fields::numeric(r.values[0]))
+                .collect::<Vec<_>>(),
+            [Some(42.), Some(0.), Some(42.)]
+        );
+        app.stop_protocol_csv(target.binding).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.pump();
+            if app.protocol_csv_status(target.binding).unwrap().finished {
+                break;
+            }
+            assert!(Instant::now() < end, "equal-value CSV timeout");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let status = app.protocol_csv_status(target.binding).unwrap();
+        assert!(status.error.is_none() && !status.publish_failed);
+        assert_eq!((status.queued, status.written, status.synced), (6, 6, 6));
+        assert_eq!(status.files.len(), 1);
+        let csv = std::fs::read_to_string(&status.files[0]).unwrap();
+        let mut lines = csv.lines();
+        assert_eq!(lines.next(), Some("TimeMs,Field,Value,Text"));
+        assert_eq!(
+            lines
+                .map(|l| l.split_once(',').unwrap().1)
+                .collect::<Vec<_>>(),
+            ["x,42,", "y,1,", "x,0,", "y,2,", "x,42,", "y,3,"]
+        );
+        app.disconnect(target.binding.device_id).unwrap();
+    }
+    #[test]
     fn filtered_missing_rows_hold_without_synthetic_pairs_and_clear_retires_projection() {
         use std::{
             io::Write,

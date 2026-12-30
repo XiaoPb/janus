@@ -40,3 +40,7 @@ Hold was still correct after more than 256 incoming records; the retained sequen
 Both images delivered privately. Native-frame graphical live acceptance is still separate; the normal application was minimized before the next test. No simulated fixture was claimed to be physical data.
 
 Additional golden TCP/CSV regression 2fadb49 exercises both COBS MessagePack and SLIP TLV through real local TCP sockets, with fragmented input (including escaped SLIP delimiter), missing fields, malformed frame and recovery. Each mode: 6 records, 1 error, exact 22 CSV field rows. Passed once via cargo test and three direct repeat runs (4/4); no application Mock, no physical hardware. UI-only acceptance of native streams remains pending.
+
+## Equal-value recovery regression (18:25)
+
+Added `filtered_equal_value_recovery_advances_sample_and_clears_held` with production AppService and a real loopback TCP peer: x=42 → rejected x=0 → fresh x=42, independent y=1,2,3. Asserted the filter holds the original sequence/time at the rejected sample, then advances to sequence 3 and newer timestamp, clears Held despite the same displayed value, leaves a gap, and keeps the unrelated unfiltered card updated including the zero. The original source retains [42,0,42] and actual finalized CSV contains all six original x/y field rows in order. Optimized Release targeted test passed, then all three real TCP source filtering tests passed, 0 failures. No production runtime code change. Evidence: target/dashboard-p1-check/invalid-visual-1548/equal-value-{recovery,filter-suite}-release.log.
