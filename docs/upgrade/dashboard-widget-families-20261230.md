@@ -40,3 +40,13 @@ Final optimized Release UI all-features regression after posture family consolid
 Final 17-family normal Release build succeeded (3m41s, target/release/janus-ui.exe, SHA256 3715C4EC405B8AADAA1888E0E797D18C7B0C913D1D45FB298580B93D047E65FB, 96,949,760 bytes; Lua worker retained in same output directory). The actual desktop remains blocked by the earlier pending Windows run confirmation; not claimed as accepted.
 
 Final expanded 18-card dual TCP 8-second optimized GPUI smoke passed, exact dual_expanded_soak, 800 frames/25,600 fields per lane, zero errors, P95 22.792/22.703 ms, P99 26.164/26.078 ms, 493 draws. Evidence target/factory-checks/dashboard-release-expanded-smoke-20261230-192408-875. Not GPU FPS or actual native desktop acceptance.
+
+## Binding and properties panels (19:25 user request)
+
+Reviewed the prior native source sidebar screenshot and actual sidebar code. Two controls with almost identical source/bind labels, metadata between actions, and a long right panel mixing board, section and selected-card configuration made finding common settings hard. The left panel now groups Connection binding, Data fields, and Other widgets. Source slot and live connection remain distinctly identified, existing connection identity/rebind checks unchanged; Add widget / Add compatible field can sit on one row and wrap on narrow widths. Special snapshots and read-only terminal remain accessible after field selection. Source name and expiry controls use consistent form sizing.
+
+The right panel has two fixed top tabs (Component and Layout), with separate scroll content. Selection of a card activates its Component properties without opening a collapsed sidebar; explicit Layout selection retains card selection while allowing board/section edits. Creating a section filter opens Layout. The component tab groups general settings, layout, display, fields and traces. Width/height and X/Y use an equal two-column grid and shared form spacing. Unit fields use a fixed label slot; field names/choices retain original bindings, validations and IDs. Tab state is transient UI only, not template data; default collapsed behavior remains. Native screenshot review is separate from code and offscreen tests.
+
+Initial full optimized UI regression after panel rearrangement: 1,218 passed, 0 failed, 26 ignored. Fixed-top tabs then added on review; final result recorded separately.
+
+Final Release library regression, including fixed top tabs and selection/scroll layout: 1,218 passed, 0 failed, 26 ignored (31.51s). Evidence target/dashboard-p1-check/panels-1925/ui-full-release-tests-final.log.

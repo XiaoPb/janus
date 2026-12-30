@@ -325,7 +325,7 @@ impl JanusApp {
             id
         };
         w.projections.insert(id, projection);
-        w.selected = Some(id);
+        w.select_widget(id);
         w.error = None;
     }
 }

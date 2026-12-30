@@ -396,7 +396,7 @@ impl Workspace {
             }
         }
         if self.commit(doc) {
-            self.selected = Some(key)
+            self.select_widget(key)
         }
     }
 }

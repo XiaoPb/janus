@@ -161,7 +161,7 @@ fn tile<'a>(
             if !w.editing || w.revision != rev {
                 return;
             }
-            w.selected = Some(id);
+            w.select_widget(id);
             w.section = section;
             if let Some(f) = &w.focus {
                 f.focus(win, cx)

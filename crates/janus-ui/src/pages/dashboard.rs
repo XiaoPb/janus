@@ -59,6 +59,7 @@ pub(crate) struct Workspace {
     slot: Option<u32>,
     next_slot: u32,
     selected: Option<u32>,
+    layout_properties: bool,
     section: u32,
     revision: u64,
     undo: Vec<Board>,
@@ -141,8 +142,16 @@ impl Workspace {
         self.candidate = None;
         self.candidate_group = None;
         self.editing = false;
+        self.layout_properties = false;
         self.left = false;
         self.right = false;
+    }
+    fn select_widget(&mut self, id: u32) {
+        self.selected = Some(id);
+        self.layout_properties = false;
+    }
+    fn widget_properties(&self) -> bool {
+        !self.layout_properties && self.selected.is_some_and(|id| self.doc.get(id).is_some())
     }
     fn toggle(&mut self, right: bool) {
         if !self.editing {
@@ -290,9 +299,31 @@ pub(crate) fn render(
     );
     let mut panel = |right: bool| {
         let body = if right {
-            controls::properties(app, cx)
+            let content_id = if b.widget_properties() {
+                format!("board-right-component-{}", b.selected.unwrap_or_default())
+            } else {
+                format!("board-right-layout-{}", b.section)
+            };
+            stack()
+                .flex_1()
+                .min_h_0()
+                .id("board-right")
+                .child(controls::property_tabs(app, cx))
+                .child(
+                    controls::properties(app, t, cx)
+                        .id(content_id)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll(),
+                )
+                .into_any_element()
         } else {
-            controls::sources_panel(app, cx)
+            controls::sources_panel(app, t, cx)
+                .id("board-left")
+                .overflow_y_scroll()
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
         };
         ui::card(
             &t,
@@ -304,10 +335,7 @@ pub(crate) fn render(
                 }
                 .into(),
             ),
-            body.id(if right { "board-right" } else { "board-left" })
-                .overflow_y_scroll()
-                .flex_1()
-                .into_any_element(),
+            body,
         )
         .w(px(PANEL.min(width)))
         .h_full()
@@ -372,6 +400,44 @@ mod tests {
         assert!(w.auto_at.is_some());
         assert!(w.queue.is_empty());
         assert!(w.doc.sections[0].collapsed);
+    }
+    #[test]
+    fn property_tabs_follow_selection_without_changing_layout_or_opening_panels() {
+        let mut w = Workspace::default();
+        assert!(!w.widget_properties());
+        w.doc.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "Source".into(),
+            max_age_ms: None,
+        });
+        let id = w.doc.append(
+            1,
+            1,
+            &Card {
+                group: janus_services::dashboard::Group::Generic,
+                source: fields::Source::Signal("CH1".into()),
+                kind: Kind::Latest,
+                span: 8,
+            },
+        );
+        let before = w.doc.clone();
+        w.editing = true;
+        w.select_widget(id);
+        assert!(w.widget_properties());
+        assert!(!w.left && !w.right);
+        w.layout_properties = true;
+        assert!(!w.widget_properties());
+        assert_eq!(w.selected, Some(id));
+        w.select_widget(id);
+        assert!(w.widget_properties());
+        w.finish_edit();
+        assert!(!w.layout_properties);
+        assert!(!w.left && !w.right);
+        assert_eq!(w.doc, before);
+        w.selected = None;
+        assert!(!w.widget_properties());
     }
     #[test]
     fn panels_never_consume_browse_space() {
