@@ -148,7 +148,7 @@
 
 协议工具只作用于客户端自己打开的串口、TCP/RFC 2217、BLE 或 MQTT。不会接管界面绑定的解析器，也不回放绑定前的接收。BLE 使用连接时选定的收发特征。需同时启用「绑定与读取协议」和「读取主动连接」；字节流的类型化查询还需启用「发送只读协议查询」和「向主动连接发送」。
 
-**原生帧协议边界：** 应用设备协议页可接收 `native-frame`（COBS 或 SLIP、MessagePack 或 TLV），但当前 MCP `protocol_catalog` 不列出该解析器，`protocol_bind` 不接受其规则；请勿将其他协议的配置结构套用为替代绑定。仪表盘布局及组件编辑也不是 MCP 已实现的独立工具。
+**原生帧协议边界：** 应用设备协议页可接收 `native-frame`（COBS/SLIP 的 MessagePack、TLV 或 JSON，以及 LF/CRLF 多字段 JSON），但当前 MCP `protocol_catalog` 不列出该解析器，`protocol_bind` 不接受其规则；请勿将其他协议的配置结构套用为替代绑定。仪表盘布局及组件编辑也不是 MCP 已实现的独立工具。
 
 MQTT 调用 `protocol_bind` 时必须填写该设备已收到 SUBACK 的精确 RX `topic`。例如以 `json-lines` 解析 `sensor/in`，传 `{"device":1,"topic":"sensor/in","protocol":"json-lines","rule":{"pointer":"/temperature","channel":"temperature"}}`。每条消息独立解析，文本不要求尾部换行，二进制仍须包含完整协议帧。超过 2 KiB 的消息计入 `oversized`，不截断解析。每个主题句柄独立保留最近 24 条解析记录；不会自动订阅其他主题、拼接跨消息数据，或通过 MQTT 执行 GH 类型化查询。
 

@@ -38,7 +38,9 @@ Choose **Use legacy segmented mode** for older recordings up to 64 MiB: select c
 | --- | --- |
 | Wheel alone | Scrolls the page, without zooming. |
 | Ctrl/⌘ + wheel | Zooms X around the pointer. Add Shift to zoom Y. |
-| Box zoom, undo, full range | Enable box zoom, then drag over the main chart. Undo the latest zoom or restore the full range. |
+| Box zoom, pan, measurement | Enable box zoom, then drag over the main chart to zoom. Alt + drag temporarily pans; Shift + drag measures a separate range. Esc cancels an uncommitted drag. |
+| Undo and redo | With the chart focused, Ctrl/⌘ + Z undoes the previous X-range change; Ctrl/⌘ + Shift + Z redoes it. Linked charts share the X range without changing Y groups or scales. |
+| Arrow keys, full range | Focus the chart: left/right pan X, Shift + left/right adjust the left edge, Alt + left/right adjust the right edge, and up/down zoom Y. Double-click restores the full X range; Home also resets the focused chart's Y scale to 1. |
 | Overview | Drag its middle to pan, handles to resize, click outside to jump, or drag out a new range. |
 | Link X | Shares visible X ranges across cards, without synchronizing Y groups or scales. |
 
