@@ -1,0 +1,22 @@
+# Dashboard P1: invalid-value filters and native telemetry
+
+## Invalid values / 无效值过滤
+
+- Default: disabled for every widget. Configure an individual widget in its properties, and use Row filter to configure an individual row of a multi-value card. Numeric values are matched against the union of rules, for example `0;[-10,-1);(100,200]`. Brackets include endpoints, parentheses exclude them. Separate rules with semicolons. Applying an empty expression disables that filter.
+- With active numeric filtering, missing/non-finite samples and matching values are not accepted by that projection. Other cards, the shared feed, raw bytes, parsed protocol records and CSV are unchanged; a genuine zero remains valid unless explicitly excluded. Multi-value row filters operate independently. Vector components use the same accepted record rather than combining measurements from different timestamps. Text/AGC fields are not numeric filters.
+- Current-value cards retain their last valid value, mark it Held with record sequence and relative time, or show No valid value if no acceptable sample has been observed. Time-series gaps are preserved instead of inserting synthetic values. Disconnect/pause, source rebind and explicit clear follow source identity/epoch and watermark, not a previous device's data. A bounded ring overrun that hides unobserved samples cannot be treated as an uninterrupted history.
+- Layout templates persist the optional per-card/per-row rules; older templates without rules remain unfiltered. Rules are limited to 512 bytes and 32 terms, with finite endpoints; invalid expressions do not replace a valid configuration.
+
+## Native frames / 原生帧协议
+
+See [Chinese help](../help/modules/protocols.md) and [English help](../help/modules/protocols.en.md) for grammar and four wire examples. This is an RX-only protocol for framed binary telemetry, not a device command protocol. TCP stream, serial and BLE paths are intended; UDP/MQTT are not offered by this schema. The profile catalog stores native framing and mapping in version 3, without overwriting older catalogs.
+
+COBS and SLIP delimit independently of transport read boundaries. The payload is a flat MessagePack map/array or typed little-/big-endian TLV mapping. Named numeric, text and byte fields have explicit types. Affine and diff transforms are per source; missing/malformed frames break continuity. The parser does not silently round integers not exactly representable in its numeric representation. Raw receive data remain intact; long-format CSV records actual decoded fields only. Lua's private reader uses the same streaming decoder; it advertises no write or frame-send command.
+
+## Regression and follow-up
+
+- Local commits: native protocol `2d4dfe6`; invalid-value filters `428a6fc`.
+- `cargo test --locked -p janus-protocols -p janus-services -p janus-ui --all-features --lib`: protocol 135, service 419, UI 1208 passed, 0 failures, 28 ignored (existing gated tests). The nested runtime-log subprocess is not counted twice.
+- Normal Release with Lua Worker enabled is being built. Native external fixture data and manual visual checks are separate from the automated regressions; no physical-device or screenshot acceptance is claimed yet.
+- External test fixtures are in the ignored build tree `target/dashboard-p1-check/invalid-visual-1548`. JustFloat at TCP localhost 41397, COBS MessagePack 41398, SLIP TLV 41399. The phase files control deterministic invalid, valid, hold, partial/recovery, split, missing and malformed records; the expected-phase and expected-CSV files serve as independent visual/data oracles. When validating, use a normal production Release and an isolated user profile. Do not enable internal Mock mode. No physical targets or cloud/map access are required.
+- Remaining: actual Release UI screenshots and external stream verification; main 6.3 review after quota recovery. Image component remains excluded by request, no push or release.
