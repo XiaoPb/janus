@@ -145,7 +145,7 @@ fn preview_with_options(
     }
     let config =
         || config_with_options(id, pattern, mapping, options).map_err(|_| Notice::InvalidRule);
-    if matches!(id, "justfloat" | "wave-binary") {
+    if binary(id) {
         let bytes = decode_hex(sample).map_err(|_| Notice::HexBytes)?;
         return janus_services::preview_protocol(config()?, &bytes).map_err(|_| Notice::Decode);
     }
@@ -197,7 +197,7 @@ fn config_with_options(
     }
     let line = if matches!(
         id,
-        "line-delimited" | "line-regex" | "wave-regex" | "wave-binary"
+        "line-delimited" | "line-regex" | "wave-regex" | "wave-binary" | "native-frame"
     ) {
         let Rule::Line(rule) =
             simple_schema::parse(id, pattern, mapping).map_err(|err| err.to_string())?
@@ -433,7 +433,7 @@ impl ProtocolPanel {
 fn binary(id: &str) -> bool {
     matches!(
         id,
-        "rpc" | "gh-rpc" | "gh-uprotocol" | "justfloat" | "wave-binary"
+        "rpc" | "gh-rpc" | "gh-uprotocol" | "justfloat" | "wave-binary" | "native-frame"
     )
 }
 fn preview_lines(snap: &ProtocolSnapshot, _lang: Language) -> Vec<String> {
@@ -728,6 +728,7 @@ fn protocol_choices(app: &JanusApp) -> Vec<(&'static str, &'static str)> {
         "wave-regex",
         "justfloat",
         "wave-binary",
+        "native-frame",
         "gh-uprotocol",
         "gh-rpc",
         "rpc",

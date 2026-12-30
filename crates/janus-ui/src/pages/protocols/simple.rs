@@ -1,5 +1,6 @@
 //! Per-binding drafts; preview never reads from or writes to a device.
 use super::*;
+use gpui_kit::{InteractiveElement, StatefulInteractiveElement};
 pub(super) struct Draft {
     pattern: Entity<InputState>,
     mapping: Entity<InputState>,
@@ -94,7 +95,27 @@ pub(in crate::pages::protocols::live) fn fields(
         } else {
             mapping
         };
-        controls = controls.child(labeled(label, regular_input(state).aria_label(label), t));
+        let control = labeled(label, regular_input(state).aria_label(label), t);
+        if form.id == "native-frame" {
+            let help = if field.id == "pattern" {
+                "cobs / slip"
+            } else {
+                wf(
+                    lang,
+                    "先映射源字段，再按顺序派生。\nmsgpack;ax:x;ay:y;x>scaled:0.5:1\ntlv-le;1/i16:x;2/f32:y\ntlv-be;1/i16:x;2/f32:y",
+                    "Map source fields first, then derive in order.\nmsgpack;ax:x;ay:y;x>scaled:0.5:1\ntlv-le;1/i16:x;2/f32:y\ntlv-be;1/i16:x;2/f32:y",
+                )
+            };
+            controls = controls.child(
+                control
+                    .id(("native-frame-field", state.entity_id()))
+                    .tooltip(move |win, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(help).build(win, cx)
+                    }),
+            );
+        } else {
+            controls = controls.child(control);
+        }
     }
     controls
 }
@@ -204,7 +225,7 @@ pub(super) fn render(
                 }
             },
         ));
-    let sample = if matches!(b.protocol.id, "justfloat" | "wave-binary") {
+    let sample = if binary(b.protocol.id) {
         "HEX"
     } else {
         w("样本行", "Sample line")
@@ -310,6 +331,33 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_frame_preview_uses_complete_hex_frames_and_an_explicit_schema() {
+        let id = "native-frame";
+        let (p, m) = defaults(id);
+        assert_eq!(p, "cobs");
+        assert_eq!(m, "msgpack;ax:x;ay:y");
+        let wire = "0A 82 A2 61 78 01 A2 61 79 02 00";
+        let snap = preview_line(id, &p, &m, wire).unwrap();
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(
+            snap.records[0].fields,
+            vec![("x".into(), 1.), ("y".into(), 2.)]
+        );
+        let slip = preview_line(id, "slip", "tlv-le;1/i16:temp", "01 02 F6 FF C0").unwrap();
+        assert_eq!(slip.errors, 0);
+        assert_eq!(slip.records[0].fields, vec![("temp".into(), -10.)]);
+        assert_eq!(
+            preview_line(id, &p, &m, "GG").unwrap_err(),
+            Notice::HexBytes
+        );
+        assert_eq!(
+            preview_line(id, &p, "", wire).unwrap_err(),
+            Notice::InvalidRule
+        );
+        assert!(binary(id) && janus_services::is_waveform(id));
+    }
     #[test]
     fn defaults_preview_all_registered_forms() {
         for (id, sample) in [

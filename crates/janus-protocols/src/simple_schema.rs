@@ -48,6 +48,7 @@ fn load(yaml: &str) -> Option<Vec<Form>> {
             "wave-regex" => ("WaveRegex", &[4096]),
             "justfloat" => ("JustFloat", &[]),
             "wave-binary" => ("WaveBinary", &[256, 64]),
+            "native-frame" => ("NativeFrame", &[4, 4096]),
             "plain-text" => ("PlainText", &[]),
             "line-delimited" => ("Delimited", &[16, 4096]),
             "line-regex" => ("Regex", &[4096, 4096]),
@@ -76,7 +77,7 @@ fn load(yaml: &str) -> Option<Vec<Form>> {
             }
         }
     }
-    (forms.len() == 8).then_some(forms)
+    (forms.len() == 9).then_some(forms)
 }
 pub fn builtin(id: &str) -> Option<&'static Form> {
     static CACHE: OnceLock<Option<Vec<Form>>> = OnceLock::new();
@@ -91,6 +92,13 @@ pub fn builtin(id: &str) -> Option<&'static Form> {
 /// and regex groups start at one. Plain text has no draft fields.
 pub fn parse(id: &str, pattern: &str, mapping: &str) -> Result<Rule, CodecError> {
     let form = builtin(id).ok_or(UnknownProtocol)?;
+    if id == "native-frame" {
+        crate::waveform::Decoder::new(id, pattern, mapping)?;
+        return Ok(Rule::Line(LineRule::NativeFrame {
+            framing: pattern.into(),
+            mapping: mapping.into(),
+        }));
+    }
     if matches!(id, "wave-regex" | "wave-binary") {
         crate::waveform::Decoder::new(id, pattern, mapping)?;
         return Ok(Rule::Line(if id == "wave-regex" {
@@ -267,6 +275,7 @@ mod tests {
             "wave-regex",
             "justfloat",
             "wave-binary",
+            "native-frame",
             "plain-text",
             "line-delimited",
             "line-regex",

@@ -56,3 +56,11 @@
   fields:
     - { id: pattern, label: 记录格式, label_en: Record layout, default: '<hhHf', max_bytes: 256 }
     - { id: mapping, label: 同步头, label_en: Sync bytes, default: '', max_bytes: 64 }
+- id: native-frame
+  version: 1
+  title: 原生二进制帧
+  title_en: Native frame
+  function: NativeFrame
+  fields:
+    - { id: pattern, label: 分帧, label_en: Framing, default: cobs, max_bytes: 4 }
+    - { id: mapping, label: 载荷与字段映射, label_en: Payload and field mapping, default: 'msgpack;ax:x;ay:y', max_bytes: 4096 }

@@ -44,6 +44,10 @@ enum Rule {
         layout: String,
         sync: String,
     },
+    NativeFrame {
+        framing: String,
+        mapping: String,
+    },
     Delimited {
         delimiter: String,
         fields: Vec<Field>,
@@ -200,6 +204,10 @@ impl Draft {
                 layout: layout.clone(),
                 sync: sync.clone(),
             },
+            Rule::NativeFrame { framing, mapping } => LineRule::NativeFrame {
+                framing: framing.clone(),
+                mapping: mapping.clone(),
+            },
             Rule::Delimited { delimiter, fields } => LineRule::Delimited {
                 delimiter: delimiter.clone(),
                 fields: decode(fields),
@@ -239,7 +247,7 @@ fn label(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
 }
 fn validate(data: &Profiles) -> Result<(), Error> {
-    if !matches!(data.schema_version, 1 | 2) || data.profiles.len() > MAX_PROFILES {
+    if !matches!(data.schema_version, 1 | 2 | 3) || data.profiles.len() > MAX_PROFILES {
         return Err(invalid());
     }
     let mut names = HashSet::new();
@@ -254,6 +262,9 @@ fn validate(data: &Profiles) -> Result<(), Error> {
             || (kind == "udp" && !crate::MessageProtocol::supports(&draft.id))
             || alias.is_some_and(|v| !label(v))
         {
+            return Err(invalid());
+        }
+        if matches!(draft.line, Some(Rule::NativeFrame { .. })) && data.schema_version < 3 {
             return Err(invalid());
         }
         let cfg = draft.config();
@@ -373,6 +384,10 @@ fn save_profile(
             layout: layout.clone(),
             sync: sync.clone(),
         },
+        LineRule::NativeFrame { framing, mapping } => Rule::NativeFrame {
+            framing: framing.clone(),
+            mapping: mapping.clone(),
+        },
         LineRule::Delimited { delimiter, fields } => Rule::Delimited {
             delimiter: delimiter.clone(),
             fields: encode(fields),
@@ -407,10 +422,17 @@ fn save_profile(
     let result = (|| {
         let mut data = read_preferred(path, legacy)?;
         if legacy.is_some() {
-            data.schema_version = 2;
+            data.schema_version = data.schema_version.max(2);
         }
         data.profiles.retain(|p| p.name != name);
         data.profiles.push(draft);
+        if data
+            .profiles
+            .iter()
+            .any(|p| matches!(p.line, Some(Rule::NativeFrame { .. })))
+        {
+            data.schema_version = 3;
+        }
         validate(&data)?;
         let bytes = serde_json::to_vec_pretty(&data).map_err(|_| invalid())?;
         if bytes.len() > MAX_BYTES {
@@ -446,6 +468,117 @@ mod tests {
             id: "gh-uprotocol".into(),
             version: 1,
             line: None,
+        }
+    }
+    #[test]
+    fn native_v3_catalog_migrates_previous_profiles_without_touching_them() {
+        let v1 = scratch("native-v1-previous");
+        let v2 = scratch("native-v2-previous");
+        let v3 = scratch("native-v3-current");
+        save_protocol_profile(&v1, "old", "uart", &gh()).unwrap();
+        save_protocol_profile_with_legacy(&v2, &v1, "second", "ble", &gh()).unwrap();
+        let old1 = fs::read(&v1).unwrap();
+        let old2 = fs::read(&v2).unwrap();
+        let native = ProtocolConfig {
+            id: "native-frame".into(),
+            version: 1,
+            line: Some(LineRule::NativeFrame {
+                framing: "slip".into(),
+                mapping: "tlv-be;1/i16:value".into(),
+            }),
+        };
+        assert!(load_protocol_profile_with_legacy(&v3, &v2, "old").is_ok());
+        save_protocol_profile_with_legacy(&v3, &v2, "native", "tcp", &native).unwrap();
+        assert_eq!(read(&v3).unwrap().schema_version, 3);
+        assert_eq!(list_protocol_profiles(&v3).unwrap().len(), 3);
+        save_protocol_profile_with_legacy(&v3, &v2, "second", "ble", &gh()).unwrap();
+        assert_eq!(read(&v3).unwrap().schema_version, 3);
+        assert_eq!(
+            load_protocol_profile(&v3, "native").unwrap().1.line,
+            native.line
+        );
+        assert_eq!(fs::read(&v1).unwrap(), old1);
+        assert_eq!(fs::read(&v2).unwrap(), old2);
+        let mut wrong: serde_json::Value = serde_json::from_slice(&fs::read(&v3).unwrap()).unwrap();
+        wrong["schemaVersion"] = serde_json::json!(2);
+        fs::write(&v3, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(load_protocol_profile_with_legacy(&v3, &v2, "old").is_err());
+        for p in [v1, v2, v3] {
+            fs::remove_file(p).unwrap();
+        }
+    }
+    #[test]
+    fn native_frame_catalog_is_inert_and_roundtrips_without_touching_legacy() {
+        let legacy = scratch("native-legacy");
+        let previous = scratch("native-previous");
+        let path = scratch("native-v1");
+        save_protocol_profile(&legacy, "old", "ble", &gh()).unwrap();
+        save_protocol_profile_with_legacy(&previous, &legacy, "second", "tcp", &gh()).unwrap();
+        let old = fs::read(&legacy).unwrap();
+        let prior = fs::read(&previous).unwrap();
+        let native = |framing: &str, mapping: &str| ProtocolConfig {
+            id: "native-frame".into(),
+            version: 1,
+            line: Some(LineRule::NativeFrame {
+                framing: framing.into(),
+                mapping: mapping.into(),
+            }),
+        };
+        for (name, cfg, wire, expected) in [
+            (
+                "cobs",
+                native("cobs", "msgpack;ax:x;ay:y;x>scaled:0.5:1"),
+                &[0x0a, 0x82, 0xa2, b'a', b'x', 1, 0xa2, b'a', b'y', 2, 0][..],
+                vec![("x".into(), 1.), ("y".into(), 2.), ("scaled".into(), 1.5)],
+            ),
+            (
+                "slip",
+                native("slip", "tlv-le;1/i16:temperature"),
+                &[1, 2, 0xf6, 0xff, 0xc0][..],
+                vec![("temperature".into(), -10.)],
+            ),
+        ] {
+            save_protocol_profile(&path, name, "tcp/decode", &cfg).unwrap();
+            let (route, loaded) = load_protocol_profile(&path, name).unwrap();
+            assert_eq!(route, "tcp/decode");
+            assert_eq!(loaded.id, cfg.id);
+            assert_eq!(loaded.version, 1);
+            assert_eq!(loaded.line, cfg.line);
+            let snap = crate::preview_protocol(loaded, wire).unwrap();
+            assert_eq!(snap.errors, 0);
+            assert_eq!(snap.records.len(), 1);
+            assert_eq!(snap.records[0].fields, expected);
+        }
+        let bytes = fs::read(&path).unwrap();
+        let valid = native("cobs", "msgpack;ax:x;ay:y");
+        for bad in [
+            native("other", "msgpack;ax:x"),
+            native("slip", ""),
+            ProtocolConfig {
+                version: 2,
+                ..valid.clone()
+            },
+            ProtocolConfig {
+                line: None,
+                ..valid.clone()
+            },
+            ProtocolConfig {
+                id: "wave-binary".into(),
+                ..valid.clone()
+            },
+        ] {
+            assert!(save_protocol_profile(&path, "cobs", "tcp/decode", &bad).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        let mut edited: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        edited["profiles"][0]["line"]["commands"] = serde_json::json!(true);
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        assert!(load_protocol_profile(&path, "cobs").is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), old);
+        assert_eq!(fs::read(&previous).unwrap(), prior);
+        assert_eq!(list_protocol_profiles(&previous).unwrap().len(), 2);
+        for p in [path, previous, legacy] {
+            fs::remove_file(p).unwrap();
         }
     }
     #[test]
@@ -657,7 +790,7 @@ mod tests {
         let draft = r#"{"name":"x","route":"ble","id":"gh-uprotocol","version":1}"#;
         for bad in [
             "{".into(),
-            r#"{"schemaVersion":3,"profiles":[]}"#.into(),
+            r#"{"schemaVersion":4,"profiles":[]}"#.into(),
             r#"{"schemaVersion":1,"profiles":[],"autoSend":true}"#.into(),
             format!(r#"{{"schemaVersion":1,"profiles":[{draft},{draft}]}}"#),
             " ".repeat(MAX_BYTES + 1),

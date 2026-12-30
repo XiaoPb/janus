@@ -10,13 +10,17 @@ use crate::{
 use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 mod binary;
+mod native;
 #[cfg(test)]
 mod tests;
 use binary::Layout;
 
 const LIMIT: usize = 32;
 pub fn supported(id: &str) -> bool {
-    matches!(id, "wave-text" | "wave-regex" | "justfloat" | "wave-binary")
+    matches!(
+        id,
+        "wave-text" | "wave-regex" | "justfloat" | "wave-binary" | "native-frame"
+    )
 }
 
 const TEXT_MAX: usize = 4096;
@@ -34,10 +38,12 @@ pub const TEXT: ProtocolDescriptor = desc("wave-text", "Wave Text", TEXT_MAX);
 pub const REGEX: ProtocolDescriptor = desc("wave-regex", "Wave Regex", TEXT_MAX);
 pub const FLOAT: ProtocolDescriptor = desc("justfloat", "JustFloat", LIMIT * 4 + 4);
 pub const BINARY: ProtocolDescriptor = desc("wave-binary", "Wave Binary", 272);
+pub const NATIVE_FRAME: ProtocolDescriptor = desc("native-frame", "Native frame", 4096);
 enum Format {
     Text(Option<Regex>),
     Float { synced: bool },
     Binary(Layout),
+    Native(Box<native::Decoder>),
 }
 pub struct Decoder {
     format: Format,
@@ -71,9 +77,11 @@ impl Decoder {
                 Format::Text(Some(re))
             }
             "wave-binary" => Format::Binary(Layout::new(pattern, mapping).ok_or(bad)?),
+            "native-frame" => Format::Native(Box::new(native::Decoder::new(pattern, mapping)?)),
             _ => return Err(bad),
         };
         let numeric_order = match &format {
+            Format::Native(decoder) => decoder.numeric_order(),
             Format::Text(None) => vec![],
             Format::Text(Some(re)) if re.captures_len() > 1 => re
                 .capture_names()
@@ -115,6 +123,9 @@ impl Decoder {
         if let Format::Float { synced } = &mut self.format {
             *synced = false
         }
+        if let Format::Native(decoder) = &mut self.format {
+            decoder.reset();
+        }
         incomplete.then_some(CodecError::IncompleteFrame)
     }
     pub fn feed_into(&mut self, bytes: &[u8], mut emit: impl FnMut(StructuredEvent)) {
@@ -123,6 +134,12 @@ impl Decoder {
             let buf = &mut self.pending;
             let allow_empty = matches!(self.format, Format::Text(_));
             let row = match &mut self.format {
+                Format::Native(decoder) => {
+                    if let Some(event) = decoder.push(b, buf, &mut self.overflow) {
+                        emit(event);
+                    }
+                    continue;
+                }
                 Format::Text(regex) => {
                     if !matches!(b, b'\r' | b'\n') {
                         if buf.len() < TEXT_MAX {

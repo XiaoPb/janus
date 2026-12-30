@@ -335,6 +335,7 @@ impl SessionRegistry {
         crate::waveform::FLOAT,
         crate::waveform::REGEX,
         crate::waveform::BINARY,
+        crate::waveform::NATIVE_FRAME,
     ];
     pub fn descriptor(id: &str, version: u16) -> Result<ProtocolDescriptor, CodecError> {
         Self::DESCRIPTORS
@@ -358,6 +359,11 @@ impl SessionRegistry {
                 if descriptor == crate::waveform::BINARY =>
             {
                 Self::wave(id, &layout, &sync)
+            }
+            Some(LineRule::NativeFrame { framing, mapping })
+                if descriptor == crate::waveform::NATIVE_FRAME =>
+            {
+                Self::wave(id, &framing, &mapping)
             }
             Some(rule @ LineRule::TextPayload { .. }) if rule.descriptor() == descriptor => {
                 let LineRule::TextPayload { selector, base } = rule else {

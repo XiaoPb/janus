@@ -267,7 +267,9 @@ pub(super) fn reserve_named(
                 .filter(|form| form.function == function_key)
                 .ok_or_else(|| invalid("unknown CSV protocol or group"))?;
             let label = match id {
-                "wave-text" | "wave-regex" | "wave-binary" | "justfloat" => form.function.as_str(),
+                "wave-text" | "wave-regex" | "wave-binary" | "justfloat" | "native-frame" => {
+                    form.function.as_str()
+                }
                 "plain-text" => "Plain-text",
                 "line-delimited" => "Delimited",
                 "line-regex" => "Regex",
@@ -404,6 +406,129 @@ mod tests {
             }
             fs::remove_dir(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn native_frame_csv_uses_the_wave_boundary_and_excludes_a_started_frame() {
+        use crate::{AppService, ProtocolConfig, line_rules::LineRule};
+        use std::{
+            net::{Ipv4Addr, TcpListener},
+            time::{Duration, Instant},
+        };
+        fn wait(app: &mut AppService, done: impl Fn(&AppService) -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.pump();
+                if done(app) {
+                    return;
+                }
+                assert!(Instant::now() < end, "native-frame CSV timeout");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let root = Temp::new();
+        assert!(reserve(&root.0, 0, 3, "native-frame", 0, "WaveBinary", 1).is_err());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = AppService::new();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let binding = app
+            .bind_protocol_config(
+                app.stream_binding(id).unwrap(),
+                ProtocolConfig {
+                    id: "native-frame".into(),
+                    version: 1,
+                    line: Some(LineRule::NativeFrame {
+                        framing: "cobs".into(),
+                        mapping: "msgpack;ax:x;ay:y;x>scaled:0.5:1;x>dx:1:0:diff".into(),
+                    }),
+                },
+            )
+            .unwrap();
+        // The COBS length byte itself is LF. Only the zero delimiter ends a frame.
+        let frame = |x, y| [0x0a, 0x82, 0xa2, b'a', b'x', x, 0xa2, b'a', b'y', y, 0];
+        let first = frame(1, 2);
+        peer.write_all(&first[..6]).unwrap();
+        wait(&mut app, |a| {
+            a.protocol_summary(binding).unwrap().last_rx_ms.is_some()
+        });
+        assert_eq!(app.protocol_summary(binding).unwrap().records, 0);
+        app.start_simple_protocol_csv(binding, &root.0, "Bench")
+            .unwrap();
+        let mut invalid = frame(6, 7);
+        invalid[4] = b'z'; // unmapped key: whole frame must be rejected.
+        peer.write_all(
+            &[
+                &first[6..],
+                &frame(3, 4),
+                &frame(0xc0, 5),
+                &invalid,
+                &frame(8, 9),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        wait(&mut app, |a| {
+            let s = a.protocol_summary(binding).unwrap();
+            s.records == 4 && s.errors == 1
+        });
+        let snap = app.protocol_snapshot(binding, 0).unwrap();
+        assert_eq!(snap.fields, ["x", "y", "scaled", "dx"]);
+        assert_eq!(snap.records.len(), 4);
+        assert_eq!(
+            snap.records[1].fields,
+            vec![
+                ("x".into(), 3.),
+                ("y".into(), 4.),
+                ("scaled".into(), 2.5),
+                ("dx".into(), 2.)
+            ]
+        );
+        assert_eq!(snap.records[2].fields, vec![("y".into(), 5.)]);
+        assert_eq!(
+            snap.records[3].fields,
+            vec![("x".into(), 8.), ("y".into(), 9.), ("scaled".into(), 5.)]
+        );
+        app.stop_protocol_csv(binding).unwrap();
+        wait(&mut app, |a| {
+            a.protocol_csv_status(binding).unwrap().finished
+        });
+        let status = app.protocol_csv_status(binding).unwrap();
+        assert!(
+            status.error.is_none() && !status.publish_failed,
+            "{status:?}"
+        );
+        assert_eq!((status.queued, status.written, status.synced), (8, 8, 8));
+        assert_eq!(status.files.len(), 1);
+        let file = &status.files[0];
+        assert_eq!(file.parent().unwrap().file_name().unwrap(), "NativeFrame");
+        assert!(
+            file.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("NativeFrame-Bench-NativeFrame-")
+        );
+        assert!(!file.with_extension("csv.partial").exists());
+        let text = fs::read_to_string(file).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("TimeMs,Field,Value,Text"));
+        assert_eq!(
+            lines
+                .map(|s| s.split_once(',').unwrap().1)
+                .collect::<Vec<_>>(),
+            [
+                "x,3,",
+                "y,4,",
+                "scaled,2.5,",
+                "dx,2,",
+                "y,5,",
+                "x,8,",
+                "y,9,",
+                "scaled,5,"
+            ]
+        );
+        app.disconnect(id).unwrap();
     }
 
     #[test]

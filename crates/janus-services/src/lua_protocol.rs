@@ -686,6 +686,117 @@ mod tests {
     };
 
     #[test]
+    fn native_frame_private_decoder_keeps_partial_bytes_and_has_no_commands() {
+        let id = "native-frame";
+        let catalog = list();
+        let entry = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id)
+            .unwrap();
+        for advertised in [entry, &schema(id)] {
+            assert_eq!(advertised["commands"], false);
+            assert_eq!(advertised["send_frame"], false);
+        }
+        assert_eq!(commands(id, &json!({})).unwrap(), json!([]));
+        assert!(preview_command(id, 1, Command::Line("x")).is_err());
+        assert!(local(id, &json!({"route":"serial"})).is_err());
+        assert!(local(id, &json!({"pattern":"slip","mapping":""})).is_err());
+        let mut decoder = local(id, &json!({})).unwrap();
+        decoder.feed(&[0x0a, 0x82, 0xa2, b'a', b'x', 1]);
+        assert_eq!(decoder.next(None).unwrap(), None);
+        decoder.feed(&[0xa2, b'a', b'y', 2, 0]);
+        assert_eq!(
+            decoder.next(None).unwrap().unwrap()["fields"],
+            json!([["x", 1.0], ["y", 2.0]])
+        );
+        assert_eq!(decoder.next(None).unwrap(), None);
+        let mut tlv = local(
+            id,
+            &json!({"pattern":"slip","mapping":"tlv-be;1/i16:temperature"}),
+        )
+        .unwrap();
+        tlv.feed(&[1, 2, 0xff, 0xdb]);
+        assert_eq!(tlv.next(None).unwrap(), None);
+        tlv.feed(&[0xdc, 0xc0]);
+        assert_eq!(
+            tlv.next(None).unwrap().unwrap()["fields"],
+            json!([["temperature", -64.0]])
+        );
+    }
+
+    #[test]
+    fn native_frame_does_not_enable_live_lua_writes_or_gh_binding() {
+        let mut app = AppService::new();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let binding = app
+            .bind_protocol_config(
+                app.stream_binding(id).unwrap(),
+                crate::ProtocolConfig {
+                    id: "native-frame".into(),
+                    version: 1,
+                    line: Some(crate::line_rules::LineRule::NativeFrame {
+                        framing: "cobs".into(),
+                        mapping: "msgpack;ax:x;ay:y".into(),
+                    }),
+                },
+            )
+            .unwrap();
+        for protocol in ["native-frame", "gh-uprotocol"] {
+            let mut invocation = Invocation {
+                op: Operation::Typed {
+                    protocol,
+                    id: "gh3220.reg_write".into(),
+                    args: json!({"addr":1,"values":[2]}),
+                    request: false,
+                    timeout_ms: None,
+                },
+                tx: flume::bounded(1).0,
+            };
+            assert_eq!(
+                invocation.poll(
+                    &mut app,
+                    Some(binding),
+                    &Route::Default,
+                    Some(&Route::Default)
+                ),
+                Err("not_bound".into())
+            );
+        }
+        let key = app.session_key(id).unwrap();
+        let (_, mut host) = app
+            .automation_external(
+                key,
+                crate::SendRequest::bytes(vec![]),
+                Route::Default,
+                Instant::now(),
+            )
+            .unwrap();
+        host.set_deadline(Instant::now() + Duration::from_secs(3));
+        let h = host
+            .protocol("bind", json!({"protocol_id":"native-frame"}))
+            .unwrap()["handle"]
+            .clone();
+        assert!(
+            host.protocol("send_frame", json!({"handle":h,"frame":{"text":"x"}}))
+                .is_err()
+        );
+        host.finish(Ok(()));
+        app.pump();
+        app.automation_tick(Instant::now());
+        assert_eq!(app.stream_binding(id).unwrap(), binding);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        app.disconnect(id).unwrap();
+    }
+
+    #[test]
     fn repeated_live_bind_keeps_pending_frames_but_rotating_binding_does_not() {
         let new = || Handle::Private(("gh-uprotocol", local("gh-uprotocol", &json!({})).unwrap()));
         let mut state = State::default();

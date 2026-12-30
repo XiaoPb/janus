@@ -43,6 +43,10 @@ pub enum LineRule {
         layout: String,
         sync: String,
     },
+    NativeFrame {
+        framing: String,
+        mapping: String,
+    },
     Delimited {
         delimiter: String,
         fields: Vec<LineField>,
@@ -99,6 +103,7 @@ impl LineRule {
         match self {
             Self::WaveRegex { .. } => crate::waveform::REGEX,
             Self::WaveBinary { .. } => crate::waveform::BINARY,
+            Self::NativeFrame { .. } => crate::waveform::NATIVE_FRAME,
             Self::Delimited { .. } | Self::LogDelimited { .. } => LINE_DELIMITED_V1,
             Self::TextPayload { base, .. } => match base {
                 TextPayloadBase::Plain => crate::PLAIN_TEXT_V1,
@@ -197,6 +202,7 @@ impl LineDecoder {
         let (extractor, fields) = match rule {
             LineRule::WaveRegex { .. }
             | LineRule::WaveBinary { .. }
+            | LineRule::NativeFrame { .. }
             | LineRule::TextPayload { .. }
             | LineRule::LogDelimited { .. } => return Err(invalid),
             LineRule::Delimited { delimiter, fields } => {

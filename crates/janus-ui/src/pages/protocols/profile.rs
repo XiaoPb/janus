@@ -3,13 +3,23 @@ use super::*;
 use gpui_kit::AppContext;
 use janus_services::TransportType;
 
-fn storage_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+fn storage_paths() -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     crate::platform_paths::config_dir().map(|dir| {
         (
+            dir.join("protocol-profiles-v3.json"),
             dir.join("protocol-profiles-v2.json"),
             dir.join("protocol-profiles-v1.json"),
         )
     })
+}
+
+// A present but corrupt/unreadable v2 is not a reason to fall back silently.
+// Pass it through to the catalog validator, which will refuse to overwrite it.
+fn previous_catalog(v2: &std::path::Path, v1: &std::path::Path) -> std::path::PathBuf {
+    match std::fs::symlink_metadata(v2) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => v1.to_owned(),
+        _ => v2.to_owned(),
+    }
 }
 
 fn editor_values(config: &ProtocolConfig) -> Option<(String, String, Options)> {
@@ -35,6 +45,9 @@ fn editor_values(config: &ProtocolConfig) -> Option<(String, String, Options)> {
         LineRule::WaveRegex { pattern } => return Some((pattern.clone(), String::new(), options)),
         LineRule::WaveBinary { layout, sync } => {
             return Some((layout.clone(), sync.clone(), options));
+        }
+        LineRule::NativeFrame { framing, mapping } => {
+            return checked_values(config, framing.clone(), mapping.clone(), options);
         }
         LineRule::Delimited { delimiter, fields } => (delimiter_text(delimiter), fields),
         LineRule::Regex { pattern, fields } => (pattern.clone(), fields),
@@ -124,7 +137,7 @@ impl JanusApp {
             TransportType::Serial => "uart",
             _ => return,
         };
-        let Some((path, legacy)) = storage_paths() else {
+        let Some((path, v2, v1)) = storage_paths() else {
             protocol_operation_error(
                 self,
                 w.window_handle(),
@@ -162,6 +175,7 @@ impl JanusApp {
                         }
                         return Ok(Some(cfg));
                     }
+                    let legacy = previous_catalog(&v2, &v1);
                     if save {
                         janus_services::save_protocol_profile_with_legacy(
                             &path, &legacy, route, route, &draft?,
@@ -238,6 +252,17 @@ impl JanusApp {
 mod tests {
     use super::*;
     #[test]
+    fn native_catalog_path_prefers_previous_v2_without_rewriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let v2 = dir.path().join("v2.json");
+        let v1 = dir.path().join("v1.json");
+        std::fs::write(&v1, "{}").unwrap();
+        assert_eq!(previous_catalog(&v2, &v1), v1);
+        std::fs::write(&v2, "not json").unwrap();
+        assert_eq!(previous_catalog(&v2, &v1), v2);
+        assert_eq!(std::fs::read_to_string(&v2).unwrap(), "not json");
+    }
+    #[test]
     fn profiles_round_trip_without_changing_field_types_or_order() {
         for (id, pattern, mapping) in [
             ("line-delimited", r"\t", "2:value,1:id:text"),
@@ -251,6 +276,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_frame_editor_restores_explicit_framing_and_mapping() {
+        for (framing, mapping) in [
+            ("cobs", "msgpack;ax:x;ay:y;x>scaled:0.5:1"),
+            ("slip", "tlv-le;1/i16:temperature;2/text:label"),
+        ] {
+            let cfg = config("native-frame", framing, mapping).unwrap();
+            let (p, m, options) = editor_values(&cfg).unwrap();
+            assert_eq!((p.as_str(), m.as_str()), (framing, mapping));
+            assert_eq!(options, Options::default());
+            assert_eq!(
+                config_with_options(&cfg.id, &p, &m, &options).unwrap().line,
+                cfg.line
+            );
+        }
+    }
     #[test]
     fn mixed_log_editor_round_trips_mode_prefix_and_mapping() {
         for (id, pattern, mapping, options) in [

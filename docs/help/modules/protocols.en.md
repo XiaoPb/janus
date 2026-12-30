@@ -22,6 +22,7 @@ UDP tabs use passive message parsing: text can treat the datagram end as its fin
 | Multiple numbers or waveform labels in one line | Wave Text / Wave Regex | Multiple numeric channels for plotting |
 | Little-endian float32 values terminated by a fixed marker | JustFloat | One set of numeric channels per accepted frame |
 | Fixed-width fields with known signedness and byte order | Wave Binary | Numeric channels in record order |
+| COBS/SLIP-framed MessagePack or TLV | Native frame | Explicitly mapped numeric, text, byte and derived fields |
 | Known GH firmware or a device with generic RPC frames | GH µProtocol / GH RPC / RPC | Binary frames; the GH variants also decode known sample/control formats |
 
 Changing a parser does not change baud rate, BLE notifications, or the TCP connection role. The terminal's HEX/text display and selected character encoding do not transcode incoming bytes for the protocol parser.
@@ -61,6 +62,21 @@ Both accept UTF-8, delimit records with CR, LF or CRLF, ignore empty lines, and 
 | `x` | Skip one byte; does not allocate a channel |
 
 Example: layout `<hhHf`, sync `AA 55`, bytes `AA 55 FF FF 02 00 03 00 00 00 28 42` give `CH1=-1, CH2=2, CH3=3, CH4=42`. This is a 10-byte payload and a 12-byte record. Plots use `f64`; 64-bit integers requiring more than 53 bits of precision can round. Record the raw bytes if those exact bits matter.
+
+### Native frame (`native-frame`)
+
+This stream RX parser frames bytes first, then decodes one MessagePack container or TLV list per frame. It does not auto-detect protocols, encode commands, send data, or grant device access. UDP/MQTT message parsing does not currently support this format.
+
+- Set framing to `cobs` (actual `00` delimiter) or `slip` (`C0` delimiter; `DB DC` and `DB DD` escape `C0` and `DB` respectively). Empty separators are ignored. Maximum encoded frame size is 4096 bytes including the delimiter. Invalid, oversized or unfinished frames yield no sample; after an error, decoding resumes at the next boundary and clears difference history.
+- Explicit flat string-key MessagePack mapping: `msgpack;ax:x;ay:y;s/text:state;d/bin:raw`. Array mappings declare consecutive indices from zero, e.g. `msgpack;[0]:x;[1]/text:label`. Finite float32/64 and integers exactly representable as float64 are accepted; inexact integers such as 9007199254740993, NaN and infinity reject the whole frame. Nil or omitted mapped fields produce no value, never zero. Unknown/duplicate keys, nested values, type mismatch and trailing bytes reject the frame. UTF-8 text is retained; binary fields become uppercase HEX text.
+- TLV: `tlv-le;1/i16:x;2/f32:y` or `tlv-be;1/i16:x;2/f32:y`. Each item has a one-byte tag, one-byte length and payload. Types: `i8/i16/i32/i64`, `u8/u16/u32/u64`, `f32/f64`, `text`, `bin`. Unknown or duplicated tags, invalid fixed lengths, invalid UTF-8 or inexact numeric values reject the complete frame.
+- Declare all raw fields before derivatives. Append `x>scaled:0.5:1;x>dx:1:0:diff`. The first computes `x×0.5+1`; the latter subtracts successive valid transformed values from the same binding. Initial, missing or invalid records and binding resets break the difference chain; nonfinite derived values are omitted. No derivative chaining, arbitrary script execution or implicit endian inference. Up to 32 source and derived fields combined; the mapping is limited to 4096 bytes.
+- Four HEX previews:
+  - COBS + `msgpack;ax:x;ay:y`, `0A 82 A2 61 78 01 A2 61 79 02 00` → `x=1,y=2`.
+  - SLIP + `tlv-le;1/i16:temp`, `01 02 F6 FF C0` → `temp=-10`.
+  - SLIP + `tlv-be;1/i16:temp`, `01 02 FF F6 C0` → `temp=-10`.
+  - SLIP + `msgpack;[0]:x;[1]/text:label`, `92 2A A2 4F 4B C0` → `x=42,label=OK`.
+- CSV retains the existing long-format `TimeMs,Field,Value,Text` and writes only decoded fields. Raw recordings are unchanged. Profiles are saved in the separate newer catalog without overwriting legacy catalogs.
 
 ## GH and generic RPC
 
