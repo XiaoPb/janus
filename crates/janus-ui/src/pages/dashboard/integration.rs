@@ -817,6 +817,8 @@ fn new_dashboard_cards_retain_exact_disconnect_snapshot_and_portable_layout(
                 Kind::Radar,
                 Kind::LedPanel,
                 Kind::Waterfall,
+                Kind::GpsTrack,
+                Kind::Trajectory3d,
             ];
             let mut waterfall = 0;
             for kind in kinds {
@@ -837,6 +839,21 @@ fn new_dashboard_cards_retain_exact_disconnect_snapshot_and_portable_layout(
                     }
                     assert_eq!(widget.series.len(), 4);
                 }
+                if matches!(kind, Kind::GpsTrack | Kind::Trajectory3d) {
+                    let (n, unit) = if kind == Kind::GpsTrack {
+                        (2, "deg")
+                    } else {
+                        (3, "m")
+                    };
+                    widget.series[0].unit = unit.into();
+                    for i in 2..=n {
+                        card.source = fields::Source::Signal(format!("CH{i}"));
+                        let mut line = Line::new(1, &card);
+                        line.unit = unit.into();
+                        assert!(widget.accepts_line(&line));
+                        widget.push_line(line);
+                    }
+                }
                 if kind == Kind::Waterfall {
                     widget.spectrum = Some(widgets::SpectrumSettings {
                         rate_hz: "32".into(),
@@ -850,7 +867,7 @@ fn new_dashboard_cards_retain_exact_disconnect_snapshot_and_portable_layout(
             board.append_terminal(1, raw_slot);
             board.compact_layout();
             assert!(board.valid());
-            assert_eq!(board.widgets.len(), 8);
+            assert_eq!(board.widgets.len(), 10);
             let serialized = serde_json::to_vec(&board).unwrap();
             assert!(
                 !serialized

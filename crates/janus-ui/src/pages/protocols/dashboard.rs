@@ -94,6 +94,8 @@ pub(crate) enum Kind {
     Radar,
     Sparkline,
     Terminal,
+    GpsTrack,
+    Trajectory3d,
 }
 impl Kind {
     // Legacy one-field board kinds only.
@@ -115,6 +117,8 @@ impl Kind {
                 | Self::Radar
                 | Self::Sparkline
                 | Self::Terminal
+                | Self::GpsTrack
+                | Self::Trajectory3d
         )
     }
 }
@@ -160,6 +164,8 @@ impl Card {
             | Kind::Waterfall
             | Kind::Radar
             | Kind::Sparkline
+            | Kind::GpsTrack
+            | Kind::Trajectory3d
             | Kind::Terminal => Kind::Latest,
         }
     }
@@ -769,6 +775,8 @@ pub(crate) fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language
         | Kind::Waterfall
         | Kind::Radar
         | Kind::Sparkline
+        | Kind::GpsTrack
+        | Kind::Trajectory3d
         | Kind::Terminal => body.child(plain("—")),
         Kind::Heatmap => heatmap_view(card, feed, t, language),
         Kind::Latest => body.child(plain(display(points.last().and_then(|p| p.value))).text_base()),
@@ -1278,6 +1286,8 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 | Kind::Waterfall
                 | Kind::Radar
                 | Kind::Sparkline
+                | Kind::GpsTrack
+                | Kind::Trajectory3d
                 | Kind::Terminal => w("最新值", "Latest"),
             };
             let mut tools = row().flex_wrap();

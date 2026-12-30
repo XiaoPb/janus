@@ -18,7 +18,12 @@ impl Widget {
             Kind::Bits | Kind::Stats | Kind::Trend => 5,
             Kind::Heatmap | Kind::Xy | Kind::Spectrum | Kind::Compass => 6,
             Kind::NumberRows => 4 + self.series.len().saturating_sub(1) as u32,
-            Kind::Orientation3 | Kind::Motion6 | Kind::Radar | Kind::Waterfall => 8,
+            Kind::Orientation3
+            | Kind::Motion6
+            | Kind::Radar
+            | Kind::Waterfall
+            | Kind::GpsTrack
+            | Kind::Trajectory3d => 8,
             Kind::FixedGauge | Kind::Sparkline | Kind::Histogram | Kind::Bar | Kind::Terminal => 6,
             Kind::LedPanel => 4 + (self.series.len() as u32).div_ceil(4),
         }

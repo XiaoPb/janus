@@ -190,6 +190,12 @@ fn tile<'a>(
         Workspace::panel_title(p, en).into()
     } else if let Some(slot) = c.terminal_slot {
         format!("S{} · {}", slot, word(en, "只读终端", "Read-only terminal"))
+    } else if matches!(c.kind, Kind::GpsTrack | Kind::Trajectory3d) {
+        format!(
+            "S{} · {}",
+            c.series[0].slot,
+            widgets::kind_label(c.kind, en)
+        )
     } else if c.kind == Kind::Xy {
         format!(
             "S{} · {}",

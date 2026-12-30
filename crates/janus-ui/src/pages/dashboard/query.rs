@@ -159,6 +159,8 @@ impl<'a> Query<'a> {
                 | Kind::Bar
                 | Kind::Radar
                 | Kind::LedPanel
+                | Kind::GpsTrack
+                | Kind::Trajectory3d
         ) {
             let anchor = c.series.iter().find_map(|line| self.field(line, c.kind));
             let source = anchor.as_ref().map(|(feed, card)| (*feed, card));

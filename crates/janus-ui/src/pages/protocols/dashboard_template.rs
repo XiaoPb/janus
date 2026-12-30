@@ -130,6 +130,8 @@ fn legacy_board_rejects_new_independent_widgets() {
         Kind::Radar,
         Kind::Sparkline,
         Kind::Terminal,
+        Kind::GpsTrack,
+        Kind::Trajectory3d,
     ] {
         let card = Card {
             group: Group::Generic,

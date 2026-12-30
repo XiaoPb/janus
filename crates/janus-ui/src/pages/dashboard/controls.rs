@@ -437,6 +437,8 @@ pub(super) fn sources_panel(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                 | Kind::Bar
                 | Kind::Radar
                 | Kind::LedPanel
+                | Kind::GpsTrack
+                | Kind::Trajectory3d
         )
     });
     let add = |append: bool| {
@@ -821,6 +823,8 @@ fn kind(k: Kind, en: bool) -> &'static str {
         Kind::Radar => w("雷达图", "Radar"),
         Kind::Sparkline => w("趋势数字", "Trend value"),
         Kind::Terminal => w("只读终端", "Read-only terminal"),
+        Kind::GpsTrack => w("离线定位轨迹", "Offline GPS track"),
+        Kind::Trajectory3d => w("三维轨迹", "3D trajectory"),
     }
 }
 pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
@@ -1314,6 +1318,8 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                 | Kind::Bar
                 | Kind::Radar
                 | Kind::LedPanel
+                | Kind::GpsTrack
+                | Kind::Trajectory3d
         )
     {
         panel = panel
@@ -1330,8 +1336,18 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                 | Kind::Bar
                 | Kind::Radar
                 | Kind::LedPanel
+                | Kind::GpsTrack
+                | Kind::Trajectory3d
         )
     {
+        if c.kind == Kind::GpsTrack {
+            panel = panel.child(say(
+                "按纬度、经度顺序添加；单位明确设为 deg（度），不加载在线地图。",
+                "Add latitude, longitude in order; set both units to deg (degrees). No online map.",
+            ));
+        } else if c.kind == Kind::Trajectory3d {
+            panel = panel.child(say("按 X/Y/Z 顺序添加同一帧位置字段；单位相同或全部留空，不从加速度推算位移。", "Add same-record X/Y/Z position fields; use the same unit or leave all blank. No acceleration-derived position."));
+        }
         for (i, line) in c.series.iter().enumerate() {
             panel =
                 panel
@@ -1341,6 +1357,18 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                             .child(div().flex_1().min_w_0().truncate().child(
                                 if c.kind == Kind::Xy {
                                     format!("{} · {}", if i == 0 { "X" } else { "Y" }, line.label())
+                                } else if c.kind == Kind::GpsTrack {
+                                    format!(
+                                        "{} · {}",
+                                        if i == 0 {
+                                            say("纬度", "Latitude")
+                                        } else {
+                                            say("经度", "Longitude")
+                                        },
+                                        line.label()
+                                    )
+                                } else if c.kind == Kind::Trajectory3d {
+                                    format!("{} · {}", ["X", "Y", "Z"][i], line.label())
                                 } else if c.kind == Kind::Orientation3 {
                                     let axes = if c
                                         .series
@@ -1375,8 +1403,13 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                                 .accessibility_label(say("删除", "Delete"))
                                 .disabled(
                                     c.series.len() <= 1
-                                        || (matches!(c.kind, Kind::Orientation3 | Kind::Motion6)
-                                            && i + 1 != c.series.len()),
+                                        || (matches!(
+                                            c.kind,
+                                            Kind::Orientation3
+                                                | Kind::Motion6
+                                                | Kind::GpsTrack
+                                                | Kind::Trajectory3d
+                                        ) && i + 1 != c.series.len()),
                                 ),
                             ),
                     )

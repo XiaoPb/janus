@@ -18,6 +18,7 @@ mod spectrum;
 pub(super) use spectrum::{Cache as SpectrumCache, Settings as SpectrumSettings};
 mod bar;
 mod fixed_gauge;
+mod gps_track;
 mod histogram;
 mod led_panel;
 mod radar;
@@ -25,6 +26,7 @@ mod sparkline;
 mod stats;
 mod table;
 mod terminal;
+mod trajectory3d;
 mod waterfall;
 pub(super) use fixed_gauge::Settings as FixedGaugeSettings;
 pub(super) use histogram::Settings as HistogramSettings;
@@ -200,9 +202,22 @@ pub(super) fn multiview(
         .collect::<Vec<_>>();
     let rows = source
         .filter(|(feed, card)| current(feed, card))
-        .map(|(feed, card)| feed.recent_samples(card.group, &keys, 1))
+        .map(|(feed, card)| {
+            let limit = if matches!(widget.kind, Kind::GpsTrack | Kind::Trajectory3d) {
+                128
+            } else {
+                1
+            };
+            feed.recent_samples(card.group, &keys, limit)
+        })
         .unwrap_or_default();
     let latest = rows.last();
+    if widget.kind == Kind::GpsTrack {
+        return gps_track::render(&rows, widget, t, en, width, height);
+    }
+    if widget.kind == Kind::Trajectory3d {
+        return trajectory3d::render(&rows, widget, t, en, width, height);
+    }
     if widget.kind == Kind::NumberRows {
         return number_rows::render(latest, widget, &widget.number_labels, t, en, width, height);
     }
@@ -266,6 +281,8 @@ pub(super) fn kind_label(kind: Kind, en: bool) -> &'static str {
         Kind::Radar => word(en, "雷达图", "Radar"),
         Kind::Sparkline => word(en, "趋势数字", "Trend value"),
         Kind::Terminal => word(en, "只读终端", "Read-only terminal"),
+        Kind::GpsTrack => word(en, "离线定位轨迹", "Offline GPS track"),
+        Kind::Trajectory3d => word(en, "三维轨迹", "3D trajectory"),
     }
 }
 

@@ -103,6 +103,8 @@ impl Line {
                 Kind::Waterfall,
                 Kind::Radar,
                 Kind::Sparkline,
+                Kind::GpsTrack,
+                Kind::Trajectory3d,
             ]);
         }
         kinds
@@ -203,8 +205,8 @@ impl Widget {
     pub fn supports_series(kind: Kind, series: &[Line]) -> bool {
         let max = match kind {
             Kind::Trend | Kind::Table | Kind::NumberRows => 4,
-            Kind::Xy => 2,
-            Kind::Orientation3 => 3,
+            Kind::Xy | Kind::GpsTrack => 2,
+            Kind::Orientation3 | Kind::Trajectory3d => 3,
             Kind::Motion6 => 6,
             Kind::Bar | Kind::Radar => 8,
             Kind::LedPanel => 16,
@@ -218,6 +220,8 @@ impl Widget {
                         kind,
                         Kind::Table
                             | Kind::Xy
+                            | Kind::GpsTrack
+                            | Kind::Trajectory3d
                             | Kind::NumberRows
                             | Kind::Orientation3
                             | Kind::Motion6
@@ -234,6 +238,8 @@ impl Widget {
                 Kind::Trend
                     | Kind::Table
                     | Kind::Xy
+                    | Kind::GpsTrack
+                    | Kind::Trajectory3d
                     | Kind::NumberRows
                     | Kind::Orientation3
                     | Kind::Motion6
@@ -261,6 +267,8 @@ impl Widget {
             Kind::Table
             | Kind::Heatmap
             | Kind::Xy
+            | Kind::GpsTrack
+            | Kind::Trajectory3d
             | Kind::Spectrum
             | Kind::Orientation3
             | Kind::Motion6
@@ -761,6 +769,56 @@ mod tests {
             ]
         ));
         assert!(!Widget::supports_series(Kind::Xy, &[x.clone(), y, x]));
+    }
+    #[test]
+    fn position_widgets_require_ordered_same_record_numeric_fields_and_roundtrip() {
+        let mut board = Board::default();
+        for id in [1, 2] {
+            board.slots.push(Slot {
+                id,
+                protocol: "justfloat".into(),
+                protocol_version: Some(1),
+                label: format!("Source {id}"),
+                max_age_ms: None,
+            });
+        }
+        for (kind, n, unit) in [(Kind::GpsTrack, 2, "deg"), (Kind::Trajectory3d, 3, "m")] {
+            let mut card = Card {
+                group: Group::Generic,
+                source: Source::Signal("CH1".into()),
+                kind,
+                span: 12,
+            };
+            let id = board.append(1, 1, &card);
+            let w = board.widget(id).unwrap();
+            w.series[0].unit = unit.into();
+            for i in 2..=n {
+                card.source = Source::Signal(format!("CH{i}"));
+                let mut line = Line::new(1, &card);
+                line.unit = unit.into();
+                assert!(w.accepts_line(&line));
+                assert!(!w.accepts_line(&Line {
+                    slot: 2,
+                    ..line.clone()
+                }));
+                assert!(!w.accepts_line(&Line {
+                    group: Channel::Rpc(None),
+                    ..line.clone()
+                }));
+                assert!(!w.accepts_line(&Line {
+                    field: Source::Text("state".into()),
+                    ..line.clone()
+                }));
+                w.push_line(line);
+            }
+            card.source = Source::Signal("extra".into());
+            assert!(!w.accepts_line(&Line::new(1, &card)));
+        }
+        assert!(board.valid());
+        let encoded = serde_json::to_vec(&board).unwrap();
+        let restored: Board = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored, board);
+        assert!(restored.valid());
     }
     #[test]
     fn spectrum_portable_options_require_positive_rate_and_numeric_field() {
