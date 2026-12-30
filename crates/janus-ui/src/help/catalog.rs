@@ -24,6 +24,8 @@ fn source(path: &str) -> Option<&'static str> {
         "help/modules/automation.md",
         "help/modules/ble.en.md",
         "help/modules/ble.md",
+        "help/modules/dashboard.en.md",
+        "help/modules/dashboard.md",
         "help/modules/factory.en.md",
         "help/modules/factory.md",
         "help/modules/mcp-tools.en.md",
@@ -101,6 +103,14 @@ fn image_asset(id: &str) -> Option<&'static ImageAsset> {
         ("automation-log", 1027., 721.),
         ("automation-reply", 1027., 721.),
         ("ble", 1027., 721.),
+        ("dashboard-source", 1026., 721.),
+        ("dashboard-component", 1026., 721.),
+        ("dashboard-layout", 1026., 721.),
+        ("dashboard-invalid-held", 1026., 721.),
+        ("dashboard-invalid-partial", 1026., 721.),
+        ("native-frame-cobs", 1026., 721.),
+        ("native-frame-missing", 1026., 721.),
+        ("native-frame-slip", 1026., 721.),
         ("factory", 1027., 721.),
         ("help-reader", 1027., 673.),
         ("lua", 1027., 721.),
@@ -554,7 +564,7 @@ mod tests {
     #[test]
     fn bilingual_help_catalog_registers_compile_time_sources() {
         let c = catalog().unwrap();
-        assert_eq!(c.pages().count(), 20);
+        assert_eq!(c.pages().count(), 21);
         for p in c.pages().filter(|p| p.id != "home") {
             // References and RTT omit duplicated screenshots.
             assert_eq!(
@@ -583,6 +593,7 @@ mod tests {
             ("RFC 2217", "rfc2217.guide"),
             ("RTT", "rtt.guide"),
             ("绘图与 CSV", "plot.guide"),
+            ("在线仪表盘", "dashboard.guide"),
         ] {
             assert_eq!(c.results(query, false)[0].page, page);
         }

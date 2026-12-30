@@ -63,7 +63,7 @@ Both accept UTF-8, delimit records with CR, LF or CRLF, ignore empty lines, and 
 
 Example: layout `<hhHf`, sync `AA 55`, bytes `AA 55 FF FF 02 00 03 00 00 00 28 42` give `CH1=-1, CH2=2, CH3=3, CH4=42`. This is a 10-byte payload and a 12-byte record. Plots use `f64`; 64-bit integers requiring more than 53 bits of precision can round. Record the raw bytes if those exact bits matter.
 
-### Native frame (`native-frame`)
+## Native frame
 
 This stream RX parser frames bytes first, then decodes one MessagePack container or TLV list per frame. It does not auto-detect protocols, encode commands, send data, or grant device access. UDP/MQTT message parsing does not currently support this format.
 
@@ -77,6 +77,23 @@ This stream RX parser frames bytes first, then decodes one MessagePack container
   - SLIP + `tlv-be;1/i16:temp`, `01 02 FF F6 C0` → `temp=-10`.
   - SLIP + `msgpack;[0]:x;[1]/text:label`, `92 2A A2 4F 4B C0` → `x=42,label=OK`.
 - CSV retains the existing long-format `TimeMs,Field,Value,Text` and writes only decoded fields. Raw recordings are unchanged. Profiles are saved in the separate newer catalog without overwriting legacy catalogs.
+
+
+For a reproducible live check, use COBS with `msgpack;ax:x;ay:y;x>scaled:0.5:1;x>dx:1:0:diff;y>dy:1:0:diff`, or SLIP with `tlv-be;1/u16:x;2/i16:y;x>scaled:0.5:1;x>dx:1:0:diff;y>dy:1:0:diff`. The screenshots use synthetic TCP loopback data, not a hardware measurement. Apply the rule before binding the source in the [online dashboard](dashboard.en.md).
+
+![COBS complete-frame decoding and derivatives](../images/native-frame-cobs.jpg)
+
+*An incomplete transport chunk creates no record. After the COBS `00` delimiter arrives, the complete record gives `x=192,y=4,scaled=97,dx=190,dy=-1`.*
+
+![Native frame missing fields and difference state](../images/native-frame-missing.jpg)
+
+*The following MessagePack record has nil x: x, scaled and dx are absent, while y=8 and dy=4 remain valid.*
+
+![SLIP complete frame after escaping](../images/native-frame-slip.jpg)
+
+*SLIP plus big-endian TLV restores escaped `DB DC` to payload `C0`, including when TCP splits the escape pair.*
+
+Native frame is currently a receive parser in the application protocol workspace. MCP `protocol_catalog`/`protocol_bind` does not provide its binding contract and cannot directly bind it. Lua private decoding is distinct from a live-device protocol binding.
 
 ## GH and generic RPC
 
@@ -252,6 +269,15 @@ Each protocol has four typical inputs below. Text rows omit line endings; append
 | Sync header and mixed fields | `AA 55 FF FF 02 00 03 00 00 00 28 42` | Header `AA 55`, layout `<hhHf` → `-1, 2, 3, 42`. |
 | Mixed byte order and a skipped byte | `00 AA AA 55 FF FE 00 01 02 00 00 00 80 3F` | Header `AA 55`, layout `>2h<xBf` → `-2, 1, 0, 1`; skips leading noise. |
 | Repeated big-endian fields | `00 01 01 00` | No header, layout `>2H` → `CH1=1`, `CH2=256`. |
+
+### Native frame (`native-frame`)
+
+| Data type | Input (HEX) | Configuration and decoded result |
+| --- | --- | --- |
+| COBS + MessagePack string-key map | `0A 82 A2 61 78 01 A2 61 79 02 00` | `msgpack;ax:x;ay:y` → x=1,y=2. |
+| SLIP + little-endian TLV | `01 02 F6 FF C0` | `tlv-le;1/i16:temp` → temp=-10. |
+| SLIP + big-endian TLV | `01 02 FF F6 C0` | `tlv-be;1/i16:temp` → temp=-10. |
+| SLIP + MessagePack array with text | `92 2A A2 4F 4B C0` | `msgpack;[0]:x;[1]/text:label` → x=42, label=OK. |
 
 ### GH µProtocol (GH3220) (`gh-uprotocol`)
 

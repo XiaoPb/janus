@@ -341,6 +341,31 @@ The standalone peer checks changing output for all eight modes: `plain`, `delimi
 | `gh-rpc` | `test_ghrpc_fragmented_version_and_wrong_checksum` | `test_protocol_server.py` | Test peer |
 | Automation peer (not a decoder) | `test_serial_style_fragmented_reads` | `test_protocol_server.py` | Test peer |
 
+
+
+### Native frame stream fixtures
+
+These are synthetic TCP loopback phases; use the mapping documented in [Device protocols and recording](protocols.en.md#native-frame). Each phase is sent once, in order, preserving the binding state. The header-only segment does not publish a row; malformed clears the diff state.
+
+| Protocol | Framing | Phase | Input HEX | Expected |
+| --- | --- | --- | --- | --- |
+| `native-frame` | COBS | seed | `0A 82 A2 61 78 02 A2 61 79 05 00` | x=2, y=5, scaled=2 |
+| `native-frame` | COBS | split_head | `0B 82 A2 61 78 CC` | No record |
+| `native-frame` | COBS | split_tail | `C0 A2 61 79 04 00` | x=192, y=4, scaled=97, dx=190, dy=-1 |
+| `native-frame` | COBS | missing | `0A 82 A2 61 78 C0 A2 61 79 08 00` | y=8, dy=4 |
+| `native-frame` | COBS | recover_missing | `0A 82 A2 61 78 02 A2 61 79 05 00` | x=2, y=5, scaled=2, dy=-3 |
+| `native-frame` | COBS | malformed | `05 01 00` | InvalidFrame |
+| `native-frame` | COBS | recover_error | `0A 82 A2 61 78 08 A2 61 79 09 00` | x=8, y=9, scaled=5 |
+| `native-frame` | COBS | advance | `0A 82 A2 61 78 0C A2 61 79 0B 00` | x=12, y=11, scaled=7, dx=4, dy=2 |
+| `native-frame` | SLIP | seed | `01 02 00 02 02 02 00 05 C0` | x=2, y=5, scaled=2 |
+| `native-frame` | SLIP | split_head | `01 02 00 DB` | No record |
+| `native-frame` | SLIP | split_tail | `DC 02 02 00 04 C0` | x=192, y=4, scaled=97, dx=190, dy=-1 |
+| `native-frame` | SLIP | missing | `02 02 00 08 C0` | y=8, dy=4 |
+| `native-frame` | SLIP | recover_missing | `01 02 00 02 02 02 00 05 C0` | x=2, y=5, scaled=2, dy=-3 |
+| `native-frame` | SLIP | malformed | `01 02 DB 01 C0` | InvalidFrame |
+| `native-frame` | SLIP | recover_error | `01 02 00 08 02 02 00 09 C0` | x=8, y=9, scaled=5 |
+| `native-frame` | SLIP | advance | `01 02 00 0C 02 02 00 0B C0` | x=12, y=11, scaled=7, dx=4, dy=2 |
+
 ## Modbus read-only transaction cases
 
 The following 27 additional cases are active client transactions, not passive parsers. The actual source functions contain all parameter combinations. Virtual COM testing is opt-in; neither it nor the software UART fixture measures physical RS485 timing. Offscreen UI rendering uses a real local TCP peer, not native desktop interaction.

@@ -58,9 +58,10 @@ On first opening, RTT enumerates USB probes without automatically connecting to 
 
 | Module | Core capabilities | Supported scope |
 | --- | --- | --- |
-| [Device protocols](../help/modules/protocols.en.md) | Protocol binding, rule preview, decoding, commands and CSV recording | Text, delimiter, regex, JSON, Wave Text / Regex, JustFloat, Wave Binary, GH µProtocol / GH RPC / RPC |
+| [Device protocols](../help/modules/protocols.en.md) | Protocol binding, rule preview, decoding, commands and CSV recording | Text, delimiter, regex, JSON, Wave Text / Regex, JustFloat, Wave Binary, Native Frame (COBS / SLIP + MessagePack / TLV), GH µProtocol / GH RPC / RPC |
 | [Modbus](../help/modules/protocols.en.md) | RTU / TCP master, register and coil reads/writes, TCP simulator | Read FC01–04, write FC05/06/15/16; local simulator, device writes require confirmation |
 | [Waveforms and CSV](../help/modules/plot.en.md) | Live multi-chart plots, large offline CSVs, zoom, cursor readout, statistics and export | Offline CSV uses UTF-8; up to four traces per chart, linked X axes, per-trace offsets and background indexing |
+| [Online dashboard](../help/modules/dashboard.en.md) | Multi-source live monitoring; numeric/status cards, trends, spectrum, orientation, offline tracks and read-only terminal | 24-column sections, per-widget invalid-value rules, layout template import/export; no device commands |
 | [Recording and replay](../help/modules/tools.en.md#recording-and-replay) | Record device traffic, offline replay, pause, step and export | JCAP and legacy DAT/LOG recording; offline JCAP or DAT/IDX replay never sends data to hardware |
 | [Automation](../help/modules/automation.en.md) | Command library, periodic sends, sequences and auto-reply | Explicit device and I/O routes, response matching and job controls |
 | [Lua scripting](../guides/lua/en/README.md) | Multi-device coordination, protocol calls, custom automation | Separate Lua Worker included by default in official release packages; scoped run permissions |

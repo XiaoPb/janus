@@ -63,7 +63,7 @@ UDP 设备 TAB 使用被动报文解析：文本可利用数据报结束作为�
 
 例：布局 `<hhHf`、同步头 `AA 55`，接收 `AA 55 FF FF 02 00 03 00 00 00 28 42` 得 `CH1=-1, CH2=2, CH3=3, CH4=42`。此例数据 10 字节，整帧 12 字节。绘图统一转成 `f64`；超出 53 位有效精度的 64 位整数可能舍入，需逐位保真请另存原始字节。
 
-### 原生帧（`native-frame`）
+## 原生帧
 
 此解析器面向流式 RX：先分帧再按映射解码，一帧仅承载一份 MessagePack 容器或 TLV 列表。不自动探测协议，不提供指令编码、发送或设备访问能力。UDP/MQTT 报文协议暂不支持该格式。
 
@@ -77,6 +77,23 @@ UDP 设备 TAB 使用被动报文解析：文本可利用数据报结束作为�
   - SLIP + `tlv-be;1/i16:temp`，`01 02 FF F6 C0` → `temp=-10`。
   - SLIP + `msgpack;[0]:x;[1]/text:label`，`92 2A A2 4F 4B C0` → `x=42,label=OK`。
 - CSV 保持现有长表格式 `TimeMs,Field,Value,Text`，只记录实际解析到的字段；原始收发记录不被更改。协议规则会按独立新版配置保存，不覆盖旧版配置文件。
+
+
+实际在线验证可使用映射 `msgpack;ax:x;ay:y;x>scaled:0.5:1;x>dx:1:0:diff;y>dy:1:0:diff`（COBS），或 `tlv-be;1/u16:x;2/i16:y;x>scaled:0.5:1;x>dx:1:0:diff;y>dy:1:0:diff`（SLIP）。下列截图为 TCP 回环合成数据，不是物理设备测量。先应用规则再进入[在线仪表盘](dashboard.md)绑定来源。
+
+![COBS 完整帧解析与派生值](../images/native-frame-cobs.jpg)
+
+*分包前半段不产生记录；补齐 `COBS` 尾标 `00` 后，完整记录解析为 `x=192,y=4,scaled=97,dx=190,dy=-1`。*
+
+![原生帧缺失值与差分状态](../images/native-frame-missing.jpg)
+
+*下一条 MessagePack 记录的 x 为 nil：x、scaled、dx 缺失，y=8 和 dy=4 仍可用。*
+
+![SLIP 转义后完整帧](../images/native-frame-slip.jpg)
+
+*SLIP + 大端 TLV 的 `DB DC` 恢复为载荷中的 `C0`；即使 TCP 在转义对中间分包也能解析完整记录。*
+
+原生帧目前是应用设备协议页面上的接收解析器；MCP 的 `protocol_catalog`/`protocol_bind` 尚未提供其绑定规则，不能通过 MCP 直接绑定。Lua 私有解码器与在线设备的协议绑定是不同能力。
 
 ## GH 与通用 RPC
 
@@ -252,6 +269,15 @@ TimeMs,Field,Value,Text
 | 同步头、混合字段 | `AA 55 FF FF 02 00 03 00 00 00 28 42` | 头 `AA 55`、布局 `<hhHf` → `-1, 2, 3, 42`。 |
 | 同帧切换字节序、跳过字节 | `00 AA AA 55 FF FE 00 01 02 00 00 00 80 3F` | 头 `AA 55`、布局 `>2h<xBf` → `-2, 1, 0, 1`，忽略头前噪声。 |
 | 大端重复字段 | `00 01 01 00` | 无头、布局 `>2H` → `CH1=1`、`CH2=256`。 |
+
+### 原生帧 (`native-frame`)
+
+| 数据类型 | 输入（HEX） | 配置与解析结果 |
+| --- | --- | --- |
+| COBS + MessagePack 字符串键 | `0A 82 A2 61 78 01 A2 61 79 02 00` | `msgpack;ax:x;ay:y` → x=1,y=2。 |
+| SLIP + 小端 TLV | `01 02 F6 FF C0` | `tlv-le;1/i16:temp` → temp=-10。 |
+| SLIP + 大端 TLV | `01 02 FF F6 C0` | `tlv-be;1/i16:temp` → temp=-10。 |
+| SLIP + MessagePack 数组，文本字段 | `92 2A A2 4F 4B C0` | `msgpack;[0]:x;[1]/text:label` → x=42、label=OK。 |
 
 ### GH µProtocol（GH3220） (`gh-uprotocol`)
 

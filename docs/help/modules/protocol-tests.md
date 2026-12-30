@@ -341,6 +341,31 @@
 | `gh-rpc` | `test_ghrpc_fragmented_version_and_wrong_checksum` | `test_protocol_server.py` | 独立测试端 |
 | 自动化测试端（非解析协议） | `test_serial_style_fragmented_reads` | `test_protocol_server.py` | 独立测试端 |
 
+
+
+### 原生帧流式测试样本
+
+以下为合成 TCP 回环测试各阶段；配置见[设备协议与记录](protocols.md#native-frame)。各阶段按顺序仅发送一次以保留绑定状态。分包前半段不产出记录；错误帧清空差分状态。
+
+| 协议 | 分帧 | 阶段 | 输入 HEX | 预期 |
+| --- | --- | --- | --- | --- |
+| `native-frame` | COBS | seed | `0A 82 A2 61 78 02 A2 61 79 05 00` | x=2, y=5, scaled=2 |
+| `native-frame` | COBS | split_head | `0B 82 A2 61 78 CC` | 无记录 |
+| `native-frame` | COBS | split_tail | `C0 A2 61 79 04 00` | x=192, y=4, scaled=97, dx=190, dy=-1 |
+| `native-frame` | COBS | missing | `0A 82 A2 61 78 C0 A2 61 79 08 00` | y=8, dy=4 |
+| `native-frame` | COBS | recover_missing | `0A 82 A2 61 78 02 A2 61 79 05 00` | x=2, y=5, scaled=2, dy=-3 |
+| `native-frame` | COBS | malformed | `05 01 00` | InvalidFrame |
+| `native-frame` | COBS | recover_error | `0A 82 A2 61 78 08 A2 61 79 09 00` | x=8, y=9, scaled=5 |
+| `native-frame` | COBS | advance | `0A 82 A2 61 78 0C A2 61 79 0B 00` | x=12, y=11, scaled=7, dx=4, dy=2 |
+| `native-frame` | SLIP | seed | `01 02 00 02 02 02 00 05 C0` | x=2, y=5, scaled=2 |
+| `native-frame` | SLIP | split_head | `01 02 00 DB` | 无记录 |
+| `native-frame` | SLIP | split_tail | `DC 02 02 00 04 C0` | x=192, y=4, scaled=97, dx=190, dy=-1 |
+| `native-frame` | SLIP | missing | `02 02 00 08 C0` | y=8, dy=4 |
+| `native-frame` | SLIP | recover_missing | `01 02 00 02 02 02 00 05 C0` | x=2, y=5, scaled=2, dy=-3 |
+| `native-frame` | SLIP | malformed | `01 02 DB 01 C0` | InvalidFrame |
+| `native-frame` | SLIP | recover_error | `01 02 00 08 02 02 00 09 C0` | x=8, y=9, scaled=5 |
+| `native-frame` | SLIP | advance | `01 02 00 0C 02 02 00 0B C0` | x=12, y=11, scaled=7, dx=4, dy=2 |
+
 ## Modbus 只读事务测试
 
 下列新增 27 项属于主动只读事务，不是被动解析器。各源码测试函数包含全部参数组合。虚拟串口用例必须单独启用，不代表物理 RS485 时序验证；软件串口同样不代表物理层认证。离屏界面使用实际本机 TCP 对端，不是桌面鼠标操作。

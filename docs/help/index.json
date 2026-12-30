@@ -431,6 +431,13 @@
               }
             },
             {
+              "id": "native-frame",
+              "headings": {
+                "zh-CN": "原生帧",
+                "en": "Native frame"
+              }
+            },
+            {
               "id": "gh-and-generic-rpc",
               "headings": {
                 "zh-CN": "GH 与通用 RPC",
@@ -446,11 +453,17 @@
             },
             {
               "id": "modbus-write",
-              "headings": {"zh-CN": "Modbus RTU / TCP 确认写主站", "en": "Modbus RTU / TCP confirmed writes"}
+              "headings": {
+                "zh-CN": "Modbus RTU / TCP 确认写主站",
+                "en": "Modbus RTU / TCP confirmed writes"
+              }
             },
             {
               "id": "modbus-simulator",
-              "headings": {"zh-CN": "Modbus TCP 本机模拟从站", "en": "Local Modbus TCP simulator"}
+              "headings": {
+                "zh-CN": "Modbus TCP 本机模拟从站",
+                "en": "Local Modbus TCP simulator"
+              }
             },
             {
               "id": "plotting-and-csv-recording",
@@ -487,6 +500,27 @@
               "alt": {
                 "zh-CN": "设备协议与记录界面",
                 "en": "Device protocols and recording screen"
+              }
+            },
+            {
+              "id": "native-frame-cobs",
+              "alt": {
+                "zh-CN": "COBS 完整帧解析与派生值",
+                "en": "COBS complete-frame decoding and derivatives"
+              }
+            },
+            {
+              "id": "native-frame-missing",
+              "alt": {
+                "zh-CN": "原生帧缺失值与差分状态",
+                "en": "Native frame missing fields and difference state"
+              }
+            },
+            {
+              "id": "native-frame-slip",
+              "alt": {
+                "zh-CN": "SLIP 转义后完整帧",
+                "en": "SLIP complete frame after escaping"
               }
             }
           ]
@@ -537,7 +571,10 @@
             },
             {
               "id": "modbus-write-tests",
-              "headings": {"zh-CN": "Modbus 写主站与模拟从站测试", "en": "Modbus writes and local simulator cases"}
+              "headings": {
+                "zh-CN": "Modbus 写主站与模拟从站测试",
+                "en": "Modbus writes and local simulator cases"
+              }
             }
           ]
         },
@@ -620,6 +657,89 @@
               "alt": {
                 "zh-CN": "图表 CSV 预览",
                 "en": "Chart CSV preview"
+              }
+            }
+          ]
+        },
+        {
+          "id": "dashboard.guide",
+          "titles": {
+            "zh-CN": "在线仪表盘",
+            "en": "Online dashboard"
+          },
+          "zh-CN": "help/modules/dashboard.md",
+          "en": "help/modules/dashboard.en.md",
+          "anchors": [
+            {
+              "id": "use",
+              "headings": {
+                "zh-CN": "进入与绑定",
+                "en": "Open and bind sources"
+              }
+            },
+            {
+              "id": "layouts",
+              "headings": {
+                "zh-CN": "布局与模板",
+                "en": "Layouts and templates"
+              }
+            },
+            {
+              "id": "widgets",
+              "headings": {
+                "zh-CN": "组件与参数",
+                "en": "Widgets and parameters"
+              }
+            },
+            {
+              "id": "invalid-values",
+              "headings": {
+                "zh-CN": "无效值过滤",
+                "en": "Invalid-value filtering"
+              }
+            },
+            {
+              "id": "troubleshoot",
+              "headings": {
+                "zh-CN": "暂停、恢复与排查",
+                "en": "Pause, resume and troubleshooting"
+              }
+            }
+          ],
+          "screenshots": [
+            {
+              "id": "dashboard-source",
+              "alt": {
+                "zh-CN": "仪表盘来源选择",
+                "en": "Dashboard source selection"
+              }
+            },
+            {
+              "id": "dashboard-component",
+              "alt": {
+                "zh-CN": "仪表盘组件属性",
+                "en": "Dashboard component properties"
+              }
+            },
+            {
+              "id": "dashboard-layout",
+              "alt": {
+                "zh-CN": "仪表盘布局属性",
+                "en": "Dashboard layout properties"
+              }
+            },
+            {
+              "id": "dashboard-invalid-held",
+              "alt": {
+                "zh-CN": "无效值保持对比",
+                "en": "Invalid-value held comparison"
+              }
+            },
+            {
+              "id": "dashboard-invalid-partial",
+              "alt": {
+                "zh-CN": "深色模式区间过滤对比",
+                "en": "Dark-theme interval-filter comparison"
               }
             }
           ]
@@ -1061,7 +1181,10 @@
             },
             {
               "id": "diagnose-an-error",
-              "headings": {"zh-CN": "定位故障并提供日志", "en": "Diagnose an error"}
+              "headings": {
+                "zh-CN": "定位故障并提供日志",
+                "en": "Diagnose an error"
+              }
             },
             {
               "id": "local-mcp",

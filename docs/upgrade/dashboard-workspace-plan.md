@@ -1,6 +1,6 @@
 # Janus 在线协议仪表盘工作区设计与实施计划
 
-> 这是 2026-12-29 的设计基线，以下时态和行号均对应调研当时。后续开发以 `63a2ae2` 为起点。当前实现、与原设计的差异和实测结果见[工作区验收记录](dashboard-workspace-acceptance.md)。[扩展路线图](dashboard-expansion-roadmap.md)单列后续能力。
+> 这是 2026-12-29 的设计基线，以下时态和行号均对应调研当时。后续开发以 `63a2ae2` 为起点。当前实现、与原设计的差异和实测结果见[工作区验收记录](dashboard-invalid-native-20261230.md)。[扩展路线图](dashboard-expansion-roadmap.md)单列后续能力。
 
 **状态：待评审，未实施。** 2026-12-29，Windows 本地仓库 `E:\Code\Rust\janus`，`master`，调查基线 `ff1b3268ebb5861e5f7a7acd227bccfa736cfae4`。开始时相对 origin/master 领先 125 个提交，暂存、工作区及未跟踪文件为空，目标路径未占用。调查期间另有产测验收使用同一检出。此文独立于[旧规划](janus-gh3036-parity-dashboard-plan.md)及[产测交付矩阵](gh-factory-delivery-matrix.md)，没有变更其验收结论。
 

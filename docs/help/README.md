@@ -12,6 +12,7 @@
 | 让网络客户端操作串口参数 | [RFC 2217](modules/rfc2217.md)。普通 TCP 只传输字节，不协商串口参数。 |
 | 从收到的字节中提取数值 | [设备协议与记录](modules/protocols.md)。先对照数据类型、行结束符、分隔符或二进制字节序。 |
 | 打开文件或实时波形并做测量 | [绘图与 CSV](modules/plot.md)。本地 CSV 图和实时协议图不需要反复切换页面。 |
+| 对多个实时数据源搭建监控布局 | [在线仪表盘](modules/dashboard.md)。按字段添加卡片、配置分区、无效值过滤及布局模板。 |
 | 复用测试步骤 | [自动化](modules/automation.md) 与 [Lua 指南](../guides/lua/zh-CN/README.md) |
 | 核对设备固件或产测结果 | [固件升级](modules/ota.md)与 [GH3220 离线产测](modules/factory.md)；离线结果不代表真机通过。 |
 
@@ -35,6 +36,7 @@
 - [设备协议与记录](modules/protocols.md)
 - [协议测试用例](modules/protocol-tests.md)
 - [绘图与 CSV](modules/plot.md)
+- [在线仪表盘](modules/dashboard.md)
 
 ## 自动化
 

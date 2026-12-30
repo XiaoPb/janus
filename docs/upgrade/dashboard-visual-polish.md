@@ -1,6 +1,6 @@
 # Janus 独立在线仪表盘：Serial Studio 设计参考与视觉增强实施补充
 
-> 本文保留视觉改良前的评审结论。组件拆分见[渲染交接](dashboard-widget-rendering-handoff.md)，后续接收与验证结果见[验收记录](dashboard-workspace-acceptance.md)。
+> 本文保留视觉改良前的评审结论。组件拆分见[渲染交接](dashboard-widget-rendering-handoff.md)，后续接收与验证结果见[验收记录](dashboard-invalid-native-20261230.md)。
 
 日期：2026-12-30。适用当前 `master@63a2ae2` 上尚未完成的独立仪表盘实现。此文是原 [仪表盘工作区计划](dashboard-workspace-plan.md) 的补充，不取代原功能、安全、保存及 30 分钟性能验收要求。现有正常 Release 已完成三路实际本地 TCP + 17 卡片本机 UI 基础测试；以下为后续视觉与交互优化计划，未实际实现的项不得标为已完成。
 

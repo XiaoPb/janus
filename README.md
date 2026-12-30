@@ -58,9 +58,10 @@ RTT 首次打开自动枚举 USB 探针，不自动连接目标。原厂模式�
 
 | 模块 | 核心功能 | 支持范围 |
 | --- | --- | --- |
-| [设备协议](docs/help/modules/protocols.md) | 协议绑定、规则预览、数据解析、命令与 CSV 录制 | 文本、分隔符、正则、JSON、Wave Text / Regex、JustFloat、Wave Binary、GH µProtocol / GH RPC / RPC |
+| [设备协议](docs/help/modules/protocols.md) | 协议绑定、规则预览、数据解析、命令与 CSV 录制 | 文本、分隔符、正则、JSON、Wave Text / Regex、JustFloat、Wave Binary、Native Frame（COBS / SLIP + MessagePack / TLV）、GH µProtocol / GH RPC / RPC |
 | [Modbus](docs/help/modules/protocols.md) | RTU / TCP 主站、读写寄存器及线圈、TCP 模拟从站 | 读取 FC01–04，写入 FC05/06/15/16；本机模拟器，设备写入需确认 |
 | [波形与 CSV](docs/help/modules/plot.md) | 多图实时绘图、大 CSV 离线分析、缩放、悬停读数、统计与导出 | 离线 CSV 使用 UTF-8；每图最多 4 条曲线，支持 X 轴联动、分通道偏移及后台索引 |
+| [在线仪表盘](docs/help/modules/dashboard.md) | 多来源实时监控、数值卡、状态、趋势、频谱、姿态、离线轨迹及只读终端 | 24 列布局、分区、组件独立无效值规则、布局模板导入导出；不发送控制指令 |
 | [记录与回放](docs/help/modules/tools.md#记录与回放) | 设备收发录制、离线回放、暂停、单步、导出 | JCAP 与传统 DAT/LOG 录制；JCAP、DAT/IDX 离线回放，不向设备发送数据 |
 | [自动化](docs/help/modules/automation.md) | 命令库、定时发送、命令序列、自动回复 | 指定设备和收发线路，支持响应匹配与任务控制 |
 | [Lua 脚本](docs/guides/lua/zh-CN/README.md) | 多设备协同、协议调用、定制自动化 | 独立 Lua Worker，正式发行默认包含；按运行权限操作 |
