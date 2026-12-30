@@ -311,6 +311,7 @@ impl JanusApp {
                 number_labels: Vec::new(),
                 invalid: Default::default(),
                 motion_rate_hz: String::new(),
+                orientation3_mode: None,
                 fixed_gauge: None,
                 led_panel: None,
                 histogram: None,

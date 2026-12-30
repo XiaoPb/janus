@@ -6,17 +6,33 @@ use super::{Kind, Line, Widget};
 pub(super) enum Mode {
     Kind(Kind),
     SingleLamp,
+    OrientationEuler,
+    OrientationAcceleration,
 }
 impl Mode {
     pub fn kind(self) -> Kind {
         match self {
             Self::Kind(kind) => kind,
             Self::SingleLamp => Kind::Bits,
+            Self::OrientationEuler | Self::OrientationAcceleration => Kind::Orientation3,
         }
     }
     pub fn of(w: &Widget) -> Self {
         if w.kind == Kind::Bits && w.indicator.is_some() {
             Self::SingleLamp
+        } else if w.kind == Kind::Orientation3 {
+            if w.orientation3_mode.map_or_else(
+                || {
+                    w.series
+                        .iter()
+                        .any(|l| super::widgets::is_acceleration_unit(&l.unit))
+                },
+                |mode| mode == super::Orientation3Mode::Acceleration,
+            ) {
+                Self::OrientationAcceleration
+            } else {
+                Self::OrientationEuler
+            }
         } else {
             Self::Kind(w.kind)
         }
@@ -29,6 +45,7 @@ pub(super) fn family(kind: Kind) -> Kind {
         Kind::FixedGauge => Kind::Gauge,
         Kind::LedPanel => Kind::Bits,
         Kind::Waterfall => Kind::Spectrum,
+        Kind::Motion6 => Kind::Orientation3,
         other => other,
     }
 }
@@ -51,6 +68,11 @@ pub(super) fn modes(group: Kind, series: &[Line]) -> Vec<Mode> {
             Mode::Kind(Kind::LedPanel),
         ],
         Kind::Spectrum => &[Mode::Kind(Kind::Spectrum), Mode::Kind(Kind::Waterfall)],
+        Kind::Orientation3 => &[
+            Mode::OrientationEuler,
+            Mode::OrientationAcceleration,
+            Mode::Kind(Kind::Motion6),
+        ],
         _ => {
             return vec![Mode::Kind(group)]
                 .into_iter()
@@ -161,6 +183,10 @@ pub(super) fn set_mode(w: &mut Widget, mode: Mode) -> bool {
                 Kind::Spectrum => {
                     w.spectrum = previous.spectrum.or(w.spectrum.take());
                 }
+                Kind::Orientation3 => {
+                    w.orientation3_mode = previous.orientation3_mode;
+                    w.motion_rate_hz = previous.motion_rate_hz;
+                }
                 _ => {}
             }
         } else {
@@ -169,6 +195,15 @@ pub(super) fn set_mode(w: &mut Widget, mode: Mode) -> bool {
     }
     if kind == Kind::Bits {
         set_lamp(w, mode == Mode::SingleLamp);
+    }
+    // Selecting a mode never silently rewrites unit strings or converts raw
+    // values. Explicit modes use the corresponding unit validation in render.
+    match mode {
+        Mode::OrientationEuler => w.orientation3_mode = Some(super::Orientation3Mode::Euler),
+        Mode::OrientationAcceleration => {
+            w.orientation3_mode = Some(super::Orientation3Mode::Acceleration)
+        }
+        _ => {}
     }
     true
 }
@@ -231,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn twenty_three_renderers_map_to_eighteen_families() {
+    fn twenty_three_renderers_map_to_seventeen_families() {
         let kinds = [
             Kind::Latest,
             Kind::Trend,
@@ -265,7 +300,7 @@ mod tests {
             }
             assert_eq!(family(f), f);
         }
-        assert_eq!(groups.len(), 18);
+        assert_eq!(groups.len(), 17);
         let offered = options(&[line("CH1")]);
         assert_eq!(offered.iter().filter(|k| **k == Kind::Latest).count(), 1);
         assert_eq!(offered.iter().filter(|k| **k == Kind::Gauge).count(), 1);
@@ -350,6 +385,61 @@ mod tests {
         assert!(b.valid());
     }
 
+    #[test]
+    fn orientation_modes_preserve_legacy_units_and_six_axis_settings() {
+        let (mut b, id) = card(Kind::Orientation3);
+        let w = b.widget(id).unwrap();
+        w.series[0].unit = "512LSB/G".into();
+        let mut second = line("CH2");
+        second.unit = "512LSB/G".into();
+        assert!(append(w, second.clone()));
+        second.field = fields::Source::Signal("CH3".into());
+        assert!(append(w, second));
+        // Older saved templates infer only from the declared units; no rewrite.
+        assert_eq!(Mode::of(w), Mode::OrientationAcceleration);
+        assert!(w.orientation3_mode.is_none());
+        let encoded = serde_json::to_string(&b).unwrap();
+        assert!(!encoded.contains("orientation3_mode"));
+        b = serde_json::from_str(&encoded).unwrap();
+        let w = b.widget(id).unwrap();
+        let old_lines = w.series.clone();
+        assert!(set_mode(w, Mode::OrientationEuler));
+        assert_eq!(Mode::of(w), Mode::OrientationEuler);
+        assert_eq!(w.series, old_lines); // no inferred unit conversion
+        assert!(set_mode(w, Mode::OrientationAcceleration));
+        assert_eq!(Mode::of(w), Mode::OrientationAcceleration);
+        assert_eq!(w.series, old_lines);
+        assert!(set_mode(w, Mode::Kind(Kind::Motion6)));
+        w.motion_rate_hz = "125".into();
+        for name in ["GX", "GY", "GZ"] {
+            let mut gyro = line(name);
+            gyro.unit = "16LSB/(deg/s)".into();
+            assert!(append(w, gyro));
+        }
+        assert_eq!(w.series.len(), 6);
+        assert!(!set_mode(w, Mode::OrientationEuler));
+        assert!(!set_mode(w, Mode::OrientationAcceleration));
+        assert_eq!(
+            modes(Kind::Orientation3, &w.series),
+            [Mode::Kind(Kind::Motion6)]
+        );
+        assert!(b.valid());
+        let mut b: Board = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        let w = b.widget(id).unwrap();
+        for i in (3..6).rev() {
+            w.remove_line(i);
+        }
+        assert!(set_mode(w, Mode::OrientationAcceleration));
+        assert_eq!(w.motion_rate_hz, "125");
+        assert_eq!(w.series, old_lines);
+        assert!(set_mode(w, Mode::Kind(Kind::Motion6)));
+        assert_eq!(w.motion_rate_hz, "125");
+        assert_eq!(
+            w.orientation3_mode,
+            Some(super::super::Orientation3Mode::Acceleration)
+        );
+        assert!(b.valid());
+    }
     #[test]
     fn single_lamp_panel_and_grid_keep_bit_and_inversion() {
         let (mut b, id) = card(Kind::Bits);

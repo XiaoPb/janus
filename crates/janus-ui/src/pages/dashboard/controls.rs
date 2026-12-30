@@ -1053,7 +1053,7 @@ fn kind(k: Kind, en: bool) -> &'static str {
         Kind::Spectrum => w("频谱分析", "Spectral analysis"),
         Kind::NumberRows => w("多行数字", "Numeric rows"),
         Kind::Compass => w("指南针", "Compass"),
-        Kind::Orientation3 => w("3D 姿态", "3D orientation"),
+        Kind::Orientation3 => w("姿态仪表", "Orientation"),
         Kind::Motion6 => w("六轴运动", "6-axis motion"),
         Kind::Bar => w("柱状图", "Bar chart"),
         Kind::FixedGauge => w("固定量程仪表", "Fixed gauge"),
@@ -1080,6 +1080,9 @@ fn mode_label(mode: families::Mode, en: bool) -> &'static str {
         Mode::Kind(Kind::LedPanel) => word(en, "多灯", "LED panel"),
         Mode::Kind(Kind::Spectrum) => word(en, "实时频谱", "Live spectrum"),
         Mode::Kind(Kind::Waterfall) => word(en, "历史瀑布", "Waterfall"),
+        Mode::OrientationEuler => word(en, "欧拉角", "Euler angles"),
+        Mode::OrientationAcceleration => word(en, "三轴加速度", "Gravity tilt"),
+        Mode::Kind(Kind::Motion6) => word(en, "六轴融合", "6-axis fusion"),
         Mode::Kind(other) => kind(other, en),
     }
 }
@@ -1463,9 +1466,15 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
         }
     }
     if c.kind == Kind::Orientation3 {
-        panel = panel
-            .child(say("三轴角度或加速度", "Three angle or acceleration axes"))
-            .child(say("单位例：512LSB/G", "Unit example: 512LSB/G"));
+        let acceleration = families::Mode::of(c) == families::Mode::OrientationAcceleration;
+        panel = panel.child(if acceleration {
+            say(
+                "加速度单位，如 g、512LSB/G",
+                "Acceleration units: g or 512LSB/G",
+            )
+        } else {
+            say("角度单位，如 deg", "Angle units: deg")
+        });
     }
     if c.kind == Kind::Motion6 {
         panel = panel
@@ -1652,10 +1661,8 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                                 } else if c.kind == Kind::Trajectory3d {
                                     format!("{} · {}", ["X", "Y", "Z"][i], line.label())
                                 } else if c.kind == Kind::Orientation3 {
-                                    let axes = if c
-                                        .series
-                                        .iter()
-                                        .any(|l| widgets::is_acceleration_unit(&l.unit))
+                                    let axes = if families::Mode::of(c)
+                                        == families::Mode::OrientationAcceleration
                                     {
                                         ["AX", "AY", "AZ"]
                                     } else {

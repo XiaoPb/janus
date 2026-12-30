@@ -282,7 +282,15 @@ pub(super) fn multiview(
             width,
             height,
         ),
-        Kind::Orientation3 => orientation::render_euler(values, &units, t, en, width, height),
+        Kind::Orientation3 => orientation::render_euler(
+            values,
+            &units,
+            widget.orientation3_mode,
+            t,
+            en,
+            width,
+            height,
+        ),
         Kind::Motion6 => orientation::render_motion6(values, &units, t, en, width, height),
         _ => empty(t, en),
     }

@@ -307,15 +307,47 @@ fn raw_rows(values: &[Option<Value<'_>>], units: &[&str], t: Tokens, en: bool, w
         .child(value_row("acc", ["AX", "AY", "AZ"], a, au, t, en, width))
         .child(value_row("gyro", ["GX", "GY", "GZ"], b, bu, t, en, width))
 }
+#[test]
+fn explicit_orientation_mode_never_infers_another_physical_quantity() {
+    let acc = ["512LSB/G"; 3];
+    let angles = ["deg"; 3];
+    assert!(use_acceleration(None, &acc));
+    assert!(!use_acceleration(None, &angles));
+    assert!(!use_acceleration(Some(Orientation3Mode::Euler), &acc));
+    assert!(use_acceleration(
+        Some(Orientation3Mode::Acceleration),
+        &angles
+    ));
+    // The matching render path must reject incompatible units rather than
+    // silently changing modes or constructing a quaternion.
+    let values = [
+        Some(Value::Number(0.)),
+        Some(Value::Number(0.)),
+        Some(Value::Number(512.)),
+    ];
+    assert!(explicit_euler(&values, &acc).is_none());
+    assert!(tilt(&values, &angles).is_none());
+    assert!(tilt(&values, &acc).is_some());
+}
+fn use_acceleration(mode: Option<Orientation3Mode>, units: &[&str]) -> bool {
+    match mode {
+        Some(Orientation3Mode::Acceleration) => true,
+        Some(Orientation3Mode::Euler) => false,
+        // V2 boards without an explicit mode keep the legacy unit-driven
+        // behavior, including an incomplete configuration needing attention.
+        None => units.iter().any(|unit| is_acceleration_unit(unit)),
+    }
+}
 pub(super) fn render_euler(
     values: &[Option<Value<'_>>],
     units: &[&str],
+    mode: Option<Orientation3Mode>,
     t: Tokens,
     en: bool,
     width: f32,
     height: f32,
 ) -> Div {
-    if acceleration_mode(units) {
+    if use_acceleration(mode, units) {
         let q = tilt(values, units);
         // Gravity supplies two tilt degrees of freedom only. A zero yaw
         // reference is used for projection, never emitted as a measurement.
@@ -323,7 +355,13 @@ pub(super) fn render_euler(
             let [roll, pitch, _] = q.euler_angles_deg();
             [Some(Value::Number(roll)), Some(Value::Number(pitch)), None]
         });
-        let status = if q.is_some() {
+        let status = if !acceleration_mode(units) {
+            word(
+                en,
+                "请设置全部加速度单位",
+                "Use acceleration units for all axes",
+            )
+        } else if q.is_some() {
             word(en, "重力倾角 · 航向未知", "Gravity tilt · yaw unknown")
         } else if values.len() != 3 || values.iter().any(|v| fields::numeric(*v).is_none()) {
             word(en, "当前缺测", "Current missing")
@@ -357,11 +395,7 @@ pub(super) fn render_euler(
     }
     let q = explicit_euler(values, units);
     let status = if !angle_mode(units) {
-        word(
-            en,
-            "需统一角度或加速度单位",
-            "Use all angles or acceleration",
-        )
+        word(en, "请设置全部角度单位", "Use angle units for all axes")
     } else if q.is_none() {
         word(en, "当前缺测", "Current missing")
     } else {

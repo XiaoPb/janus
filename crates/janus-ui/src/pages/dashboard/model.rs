@@ -132,6 +132,8 @@ pub struct Widget {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub motion_rate_hz: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation3_mode: Option<Orientation3Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_gauge: Option<super::widgets::FixedGaugeSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub led_panel: Option<super::widgets::LedPanelSettings>,
@@ -143,6 +145,12 @@ pub struct Widget {
     pub terminal: Option<super::widgets::TerminalSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_slot: Option<Id>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation3Mode {
+    Euler,
+    Acceleration,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +180,7 @@ impl Widget {
         self.spectrum = matches!(kind, Kind::Spectrum | Kind::Waterfall).then(Default::default);
         self.number_labels.clear();
         self.motion_rate_hz.clear();
+        self.orientation3_mode = None;
         self.fixed_gauge = (kind == Kind::FixedGauge).then(Default::default);
         self.led_panel = (kind == Kind::LedPanel).then(Default::default);
         self.histogram = (kind == Kind::Histogram).then(Default::default);
@@ -534,8 +543,10 @@ impl Board {
                         w.kind == Kind::Terminal && s.valid()
                     })
                     && (w.motion_rate_hz.is_empty()
-                        || (w.kind == Kind::Motion6
+                        || (super::families::family(w.kind) == Kind::Orientation3
                             && super::widgets::motion_rate(&w.motion_rate_hz).is_some()))
+                    && (w.orientation3_mode.is_none()
+                        || super::families::family(w.kind) == Kind::Orientation3)
                     && (w.number_labels.is_empty()
                         || (super::families::numeric(w.kind)
                             && w.number_labels.len() <= w.series.len()
@@ -603,6 +614,7 @@ impl Board {
             spectrum: matches!(c.kind, Kind::Spectrum | Kind::Waterfall).then(Default::default),
             number_labels: Vec::new(),
             motion_rate_hz: String::new(),
+            orientation3_mode: None,
             fixed_gauge: (c.kind == Kind::FixedGauge).then(Default::default),
             led_panel: (c.kind == Kind::LedPanel).then(Default::default),
             histogram: (c.kind == Kind::Histogram).then(Default::default),
@@ -632,6 +644,7 @@ impl Board {
             spectrum: None,
             number_labels: vec![],
             motion_rate_hz: String::new(),
+            orientation3_mode: None,
             fixed_gauge: None,
             led_panel: None,
             histogram: None,
