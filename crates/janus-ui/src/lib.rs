@@ -1963,7 +1963,7 @@ pub fn run() {
             px(ui::design::shell::MIN_WINDOW_HEIGHT),
         )),
         titlebar: Some(TitlebarOptions {
-            title: None,
+            title: Some("Janus".into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),
