@@ -50,3 +50,5 @@ The right panel has two fixed top tabs (Component and Layout), with separate scr
 Initial full optimized UI regression after panel rearrangement: 1,218 passed, 0 failed, 26 ignored. Fixed-top tabs then added on review; final result recorded separately.
 
 Final Release library regression, including fixed top tabs and selection/scroll layout: 1,218 passed, 0 failed, 26 ignored (31.51s). Evidence target/dashboard-p1-check/panels-1925/ui-full-release-tests-final.log.
+
+Normal default-feature Release compiled in 3m38s, 96,542,208 bytes, SHA256 A988525293634288595CC544BC87A37250852F77441AAC8F55766D4E435EFEA0. Lua worker retained. Build log target/dashboard-p1-check/panels-1925/normal-release-build.log. Native screenshot awaits Windows run confirmation; no mock screenshot substituted.
