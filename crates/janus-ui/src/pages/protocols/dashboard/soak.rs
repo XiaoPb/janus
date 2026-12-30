@@ -12,6 +12,7 @@ struct Pair(
     Counter<usize>,
     Counter<Option<[usize; 2]>>,
     Counter<[usize; 2]>,
+    u32,
 );
 impl Render for Pair {
     fn render(&mut self, win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -28,7 +29,8 @@ impl Render for Pair {
                         if seq[lane] < 2 {
                             return 0;
                         }
-                        app.dashboard.soak_mixed_marks(lane, seq[lane], RATE)
+                        app.dashboard
+                            .soak_mixed_marks(lane, seq[lane], RATE, self.4)
                     }));
                 }
                 return board;
@@ -49,7 +51,7 @@ impl Render for Pair {
 const RATE: usize = 100;
 const CHANNELS: usize = 32;
 fn value(case: Case, lane: usize, frame: usize, channel: usize) -> f32 {
-    if case == Case::Mixed {
+    if matches!(case, Case::Mixed | Case::Expanded) {
         // One calibrated gravity vector, opposite yaw rates, and distinct
         // bin-centred quadrature pairs for the XY and 128-sample FFT cards.
         match channel {
@@ -66,6 +68,15 @@ fn value(case: Case, lane: usize, frame: usize, channel: usize) -> f32 {
                         phase.cos()
                     } as f32;
             }
+            12 if case == Case::Expanded => {
+                return 30. + lane as f32 + (frame % 128) as f32 / 4096.;
+            }
+            13 if case == Case::Expanded => {
+                return 110. + lane as f32 + (frame % 128) as f32 / 4096.;
+            }
+            14 if case == Case::Expanded => return (frame % 128) as f32 / 16.,
+            15 if case == Case::Expanded => return (frame % 64) as f32 / 16.,
+            16 if case == Case::Expanded => return lane as f32 + (frame % 32) as f32 / 16.,
             _ => {}
         }
     }
@@ -109,6 +120,12 @@ fn dual_mixed_soak(cx: &mut TestAppContext) {
     run(cx, Case::Mixed)
 }
 
+#[gpui_kit::test]
+#[ignore = "explicit software loopback with offline map, XYZ and waterfall, scripts/test-dashboard-soak.ps1 -Expanded"]
+fn dual_expanded_soak(cx: &mut TestAppContext) {
+    run(cx, Case::Expanded)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     Baseline,
@@ -116,10 +133,16 @@ enum Case {
     Workspace,
     FourLine,
     Mixed,
+    Expanded,
 }
 fn run(cx: &mut TestAppContext, case: Case) {
-    let workspace = matches!(case, Case::Workspace | Case::FourLine | Case::Mixed);
-    let mixed = case == Case::Mixed;
+    let workspace = matches!(
+        case,
+        Case::Workspace | Case::FourLine | Case::Mixed | Case::Expanded
+    );
+    let mixed = matches!(case, Case::Mixed | Case::Expanded);
+    let expanded = case == Case::Expanded;
+    let stride = if expanded { 9 } else { 6 };
     let mut verification = Vec::new();
     let smoke = std::env::var_os("JANUS_DASHBOARD_SOAK_SMOKE").is_some();
     let seconds = if smoke { 8 } else { 1800 };
@@ -148,6 +171,7 @@ fn run(cx: &mut TestAppContext, case: Case) {
             renders.clone(),
             displayed.clone(),
             fft_displayed.clone(),
+            stride,
         )
     });
     let owner = visual.update(|_, cx| probe.read(cx).0.clone());
@@ -208,6 +232,7 @@ fn run(cx: &mut TestAppContext, case: Case) {
                         cards,
                         case == Case::FourLine,
                         mixed.then_some(RATE),
+                        expanded,
                     );
                 } else if case == Case::Baseline {
                     verification.push((b, Feed::attach(&app.service, b).unwrap()));
@@ -224,7 +249,13 @@ fn run(cx: &mut TestAppContext, case: Case) {
         })
     });
     // Two 12-row motion cards require six additional 40px grid steps.
-    let viewport_height = if mixed { 1840. } else { 1600. };
+    let viewport_height = if expanded {
+        3000.
+    } else if mixed {
+        1840.
+    } else {
+        1600.
+    };
     visual.simulate_resize(size(px(1920.), px(viewport_height)));
     draw(visual);
     draw(visual);
@@ -378,7 +409,7 @@ fn run(cx: &mut TestAppContext, case: Case) {
     );
     if mixed {
         assert!(renders.get() - initial_renders >= draws);
-        for name in [
+        const HEADERS: [&str; 18] = [
             "board-move-1",
             "board-move-2",
             "board-move-3",
@@ -391,7 +422,14 @@ fn run(cx: &mut TestAppContext, case: Case) {
             "board-move-10",
             "board-move-11",
             "board-move-12",
-        ] {
+            "board-move-13",
+            "board-move-14",
+            "board-move-15",
+            "board-move-16",
+            "board-move-17",
+            "board-move-18",
+        ];
+        for &name in &HEADERS[..2 * stride as usize] {
             let header = visual.debug_bounds(name).expect("visible mixed card");
             assert!(
                 header.size.height > px(0.)
@@ -400,7 +438,7 @@ fn run(cx: &mut TestAppContext, case: Case) {
                 "{name}: {header:?}"
             );
         }
-        visual.update(|_, cx| owner.read(cx).dashboard.verify_mixed_fields());
+        visual.update(|_, cx| owner.read(cx).dashboard.verify_mixed_fields(stride));
         assert!(
             updates.iter().all(|n| *n >= 2),
             "FFT did not refresh during the run"
@@ -455,7 +493,11 @@ fn run(cx: &mut TestAppContext, case: Case) {
             .unwrap();
         let bottom = visual
             .debug_bounds(if workspace {
-                "board-move-12"
+                if expanded {
+                    "board-move-18"
+                } else {
+                    "board-move-12"
+                }
             } else {
                 "board-1"
             })

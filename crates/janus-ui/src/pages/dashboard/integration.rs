@@ -18,6 +18,7 @@ impl Workspace {
         cards: Vec<Card>,
         four_line: bool,
         mixed_rate: Option<usize>,
+        expanded: bool,
     ) {
         self.initialized = true;
         self.section = 1;
@@ -78,6 +79,37 @@ impl Workspace {
                 assert_eq!(d.get(id).unwrap().series.len(), 4);
             }
         }
+        if expanded {
+            let rate = mixed_rate.expect("expanded workload uses spectrum cadence");
+            for (kind, first, count, unit) in [
+                (Kind::GpsTrack, 13, 2, "deg"),
+                (Kind::Trajectory3d, 15, 3, "m"),
+                (Kind::Waterfall, 7, 1, "V"),
+            ] {
+                let card = Card {
+                    kind,
+                    group: janus_services::dashboard::Group::Generic,
+                    source: fields::Source::Signal(format!("CH{first}")),
+                    span: 8,
+                };
+                let id = d.append(1, slot, &card);
+                let widget = d.widget(id).unwrap();
+                widget.series = (first..first + count)
+                    .map(|n| Line {
+                        slot,
+                        group: Channel::Generic,
+                        field: fields::Source::Signal(format!("CH{n}")),
+                        axis: None,
+                        unit: unit.into(),
+                    })
+                    .collect();
+                if let Some(settings) = &mut widget.spectrum {
+                    settings.rate_hz = rate.to_string();
+                    settings.hann = false;
+                    settings.samples = 128;
+                }
+            }
+        }
         assert!(self.commit(d));
         self.finish_edit();
     }
@@ -89,8 +121,14 @@ impl Workspace {
     }
     // Inspect the normal render caches. A valid feed alone would not prove
     // that the estimator ran or a background transform ever completed.
-    pub(crate) fn soak_mixed_marks(&self, lane: usize, seq: usize, rate: usize) -> usize {
-        let base = 6 * lane as u32;
+    pub(crate) fn soak_mixed_marks(
+        &self,
+        lane: usize,
+        seq: usize,
+        rate: usize,
+        stride: u32,
+    ) -> usize {
+        let base = stride * lane as u32;
         let (motion, angles) = self
             .motion
             .borrow()
@@ -107,9 +145,9 @@ impl Workspace {
         assert!(mark as usize <= seq);
         mark as usize
     }
-    pub(crate) fn verify_mixed_fields(&self) {
+    pub(crate) fn verify_mixed_fields(&self, stride: u32) {
         let query = query::Query::new(self, &self.doc.sections[0]);
-        assert_eq!(self.doc.widgets.len(), 12);
+        assert_eq!(self.doc.widgets.len(), 2 * stride as usize);
         for widget in &self.doc.widgets {
             for line in &widget.series {
                 let (feed, card) = query.field(line, widget.kind).expect("bound mixed field");
