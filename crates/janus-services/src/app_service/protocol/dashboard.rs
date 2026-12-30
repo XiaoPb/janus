@@ -214,6 +214,15 @@ impl Window {
             })
     }
 }
+#[derive(Debug, Clone, Copy)]
+struct ProjectionCursor {
+    group: Group,
+    seen: u64,
+    // The last rejected input may be evicted independently of a pinned
+    // accepted row when other groups or a section mask occupy the ring.
+    rejected: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Feed {
     session: SessionKey,
@@ -227,7 +236,7 @@ pub struct Feed {
     closed: bool,
     // Source watermark of a read-only projection; its display cursor may
     // deliberately stop at the last accepted record.
-    projection_cursor: Option<u64>,
+    projection_cursor: Option<ProjectionCursor>,
 }
 impl AppService {
     /// Check that a live exact binding has a concrete RX route understood by
@@ -354,7 +363,7 @@ impl Feed {
     /// bytes. A rejected run creates a gap, including for generic protocols
     /// without their own frame counters. Missing/non-finite selected values are invalid;
     /// complete rows are never patched with values from preceding samples.
-    /// The caller owns rule identity.
+    /// Supply a previous projection only for the same fields, rules and mask.
     pub fn project_values(
         &self,
         source: Group,
@@ -362,60 +371,128 @@ impl Feed {
         previous: Option<&Self>,
         mut reject: impl FnMut(Value<'_>) -> bool,
     ) -> (Self, bool) {
-        let mut window = Window {
-            errors: self.window.errors,
-            lost: self.window.lost,
-            ..Default::default()
-        };
-        let mut held = false;
-        for row in self.window.rows.iter().filter(|r| group(r) == source) {
-            if keys
-                .iter()
+        self.project_records(source, previous, |row| {
+            keys.iter()
                 .any(|&key| read(row, key).is_none_or(&mut reject))
-            {
-                held = true;
+        })
+    }
+
+    /// Some displays expand a family dynamically rather than require each
+    /// explicitly selected field. Let them inspect the exact complete record
+    /// without treating every absent optional channel as an invalid value.
+    /// The projection still enforces its exact source group and retains only
+    /// original rows; the caller owns predicate/mask identity.
+    pub fn project_records(
+        &self,
+        source: Group,
+        previous: Option<&Self>,
+        reject: impl FnMut(&ProtocolRecord) -> bool,
+    ) -> (Self, bool) {
+        let mut view = previous
+            .filter(|p| p.projection_cursor.is_some())
+            .cloned()
+            .unwrap_or_else(|| self.empty_projection(source));
+        let held = view.advance_record_projection(self, source, reject);
+        (view, held)
+    }
+
+    fn empty_projection(&self, source: Group) -> Self {
+        Self {
+            session: self.session,
+            started: self.started,
+            binding: self.binding,
+            route: self.route.clone(),
+            window: Window {
+                errors: self.window.errors,
+                lost: self.window.lost,
+                ..Default::default()
+            },
+            raw: Default::default(),
+            raw_supported: false,
+            paused: true,
+            closed: self.closed,
+            projection_cursor: Some(ProjectionCursor {
+                group: source,
+                seen: 0,
+                rejected: None,
+            }),
+        }
+    }
+
+    /// Update this display projection in place. The owner must keep field,
+    /// rule and section-mask identity stable between updates.
+    pub fn advance_projection(
+        &mut self,
+        input: &Self,
+        source: Group,
+        keys: &[Field<'_>],
+        mut reject: impl FnMut(Value<'_>) -> bool,
+    ) -> bool {
+        self.advance_record_projection(input, source, |row| {
+            keys.iter()
+                .any(|&key| read(row, key).is_none_or(&mut reject))
+        })
+    }
+
+    /// Incremental record-level counterpart of project_records. Predicates
+    /// run only on newly visible rows of the exact group.
+    pub fn advance_record_projection(
+        &mut self,
+        input: &Self,
+        source: Group,
+        mut reject: impl FnMut(&ProtocolRecord) -> bool,
+    ) -> bool {
+        let incoming = &input.window;
+        if !self.same_origin(input)
+            || self.window.errors != incoming.errors
+            || self.window.lost != incoming.lost
+            || self
+                .projection_cursor
+                .is_none_or(|p| p.group != source || p.seen > incoming.cursor)
+        {
+            *self = input.empty_projection(source);
+        }
+        self.closed = input.closed;
+        let state = self.projection_cursor.as_mut().unwrap();
+        let window = &mut self.window;
+        let first = incoming.rows.front().map(|r| r.seq);
+        let mut evicted = None;
+        while let Some(row) = window.rows.front()
+            && first.is_none_or(|s| row.seq < s)
+        {
+            window.filtered_breaks.remove(&row.seq);
+            evicted = window.rows.pop_front();
+        }
+        state.rejected = state
+            .rejected
+            .filter(|seq| first.is_some_and(|s| *seq >= s));
+
+        // Sequence numbers are strictly increasing, even with several
+        // groups, omitted section rows, or duplicate receive timestamps.
+        let start = incoming.rows.partition_point(|row| row.seq <= state.seen);
+        for row in incoming.rows.range(start..).filter(|r| group(r) == source) {
+            if reject(row) {
+                state.rejected = Some(row.seq);
                 continue;
             }
-            if held || self.window.filtered_breaks.contains(&row.seq) {
+            if state.rejected.take().is_some() || incoming.filtered_breaks.contains(&row.seq) {
                 window.filtered_breaks.insert(row.seq);
             }
-            held = false;
             window.rows.push_back(row.clone());
         }
-        // A long invalid run may outlive protocol history. Pin at most one
-        // additional record and never bridge a reset, loss or decoder error.
+        state.seen = incoming.cursor;
+        // Retain only the last accepted record for a long rejected tail.
+        // Never stitch it back into history when a new sample is accepted.
+        let held = state.rejected.is_some();
         if held
             && window.rows.is_empty()
-            && let Some(old) = previous
-            && old.same_origin(self)
-            && old
-                .projection_cursor
-                .is_some_and(|cursor| cursor <= self.window.cursor)
-            && old.window.errors == window.errors
-            && old.window.lost == window.lost
-            && let Some(last) = old.window.rows.back()
-            && group(last) == source
-            && last.seq <= self.window.cursor
+            && let Some(last) = evicted
         {
-            window.rows.push_back(last.clone());
+            window.rows.push_back(last);
         }
         // Spectrum and motion consumers must not advance on an invalid tail.
         window.cursor = window.rows.back().map_or(0, |r| r.seq);
-        (
-            Self {
-                session: self.session,
-                started: self.started,
-                binding: self.binding,
-                route: self.route.clone(),
-                window,
-                raw: Default::default(),
-                raw_supported: false,
-                paused: true,
-                closed: self.closed,
-                projection_cursor: Some(self.window.cursor),
-            },
-            held,
-        )
+        held
     }
     pub fn refresh(&mut self, app: &AppService) -> bool {
         if self.closed {

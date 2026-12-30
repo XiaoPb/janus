@@ -618,6 +618,72 @@ mod tests {
     }
 
     #[test]
+    fn filtered_cards_advance_only_new_samples_across_masked_batches() {
+        use janus_services::dashboard::{Field, Value};
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let (target, mut tx) = connect(&mut app);
+        let mut feed = Feed::attach(&app, target.binding).unwrap();
+        let mut push = |bytes: &[u8], n: u64| {
+            tx.write_all(bytes).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while app.protocol_summary(target.binding).unwrap().records < n {
+                app.pump();
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(feed.refresh(&app));
+            feed.select_rows(Group::Generic, Field::Signal("x"), |v| {
+                v == Some(Value::Number(1.))
+            })
+        };
+        let project = |source: &Feed, prior: Option<&Feed>, expected| {
+            let mut calls = 0;
+            let result = source.project_values(Group::Generic, &[Field::Signal("y")], prior, |v| {
+                calls += 1;
+                v == Value::Number(0.)
+            });
+            assert_eq!(calls, expected);
+            result
+        };
+        let (first, held) = project(&push(b"x=1,y=9\nx=1,y=0\n", 2), None, 2);
+        assert!(held);
+        let masked = push(b"x=0,y=8\n", 3);
+        let (second, held) = project(&masked, Some(&first), 0);
+        assert!(held);
+        let (third, held) = project(&push(b"x=1,y=9\nx=1,y=7\n", 5), Some(&second), 2);
+        assert!(!held);
+        let shape = |f: &Feed| {
+            f.points(Group::Generic, Field::Signal("y"))
+                .map(|p| (p.seq, p.gap_before))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&third), [(1, true), (4, true), (5, false)]);
+        let (fourth, held) = project(&push(b"x=0,y=0\nx=1,y=6\n", 7), Some(&third), 1);
+        assert!(!held);
+        assert_eq!(
+            shape(&fourth),
+            [(1, true), (4, true), (5, false), (7, true)]
+        );
+        let (mut prev, _) = project(&push(&b"x=1,y=0\n".repeat(100), 107), Some(&fourth), 100);
+        for n in [207, 307, 407] {
+            let (next, held) = project(&push(&b"x=1,y=0\n".repeat(100), n), Some(&prev), 100);
+            assert!(held);
+            prev = next;
+        }
+        assert_eq!(shape(&prev), [(7, true)]);
+        let (next, held) = project(&push(b"x=1,y=6\n", 408), Some(&prev), 1);
+        assert!(!held);
+        assert_eq!(shape(&next), [(408, true)]);
+        let (after_loss, held) = project(&push(&b"x=1,y=0\n".repeat(300), 708), Some(&next), 256);
+        assert!(held && after_loss.lost() > 0);
+        assert!(shape(&after_loss).is_empty());
+    }
+
+    #[test]
     fn filtered_cards_keep_exact_rows_across_batches_pause_and_rebind() {
         use std::{
             io::Write,
@@ -739,6 +805,36 @@ mod tests {
         }
         assert_eq!(values(&w, id, 0).last().unwrap().1, Some(73.));
         assert_eq!(app.protocol_summary(target.binding).unwrap().records, 1206);
+        for n in 1..=4 {
+            tx.write_all(&b"x=0,y=-2\n".repeat(100)).unwrap();
+            pump(&mut w, &mut app, target.binding, 1206 + n * 100);
+        }
+        let held_y = [(1206, Some(2.), true)];
+        assert_eq!(values(&w, rows, 1), held_y);
+        w.paused = true;
+        w.hub.pause(true);
+        let mut b = w.doc.clone();
+        b.widget(rows).unwrap().remove_line(0);
+        assert!(w.commit(b));
+        assert_eq!(values(&w, rows, 0), held_y);
+        w.history(false);
+        assert_eq!(values(&w, rows, 1), held_y);
+        w.history(true);
+        assert_eq!(values(&w, rows, 0), held_y);
+        w.paused = false;
+        w.hub.pause(false);
+        assert_eq!(values(&w, rows, 0), held_y);
+        let mut b = w.doc.clone();
+        b.widget(rows).unwrap().series[0].unit = "mV".into();
+        assert!(w.commit(b));
+        assert_eq!(values(&w, rows, 0), held_y);
+        assert!(
+            w.hub
+                .filtered
+                .status(w.doc.get(rows).unwrap(), 0, true)
+                .unwrap()
+                .contains("#1206")
+        );
         app.disconnect(target.binding.device_id).unwrap();
         w.present(&app, Instant::now(), true);
         assert_eq!(values(&w, id, 0).last().unwrap().1, Some(73.));

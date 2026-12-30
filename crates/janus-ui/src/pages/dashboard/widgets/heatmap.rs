@@ -66,20 +66,7 @@ pub(super) fn render(card: &Card, feed: &Feed, t: Tokens, en: bool, height: f32)
     let matrix = Rc::new(Matrix::collect(
         anchor,
         rows.map(|r| {
-            let values = if matches!(card.source, fields::Source::Algo(_)) {
-                r.rpc
-                    .iter()
-                    .flat_map(|s| s.algo.iter().copied().map(f64::from).enumerate())
-                    .collect()
-            } else {
-                r.fields
-                    .iter()
-                    .filter_map(|(key, v)| {
-                        let (name, index) = fields::channel(key)?;
-                        (name == family).then_some((index, *v))
-                    })
-                    .collect()
-            };
+            let values = super::super::invalid::heatmap_values(&card.source, r).collect();
             (r.time_ms, r.seq, values)
         }),
     ));
