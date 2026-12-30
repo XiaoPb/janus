@@ -38,6 +38,13 @@ fn slow_frames_pay_only_one_visual_interval() {
     assert_eq!(gate.pending, None);
 }
 impl Workspace {
+    fn refresh_live(&mut self, s: &janus_services::AppService) -> bool {
+        let changed = self.hub.refresh(s, self.editing);
+        if changed || self.paused {
+            self.hub.filtered.refresh(&self.doc, &self.hub.slots, false);
+        }
+        changed
+    }
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.cadence.pending
     }
@@ -50,7 +57,7 @@ impl Workspace {
         let dirty = self.spectra.get_mut().redraw_pending() || self.pending_samples(s);
         if self.cadence.due(now, dirty) || control {
             let fft_changed = self.spectra.get_mut().take_redraw();
-            self.hub.refresh(s, self.editing) || fft_changed
+            self.refresh_live(s) || fft_changed
         } else {
             false
         }
@@ -70,7 +77,7 @@ impl Workspace {
     }
     #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
     pub(crate) fn refresh_sources(&mut self, s: &janus_services::AppService) {
-        self.hub.refresh(s, self.editing);
+        self.refresh_live(s);
     }
     pub(super) fn open(&mut self, mut b: Board) {
         if self.busy || self.others.len() >= 64 {
@@ -134,7 +141,10 @@ impl Workspace {
             let Some((old, current)) = prior.and_then(|p| p.get(id)).zip(self.doc.get(id)) else {
                 return false;
             };
-            old.kind == Kind::Trend && current.kind == Kind::Trend && old.series == current.series
+            old.kind == Kind::Trend
+                && current.kind == Kind::Trend
+                && old.series == current.series
+                && old.invalid == current.invalid
         });
         self.trajectory_views.retain(|id, view| {
             view.end_drag();
@@ -144,6 +154,7 @@ impl Workspace {
             old.kind == Kind::Trajectory3d
                 && current.kind == Kind::Trajectory3d
                 && old.series == current.series
+                && old.invalid == current.invalid
         });
         self.error = None;
         self.projections
@@ -154,6 +165,7 @@ impl Workspace {
         self.hub
             .slots
             .retain(|id, _| self.doc.slots.iter().any(|s| s.id == *id));
+        self.hub.filtered.refresh(&self.doc, &self.hub.slots, true);
         self.slot = self
             .slot
             .filter(|id| self.doc.slots.iter().any(|s| s.id == *id));
@@ -299,7 +311,7 @@ impl JanusApp {
         if w.hub.slots.is_empty() {
             return false;
         }
-        let mut changed = w.hub.refresh(&self.service, w.editing);
+        let mut changed = w.refresh_live(&self.service);
         changed |= w.hub.check_expiry(&w.doc);
         if !w.paused && !w.projections.is_empty() {
             let mut projections = std::mem::take(&mut w.projections);

@@ -13,6 +13,25 @@ mod gauge;
 mod heatmap;
 mod number;
 mod number_rows;
+pub(super) fn filtered_numbers(
+    values: &[(Option<Value<'_>>, Option<String>)],
+    w: &Widget,
+    t: Tokens,
+    en: bool,
+    width: f32,
+    height: f32,
+) -> Div {
+    number_rows::render(
+        None,
+        Some(values),
+        w,
+        &w.number_labels,
+        t,
+        en,
+        width,
+        height,
+    )
+}
 mod scatter;
 mod spectrum;
 pub(super) use spectrum::{Cache as SpectrumCache, Settings as SpectrumSettings};
@@ -220,7 +239,16 @@ pub(super) fn multiview(
         return trajectory3d::render(&rows, widget, t, en, width, height);
     }
     if widget.kind == Kind::NumberRows {
-        return number_rows::render(latest, widget, &widget.number_labels, t, en, width, height);
+        return number_rows::render(
+            latest,
+            None,
+            widget,
+            &widget.number_labels,
+            t,
+            en,
+            width,
+            height,
+        );
     }
     if widget.kind == Kind::Bar {
         return bar::render(&rows, widget, t, en, width, height);

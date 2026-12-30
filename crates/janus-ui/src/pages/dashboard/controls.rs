@@ -1,6 +1,8 @@
 use super::super::choice::select;
 use super::*;
-use gpui_kit::{App, RenderOnce, WeakEntity, base::input::InputState};
+use gpui_kit::{
+    App, RenderOnce, WeakEntity, base::input::InputState, component::button::ButtonVariants,
+};
 
 // Unknown or conflicting units require a deliberate choice. Changing axis
 // groups never rescales samples or changes the user's unit strings.
@@ -508,6 +510,227 @@ struct Name {
     field: NameField,
     value: String,
 }
+
+// The revision is part of both the draft key and the confirmation guard.
+// Removing a row can put a different signal at the very same index.
+#[derive(Debug, Clone, Copy)]
+struct FilterTarget {
+    id: u32,
+    row: Option<usize>,
+    revision: u64,
+}
+enum FilterEdit<'a> {
+    Apply(&'a str),
+    Toggle,
+}
+
+impl FilterTarget {
+    fn edit(self, w: &mut Workspace, edit: FilterEdit<'_>) -> bool {
+        if !w.editing || w.busy || w.revision != self.revision || w.selected != Some(self.id) {
+            return false;
+        }
+        let mut board = w.doc.clone();
+        let Some(card) = board.widget(self.id) else {
+            return false;
+        };
+        if !InvalidFilters::supported(card) {
+            return false;
+        }
+        let rule = if let Some(i) = self.row {
+            if card.kind != Kind::NumberRows || i >= card.series.len() {
+                return false;
+            }
+            card.invalid
+                .rows
+                .resize(card.series.len(), RuleSet::default());
+            &mut card.invalid.rows[i]
+        } else {
+            &mut card.invalid.card
+        };
+        match edit {
+            FilterEdit::Apply(s) => {
+                rule.expression = s.trim().to_owned();
+                rule.enabled = !rule.expression.is_empty();
+            }
+            FilterEdit::Toggle => rule.enabled = !rule.enabled,
+        }
+        if !rule.valid() {
+            return false;
+        }
+        while card
+            .invalid
+            .rows
+            .last()
+            .is_some_and(|r| !r.enabled && r.expression.is_empty())
+        {
+            card.invalid.rows.pop();
+        }
+        // Correcting an invalid draft back to the current rule is a success
+        // without creating an undo entry.
+        board == w.doc || w.commit(board)
+    }
+}
+
+fn filter_help(en: bool) -> &'static str {
+    word(
+        en,
+        "用 ; 分隔无效值或区间。方括号包含端点，圆括号不含。\n0;[-10,-1);(100,200]\n确认即启用，清空后确认即关闭。",
+        "Separate invalid values or ranges with ;. Brackets include endpoints, parentheses exclude them.\n0;[-10,-1);(100,200]\nApply to enable. Clear and apply to disable.",
+    )
+}
+
+fn filter_editor(
+    app: &JanusApp,
+    card: &Widget,
+    index: Option<usize>,
+    cx: &Context<JanusApp>,
+) -> Div {
+    let w = &app.dashboard;
+    let en = app.language == Language::English;
+    let target = FilterTarget {
+        id: card.id,
+        row: index,
+        revision: w.revision,
+    };
+    let (label, rule) = match index {
+        Some(i) => (word(en, "本行过滤", "Row filter"), card.invalid.rows.get(i)),
+        None => (
+            word(en, "无效值过滤", "Invalid values"),
+            Some(&card.invalid.card),
+        ),
+    };
+    let enabled = rule.is_some_and(|r| r.enabled);
+    let value = rule.map(|r| r.expression.clone()).unwrap_or_default();
+    let state = if enabled {
+        word(en, "开启", "On")
+    } else {
+        word(en, "关闭", "Off")
+    };
+    let help = filter_help(en);
+    stack()
+        .flex_none()
+        .child(
+            row()
+                .flex_none()
+                .child(
+                    div()
+                        .id(format!("invalid-label-{}-{index:?}", card.id))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(label)
+                        .tooltip(move |win, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(help).build(win, cx)
+                        }),
+                )
+                .child(
+                    action(
+                        format!("invalid-toggle-{}-{index:?}", card.id),
+                        state,
+                        cx,
+                        move |w| {
+                            target.edit(w, FilterEdit::Toggle);
+                        },
+                    )
+                    .selected(enabled)
+                    .disabled(value.is_empty() || w.busy)
+                    .accessibility_label(format!("{label} · {state}")),
+                ),
+        )
+        .child(Name {
+            field: NameField::Invalid(target),
+            owner: w.doc.board_id,
+            view: cx.weak_entity(),
+            value,
+        })
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn workspace() -> Workspace {
+        let mut w = Workspace::default();
+        w.editing = true;
+        w.doc.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "A".into(),
+            max_age_ms: None,
+        });
+        let card = Card {
+            group: janus_services::dashboard::Group::Generic,
+            source: fields::Source::Signal("CH1".into()),
+            kind: Kind::NumberRows,
+            span: 12,
+        };
+        let id = w.doc.append(1, 1, &card);
+        let c = w.doc.widget(id).unwrap();
+        let mut second = c.series[0].clone();
+        second.field = fields::Source::Signal("CH2".into());
+        c.push_line(second);
+        w.selected = Some(id);
+        assert!(w.doc.valid());
+        w
+    }
+    fn target(w: &Workspace, row: Option<usize>) -> FilterTarget {
+        FilterTarget {
+            id: w.selected.unwrap(),
+            row,
+            revision: w.revision,
+        }
+    }
+
+    #[test]
+    fn apply_toggle_clear_and_undo_keep_rejected_drafts_out_of_history() {
+        let mut w = workspace();
+        let original = target(&w, None);
+        assert!(!original.edit(&mut w, FilterEdit::Toggle));
+        assert!(!original.edit(&mut w, FilterEdit::Apply("[8,2]")));
+        assert!(w.undo.is_empty());
+        let rule = "0;[-10,-1);(100,200]";
+        assert!(original.edit(&mut w, FilterEdit::Apply(rule)));
+        assert!(w.doc.widgets[0].invalid.card.enabled);
+        assert!(target(&w, None).edit(&mut w, FilterEdit::Apply(rule)));
+        assert_eq!(w.undo.len(), 1);
+        assert!(target(&w, None).edit(&mut w, FilterEdit::Toggle));
+        assert!(!w.doc.widgets[0].invalid.card.enabled);
+        assert_eq!(w.doc.widgets[0].invalid.card.expression, rule);
+        assert!(target(&w, None).edit(&mut w, FilterEdit::Apply("  ")));
+        assert!(w.doc.widgets[0].invalid.is_empty());
+        w.history(false);
+        assert_eq!(w.doc.widgets[0].invalid.card.expression, rule);
+        w.history(false);
+        assert!(w.doc.widgets[0].invalid.card.enabled);
+        w.history(true);
+        assert!(!w.doc.widgets[0].invalid.card.enabled);
+    }
+
+    #[test]
+    fn row_filter_follows_the_signal_and_rejects_stale_confirmation() {
+        let mut w = workspace();
+        assert!(target(&w, None).edit(&mut w, FilterEdit::Apply("0")));
+        assert!(target(&w, Some(1)).edit(&mut w, FilterEdit::Apply("-1")));
+        let old = target(&w, Some(0));
+        let mut next = w.doc.clone();
+        let c = next.widget(old.id).unwrap();
+        c.remove_line(0);
+        let mut replacement = c.series[0].clone();
+        replacement.field = fields::Source::Signal("CH3".into());
+        c.push_line(replacement);
+        assert!(w.commit(next));
+        assert!(!old.edit(&mut w, FilterEdit::Apply("99")));
+        let filters = &w.doc.widgets[0].invalid;
+        assert_eq!(filters.card.expression, "0");
+        assert_eq!(filters.rows[0].expression, "-1");
+        assert_eq!(filters.rows.len(), 1);
+        assert!(target(&w, Some(0)).edit(&mut w, FilterEdit::Apply("")));
+        assert!(w.doc.widgets[0].invalid.rows.is_empty());
+        assert!(w.doc.widgets[0].invalid.card.enabled);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ExtraField {
     FixedRange,
@@ -634,6 +857,7 @@ enum NameField {
     Threshold(u32),
     SpectrumRate(u32),
     NumberLabel(u32, usize),
+    Invalid(FilterTarget),
     MotionRate(u32),
     Extra(u32, ExtraField),
 }
@@ -645,11 +869,16 @@ impl RenderOnce for Name {
             field,
             value,
         } = self;
-        let apply = view
-            .read_with(cx, |a, _| {
-                word(a.language == Language::English, "确定", "OK")
+        let en = view
+            .read_with(cx, |a, _| a.language == Language::English)
+            .unwrap_or(false);
+        let apply = word(en, "确定", "OK");
+        let rejected = matches!(field, NameField::Invalid(_)).then(|| {
+            window.use_keyed_state(format!("board-invalid-{owner}-{field:?}"), cx, |_, _| {
+                std::cell::Cell::new(false)
             })
-            .unwrap_or("✓");
+        });
+        let invalid = rejected.as_ref().is_some_and(|state| state.read(cx).get());
         let input = window.use_keyed_state(
             format!("board-name-{owner}-{field:?}-{value}"),
             cx,
@@ -662,6 +891,8 @@ impl RenderOnce for Name {
                 ui::regular_button(Button::new(format!("board-rename-{field:?}")))
                     .label("✓")
                     .accessibility_label(apply)
+                    .when(rejected.is_some(), |b| b.tooltip(filter_help(en)))
+                    .when(invalid, |b| b.danger())
                     .on_click(move |_, _, cx| {
                         let text = input.read(cx).value().trim().to_string();
                         let _ = view.update(cx, |app, cx| {
@@ -669,8 +900,17 @@ impl RenderOnce for Name {
                             if !w.editing || w.doc.board_id != owner {
                                 return;
                             }
+                            if let NameField::Invalid(target) = field {
+                                let accepted = target.edit(w, FilterEdit::Apply(&text));
+                                if let Some(state) = &rejected {
+                                    state.read(cx).set(!accepted);
+                                }
+                                cx.notify();
+                                return;
+                            }
                             let mut b = w.doc.clone();
                             let target = match field {
+                                NameField::Invalid(_) => unreachable!(),
                                 NameField::Board => Some(&mut b.name),
                                 NameField::Section(id) => b
                                     .sections
@@ -1104,6 +1344,9 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                 ))),
         )
     }
+    if InvalidFilters::supported(c) {
+        panel = panel.child(filter_editor(app, c, None, cx));
+    }
     if c.kind == Kind::FixedGauge {
         if let Some(text) = extra_value(c, ExtraField::FixedRange) {
             panel = panel
@@ -1420,6 +1663,9 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                     NameField::NumberLabel(id, i),
                     c.number_labels.get(i).map(String::as_str).unwrap_or(""),
                 ));
+                if InvalidFilters::supported(c) {
+                    panel = panel.child(filter_editor(app, c, Some(i), cx));
+                }
             }
             if c.kind == Kind::Radar {
                 let field = ExtraField::RadarRange(i);

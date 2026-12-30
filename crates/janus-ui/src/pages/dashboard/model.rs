@@ -1,5 +1,6 @@
 use super::{
     fields::{Card, Kind, Source},
+    invalid_rules::InvalidFilters,
     layout::{self, Areas, Rect},
 };
 use janus_services::dashboard::Group;
@@ -119,6 +120,8 @@ pub struct Widget {
     pub title: String,
     pub kind: Kind,
     pub series: Vec<Line>,
+    #[serde(default, skip_serializing_if = "InvalidFilters::is_empty")]
+    pub invalid: InvalidFilters,
     pub transparent: bool,
     pub panel: Option<Panel>,
     pub indicator: Option<Indicator>,
@@ -161,6 +164,10 @@ impl Widget {
     }
     pub fn reset_kind(&mut self, kind: Kind) {
         self.kind = kind;
+        self.invalid.rows.clear();
+        if !InvalidFilters::supported(self) {
+            self.invalid.card = Default::default();
+        }
         self.indicator = None;
         self.spectrum = matches!(kind, Kind::Spectrum | Kind::Waterfall).then(Default::default);
         self.number_labels.clear();
@@ -186,6 +193,15 @@ impl Widget {
     }
     pub fn remove_line(&mut self, index: usize) {
         self.series.remove(index);
+        if index < self.invalid.rows.len() {
+            self.invalid.rows.remove(index);
+        }
+        while self.invalid.rows.last().is_some_and(|r| r.is_empty()) {
+            self.invalid.rows.pop();
+        }
+        if !InvalidFilters::supported(self) {
+            self.invalid = Default::default();
+        }
         if index < self.number_labels.len() {
             self.number_labels.remove(index);
         }
@@ -473,6 +489,7 @@ impl Board {
             })
             && self.widgets.iter().all(|w| {
                 safe(&w.title)
+                    && w.invalid.valid_for(w)
                     && self.sections.iter().any(|s| s.id == w.section)
                     && w.rect.h >= 3
                     && (if w.kind == Kind::Terminal {
@@ -581,6 +598,7 @@ impl Board {
                 h: Widget::height(c.kind),
             },
             series: vec![Line::new(slot, c)],
+            invalid: Default::default(),
             indicator: None,
             spectrum: matches!(c.kind, Kind::Spectrum | Kind::Waterfall).then(Default::default),
             number_labels: Vec::new(),
@@ -607,6 +625,7 @@ impl Board {
             title: String::new(),
             kind: Kind::Terminal,
             series: vec![],
+            invalid: Default::default(),
             transparent: false,
             panel: None,
             indicator: None,
@@ -1034,6 +1053,90 @@ mod tests {
         let mut candidate = board.clone();
         mutation(candidate.widget(id).unwrap());
         assert!(!candidate.valid(), "{:?}", candidate.get(id));
+    }
+
+    #[test]
+    fn invalid_filters_round_trip_and_follow_number_row_removal() {
+        use super::super::invalid_rules::RuleSet;
+        let (mut board, ids) = widget_expansion_fixture();
+        let old = serde_json::to_string(&board).unwrap();
+        assert!(!old.contains("\"invalid\""));
+        assert_eq!(serde_json::from_str::<Board>(&old).unwrap(), board);
+        let id = ids[0];
+        let w = board.widget(id).unwrap();
+        w.reset_kind(Kind::NumberRows);
+        w.invalid.card = RuleSet {
+            enabled: true,
+            expression: "-1;[0,1]".into(),
+        };
+        let saved = RuleSet {
+            enabled: false,
+            expression: "12".into(),
+        };
+        w.invalid.rows = vec![
+            RuleSet {
+                enabled: true,
+                expression: "11".into(),
+            },
+            saved.clone(),
+        ];
+        assert!(board.valid());
+        let bytes = serde_json::to_vec(&board).unwrap();
+        assert_eq!(serde_json::from_slice::<Board>(&bytes).unwrap(), board);
+        reject_widget_change(&board, id, |w| w.invalid.rows.push(Default::default()));
+        reject_widget_change(&board, id, |w| {
+            w.invalid.rows[1].expression = "token=secret".into()
+        });
+        let mut trailing = board.get(id).unwrap().clone();
+        trailing.invalid.rows[0] = Default::default();
+        trailing.remove_line(1);
+        assert!(trailing.invalid.rows.is_empty());
+        let w = board.widget(id).unwrap();
+        w.remove_line(0);
+        assert_eq!(w.invalid.rows, vec![saved]);
+        assert_eq!(w.series[0].field, Source::Signal("CH2".into()));
+        assert!(w.invalid.card.enabled);
+        assert!(board.valid());
+        board.widget(id).unwrap().reset_kind(Kind::Latest);
+        assert!(board.get(id).unwrap().invalid.rows.is_empty());
+        assert!(board.get(id).unwrap().invalid.card.enabled);
+        assert!(board.valid());
+        board.widget(id).unwrap().reset_kind(Kind::Terminal);
+        assert!(board.get(id).unwrap().invalid.is_empty());
+    }
+
+    #[test]
+    fn invalid_filters_reject_unknown_fields_and_non_numeric_targets() {
+        use super::super::invalid_rules::RuleSet;
+        let (mut board, ids) = widget_expansion_fixture();
+        let rule = RuleSet {
+            enabled: true,
+            expression: "-1".into(),
+        };
+        for id in ids[..7].iter().copied() {
+            board.widget(id).unwrap().invalid.card = rule.clone();
+            reject_widget_change(&board, id, |w| w.invalid.rows.push(rule.clone()));
+        }
+        assert!(board.valid());
+        let mut json = serde_json::to_value(&board).unwrap();
+        json["widgets"][0]["invalid"]["card"]["run_id"] = serde_json::json!(42);
+        assert!(serde_json::from_value::<Board>(json).is_err());
+        reject_widget_change(&board, ids[7], |w| w.invalid.card = rule.clone());
+        reject_widget_change(&board, ids[7], |w| w.invalid.rows.push(Default::default()));
+        let id = ids[6];
+        let w = board.widget(id).unwrap();
+        w.series[0].field = Source::Text("description".into());
+        w.reset_kind(Kind::Latest);
+        assert!(board.valid());
+        reject_widget_change(&board, id, |w| w.invalid.card = rule.clone());
+        let w = board.widget(id).unwrap();
+        w.series.clear();
+        w.panel = Some(Panel {
+            slot: 1,
+            task: false,
+        });
+        assert!(board.valid());
+        reject_widget_change(&board, id, |w| w.invalid.card = rule);
     }
 
     #[test]

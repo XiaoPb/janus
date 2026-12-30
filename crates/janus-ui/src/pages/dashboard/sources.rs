@@ -139,6 +139,17 @@ impl Live {
         card.kind = kind;
         Some((feed, card))
     }
+    pub fn projection_source(&self, line: &Line, paused: bool) -> Option<(&Feed, Group)> {
+        if paused {
+            let (feed, card) = self.query(line, Kind::Latest)?;
+            return Some((feed, card.group));
+        }
+        if self.invalid && !self.disconnected || self.retired.contains(&line.group) {
+            return None;
+        }
+        let card = self.catalog.iter().find(|c| line.matches(c))?;
+        Some((&self.feed, card.group))
+    }
     fn update(&mut self, service: &AppService, _editing: bool) -> bool {
         if self.invalid {
             return false;
@@ -210,6 +221,7 @@ impl Live {
 #[derive(Default)]
 pub(super) struct Hub {
     pub slots: HashMap<u32, Live>,
+    pub filtered: invalid::Views,
 }
 impl Hub {
     pub fn check_expiry(&mut self, doc: &Board) -> bool {
@@ -245,6 +257,7 @@ impl Hub {
         changed
     }
     pub fn pause(&mut self, paused: bool) {
+        self.filtered.pause(paused);
         for s in self.slots.values_mut() {
             if !paused {
                 s.frozen = None;
@@ -336,6 +349,8 @@ impl Workspace {
                 retired: vec![],
             },
         );
+        self.hub.filtered.forget(id);
+        self.hub.filtered.refresh(&self.doc, &self.hub.slots, true);
         self.slot = Some(id);
         self.candidate = None;
         self.candidate_group = None;
@@ -596,6 +611,271 @@ mod tests {
         });
     }
 
+    #[test]
+    fn filtered_cards_keep_exact_rows_across_batches_pause_and_rebind() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let (target, mut tx) = connect(&mut app);
+        let mut w = Workspace {
+            editing: true,
+            ..Default::default()
+        };
+        w.attach(&app, target.clone(), None);
+        let pump = |w: &mut Workspace, app: &mut AppService, b: StreamBinding, n: u64| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while app.protocol_summary(b).unwrap().records < n {
+                app.pump();
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            w.present(app, Instant::now(), true);
+        };
+        tx.write_all(b"x=0,y=0\n").unwrap();
+        pump(&mut w, &mut app, target.binding, 1);
+        let card = |name: &str| {
+            w.hub.slots[&1]
+                .catalog
+                .iter()
+                .find(|c| c.source == fields::Source::Signal(name.into()))
+                .unwrap()
+                .clone()
+        };
+        let mut x = card("x");
+        let y = Line::new(1, &card("y"));
+        x.kind = Kind::Latest;
+        let mut b = w.doc.clone();
+        let id = b.append(1, 1, &x);
+        let zero = RuleSet {
+            enabled: true,
+            expression: "0".into(),
+        };
+        b.widget(id).unwrap().invalid.card = zero.clone();
+        let plain = b.append(1, 1, &x);
+        x.kind = Kind::NumberRows;
+        let rows = b.append(1, 1, &x);
+        b.widget(rows).unwrap().push_line(y.clone());
+        b.widget(rows).unwrap().invalid.rows = vec![
+            zero.clone(),
+            RuleSet {
+                enabled: true,
+                expression: "[-3,0)".into(),
+            },
+        ];
+        x.kind = Kind::Xy;
+        let xy = b.append(1, 1, &x);
+        b.widget(xy).unwrap().push_line(y);
+        b.widget(xy).unwrap().invalid.card = zero;
+        assert!(w.commit(b));
+        let values = |w: &Workspace, id: u32, i: usize| {
+            let c = w.doc.get(id).unwrap();
+            let f = w
+                .hub
+                .filtered
+                .feed(c, i, w.hub.slots[&1].shown().unwrap())
+                .unwrap();
+            f.points(Group::Generic, c.series[i].field.key())
+                .map(|p| (p.seq, fields::numeric(p.value), p.gap_before))
+                .collect::<Vec<_>>()
+        };
+        assert!(values(&w, id, 0).is_empty());
+        assert_eq!(
+            w.hub
+                .filtered
+                .status(w.doc.get(id).unwrap(), 0, true)
+                .as_deref(),
+            Some("No valid value")
+        );
+        assert_eq!(values(&w, plain, 0)[0].1, Some(0.));
+        tx.write_all(b"x=72,y=8\nx=0,y=7\nx=0,y=-2\n").unwrap();
+        pump(&mut w, &mut app, target.binding, 4);
+        assert_eq!(values(&w, id, 0), [(2, Some(72.), true)]);
+        assert_eq!(values(&w, rows, 1).last().unwrap().0, 3);
+        assert_eq!(values(&w, xy, 1), [(2, Some(8.), true)]);
+        w.paused = true;
+        w.hub.pause(true);
+        tx.write_all(b"x=73,y=0\nx=0,y=-3\n").unwrap();
+        pump(&mut w, &mut app, target.binding, 6);
+        assert_eq!(values(&w, id, 0), [(2, Some(72.), true)]);
+        w.paused = false;
+        w.hub.pause(false);
+        assert_eq!(
+            values(&w, id, 0),
+            [(2, Some(72.), true), (5, Some(73.), true)]
+        );
+        assert_eq!(
+            values(&w, plain, 0)
+                .iter()
+                .map(|p| p.1.unwrap())
+                .collect::<Vec<_>>(),
+            [0., 72., 0., 0., 73., 0.]
+        );
+        assert_eq!(values(&w, xy, 0), [(2, Some(72.), true)]);
+        let row = w.doc.get(rows).unwrap();
+        let cells = w
+            .hub
+            .filtered
+            .numbers(row, Some((&w.hub.slots[&1].feed, &x)), true);
+        assert_eq!(fields::numeric(cells[0].0), Some(73.));
+        assert_eq!(fields::numeric(cells[1].0), Some(0.));
+        assert!(cells.iter().all(|v| v.1.as_ref().unwrap().contains("#5")));
+        let mut b = w.doc.clone();
+        b.widget(id).unwrap().invalid.card.expression = "[-1,80]".into();
+        assert!(w.commit(b));
+        assert!(values(&w, id, 0).is_empty());
+        w.history(false);
+        assert_eq!(values(&w, id, 0).last().unwrap().1, Some(73.));
+        for n in 1..=12 {
+            tx.write_all(&b"x=0,y=2\n".repeat(100)).unwrap();
+            pump(&mut w, &mut app, target.binding, 6 + n * 100);
+        }
+        assert_eq!(values(&w, id, 0).last().unwrap().1, Some(73.));
+        assert_eq!(app.protocol_summary(target.binding).unwrap().records, 1206);
+        app.disconnect(target.binding.device_id).unwrap();
+        w.present(&app, Instant::now(), true);
+        assert_eq!(values(&w, id, 0).last().unwrap().1, Some(73.));
+        let (other, mut tx2) = connect(&mut app);
+        w.attach(&app, other.clone(), Some(1));
+        tx2.write_all(b"x=0,y=42\n").unwrap();
+        pump(&mut w, &mut app, other.binding, 1);
+        assert!(values(&w, id, 0).is_empty());
+        assert_eq!(values(&w, plain, 0)[0].1, Some(0.));
+    }
+    #[test]
+    fn filtered_missing_rows_hold_without_synthetic_pairs_and_clear_retires_projection() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let (target, mut tx) = connect(&mut app);
+        let mut w = Workspace {
+            editing: true,
+            ..Default::default()
+        };
+        w.attach(&app, target.clone(), None);
+        let pump = |w: &mut Workspace, app: &mut AppService, binding: StreamBinding, count: u64| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while app.protocol_summary(binding).unwrap().records < count {
+                app.pump();
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            w.present(app, Instant::now(), true);
+        };
+        tx.write_all(b"x=5,y=10\n").unwrap();
+        pump(&mut w, &mut app, target.binding, 1);
+        let card = |name: &str| {
+            w.hub.slots[&1]
+                .catalog
+                .iter()
+                .find(|c| c.source == fields::Source::Signal(name.into()))
+                .unwrap()
+                .clone()
+        };
+        let mut x = card("x");
+        let y = Line::new(1, &card("y"));
+        let zero = RuleSet {
+            enabled: true,
+            expression: "0".into(),
+        };
+        let mut b = w.doc.clone();
+        x.kind = Kind::Latest;
+        let scalar = b.append(1, 1, &x);
+        b.widget(scalar).unwrap().invalid.card = zero.clone();
+        x.kind = Kind::NumberRows;
+        let numbers = b.append(1, 1, &x);
+        b.widget(numbers).unwrap().push_line(y.clone());
+        b.widget(numbers).unwrap().invalid.card = zero.clone();
+        x.kind = Kind::Xy;
+        let xy = b.append(1, 1, &x);
+        b.widget(xy).unwrap().push_line(y);
+        b.widget(xy).unwrap().invalid.card = zero.clone();
+        assert!(w.commit(b));
+        let items = |w: &Workspace, id: u32, i: usize| {
+            let c = w.doc.get(id).unwrap();
+            let source = w.hub.slots[&1].shown().unwrap();
+            let view = w.hub.filtered.feed(c, i, source).unwrap();
+            view.points(Group::Generic, c.series[i].field.key())
+                .map(|p| (p.seq, fields::numeric(p.value), p.gap_before))
+                .collect::<Vec<_>>()
+        };
+        // No x on row 2: hold x=5. Independent y updates to 11.
+        // No y on row 3: independent x updates, XY still holds row 1.
+        tx.write_all(b"y=11\nx=6\n").unwrap();
+        pump(&mut w, &mut app, target.binding, 3);
+        assert_eq!(items(&w, scalar, 0).last().unwrap(), &(3, Some(6.), true));
+        assert_eq!(items(&w, numbers, 0).last().unwrap().1, Some(6.));
+        assert_eq!(items(&w, numbers, 1).last().unwrap().1, Some(11.));
+        assert_eq!(items(&w, xy, 0), [(1, Some(5.), true)]);
+        assert_eq!(items(&w, xy, 1), [(1, Some(10.), true)]);
+        assert!(
+            w.hub
+                .filtered
+                .status(w.doc.get(xy).unwrap(), 0, true)
+                .unwrap()
+                .contains("#1")
+        );
+        // A complete tuple resumes with an explicit gap. The original feed
+        // still contains both partial rows with no generated values.
+        tx.write_all(b"x=7,y=12\n").unwrap();
+        pump(&mut w, &mut app, target.binding, 4);
+        assert_eq!(items(&w, xy, 0), [(1, Some(5.), true), (4, Some(7.), true)]);
+        assert_eq!(
+            w.hub.slots[&1].feed.recent_samples(
+                Group::Generic,
+                &[janus_services::dashboard::Field::Signal("x")],
+                4
+            )[1]
+            .values[0],
+            None
+        );
+        // Simulate a period without dashboard materialization: a single
+        // batch exceeds the service's history ring. The skipped records may
+        // have contained a newer valid position, so never pin pre-loss data.
+        tx.write_all(&b"x=0,y=13\n".repeat(300)).unwrap();
+        pump(&mut w, &mut app, target.binding, 304);
+        assert!(w.hub.slots[&1].feed.lost() > 0);
+        assert!(items(&w, scalar, 0).is_empty());
+        assert!(items(&w, xy, 0).is_empty());
+        assert_eq!(
+            w.hub
+                .filtered
+                .status(w.doc.get(xy).unwrap(), 0, true)
+                .as_deref(),
+            Some("No valid value")
+        );
+        tx.write_all(b"x=8,y=14\n").unwrap();
+        pump(&mut w, &mut app, target.binding, 305);
+        assert_eq!(items(&w, xy, 0), [(305, Some(8.), true)]);
+        // Clear increments the exact binding generation. The old projection
+        // cannot be reused, even if a new epoch starts with identical fields.
+        app.clear_plot(target.binding.device_id).unwrap();
+        w.present(&app, Instant::now(), true);
+        assert!(w.hub.slots[&1].invalid);
+        assert!(
+            w.hub
+                .filtered
+                .status(w.doc.get(xy).unwrap(), 0, true)
+                .is_none()
+        );
+        let new =
+            Target::read(&app, app.stream_binding(target.binding.device_id).unwrap()).unwrap();
+        w.attach(&app, new.clone(), Some(1));
+        tx.write_all(b"x=0,y=13\n").unwrap();
+        pump(&mut w, &mut app, new.binding, 1);
+        assert!(items(&w, scalar, 0).is_empty());
+        assert!(items(&w, xy, 0).is_empty());
+        assert_eq!(
+            w.hub
+                .filtered
+                .status(w.doc.get(xy).unwrap(), 0, true)
+                .as_deref(),
+            Some("No valid value")
+        );
+    }
     #[test]
     fn disconnect_retains_exact_feed_but_revision_retirement_hides_it() {
         use std::{

@@ -185,6 +185,9 @@
 
 ### 独立仪表盘
 
+- 数值卡属性可使用无效值过滤 / Invalid values、本行过滤 / Row filter、开启 / On、关闭 / Off。规则输入和确认按钮的悬浮提示可使用「用 ; 分隔无效值或区间。方括号包含端点，圆括号不含。」「Separate invalid values or ranges with ;. Brackets include endpoints, parentheses exclude them.」、格式 `0;[-10,-1);(100,200]`、「确认即启用，清空后确认即关闭。」「Apply to enable. Clear and apply to disable.」。
+- 过滤后的读数可显示保持 / Held、暂无有效值 / No valid value、已过滤 / Filtered，以及实际记录序号（`#` 加序号）和相对时间（`ms`）。
+
 - 关闭确认使用「仪表盘有未保存的更改 / Unsaved dashboard changes」「取消 / Cancel」「保存 / Save」「放弃更改 / Discard changes」。板名旁可用序号区分同名板，星号标记未保存的更改。
 
 - 主导航、首页、固定标签和搜索使用「仪表盘 / Dashboard」。设备和协议入口使用「打开仪表盘 / Open dashboard」「添加到仪表盘 / Add to dashboard」。

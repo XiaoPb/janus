@@ -4,10 +4,27 @@ use super::*;
 use janus_services::dashboard::Feed;
 use std::time::Instant;
 
+pub(super) fn section_feed(
+    feed: &Feed,
+    group: janus_services::dashboard::Group,
+    rule: &Rule,
+) -> Feed {
+    let limit = rule.value.parse::<f64>().ok();
+    feed.select_rows(group, rule.key.field.key(), |v| {
+        fields::numeric(v)
+            .zip(limit)
+            .is_some_and(|(v, limit)| match rule.op {
+                Comparison::Eq => v == limit,
+                Comparison::Le => v <= limit,
+                Comparison::Ge => v >= limit,
+            })
+    })
+}
 type Sample = (Instant, Option<f64>, bool);
 pub(super) struct Query<'a> {
     workspace: &'a Workspace,
     mask: Option<(&'a Rule, Option<Feed>)>,
+    active: Option<&'a Widget>,
     traces: Vec<(&'a Line, Vec<Sample>)>,
 }
 impl<'a> Query<'a> {
@@ -19,23 +36,18 @@ impl<'a> Query<'a> {
                 .slots
                 .get(&line.slot)
                 .and_then(|l| l.query(line, Kind::Latest))
-                .and_then(|(feed, c)| {
-                    let limit = rule.value.parse::<f64>().ok()?;
-                    Some(feed.select_rows(c.group, c.source.key(), |v| {
-                        fields::numeric(v).is_some_and(|v| match rule.op {
-                            Comparison::Eq => v == limit,
-                            Comparison::Le => v <= limit,
-                            Comparison::Ge => v >= limit,
-                        })
-                    }))
-                });
+                .map(|(feed, c)| section_feed(feed, c.group, rule));
             (rule, filtered)
         });
         Self {
             workspace: w,
             mask,
+            active: None,
             traces: vec![],
         }
+    }
+    pub fn select(&mut self, w: &'a Widget) {
+        self.active = (!w.invalid.is_empty()).then_some(w);
     }
     pub fn field(&self, line: &Line, kind: Kind) -> Option<(&Feed, Card)> {
         let (feed, c) = self
@@ -44,6 +56,15 @@ impl<'a> Query<'a> {
             .slots
             .get(&line.slot)?
             .query(line, kind)?;
+        if let Some(w) = self.active
+            && w.kind != Kind::NumberRows
+        {
+            let i = w.series.iter().position(|l| l == line)?;
+            let view = self.workspace.hub.filtered.feed(w, i, feed)?;
+            if !std::ptr::eq(view, feed) {
+                return Some((view, c));
+            }
+        }
         if let Some((rule, masked)) = &self.mask
             && rule.key.slot == line.slot
             && rule.key.group == line.group
@@ -53,10 +74,10 @@ impl<'a> Query<'a> {
         Some((feed, c))
     }
     pub fn trace(&mut self, line: &'a Line) -> Vec<Sample> {
-        if let Some((_, cached)) = self
-            .traces
-            .iter()
-            .find(|(k, _)| k.slot == line.slot && k.group == line.group && k.field == line.field)
+        if self.active.is_none()
+            && let Some((_, cached)) = self.traces.iter().find(|(k, _)| {
+                k.slot == line.slot && k.group == line.group && k.field == line.field
+            })
         {
             return cached.clone();
         }
@@ -74,7 +95,9 @@ impl<'a> Query<'a> {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        self.traces.push((line, points.clone()));
+        if self.active.is_none() {
+            self.traces.push((line, points.clone()));
+        }
         points
     }
     pub fn spectrum(
@@ -199,6 +222,12 @@ impl<'a> Query<'a> {
         ) {
             let anchor = c.series.iter().find_map(|line| self.field(line, c.kind));
             let source = anchor.as_ref().map(|(feed, card)| (*feed, card));
+            if c.kind == Kind::NumberRows
+                && (c.invalid.card.enabled || c.invalid.rows.iter().any(|r| r.enabled))
+            {
+                let values = self.workspace.hub.filtered.numbers(c, source, en);
+                return widgets::filtered_numbers(&values, c, t, en, width, height);
+            }
             return widgets::multiview(source, c, t, en, width, height);
         }
         if c.kind == Kind::Xy {
@@ -280,6 +309,7 @@ impl JanusApp {
                 indicator: None,
                 spectrum: None,
                 number_labels: Vec::new(),
+                invalid: Default::default(),
                 motion_rate_hz: String::new(),
                 fixed_gauge: None,
                 led_panel: None,

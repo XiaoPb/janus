@@ -225,6 +225,9 @@ pub struct Feed {
     raw_supported: bool,
     paused: bool,
     closed: bool,
+    // Source watermark of a read-only projection; its display cursor may
+    // deliberately stop at the last accepted record.
+    projection_cursor: Option<u64>,
 }
 impl AppService {
     /// Check that a live exact binding has a concrete RX route understood by
@@ -272,6 +275,7 @@ impl Feed {
             raw_supported: stream.dashboard_raw_route().is_some(),
             paused: false,
             closed: false,
+            projection_cursor: None,
         };
         feed.refresh(app).then_some(feed)
     }
@@ -289,6 +293,12 @@ impl Feed {
     }
     pub fn route(&self) -> &str {
         &self.route
+    }
+    pub fn same_origin(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.binding == other.binding
+            && self.route == other.route
+            && self.started == other.started
     }
     pub fn session(&self) -> SessionKey {
         self.session
@@ -339,6 +349,73 @@ impl Feed {
             true
         });
         view
+    }
+    /// Read-only, exact-group projection. Never advance RX or duplicate raw
+    /// bytes. A rejected run creates a gap, including for generic protocols
+    /// without their own frame counters. Missing/non-finite selected values are invalid;
+    /// complete rows are never patched with values from preceding samples.
+    /// The caller owns rule identity.
+    pub fn project_values(
+        &self,
+        source: Group,
+        keys: &[Field<'_>],
+        previous: Option<&Self>,
+        mut reject: impl FnMut(Value<'_>) -> bool,
+    ) -> (Self, bool) {
+        let mut window = Window {
+            errors: self.window.errors,
+            lost: self.window.lost,
+            ..Default::default()
+        };
+        let mut held = false;
+        for row in self.window.rows.iter().filter(|r| group(r) == source) {
+            if keys
+                .iter()
+                .any(|&key| read(row, key).is_none_or(&mut reject))
+            {
+                held = true;
+                continue;
+            }
+            if held || self.window.filtered_breaks.contains(&row.seq) {
+                window.filtered_breaks.insert(row.seq);
+            }
+            held = false;
+            window.rows.push_back(row.clone());
+        }
+        // A long invalid run may outlive protocol history. Pin at most one
+        // additional record and never bridge a reset, loss or decoder error.
+        if held
+            && window.rows.is_empty()
+            && let Some(old) = previous
+            && old.same_origin(self)
+            && old
+                .projection_cursor
+                .is_some_and(|cursor| cursor <= self.window.cursor)
+            && old.window.errors == window.errors
+            && old.window.lost == window.lost
+            && let Some(last) = old.window.rows.back()
+            && group(last) == source
+            && last.seq <= self.window.cursor
+        {
+            window.rows.push_back(last.clone());
+        }
+        // Spectrum and motion consumers must not advance on an invalid tail.
+        window.cursor = window.rows.back().map_or(0, |r| r.seq);
+        (
+            Self {
+                session: self.session,
+                started: self.started,
+                binding: self.binding,
+                route: self.route.clone(),
+                window,
+                raw: Default::default(),
+                raw_supported: false,
+                paused: true,
+                closed: self.closed,
+                projection_cursor: Some(self.window.cursor),
+            },
+            held,
+        )
     }
     pub fn refresh(&mut self, app: &AppService) -> bool {
         if self.closed {

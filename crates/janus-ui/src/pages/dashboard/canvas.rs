@@ -149,6 +149,7 @@ fn tile<'a>(
     let w = &app.dashboard;
     let rev = w.revision;
     let id = c.id;
+    query.select(c);
     let section = c.section;
     let original = c.rect;
     let can_move = band.is_some();
@@ -249,6 +250,23 @@ fn tile<'a>(
             .find_map(|l| w.hub.slots.get(&l.slot).and_then(|s| s.warning(en)))
             .unwrap_or("")
     };
+    let held = if c.kind == Kind::NumberRows || c.invalid.is_empty() {
+        None
+    } else {
+        c.series.iter().enumerate().find_map(|(i, line)| {
+            let status = w.hub.filtered.status(c, i, en)?;
+            Some(if c.kind == Kind::Trend && c.series.len() > 1 {
+                format!("{} · {status}", line.field.label())
+            } else {
+                status
+            })
+        })
+    };
+    let status = match &held {
+        Some(s) if state.is_empty() => s.clone(),
+        Some(s) => format!("{state} · {s}"),
+        None => if state.is_empty() { kind } else { state }.to_owned(),
+    };
     let title = div()
         .debug_selector(move || format!("board-move-{id}"))
         .w_full()
@@ -268,15 +286,25 @@ fn tile<'a>(
                     .child(label),
             ),
         )
-        .when(c.panel.is_none() && content_width >= 160., |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .text_size(px(crate::theme::typography::FONT_SIZE_XS))
-                    .text_color(rgb(t.ink_muted))
-                    .child(if state.is_empty() { kind } else { state }),
-            )
-        })
+        .when(
+            c.panel.is_none() && (content_width >= 160. || held.is_some()),
+            |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(crate::theme::typography::FONT_SIZE_XS))
+                        .text_color(rgb(t.ink_muted))
+                        .max_w(px((content_width * 0.7).max(0.)))
+                        .truncate()
+                        .id(("board-status", id as u64))
+                        .child(status.clone())
+                        .tooltip(move |win, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(status.clone())
+                                .build(win, cx)
+                        }),
+                )
+            },
+        )
         .when(can_move, |d| d.cursor_move())
         .when(w.editing, |d| {
             d.on_mouse_down(MouseButton::Left, move_listener)

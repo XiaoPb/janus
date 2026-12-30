@@ -362,6 +362,7 @@ mod tests {
             indicator: None,
             spectrum: None,
             number_labels: Vec::new(),
+            invalid: Default::default(),
             motion_rate_hz: String::new(),
             fixed_gauge: None,
             led_panel: None,

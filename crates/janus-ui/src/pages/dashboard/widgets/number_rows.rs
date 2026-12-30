@@ -98,6 +98,7 @@ fn geometry(width: f32, height: f32, labels: &[String], units: &[&str]) -> Geome
 
 pub(super) fn render(
     sample: Option<&SampleRow<'_>>,
+    filtered: Option<&[(Option<Value<'_>>, Option<String>)]>,
     widget: &Widget,
     labels: &[String],
     t: Tokens,
@@ -122,8 +123,20 @@ pub(super) fn render(
         .take(count)
         .map(|line| line.unit.as_str())
         .collect::<Vec<_>>();
-    let g = geometry(width, height, &captions, &units);
-    let content_h = g.row_h * count as f32 + space::XS * (count - 1) as f32;
+    // Reserve status space even when all rows are fresh. A held value must
+    // never shift the label, digit column or unit as new packets arrive.
+    let status_h = if filtered.is_some() {
+        control::ICON_COMPACT
+    } else {
+        0.
+    };
+    let g = geometry(
+        width,
+        (height - status_h * count as f32).max(0.),
+        &captions,
+        &units,
+    );
+    let content_h = (g.row_h + status_h) * count as f32 + space::XS * (count - 1) as f32;
     let mut body = stack()
         .w_full()
         .min_h(px(height.max(content_h)))
@@ -140,7 +153,7 @@ pub(super) fn render(
         };
         let unit = units[i].to_owned();
         let full_unit = unit.clone();
-        let value = numeric_cell(sample, i);
+        let value = filtered.map_or_else(|| numeric_cell(sample, i), |v| v[i].0);
         let mut item = row()
             .w(px(g.width()))
             .h(px(g.row_h))
@@ -188,7 +201,22 @@ pub(super) fn render(
                 );
             }
         }
-        body = body.child(item);
+        if let Some(v) = filtered {
+            let status = v[i].1.clone().unwrap_or_default();
+            body = body.child(
+                stack().flex_none().items_center().child(item).child(
+                    hint(status.clone(), t)
+                        .id(format!("number-row-age-{}-{i}", widget.id))
+                        .w(px(width.max(0.)))
+                        .h(px(status_h))
+                        .text_center()
+                        .truncate()
+                        .tooltip(move |win, cx| Tooltip::new(status.clone()).build(win, cx)),
+                ),
+            );
+        } else {
+            body = body.child(item);
+        }
     }
     // If the card is too short, the parent card's standard vertical viewport
     // may scroll; rows do not shrink below readable control height.
