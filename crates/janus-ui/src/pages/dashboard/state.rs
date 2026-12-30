@@ -79,7 +79,43 @@ impl Workspace {
     pub(crate) fn refresh_sources(&mut self, s: &janus_services::AppService) {
         self.refresh_live(s);
     }
-    pub(super) fn open(&mut self, mut b: Board) {
+    /// Only the picker can resume process-local assignments. Library loads,
+    /// imports and newly created boards always start with empty slots.
+    pub(super) fn switch_open_board(&mut self, b: Board, service: &janus_services::AppService) {
+        self.replace_board(b, Some(service));
+    }
+    pub(super) fn open(&mut self, b: Board) {
+        self.replace_board(b, None);
+    }
+    pub(super) fn detach_for_copy(&mut self, archived: Option<&Board>) {
+        let id = self.doc.board_id;
+        self.parked.remove(&id);
+        if let Some(original) = archived.filter(|b| b.board_id == id) {
+            let mut parked = self.hub.park(&self.doc);
+            parked.retain(|_, p| original.slots.contains(&p.slot));
+            self.parked.insert(id, parked);
+        }
+        self.release_views();
+    }
+    fn release_views(&mut self) {
+        self.cancel_drag();
+        self.pending_add = None;
+        self.candidate = None;
+        self.candidate_group = None;
+        self.hub = Default::default();
+        self.paused = false;
+        self.slot = None;
+        self.grids.get_mut().clear();
+        self.spectra.get_mut().clear();
+        self.motion.get_mut().clear();
+        self.terminal_views.get_mut().clear();
+        self.trajectory_views.clear();
+        self.cadence = Default::default();
+        self.charts = Default::default();
+        self.error = None;
+        self.projections.clear();
+    }
+    fn replace_board(&mut self, mut b: Board, service: Option<&janus_services::AppService>) {
         if self.busy || self.others.len() >= 64 {
             self.failed = true;
             return;
@@ -95,24 +131,17 @@ impl Workspace {
             || !old.slots.is_empty()
             || !old.name.is_empty()
         {
+            self.parked.insert(old.board_id, self.hub.park(&old));
             self.others.push(old)
         }
         self.dirty = self.drafts.remove(&self.doc.board_id)
             || !self.saved.contains_key(&self.doc.board_id) && !self.doc.is_blank();
         self.queue.remove(&self.doc.board_id);
         self.next_slot = self.doc.slots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-        self.hub = Default::default();
-        self.paused = false;
-        self.slot = None;
-        self.grids.get_mut().clear();
-        self.spectra.get_mut().clear();
-        self.motion.get_mut().clear();
-        self.terminal_views.get_mut().clear();
-        self.trajectory_views.clear();
-        self.cadence = Default::default();
-        self.charts = Default::default();
-        self.error = None;
-        self.projections.clear();
+        self.release_views();
+        if let (Some(service), Some(parked)) = (service, self.parked.remove(&self.doc.board_id)) {
+            self.hub.resume(service, &self.doc, parked);
+        }
         self.board_scroll = Default::default();
         self.section = self.doc.sections[0].id;
         self.failed = false;
@@ -296,6 +325,10 @@ impl JanusApp {
             self.dashboard.init_library(root, cx);
             return true;
         }
+        let origin_open = self.dashboard.pending_add.as_ref().is_some_and(|p| {
+            let (tab, binding) = p.origin();
+            self.dashboard_origin_open(tab, binding)
+        });
         let w = &mut self.dashboard;
         if !w.busy && !w.asking && w.drag.is_none() {
             if let Some(id) = w.queue.pop_first() {
@@ -308,10 +341,14 @@ impl JanusApp {
             }
         }
         let visible = self.route == crate::Route::Dashboard;
+        let pending = visible
+            && w.pending_add
+                .as_mut()
+                .is_some_and(|p| p.refresh(&self.service, origin_open));
         if w.hub.slots.is_empty() {
-            return false;
+            return pending;
         }
-        let mut changed = w.refresh_live(&self.service);
+        let mut changed = w.refresh_live(&self.service) || pending;
         changed |= w.hub.check_expiry(&w.doc);
         if !w.paused && !w.projections.is_empty() {
             let mut projections = std::mem::take(&mut w.projections);

@@ -336,6 +336,139 @@ fn section_filter_preserves_gaps_and_reconnect_requires_explicit_target(cx: &mut
     });
 }
 #[gpui_kit::test]
+fn cross_section_preview_commits_once_and_focus_does_not_edit(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, v) = cx.add_window_view(|win, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                win,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let owner = v.update(|_, cx| probe.read(cx).0.clone());
+    let (_peers, original) = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let peers = setup(a);
+            let w = &mut a.dashboard;
+            w.focus = Some(cx.focus_handle());
+            w.doc.sections.push(Section {
+                id: 2,
+                title: "B".into(),
+                collapsed: false,
+                filter: None,
+                rule: None,
+            });
+            let mut second = w.doc.widgets[0].clone();
+            second.id = 2;
+            second.section = 2;
+            w.doc.widgets.push(second);
+            assert!(w.doc.valid());
+            cx.notify();
+            (peers, w.doc.clone())
+        })
+    });
+    v.simulate_resize(size(px(1550.), px(1100.)));
+    draw(v);
+    draw(v);
+    let bounds = |v: &mut VisualTestContext, id| v.debug_bounds(id).unwrap().center();
+    let from = bounds(v, "board-move-1");
+    let to = bounds(v, "board-move-2");
+    let snapshot = |v: &mut VisualTestContext| {
+        v.update(|_, cx| {
+            let w = &owner.read(cx).dashboard;
+            (w.doc.clone(), w.undo.len(), w.enlarged)
+        })
+    };
+    // Cancelling a genuine cross-section preview must leave both sections
+    // and the undo stack unchanged, even when the button is released later.
+    v.simulate_mouse_move(from, None, Default::default());
+    v.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    v.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    draw(v);
+    assert_eq!(snapshot(v), (original.clone(), 0, None));
+    v.update(|win, cx| win.dispatch_keystroke(gpui_kit::Keystroke::parse("escape").unwrap(), cx));
+    v.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    draw(v);
+    assert_eq!(snapshot(v), (original.clone(), 0, None));
+    v.simulate_mouse_move(from, None, Default::default());
+    v.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    v.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    draw(v);
+    assert_eq!(snapshot(v), (original.clone(), 0, None));
+    v.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    draw(v);
+    let (moved, n, _) = snapshot(v);
+    assert_eq!(moved.get(1).unwrap().section, 2);
+    assert!(moved.valid());
+    assert_eq!(n, 1);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let w = &mut a.dashboard;
+            w.history(false);
+            assert_eq!(w.doc, original);
+            w.history(true);
+            assert_eq!(w.doc, moved);
+            w.history(false);
+            w.finish_edit();
+            cx.notify();
+        })
+    });
+    v.simulate_resize(size(px(1550.), px(720.)));
+    draw(v);
+    draw(v);
+    let (scroll, chart) = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let w = &mut a.dashboard;
+            assert!(w.board_scroll.max_offset().y > px(0.));
+            w.board_scroll
+                .set_offset(point(px(0.), -w.board_scroll.max_offset().y.min(px(80.))));
+            w.charts.seed_dashboard_view_for_test(2);
+            cx.notify();
+            (
+                w.board_scroll.offset(),
+                w.charts.dashboard_view_for_test(2).unwrap(),
+            )
+        })
+    });
+    draw(v);
+    let click = |v: &mut VisualTestContext, id| {
+        let button = bounds(v, id);
+        v.simulate_mouse_move(button, None, Default::default());
+        v.simulate_mouse_down(button, MouseButton::Left, Default::default());
+        v.simulate_mouse_up(button, MouseButton::Left, Default::default());
+        draw(v);
+    };
+    for expected in [Some(2), None] {
+        click(v, "board-detail-2");
+        assert_eq!(snapshot(v), (original.clone(), 0, expected));
+        assert_eq!(v.debug_bounds("board-move-1").is_none(), expected.is_some());
+        v.update(|_, cx| {
+            let w = &owner.read(cx).dashboard;
+            assert_eq!(w.charts.dashboard_view_for_test(2), Some(chart));
+            assert_eq!(w.board_scroll.offset(), scroll);
+        });
+    }
+    click(v, "board-detail-2");
+    v.simulate_resize(size(px(990.), px(670.)));
+    draw(v);
+    draw(v);
+    assert_eq!(snapshot(v), (original.clone(), 0, Some(2)));
+    assert!(v.debug_bounds("board-detail-2").is_some());
+    assert!(v.debug_bounds("board-move-1").is_none());
+    v.update(|win, cx| win.dispatch_keystroke(gpui_kit::Keystroke::parse("escape").unwrap(), cx));
+    draw(v);
+    assert_eq!(snapshot(v), (original.clone(), 0, None));
+    v.update(|_, cx| {
+        assert_eq!(
+            owner.read(cx).dashboard.charts.dashboard_view_for_test(2),
+            Some(chart)
+        );
+    });
+}
+#[gpui_kit::test]
 fn online_board_pause_rebind_projection_and_pointer_ownership(cx: &mut TestAppContext) {
     cx.update(|cx| gpui_kit::init(cx));
     let (probe, v) = cx.add_window_view(|win, cx| {

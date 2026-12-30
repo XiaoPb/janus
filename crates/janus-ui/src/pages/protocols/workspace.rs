@@ -250,6 +250,10 @@ pub(super) struct Desk {
         std::collections::HashMap<u64, (StreamBinding, janus_core::diagnostic::DiagnosticId)>,
 }
 impl Desk {
+    fn matches_origin(&self, tab: u64, lease: &Lease) -> bool {
+        self.tabs.iter().any(|t| t.id == tab && &t.lease == lease)
+    }
+
     fn navigation(&self, language: Language) -> Tabs {
         Tabs::from_items(
             self.tabs
@@ -336,6 +340,10 @@ fn csv_incident(error: &str) -> Option<janus_core::diagnostic::DiagnosticId> {
 }
 
 impl JanusApp {
+    pub(crate) fn dashboard_origin_open(&self, tab: u64, binding: StreamBinding) -> bool {
+        Lease::read(self, binding)
+            .is_some_and(|lease| self.protocol_panel.live.desk.matches_origin(tab, &lease))
+    }
     /// Background worker failures cannot originate from a render callback.
     /// Poll bounded live/owned bindings at low cadence and publish one notice
     /// per recording incident, including while the selected route is elsewhere.
@@ -731,7 +739,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     let mut root = stack().w_full().gap(px(space::MD));
     let valid = tab.lease.valid(app);
     if valid {
-        root = root.children(crate::pages::dashboard::shortcut(app, b, cx));
+        root = root.children(crate::pages::dashboard::shortcut(app, tab.id, b, cx));
     }
     let declared = valid.then(|| app.service.bound_profile(b).ok()).flatten();
     let form = simple_schema::builtin(b.protocol.id);
@@ -1449,6 +1457,45 @@ mod tests {
         desk.rebound(other, Some(TargetCaption::new(Route::Uart, "COM1".into())));
         assert_eq!(desk.tabs.len(), 2);
         assert_ne!(desk.active, Some(first));
+    }
+
+    #[test]
+    fn dashboard_origin_requires_exact_open_tab_and_lease() {
+        let mut desk = Desk::default();
+        let service = janus_services::AppService::default();
+        let lease = Lease {
+            binding: StreamBinding {
+                device_id: 1,
+                transport: janus_services::TransportType::Serial,
+                generation: 1,
+                protocol: service.protocol_catalog()[0],
+            },
+            session: SessionKey {
+                session_id: 1,
+                epoch: 1,
+            },
+            route: "serial/rx".into(),
+        };
+        desk.open(lease.clone(), None);
+        let origin = desk.active.unwrap();
+        assert!(desk.matches_origin(origin, &lease));
+        let mut next = lease.clone();
+        next.binding.generation += 1;
+        desk.rebound(next.clone(), None);
+        assert!(!desk.matches_origin(origin, &lease));
+        assert!(desk.matches_origin(origin, &next));
+        desk.close(origin);
+        assert!(!desk.matches_origin(origin, &next));
+        desk.open(next.clone(), None);
+        let reopened = desk.active.unwrap();
+        assert_ne!(origin, reopened);
+        assert!(!desk.matches_origin(origin, &next));
+        assert!(desk.matches_origin(reopened, &next));
+        next.session.epoch += 1;
+        assert!(!desk.matches_origin(reopened, &next));
+        next.session.epoch -= 1;
+        next.route = "other".into();
+        assert!(!desk.matches_origin(reopened, &next));
     }
 
     #[test]

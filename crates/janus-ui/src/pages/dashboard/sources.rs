@@ -5,6 +5,18 @@ use janus_services::{
 };
 use std::collections::HashMap;
 
+/// Session-only identity and continuity fences. Never keep a Feed, a record,
+/// a raw RX buffer or a display snapshot for a board that is not active.
+pub(super) struct Parked {
+    pub slot: Slot,
+    target: Target,
+    seen: u64,
+    errors: u64,
+    lost: bool,
+    decode_error: bool,
+    gh: HashMap<u8, u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Target {
     pub binding: StreamBinding,
@@ -58,8 +70,26 @@ pub(super) struct Live {
     lost: bool,
     decode_error: bool,
     retired: Vec<Channel>,
+    // Revisions observed before parking can outlive their last row in L2.
+    prior_gh: HashMap<u8, u64>,
 }
 impl Live {
+    fn new(target: Target, feed: Feed) -> Self {
+        Self {
+            catalog: fields::collect_choices(&feed, true),
+            feed,
+            frozen: None,
+            target,
+            invalid: false,
+            disconnected: false,
+            stale: false,
+            raw_stale: false,
+            lost: false,
+            decode_error: false,
+            retired: vec![],
+            prior_gh: HashMap::new(),
+        }
+    }
     pub fn active(&self, c: &Card) -> bool {
         !self.invalid && !self.retired.contains(&c.group.into())
     }
@@ -192,11 +222,15 @@ impl Live {
             .take_while(|r| r.seq > before.0)
             .map(group)
         {
-            if matches!(g, Group::Gh { .. })
-                && self
-                    .catalog
-                    .iter()
-                    .any(|c| Channel::from(c.group) == Channel::from(g) && c.group != g)
+            if let Group::Gh { function, revision } = g
+                && (self
+                    .prior_gh
+                    .get(&function)
+                    .is_some_and(|old| *old != revision)
+                    || self
+                        .catalog
+                        .iter()
+                        .any(|c| Channel::from(c.group) == Channel::from(g) && c.group != g))
                 && !self.retired.contains(&g.into())
             {
                 self.retired.push(g.into())
@@ -224,6 +258,91 @@ pub(super) struct Hub {
     pub filtered: invalid::Views,
 }
 impl Hub {
+    pub(super) fn park(&self, doc: &Board) -> HashMap<u32, Parked> {
+        let mut targets = HashMap::new();
+        for slot in &doc.slots {
+            let Some(live) = self.slots.get(&slot.id) else {
+                continue;
+            };
+            if live.invalid
+                || live.disconnected
+                || !live.retired.is_empty()
+                || !live.target.fits(slot)
+            {
+                continue;
+            }
+            let (seen, errors, _) = live.feed.watermark();
+            let mut gh = live.prior_gh.clone();
+            for card in &live.catalog {
+                if let Group::Gh { function, revision } = card.group {
+                    gh.insert(function, revision);
+                }
+            }
+            targets.insert(
+                slot.id,
+                Parked {
+                    slot: slot.clone(),
+                    target: live.target.clone(),
+                    seen,
+                    errors,
+                    lost: live.lost,
+                    decode_error: live.decode_error,
+                    gh,
+                },
+            );
+        }
+        targets
+    }
+    pub(super) fn resume(
+        &mut self,
+        app: &AppService,
+        doc: &Board,
+        mut parked: HashMap<u32, Parked>,
+    ) {
+        for slot in &doc.slots {
+            let Some(p) = parked.remove(&slot.id) else {
+                continue;
+            };
+            let b = p.target.binding;
+            if p.slot != *slot
+                || !p.target.fits(slot)
+                || Target::read(app, b).as_ref() != Some(&p.target)
+                || self.slots.values().any(|live| live.target == p.target)
+            {
+                continue;
+            }
+            if !p.gh.is_empty() {
+                let Ok(groups) = app.gh_groups(b) else {
+                    continue;
+                };
+                if groups.iter().any(|g| {
+                    p.gh.get(&g.function_id).is_some_and(|rev| {
+                        *rev != g.revision
+                            || g.session != p.target.session
+                            || g.route != p.target.route
+                    })
+                }) {
+                    continue;
+                }
+            }
+            let Some(feed) = Feed::attach(app, b) else {
+                continue;
+            };
+            let (seen, errors, evicted) = feed.watermark();
+            if seen < p.seen || errors < p.errors {
+                continue;
+            }
+            let mut live = Live::new(p.target, feed);
+            // A freshly attached feed counts *all* previous evictions. Only
+            // records after the parked cursor could have been missed here.
+            live.lost = p.lost || evicted > p.seen;
+            live.decode_error = p.decode_error || errors > p.errors;
+            live.prior_gh = p.gh;
+            self.slots.insert(slot.id, live);
+        }
+        self.check_expiry(doc);
+        self.filtered.refresh(doc, &self.slots, true);
+    }
     pub fn check_expiry(&mut self, doc: &Board) -> bool {
         let mut changed = false;
         for slot in &doc.slots {
@@ -326,29 +445,13 @@ impl Workspace {
             }
             id
         };
-        let catalog = fields::collect_choices(&feed, true);
         self.projections
             .retain(|key, _| self.doc.get(*key).is_some_and(|c| !c.uses(id)));
         self.charts
             .retain_views(|key| self.doc.get(key).is_some_and(|c| !c.uses(id)));
         self.drag = None;
         self.error = None;
-        self.hub.slots.insert(
-            id,
-            Live {
-                feed,
-                frozen: None,
-                catalog,
-                target,
-                invalid: false,
-                disconnected: false,
-                stale: false,
-                raw_stale: false,
-                lost: false,
-                decode_error: false,
-                retired: vec![],
-            },
-        );
+        self.hub.slots.insert(id, Live::new(target, feed));
         self.hub.filtered.forget(id);
         self.hub.filtered.refresh(&self.doc, &self.hub.slots, true);
         self.slot = Some(id);
@@ -400,37 +503,8 @@ impl Workspace {
         }
     }
 }
-pub(crate) fn shortcut(app: &JanusApp, b: StreamBinding, cx: &Context<JanusApp>) -> Option<Button> {
-    let target = Target::read(&app.service, b)?;
-    let label = word(
-        app.language == Language::English,
-        "添加到仪表盘",
-        "Add to dashboard",
-    );
-    Some(
-        ui::regular_button(Button::new("board-from-protocol"))
-            .label(label)
-            .disabled(app.dashboard.busy || app.dashboard.paused)
-            .on_click(JanusApp::window_listener(cx, move |a, _, _, cx| {
-                if Target::read(&a.service, b).as_ref() != Some(&target)
-                    || a.dashboard.busy
-                    || a.dashboard.paused
-                {
-                    return;
-                }
-                a.goto(crate::Route::Dashboard);
-                let w = &mut a.dashboard;
-                w.editing = true;
-                w.left = true;
-                w.last_right = false;
-                if w.section == 0 {
-                    w.section = w.doc.sections[0].id
-                }
-                w.attach(&a.service, target.clone(), None);
-                cx.notify()
-            })),
-    )
-}
+mod shortcut;
+pub(crate) use shortcut::{Pending, shortcut};
 pub(super) fn names(app: &JanusApp) -> Vec<(Target, String)> {
     let captions = super::super::protocols::target_captions(app);
     let mut options = app
@@ -523,6 +597,143 @@ mod tests {
 
     fn visible(hub: &Hub, line: &Line) -> bool {
         hub.slots[&line.slot].query(line, Kind::Latest).is_some()
+    }
+
+    #[test]
+    fn parked_board_switch_rechecks_exact_owner_and_builds_fresh_feeds() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let (left, mut tx) = connect(&mut app);
+        let (right, _peer) = connect(&mut app);
+        let mut w = Workspace {
+            editing: true,
+            ..Default::default()
+        };
+        w.attach(&app, left.clone(), None);
+        w.attach(&app, right.clone(), None);
+        let send = |app: &mut AppService, tx: &mut TcpStream, bytes: &[u8], n| {
+            tx.write_all(bytes).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while app.protocol_summary(left.binding).unwrap().records < n {
+                app.pump();
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        send(&mut app, &mut tx, b"x=3\n", 1);
+        w.present(&app, Instant::now(), true);
+        let x = w.hub.slots[&1].catalog[0].clone();
+        w.add_field(1, &left, &x, false);
+        w.paused = true;
+        w.hub.pause(true);
+        let old = w.doc.clone();
+        let mut imported = old.clone();
+        imported.board_id = Uuid::new_v4();
+        w.open(imported.clone());
+        assert!(w.hub.slots.is_empty() && !w.paused && !w.editing);
+        send(&mut app, &mut tx, &b"x=9\n".repeat(300), 301);
+        let bindings = app.protocol_bindings();
+        let next = w.others.remove(0);
+        w.switch_open_board(next, &app);
+        assert_eq!(w.doc, old);
+        assert_eq!(w.hub.slots.len(), 2);
+        assert_eq!(w.hub.slots[&1].target, left);
+        assert_eq!(w.hub.slots[&2].target, right);
+        assert!(w.hub.slots[&1].lost);
+        assert_eq!(w.hub.slots[&1].shown().unwrap().watermark().0, 301);
+        assert_eq!(w.hub.slots[&1].feed.rows().last().unwrap().fields[0].1, 9.);
+        assert_eq!(app.protocol_bindings(), bindings);
+        assert!(app.protocol_csv_status(left.binding).is_none());
+        assert!(!w.paused && !w.editing && w.undo.is_empty());
+        let next = w.others.remove(0);
+        w.switch_open_board(next, &app);
+        assert_eq!(w.doc, imported);
+        assert!(w.hub.slots.is_empty());
+        let rebound = app
+            .bind_protocol(left.binding, "wave-text", 1, None)
+            .unwrap();
+        assert_ne!(rebound.generation, left.binding.generation);
+        let next = w.others.remove(0);
+        w.switch_open_board(next, &app);
+        assert!(!w.hub.slots.contains_key(&1));
+        assert_eq!(w.hub.slots[&2].target, right);
+        let next = w.others.remove(0);
+        w.switch_open_board(next, &app);
+        app.disconnect(right.binding.device_id).unwrap();
+        let next = w.others.remove(0);
+        w.switch_open_board(next, &app);
+        assert!(w.hub.slots.is_empty());
+        assert!(Target::read(&app, rebound).is_some());
+        app.disconnect(rebound.device_id).unwrap();
+    }
+
+    #[test]
+    fn parked_board_does_not_revive_stale_rows_or_charge_earlier_evictions() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let (target, mut tx) = connect(&mut app);
+        tx.write_all(&b"x=1\n".repeat(300)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.protocol_summary(target.binding).unwrap().records < 300 {
+            app.pump();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut w = Workspace {
+            editing: true,
+            ..Default::default()
+        };
+        w.attach(&app, target.clone(), None);
+        w.doc.slots[0].max_age_ms = Some(1);
+        let id = w.doc.board_id;
+        w.open(Board::default());
+        std::thread::sleep(Duration::from_millis(3));
+        let next = w.others.remove(0);
+        w.switch_open_board(next, &app);
+        let live = &w.hub.slots[&1];
+        assert!(live.feed.lost() > 0 && !live.lost);
+        assert!(live.stale && live.shown().is_none());
+        assert!(!w.parked.contains_key(&id));
+        w.open(Board::default());
+        let p = w.parked.get_mut(&id).unwrap().get_mut(&1).unwrap();
+        p.target.route.push_str("-changed");
+        let next = w.others.remove(0);
+        w.switch_open_board(next, &app);
+        assert!(w.hub.slots.is_empty());
+        assert!(!w.parked.contains_key(&id));
+        app.disconnect(target.binding.device_id).unwrap();
+    }
+
+    #[test]
+    fn parked_board_copy_releases_runtime_and_restores_only_unchanged_slots() {
+        let mut app = AppService::new();
+        let (left, _a) = connect(&mut app);
+        let (right, _b) = connect(&mut app);
+        let mut w = Workspace {
+            editing: true,
+            ..Default::default()
+        };
+        w.attach(&app, left.clone(), None);
+        w.attach(&app, right.clone(), None);
+        let mut archived = w.doc.clone();
+        archived.slots[1].label = "Different".into();
+        w.detach_for_copy(Some(&archived));
+        w.doc.board_id = Uuid::new_v4();
+        assert!(w.hub.slots.is_empty());
+        w.switch_open_board(archived, &app);
+        assert_eq!(w.hub.slots.len(), 1);
+        assert_eq!(w.hub.slots[&1].target, left);
+        let copy = w.others.remove(0);
+        w.switch_open_board(copy, &app);
+        assert!(w.hub.slots.is_empty());
+        app.disconnect(left.binding.device_id).unwrap();
+        app.disconnect(right.binding.device_id).unwrap();
     }
 
     #[test]

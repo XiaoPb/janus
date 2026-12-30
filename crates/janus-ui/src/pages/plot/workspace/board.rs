@@ -345,6 +345,35 @@ impl Default for Views {
     }
 }
 impl Views {
+    #[cfg(test)]
+    pub(crate) fn seed_dashboard_view_for_test(&mut self, id: u32) {
+        let view = self.items.entry(id).or_default();
+        view.commit(
+            Camera {
+                range: Some((100, 400)),
+                brush: Some((180, 260)),
+                scale: 1.5,
+            },
+            None,
+        );
+        view.hidden[1] = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dashboard_view_for_test(
+        &self,
+        id: u32,
+    ) -> Option<(Option<(i64, i64)>, Option<(i64, i64)>, f64, bool, usize)> {
+        self.items.get(&id).map(|v| {
+            (
+                v.camera.range,
+                v.camera.brush,
+                v.camera.scale,
+                v.hidden[1],
+                v.history.len(),
+            )
+        })
+    }
     pub(crate) fn retain_views(&mut self, keep: impl Fn(u32) -> bool) {
         self.items.retain(|&id, v| {
             v.down = None;

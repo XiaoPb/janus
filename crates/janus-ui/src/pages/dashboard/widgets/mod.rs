@@ -129,6 +129,9 @@ pub(super) fn view(
     if card.kind == Kind::Heatmap {
         return heatmap::render(card, feed, t, en, height);
     }
+    if card.kind == Kind::Table {
+        return table::render(feed, card, widget, t, en, width);
+    }
     let limit = widget.histogram.as_ref().map_or(128, |s| s.history_limit());
     let p = tail(feed.points(card.group, card.source.key()), limit);
     let latest = p.back().and_then(|p| p.value);
@@ -136,7 +139,6 @@ pub(super) fn view(
         Kind::Latest => number::render(latest, &line.unit, t, en, width, height),
         Kind::Gauge => gauge::render(&p, &line.unit, t, en, height, width),
         Kind::Stats => stats::render(&p, &line.unit, t, en, width),
-        Kind::Table => table::render(&p, &line.unit, t, en),
         Kind::Bits => bits::render(latest, widget.indicator, t, en, width),
         Kind::FixedGauge => fixed_gauge::render(
             latest,
@@ -171,13 +173,7 @@ pub(super) fn grid(
     if !current(feed, card) {
         return empty(t, en);
     }
-    let keys = widget
-        .series
-        .iter()
-        .map(|line| line.field.key())
-        .collect::<Vec<_>>();
-    let rows = feed.recent_samples(card.group, &keys, 12);
-    table::render_grid(&rows, widget, t, en, width)
+    table::render(feed, card, widget, t, en, width)
 }
 pub(super) fn xy_waiting(t: Tokens, en: bool) -> Div {
     scatter::waiting(t, en)

@@ -573,6 +573,8 @@ impl Workspace {
                         self.saved.insert(id, bytes);
                         return;
                     }
+                    self.detach_for_copy(archived.as_ref());
+                    self.enlarged = None;
                     if let Some(old) = archived {
                         self.others.push(old)
                     }

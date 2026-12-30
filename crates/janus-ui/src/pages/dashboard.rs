@@ -55,6 +55,10 @@ pub(crate) struct Workspace {
     busy: bool,
     failed: bool,
     hub: sources::Hub,
+    parked: HashMap<Uuid, HashMap<u32, sources::Parked>>,
+    pending_add: Option<sources::Pending>,
+    enlarged: Option<u32>,
+    detail_scroll: gpui_kit::ScrollHandle,
     paused: bool,
     slot: Option<u32>,
     next_slot: u32,
@@ -139,6 +143,8 @@ impl Workspace {
     }
     pub(crate) fn finish_edit(&mut self) {
         self.cancel_drag();
+        self.enlarged = None;
+        self.pending_add = None;
         self.candidate = None;
         self.candidate_group = None;
         self.editing = false;

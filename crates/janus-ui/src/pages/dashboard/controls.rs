@@ -103,7 +103,11 @@ pub(super) fn toolbar(
                 && let Some(i) = w.others.iter().position(|d| d.board_id == id)
             {
                 let next = w.others.remove(i);
-                w.open(next);
+                let pending = w.pending_add.take();
+                w.switch_open_board(next, &a.service);
+                if let Some(p) = pending {
+                    w.begin_add(p);
+                }
                 cx.notify()
             }
         },
@@ -143,6 +147,7 @@ pub(super) fn toolbar(
                             if w.editing {
                                 w.finish_edit()
                             } else {
+                                w.enlarged = None;
                                 w.editing = true
                             }
                         },
@@ -210,7 +215,11 @@ pub(super) fn toolbar(
             } else {
                 say("全屏", "Full screen")
             })
-            .on_click(cx.listener(|_, _, win, cx| {
+            .on_click(cx.listener(|a, _, win, cx| {
+                if a.dashboard.editing {
+                    a.dashboard.finish_edit();
+                }
+                a.dashboard.cancel_drag();
                 win.toggle_fullscreen();
                 cx.notify()
             })),
@@ -249,6 +258,9 @@ fn compact_field(t: Tokens, label: &str, field: impl IntoElement) -> Div {
 }
 
 pub(super) fn sources_panel(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
+    if let Some(p) = &app.dashboard.pending_add {
+        return p.panel(app, t, cx);
+    }
     let w = &app.dashboard;
     let say = tr(app);
     let rev = w.revision;
