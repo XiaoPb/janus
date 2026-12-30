@@ -610,6 +610,8 @@ impl JanusApp {
             .font_family(self.preferences.interface_family(self.route).to_owned())
             .text_size(px(self.visual_font_size() as f32))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                this.dashboard
+                    .trajectory_pointer(e.position, e.pressed_button == Some(MouseButton::Left));
                 if this.rail.resizing() {
                     if e.pressed_button == Some(MouseButton::Left)
                         && !this.shell_locked()
@@ -627,15 +629,22 @@ impl JanusApp {
             }))
             .capture_any_mouse_up(cx.listener(|this, e: &gpui_kit::MouseUpEvent, _, _| {
                 if e.button == MouseButton::Left {
+                    this.dashboard.cancel_trajectory_drag();
                     this.rail.end_resize();
                 }
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.rail.end_resize()),
+                cx.listener(|this, _, _, _| {
+                    this.dashboard.cancel_trajectory_drag();
+                    this.rail.end_resize();
+                }),
             )
             .capture_any_mouse_down(cx.listener(|this, e: &gpui_kit::MouseDownEvent, _, _| {
                 if e.button == MouseButton::Left {
+                    // Capture runs before the graph's bubble-phase press. A
+                    // fresh click always retires any preceding orbit gesture.
+                    this.dashboard.cancel_trajectory_drag();
                     this.rail.end_resize();
                     this.cancel_plot_tab_drag();
                     this.cancel_session_tab_drag();
@@ -643,6 +652,7 @@ impl JanusApp {
             }))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
+                    this.dashboard.cancel_trajectory_drag();
                     this.rail.end_resize();
                 }
                 if this.device_log_filter_key(e, window, cx) {

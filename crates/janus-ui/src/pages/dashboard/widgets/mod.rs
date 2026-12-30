@@ -27,6 +27,7 @@ mod stats;
 mod table;
 mod terminal;
 mod trajectory3d;
+pub(super) use trajectory3d::{View as TrajectoryView, render_interactive as trajectory_render};
 mod waterfall;
 pub(super) use fixed_gauge::Settings as FixedGaugeSettings;
 pub(super) use histogram::Settings as HistogramSettings;

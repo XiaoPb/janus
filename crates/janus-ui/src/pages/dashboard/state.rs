@@ -101,6 +101,7 @@ impl Workspace {
         self.spectra.get_mut().clear();
         self.motion.get_mut().clear();
         self.terminal_views.get_mut().clear();
+        self.trajectory_views.clear();
         self.cadence = Default::default();
         self.charts = Default::default();
         self.error = None;
@@ -134,6 +135,15 @@ impl Workspace {
                 return false;
             };
             old.kind == Kind::Trend && current.kind == Kind::Trend && old.series == current.series
+        });
+        self.trajectory_views.retain(|id, view| {
+            view.end_drag();
+            let Some((old, current)) = prior.and_then(|p| p.get(*id)).zip(self.doc.get(*id)) else {
+                return false;
+            };
+            old.kind == Kind::Trajectory3d
+                && current.kind == Kind::Trajectory3d
+                && old.series == current.series
         });
         self.error = None;
         self.projections

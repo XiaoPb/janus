@@ -293,6 +293,8 @@ fn tile<'a>(
         query.terminal(c, t, app.language)
     } else if matches!(c.kind, Kind::Spectrum | Kind::Waterfall) {
         query.spectrum(c, t, app.language, content_height, cx)
+    } else if c.kind == Kind::Trajectory3d {
+        query.trajectory(c, t, app.language, content_width, content_height, cx)
     } else if c.kind == Kind::Trend {
         use super::super::plot::board;
         let signals = c

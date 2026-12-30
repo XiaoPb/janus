@@ -104,6 +104,41 @@ impl<'a> Query<'a> {
         )
     }
 
+    pub fn trajectory(
+        &self,
+        c: &Widget,
+        t: Tokens,
+        language: Language,
+        width: f32,
+        height: f32,
+        cx: &mut Context<JanusApp>,
+    ) -> Div {
+        let rows = c
+            .series
+            .iter()
+            .find_map(|line| self.field(line, c.kind))
+            .filter(|(feed, card)| widgets::current(feed, card))
+            .map(|(feed, card)| {
+                let keys = c
+                    .series
+                    .iter()
+                    .map(|line| line.field.key())
+                    .collect::<Vec<_>>();
+                feed.recent_samples(card.group, &keys, 128)
+            })
+            .unwrap_or_default();
+        widgets::trajectory_render(
+            &rows,
+            c,
+            t,
+            language == Language::English,
+            width,
+            height,
+            self.workspace,
+            cx,
+        )
+    }
+
     pub fn terminal(&self, c: &Widget, t: Tokens, language: Language) -> Div {
         let en = language == Language::English;
         let settings = c.terminal.clone().unwrap_or_default();

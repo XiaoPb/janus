@@ -1,9 +1,13 @@
 //! Read-only XYZ trajectory from explicit position fields in exact records.
-//! This fixed isometric view shares one physical scale across all three axes;
+//! The orbitable orthographic view shares one physical scale across all axes;
 //! it neither integrates motion sensors nor guesses or converts units.
 use super::*;
-use gpui_kit::{Bounds, PathBuilder, canvas, component::tooltip::Tooltip, fill, point, size};
+use gpui_kit::{
+    Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    Point as GpuiPoint, ScrollEvent, canvas, component::tooltip::Tooltip, fill, point, size,
+};
 use janus_services::dashboard::SampleRow;
+use std::{cell::Cell, rc::Rc};
 
 const HISTORY_LIMIT: usize = 128;
 const LINE_H: f32 = 20.;
@@ -136,17 +140,258 @@ fn collect(rows: &[SampleRow<'_>]) -> Option<Trace> {
     })
 }
 
-// Camera looks along the same weight of the three coordinates. Orthographic
-// isometric basis: X to lower-right, Y lower-left, Z up. No GPU interaction.
-fn project([x, y, z]: [f32; 3]) -> (f32, f32) {
-    ((x - y) * 0.866_025_4, (x + y) * 0.5 - z)
+// Pure view-only camera; no device settings, recorded values, or saved layout
+// are altered by a drag or zoom. Orthographic projection preserves the common
+// physical scale of the three coordinates at every orbit angle.
+const MIN_ZOOM: f32 = 0.5;
+const MAX_ZOOM: f32 = 4.;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Camera {
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+}
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            yaw: 45_f32.to_radians(),
+            pitch: 35.26439_f32.to_radians(),
+            zoom: 1.,
+        }
+    }
+}
+impl Camera {
+    fn orbit(self, dx: f32, dy: f32) -> Self {
+        if !dx.is_finite() || !dy.is_finite() {
+            return self;
+        }
+        Self {
+            yaw: (self.yaw + dx * 0.008).rem_euclid(std::f32::consts::TAU),
+            pitch: (self.pitch + dy * 0.008).clamp(-85_f32.to_radians(), 85_f32.to_radians()),
+            ..self
+        }
+    }
+    fn wheel(self, delta: f32) -> Self {
+        if !delta.is_finite() {
+            return self;
+        }
+        Self {
+            zoom: (self.zoom * (delta * 0.005).clamp(-1., 1.).exp()).clamp(MIN_ZOOM, MAX_ZOOM),
+            ..self
+        }
+    }
+    fn project(self, [x, y, z]: [f32; 3]) -> (f32, f32) {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        (x * cy - y * sy, (x * sy + y * cy) * sp - z * cp)
+    }
+    fn scale(self, width: f32, height: f32) -> f32 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let x_extent = cy.abs() + sy.abs();
+        let y_extent = x_extent * sp.abs() + cp.abs();
+        let pad = 2. * space::SM;
+        let w = (width - pad).max(0.);
+        let h = (height - pad).max(0.);
+        (w / (2. * x_extent)).min(h / (2. * y_extent)) * self.zoom
+    }
 }
 
-fn graph(positions: Vec<Position>, graph_h: f32, t: Tokens) -> impl IntoElement {
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    last: GpuiPoint<Pixels>,
+    bounds: Bounds<Pixels>,
+}
+#[derive(Default)]
+pub(crate) struct View {
+    camera: Camera,
+    drag: Option<Drag>,
+}
+impl View {
+    pub(crate) fn end_drag(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+    fn begin_drag(&mut self, bounds: Option<Bounds<Pixels>>, p: GpuiPoint<Pixels>) {
+        self.drag = bounds
+            .filter(|b| b.contains(&p))
+            .map(|bounds| Drag { last: p, bounds });
+    }
+    pub(crate) fn cancel_if_outside(&mut self, p: GpuiPoint<Pixels>, held_left: bool) -> bool {
+        if !held_left || self.drag.is_some_and(|d| !d.bounds.contains(&p)) {
+            self.end_drag()
+        } else {
+            false
+        }
+    }
+    fn move_drag(
+        &mut self,
+        bounds: Option<Bounds<Pixels>>,
+        p: GpuiPoint<Pixels>,
+        held_left: bool,
+    ) -> bool {
+        if self.cancel_if_outside(p, held_left) {
+            return false;
+        }
+        let Some(d) = self.drag.as_mut() else {
+            return false;
+        };
+        // Both measured canvas and original gesture bounds must agree. A
+        // relayout/occlusion may otherwise leave a stateful div hover hitbox
+        // in a different location from the graph actually on the screen.
+        if bounds != Some(d.bounds) {
+            self.end_drag();
+            return false;
+        }
+        let dx = f32::from(p.x - d.last.x);
+        let dy = f32::from(p.y - d.last.y);
+        d.last = p;
+        let next = self.camera.orbit(dx, dy);
+        if self.camera == next {
+            false
+        } else {
+            self.camera = next;
+            true
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Owner {
+    board: Uuid,
+    revision: u64,
+    id: u32,
+}
+fn can_interact(
+    active_route: bool,
+    matching_identity: bool,
+    editing: bool,
+    busy: bool,
+    moving: bool,
+) -> bool {
+    active_route && matching_identity && !editing && !busy && !moving
+}
+impl Owner {
+    fn enabled(self, workspace: &Workspace) -> bool {
+        can_interact(
+            true,
+            workspace.doc.board_id == self.board
+                && workspace.revision == self.revision
+                && workspace
+                    .doc
+                    .get(self.id)
+                    .is_some_and(|c| c.kind == Kind::Trajectory3d),
+            workspace.editing,
+            workspace.busy,
+            workspace.drag.is_some(),
+        )
+    }
+    fn view(self, a: &mut JanusApp) -> Option<&mut View> {
+        if a.route != crate::Route::Dashboard || !self.enabled(&a.dashboard) {
+            return None;
+        }
+        Some(a.dashboard.trajectory_views.entry(self.id).or_default())
+    }
+}
+type GraphBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+fn interactive_graph(
+    graph: impl IntoElement,
+    owner: Owner,
+    bounds: GraphBounds,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let down = bounds.clone();
+    let motion = bounds.clone();
+    let wheel = bounds;
+    div()
+        .w_full()
+        .min_h_0()
+        .flex_none()
+        .overflow_hidden()
+        .child(
+            div()
+                .id(("trajectory-orbit", owner.id as u64))
+                .w_full()
+                .overflow_hidden()
+                .cursor_move()
+                .child(graph)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |a, e: &MouseDownEvent, _, _| {
+                        let Some(v) = owner.view(a) else { return };
+                        v.begin_drag(down.get(), e.position);
+                        // No propagation stopping: shell capture owns cancellation;
+                        // the board is not in edit/resize mode during an orbit.
+                    }),
+                )
+                .on_mouse_down_out(cx.listener(move |a, _: &MouseDownEvent, _, _| {
+                    if let Some(v) = owner.view(a) {
+                        v.end_drag();
+                    }
+                }))
+                .on_mouse_move(cx.listener(move |a, e: &MouseMoveEvent, _, cx| {
+                    let Some(v) = owner.view(a) else { return };
+                    if v.move_drag(
+                        motion.get(),
+                        e.position,
+                        e.pressed_button == Some(MouseButton::Left),
+                    ) {
+                        cx.notify();
+                    }
+                }))
+                .on_hover(cx.listener(move |a, hovered: &bool, _, _| {
+                    if !*hovered && let Some(v) = owner.view(a) {
+                        v.end_drag();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |a, _: &MouseUpEvent, _, _| {
+                        if let Some(v) = owner.view(a) {
+                            v.end_drag();
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |a, _: &MouseUpEvent, _, _| {
+                        if let Some(v) = owner.view(a) {
+                            v.end_drag();
+                        }
+                    }),
+                )
+                .on_scroll(cx.listener(move |a, e: &ScrollEvent, _, cx| {
+                    let Some(v) = owner.view(a) else { return };
+                    // A wheel action is separate from a drag. If release was
+                    // missed, clear it before applying any wheel or shift-scroll.
+                    v.end_drag();
+                    if e.modifiers.shift || !wheel.get().is_some_and(|b| b.contains(&e.position)) {
+                        return;
+                    }
+                    let delta = e.delta.pixel_delta(px(space::MD));
+                    let dy = f32::from(delta.y);
+                    if !dy.is_finite() || dy == 0. || f32::from(delta.x).abs() > dy.abs() {
+                        return;
+                    }
+                    let next = v.camera.wheel(dy);
+                    if next != v.camera {
+                        v.camera = next;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                })),
+        )
+}
+fn graph(
+    positions: Vec<Position>,
+    graph_h: f32,
+    t: Tokens,
+    camera: Camera,
+    bounds: GraphBounds,
+) -> impl IntoElement {
     canvas(
-        |_, _, _| (),
+        move |b, _, _| bounds.set(Some(b)),
         move |b, _, win, _| {
-            let scale = f32::from(b.size.width.min(b.size.height)) * 0.225;
+            let scale = camera.scale(f32::from(b.size.width), f32::from(b.size.height));
             if !scale.is_finite() || scale < 2. {
                 return;
             }
@@ -155,7 +400,7 @@ fn graph(positions: Vec<Position>, graph_h: f32, t: Tokens) -> impl IntoElement 
                 b.origin.y + b.size.height * 0.5,
             );
             let screen = |xyz| {
-                let (u, v) = project(xyz);
+                let (u, v) = camera.project(xyz);
                 point(center.x + px(u * scale), center.y + px(v * scale))
             };
             // Wireframe bounding cube. Positive coordinate directions start
@@ -179,7 +424,7 @@ fn graph(positions: Vec<Position>, graph_h: f32, t: Tokens) -> impl IntoElement 
             }
             let palette = t.channel_palette();
             for (axis, &(color, _)) in palette.iter().take(3).enumerate() {
-                let mut line = PathBuilder::stroke(px(1.5));
+                let mut line = PathBuilder::stroke(px(2.));
                 let mut end = [-1.; 3];
                 end[axis] = 1.;
                 line.move_to(screen([-1.; 3]));
@@ -200,7 +445,7 @@ fn graph(positions: Vec<Position>, graph_h: f32, t: Tokens) -> impl IntoElement 
             }
             if has_edges {
                 if let Ok(path) = trace.build() {
-                    win.paint_path(path, rgb(t.ink));
+                    win.paint_path(path, rgb(t.accent));
                 }
             }
             // Singletons remain visible; the current marker is never copied
@@ -213,7 +458,7 @@ fn graph(positions: Vec<Position>, graph_h: f32, t: Tokens) -> impl IntoElement 
                         point(pos.x - px(d * 0.5), pos.y - px(d * 0.5)),
                         size(px(d), px(d)),
                     ),
-                    rgb(if p.latest { t.accent } else { t.ink_muted }),
+                    rgb(if p.latest { t.ink } else { t.accent }),
                 ));
             }
         },
@@ -237,6 +482,38 @@ pub(super) fn waiting(t: Tokens, en: bool) -> Div {
         ))
 }
 
+pub(crate) fn render_interactive(
+    rows: &[SampleRow<'_>],
+    widget: &Widget,
+    t: Tokens,
+    en: bool,
+    width: f32,
+    height: f32,
+    workspace: &Workspace,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let owner = Owner {
+        board: workspace.doc.board_id,
+        revision: workspace.revision,
+        id: widget.id,
+    };
+    let camera = workspace
+        .trajectory_views
+        .get(&widget.id)
+        .map(|v| v.camera)
+        .unwrap_or_default();
+    render_impl(
+        rows,
+        widget,
+        t,
+        en,
+        width,
+        height,
+        camera,
+        owner.enabled(workspace).then_some((owner, cx)),
+    )
+}
+
 pub(super) fn render(
     rows: &[SampleRow<'_>],
     widget: &Widget,
@@ -244,6 +521,19 @@ pub(super) fn render(
     en: bool,
     width: f32,
     height: f32,
+) -> Div {
+    render_impl(rows, widget, t, en, width, height, Camera::default(), None)
+}
+
+fn render_impl(
+    rows: &[SampleRow<'_>],
+    widget: &Widget,
+    t: Tokens,
+    en: bool,
+    width: f32,
+    height: f32,
+    camera: Camera,
+    interaction: Option<(Owner, &mut Context<JanusApp>)>,
 ) -> Div {
     let [x, y, z] = widget.series.as_slice() else {
         return waiting(t, en);
@@ -268,9 +558,7 @@ pub(super) fn render(
     let trace = collect(rows);
     let latest = rows.last();
     let latest_complete = latest.and_then(coordinates).is_some();
-    let plot_h = (height - 2. * LINE_H - READOUT_H - 3. * space::XS)
-        .min(width.max(MIN_GRAPH))
-        .max(MIN_GRAPH);
+    let plot_h = (height - 2. * LINE_H - READOUT_H - 3. * space::XS).max(MIN_GRAPH);
     let counts = trace
         .as_ref()
         .map(|v| (v.positions.len(), v.records))
@@ -340,26 +628,63 @@ pub(super) fn render(
                 ))),
         );
     }
+    let bounds = Rc::new(Cell::new(None));
+    let chart = graph(positions, plot_h, t, camera, bounds.clone());
+    let mut toolbar = row()
+        .w_full()
+        .h(px(LINE_H))
+        .flex_none()
+        .items_center()
+        .gap(px(space::XS))
+        .child(
+            hint(word(en, "正交三维轨迹", "Orthographic 3D trace"), t)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        );
+    let graph_body = if let Some((owner, cx)) = interaction {
+        let reset = word(en, "复位视角", "Reset view");
+        let help = word(
+            en,
+            "拖动旋转 · 滚轮缩放 · Shift+滚轮滚动页面",
+            "Drag to orbit · Wheel to zoom · Shift+wheel to scroll",
+        );
+        toolbar = toolbar
+            .child(
+                div()
+                    .id(("trajectory-orbit-help", widget.id as u64))
+                    .text_size(px(crate::theme::typography::FONT_SIZE_XS))
+                    .text_color(rgb(t.ink_muted))
+                    .child(format!("{:.1}×", camera.zoom))
+                    .tooltip(move |w, cx| Tooltip::new(help).build(w, cx)),
+            )
+            .child(
+                div()
+                    .id(("trajectory-reset", widget.id as u64))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::typography::FONT_SIZE_SM))
+                    .text_color(rgb(t.accent))
+                    .child(reset)
+                    .tooltip(move |w, cx| Tooltip::new(help).build(w, cx))
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        if let Some(view) = owner.view(a) {
+                            *view = View::default();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    })),
+            );
+        interactive_graph(chart, owner, bounds, cx)
+    } else {
+        div().w_full().overflow_hidden().child(chart)
+    };
     stack()
         .w_full()
         .flex_none()
         .items_center()
         .gap(px(space::XS))
-        .child(
-            hint(
-                word(
-                    en,
-                    "等距投影 · 位置轨迹",
-                    "Isometric projection · position trace",
-                ),
-                t,
-            )
-            .w_full()
-            .h(px(LINE_H))
-            .text_center()
-            .truncate(),
-        )
-        .child(graph(positions, plot_h, t))
+        .child(toolbar)
+        .child(graph_body)
         .child(readout)
         .child(
             hint(
@@ -386,6 +711,123 @@ mod tests {
     }
 
     #[test]
+    fn orbit_and_zoom_are_finite_clamped_and_fit_the_view() {
+        let initial = Camera::default();
+        assert_eq!(initial.orbit(f32::NAN, 2.), initial);
+        assert_eq!(initial.wheel(f32::INFINITY), initial);
+        let rotated = initial.orbit(100., -50.);
+        assert_ne!(rotated, initial);
+        let projected = rotated.project([1., -0.25, 0.4]);
+        assert!(projected.0.is_finite() && projected.1.is_finite());
+        assert_ne!(projected, initial.project([1., -0.25, 0.4]));
+        let mut camera = initial;
+        for _ in 0..20 {
+            camera = camera.orbit(f32::MAX, f32::MAX).wheel(1000.);
+        }
+        assert!(camera.yaw.is_finite() && camera.pitch.is_finite());
+        assert_eq!(camera.pitch, 85_f32.to_radians());
+        assert_eq!(camera.zoom, MAX_ZOOM);
+        for _ in 0..20 {
+            camera = camera.orbit(-200., -f32::MAX).wheel(-1000.);
+        }
+        assert_eq!(camera.pitch, -85_f32.to_radians());
+        assert_eq!(camera.zoom, MIN_ZOOM);
+        for angle in [-300., -50., 0., 100., 800.] {
+            let c = initial.orbit(angle, angle / 2.);
+            for (w, h) in [(600., 120.), (120., 600.), (320., 320.)] {
+                let scale = c.scale(w, h);
+                assert!(scale.is_finite() && scale > 0.);
+                for x in [-1., 1.] {
+                    for y in [-1., 1.] {
+                        for z in [-1., 1.] {
+                            let (u, v) = c.project([x, y, z]);
+                            assert!(u.abs() * scale <= w * 0.5);
+                            assert!(v.abs() * scale <= h * 0.5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drag_never_reenters_after_outside_release_new_click_or_relayout() {
+        let p = |x, y| point(px(x), px(y));
+        let b = Bounds::new(p(40., 50.), size(px(250.), px(180.)));
+        let mut view = View::default();
+        let initial = view.camera;
+        view.begin_drag(Some(b), p(20., 60.)); // Actual canvas excludes this hitbox region.
+        assert!(!view.move_drag(Some(b), p(70., 70.), true));
+        assert_eq!(view.camera, initial);
+        view.begin_drag(Some(b), p(70., 70.));
+        assert!(view.move_drag(Some(b), p(110., 100.), true));
+        let last = view.camera;
+        // Outside movement interrupts even if the OS reports the button still
+        // held: a missed release can no longer resume on later re-entry.
+        assert!(view.cancel_if_outside(p(310., 90.), true));
+        assert!(!view.move_drag(Some(b), p(130., 110.), true));
+        assert_eq!(view.camera, last);
+        // A fresh outside click starts no gesture; pure movement held or not
+        // must be inert until another genuine in-bounds press.
+        view.begin_drag(Some(b), p(320., 120.));
+        assert!(!view.move_drag(Some(b), p(140., 120.), true));
+        view.begin_drag(Some(b), p(145., 120.));
+        assert!(!view.move_drag(Some(b), p(150., 120.), false));
+        assert!(!view.move_drag(Some(b), p(155., 120.), true));
+        // A new click on a different shell control clears prior orbit state.
+        view.begin_drag(Some(b), p(120., 120.));
+        assert!(view.end_drag());
+        assert!(!view.move_drag(Some(b), p(160., 120.), true));
+        assert_eq!(view.camera, last);
+        // Scrolling/resizing/layout invalidates old measured bounds.
+        view.begin_drag(Some(b), p(150., 120.));
+        let moved = Bounds::new(p(40., 55.), b.size);
+        assert!(!view.move_drag(Some(moved), p(155., 125.), true));
+        assert!(!view.move_drag(Some(b), p(160., 130.), true));
+        assert_eq!(view.camera, last);
+        // Legitimate fresh in-bounds press still rotates normally.
+        view.begin_drag(Some(b), p(160., 130.));
+        assert!(view.move_drag(Some(b), p(180., 135.), true));
+        assert_ne!(view.camera, last);
+    }
+    #[test]
+    fn interaction_requires_active_view_and_card_identity() {
+        use super::super::super::fields::Source;
+        assert!(can_interact(true, true, false, false, false));
+        assert!(!can_interact(false, true, false, false, false));
+        assert!(!can_interact(true, false, false, false, false));
+        assert!(!can_interact(true, true, true, false, false));
+        assert!(!can_interact(true, true, false, true, false));
+        assert!(!can_interact(true, true, false, false, true));
+        let mut w = Workspace::default();
+        let id = w.doc.append(
+            1,
+            1,
+            &Card {
+                group: janus_services::dashboard::Group::Generic,
+                source: Source::Signal("x".into()),
+                kind: Kind::Trajectory3d,
+                span: 12,
+            },
+        );
+        let owner = Owner {
+            board: w.doc.board_id,
+            revision: w.revision,
+            id,
+        };
+        assert!(owner.enabled(&w));
+        w.trajectory_views.entry(id).or_default().camera = Camera::default().orbit(15., 20.);
+        let old = w.trajectory_views.get(&id).unwrap().camera;
+        assert_ne!(old, Camera::default());
+        w.editing = true;
+        assert!(!owner.enabled(&w));
+        w.editing = false;
+        assert!(owner.enabled(&w));
+        assert_eq!(w.trajectory_views.get(&id).unwrap().camera, old);
+        w.revision += 1;
+        assert!(!owner.enabled(&w));
+    }
+    #[test]
     fn common_scale_does_not_distort_shorter_axis() {
         let trace = collect(&[
             sample(1, false, [0., 0., 0.]),
@@ -397,7 +839,7 @@ mod tests {
         assert_eq!(trace.positions[1].xyz, [1., 0.5, 0.]);
         assert!(trace.positions[1].connected);
         assert!(trace.positions[1].latest);
-        assert_eq!(project([0., 0., 0.]), (0., 0.));
+        assert_eq!(Camera::default().project([0., 0., 0.]), (0., 0.));
         assert!(units_match(&["", "", ""]));
         assert!(units_match(&["m", "m", "m"]));
         assert!(!units_match(&["m", "cm", "m"]));

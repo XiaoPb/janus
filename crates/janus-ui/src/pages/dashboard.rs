@@ -79,6 +79,7 @@ pub(crate) struct Workspace {
     spectra: std::cell::RefCell<widgets::SpectrumCache>,
     motion: std::cell::RefCell<widgets::MotionCache>,
     terminal_views: std::cell::RefCell<HashMap<u32, TerminalView>>,
+    trajectory_views: HashMap<u32, widgets::TrajectoryView>,
     cadence: state::Cadence,
     focus: Option<gpui_kit::FocusHandle>,
     #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
@@ -111,11 +112,28 @@ impl Workspace {
             }
         }
     }
+    pub(crate) fn cancel_trajectory_drag(&mut self) -> bool {
+        let mut changed = false;
+        for view in self.trajectory_views.values_mut() {
+            changed |= view.end_drag();
+        }
+        changed
+    }
+    pub(crate) fn trajectory_pointer(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        held_left: bool,
+    ) {
+        for view in self.trajectory_views.values_mut() {
+            view.cancel_if_outside(position, held_left);
+        }
+    }
     pub(crate) fn cancel_drag(&mut self) -> bool {
-        self.drag.take().is_some()
+        // Do not short-circuit: cancel both independent gestures.
+        self.drag.take().is_some() | self.cancel_trajectory_drag()
     }
     pub(crate) fn finish_edit(&mut self) {
-        self.drag = None;
+        self.cancel_drag();
         self.candidate = None;
         self.candidate_group = None;
         self.editing = false;
