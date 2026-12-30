@@ -5,6 +5,7 @@ mod memory;
 mod workspace;
 use crate::ui::Tokens;
 use std::collections::{HashMap, VecDeque};
+pub(crate) use workspace::board;
 pub use workspace::{PlotWorkspace, render};
 /// 每个通道窗口的硬上限。`main.rs` 取
 /// `pipeline.capacity().min(PLOT_WINDOW_CAPACITY)` 作为实际容量。

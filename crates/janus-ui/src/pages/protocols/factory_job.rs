@@ -674,10 +674,23 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     stack().gap(px(space::SM)).child(controls).child(body)
 }
 impl Queries {
+    #[cfg(feature = "factory-engineering")]
+    pub(in super::super) fn dashboard_owner(&self, lease: &Lease) -> Option<&Owner> {
+        let owner = self.factory.owner.as_ref()?;
+        (owner.session == lease.session
+            && owner.binding == lease.binding
+            && owner.route == lease.route
+            && self.factory.input.is_some())
+        .then_some(owner)
+    }
+
     pub(in super::super) fn dashboard_task<'a>(
         &'a self,
         service: &'a janus_services::AppService,
     ) -> Option<(&'a Plan, &'a janus_services::FactoryTask)> {
+        if !cfg!(feature = "factory-engineering") {
+            return None;
+        }
         let draft = &self.factory;
         let task = service.factory_task(draft.owner.as_ref()?)?;
         Some((&draft.input.as_ref()?.plan, task))
@@ -685,17 +698,24 @@ impl Queries {
 }
 
 pub(in super::super) fn task_status(task: &janus_services::FactoryTask, en: bool) -> &'static str {
+    phase_label(task.phase(), task.recovery(), task.fault(), en)
+}
+
+pub(in super::super) fn phase_label(
+    phase: Phase,
+    recovery: Recovery,
+    fault: Option<janus_services::factory_mpt::Fault>,
+    en: bool,
+) -> &'static str {
     let tr = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
-    match task.phase() {
+    match phase {
         Phase::Environment => tr("等待环境确认", "Awaiting environment confirmation"),
         Phase::Exit | Phase::Stop | Phase::Settling => tr("结束", "Cleanup"),
-        Phase::Finished if task.recovery() == Recovery::Unknown => {
+        Phase::Finished if recovery == Recovery::Unknown => {
             tr("设备恢复未确认", "Device recovery unconfirmed")
         }
-        Phase::Finished if task.fault() == Some(janus_services::factory_mpt::Fault::Cancelled) => {
-            "CANCEL"
-        }
-        Phase::Finished if task.fault().is_some() => "FAIL",
+        Phase::Finished if fault == Some(janus_services::factory_mpt::Fault::Cancelled) => "CANCEL",
+        Phase::Finished if fault.is_some() => "FAIL",
         Phase::Finished => tr("完成", "Done"),
         _ => tr("运行中", "Running"),
     }
@@ -760,6 +780,7 @@ mod tests {
     ))]
     #[gpui_kit::test]
     fn two_factory_panels_keep_their_own_tasks(cx: &mut gpui_kit::TestAppContext) {
+        use crate::pages::protocols::board_fields::Projection;
         use gpui_kit::{InteractiveElement, IntoElement, Render, size};
         use janus_services::{AppService, ServiceMode};
         use std::net::TcpListener;
@@ -868,6 +889,33 @@ mod tests {
                         assert_eq!(running(app, tab), !(cancelled && index == 0));
                     }
                     if !cancelled {
+                        // A board card can read the non-selected owner, but a
+                        // different run (even on the same stream) retires it.
+                        let (id, job) = &jobs[0];
+                        assert!(Projection::available(app, job.binding, true));
+                        let mut card = Projection::capture(app, job.binding, true).unwrap();
+                        assert!(!card.refresh(app));
+                        let set_owner = |app: &mut JanusApp, owner| {
+                            app.protocol_panel
+                                .live
+                                .desk
+                                .lookup(*id)
+                                .unwrap()
+                                .queries
+                                .factory
+                                .owner = Some(owner);
+                        };
+                        set_owner(app, jobs[1].1.clone());
+                        assert!(!Projection::available(app, job.binding, true));
+                        assert!(Projection::capture(app, job.binding, true).is_none());
+                        let mut other = job.clone();
+                        other.run_id += 1;
+                        set_owner(app, other);
+                        assert!(!Projection::available(app, job.binding, true));
+                        assert!(card.refresh(app));
+                        set_owner(app, job.clone());
+                        assert!(!card.refresh(app));
+                        assert!(Projection::capture(app, job.binding, true).is_some());
                         // The RPC tab is selected. Cancelling the MPT owner must
                         // leave RPC active even when the project name is identical.
                         assert!(app.service.cancel_factory(&jobs[0].1));

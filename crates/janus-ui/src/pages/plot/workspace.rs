@@ -43,6 +43,7 @@ use std::{
 };
 
 mod add_chart;
+pub(crate) mod board;
 mod choices;
 mod csv_dialog;
 mod csv_open;
@@ -535,6 +536,35 @@ fn chart_x(bounds: Bounds<Pixels>, position: Pixels, range: (i64, i64)) -> Optio
     Some((i128::from(range.0) + offset) as i64)
 }
 
+// Both hosts nudge the same overview lens. Shift edits its left edge,
+// Alt its right edge, and no modifier translates the entire viewport.
+fn nudge_range(
+    range: (i64, i64),
+    extent: (i64, i64),
+    direction: i64,
+    shift: bool,
+    alt: bool,
+    quantum: i64,
+) -> Option<(i64, i64)> {
+    let (mode, x) = if shift {
+        (zoom::Mode::StartOverview, range.0)
+    } else if alt {
+        (zoom::Mode::EndOverview, range.1)
+    } else {
+        (zoom::Mode::MoveOverview, range.0)
+    };
+    let step = (range.1.saturating_sub(range.0) / 20).max(1);
+    zoom::target(
+        mode,
+        range,
+        x,
+        x.saturating_add(step * direction),
+        true,
+        extent,
+        quantum,
+    )
+}
+
 const LIVE_TAB: usize = 2;
 
 fn plot_language(en: bool) -> janus_services::Language {
@@ -572,7 +602,10 @@ impl Default for CsvTabs {
 
 impl CsvTabs {
     fn file_count(&self) -> usize {
-        self.documents.values().filter(|(_, doc)| !doc.uart).count()
+        self.documents
+            .values()
+            .filter(|(_, doc)| !doc.uart && doc.dashboard_snapshot.is_none())
+            .count()
     }
     fn example(&mut self, defaults: Defaults) -> Result<usize, &'static str> {
         if let Some((&id, _)) = self.documents.iter().find(|(_, (_, doc))| doc.is_example) {
@@ -965,6 +998,9 @@ impl PlotWorkspace {
     }
 
     fn toolbar_identity(&self, doc: &Document, en: bool) -> Option<String> {
+        if doc.dashboard_snapshot.is_some() {
+            return Some(self.tab_title(self.pane.active, en));
+        }
         if let Some(tab) = self.functions.get(&self.pane.active) {
             return Some(tab.title(en));
         }
@@ -1034,6 +1070,8 @@ impl PlotWorkspace {
             f.description(en)
         } else if let Some(wave) = self.device_waves.get(&self.pane.active) {
             wave.caption.render(en)
+        } else if doc.dashboard_snapshot.is_some() {
+            self.tab_title(self.pane.active, en)
         } else if let Some((name, _)) = self.csv.documents.get(&self.pane.active) {
             name.clone()
         } else if let Some(u) = &self.uart {
@@ -1121,7 +1159,15 @@ impl PlotWorkspace {
         if let Some(wave) = self.device_waves.get(&tab) {
             return wave.caption.render(en);
         }
-        if let Some((title, _)) = self.csv.documents.get(&tab) {
+        if let Some((title, doc)) = self.csv.documents.get(&tab) {
+            if doc.dashboard_snapshot.is_some() {
+                let kind = if en {
+                    "Dashboard snapshot"
+                } else {
+                    "仪表盘快照"
+                };
+                return format!("{kind} · {tab} · {title}");
+            }
             return title.clone();
         }
         if let Some(f) = self.functions.get(&tab) {
@@ -3740,12 +3786,37 @@ fn chart_art(
             ),
             _ => Vec::new(),
         }
+    } else if let Some(snapshot) = doc.dashboard_snapshot.as_ref() {
+        board::project_snapshot(&doc.data, snapshot, c, t, overview)
     } else {
         project(&doc.data, c, t, overview)
     };
     let ticks = x_ticks(doc.axis(), (a, b));
     let range = c.range;
     let selected = c.selection;
+    projected_art(
+        traces,
+        ticks,
+        (a, b),
+        range,
+        selected,
+        t,
+        overview,
+        prepaint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn projected_art(
+    traces: Vec<super::export::Trace>,
+    ticks: Vec<(i64, f32)>,
+    (a, b): (i64, i64),
+    range: (i64, i64),
+    selected: Option<(i64, i64)>,
+    t: Tokens,
+    overview: bool,
+    prepaint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl gpui_kit::Element {
     canvas(prepaint, move |bounds, _, win, _| {
         let pos = |x: f32, y: f32| {
             point(
@@ -4060,31 +4131,16 @@ fn chart_canvas(
                 if let Some(doc) = w.current_mut()
                     && let Some(c) = doc.charts.get(id).filter(|c| c.number == number)
                 {
-                    let range = c.range;
-                    let mode = if mods.shift {
-                        zoom::Mode::StartOverview
-                    } else if mods.alt {
-                        zoom::Mode::EndOverview
-                    } else {
-                        zoom::Mode::MoveOverview
-                    };
-                    let x = if mods.alt && !mods.shift {
-                        range.1
-                    } else {
-                        range.0
-                    };
-                    let step = (range.1.saturating_sub(range.0) / 20).max(1);
                     let quantum = match doc.axis() {
                         Axis::Time { quantum, .. } => *quantum,
                         _ => 1,
                     };
-                    if let Some((lo, hi)) = zoom::target(
-                        mode,
-                        range,
-                        x,
-                        x.saturating_add(step * direction),
-                        true,
+                    if let Some((lo, hi)) = nudge_range(
+                        c.range,
                         doc.extent(),
+                        direction,
+                        mods.shift,
+                        mods.alt,
                         quantum,
                     ) {
                         doc.running = false;
@@ -4431,6 +4487,14 @@ fn chart_canvas(
                     indexed::QueryState::Pending => "...".into(),
                     indexed::QueryState::Error(_) => "!".into(),
                 }
+            } else if let Some(snapshot) = doc.dashboard_snapshot.as_ref() {
+                board::sample(&doc.data, &snapshot.breaks[l.col], l.col, x, l.delta).map_or_else(
+                    || "—".into(),
+                    |(stamp, value)| {
+                        let value = value.map_or_else(|| "—".into(), |v| format!("{v:?}"));
+                        format!("{value}   ·   {}", doc.axis().display_at(stamp, style.zone))
+                    },
+                )
             } else {
                 hover_sample(&doc.data, l, x, style.zone)
             };
@@ -4495,9 +4559,17 @@ fn legend_stats(d: &Document, c: &Chart, line: &Line) -> Option<Stats> {
 }
 
 fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64)) -> String {
-    let dy = cursor_delta(&d.data, line, range)
-        .map(concise)
-        .unwrap_or_else(|| "—".into());
+    let dy = if let Some(snapshot) = d.dashboard_snapshot.as_ref() {
+        let at = |x| board::sample(&d.data, &snapshot.breaks[line.col], line.col, x, line.delta)?.1;
+        at(range.0)
+            .zip(at(range.1.min(c.range.1 - 1)))
+            .map(|(left, right)| right - left)
+            .filter(|dy| dy.is_finite())
+    } else {
+        cursor_delta(&d.data, line, range)
+    }
+    .map(concise)
+    .unwrap_or_else(|| "—".into());
     measurement_label(d, c, line, dy)
 }
 fn measurement_label(d: &Document, c: &Chart, line: &Line, dy: String) -> String {
@@ -5503,6 +5575,13 @@ fn render_chart(
                     indexed::QueryState::Pending => Err("CSV view is still loading".into()),
                     indexed::QueryState::Error(error) => Err(error.to_owned()),
                 }
+            } else if let Some(snapshot) = d.dashboard_snapshot.as_ref() {
+                let c = &d.charts[id];
+                Snapshot::capture_projected(
+                    c,
+                    t,
+                    board::project_snapshot(&d.data, snapshot, c, t, false),
+                )
             } else {
                 Snapshot::capture(&d.data, &d.charts[id], t)
             };

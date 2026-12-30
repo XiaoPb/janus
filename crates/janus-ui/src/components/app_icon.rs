@@ -48,6 +48,7 @@ icon_map! {
     Tcp => "outline/plug-connected.svg",
     Mqtt => "outline/broadcast.svg",
     Protocols => "outline/schema.svg",
+    Dashboard => "outline/layout-dashboard.svg",
     Plot => "outline/chart-line.svg",
     Tools => "outline/tools.svg",
     Settings => "outline/settings.svg",

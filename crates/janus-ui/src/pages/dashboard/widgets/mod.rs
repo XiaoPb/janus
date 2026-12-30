@@ -1,0 +1,225 @@
+//! Read-only presentation for the independent online dashboard.
+use super::*;
+use janus_services::dashboard::{Feed, Point, Value, group};
+use std::collections::VecDeque;
+mod bits;
+mod compass;
+mod motion_cache;
+mod orientation;
+pub(super) use motion_cache::{MotionCache, motion_rate};
+mod format;
+pub(crate) use format::compact as compact_number;
+mod gauge;
+mod heatmap;
+mod number;
+mod number_rows;
+mod scatter;
+mod spectrum;
+pub(super) use spectrum::{Cache as SpectrumCache, Settings as SpectrumSettings};
+mod stats;
+mod table;
+
+// Dashboard cards use the existing application spacing tokens without
+// overriding the global card style. Keep responsive layout and renderer
+// measurements derived from exactly the same inset/border/header values.
+pub(super) const CARD_INSET: f32 = space::MD;
+pub(super) const CARD_GAP: f32 = space::SM;
+pub(super) const HEADER_HEIGHT: f32 = control::ICON_COMPACT;
+
+fn content_width(card_width: f32) -> f32 {
+    (card_width - 2. * (CARD_INSET + space::HAIRLINE)).max(0.)
+}
+pub(super) fn content_size(card_width: f32, card_height: f32) -> (f32, f32) {
+    (
+        content_width(card_width),
+        (card_height - 2. * (CARD_INSET + space::HAIRLINE) - HEADER_HEIGHT - CARD_GAP).max(0.),
+    )
+}
+
+#[test]
+fn content_size_matches_layout_tokens_and_never_goes_negative() {
+    // 240 outer width incl. borders/padding leaves 214 logical pixels.
+    assert_eq!(content_size(240., 192.), (214., 134.));
+    assert_eq!(content_size(160., 112.), (134., 54.));
+    assert_eq!(content_size(480., 232.), (454., 174.));
+    assert_eq!(content_size(0., 0.), (0., 0.));
+}
+
+pub(super) fn current(feed: &Feed, card: &Card) -> bool {
+    feed.rows()
+        .rev()
+        .map(group)
+        .find(|g| fields::same_stream(*g, card.group))
+        == Some(card.group)
+}
+fn tail<'a>(points: impl Iterator<Item = Point<'a>>, limit: usize) -> VecDeque<Point<'a>> {
+    let mut tail = VecDeque::with_capacity(limit);
+    for p in points {
+        if tail.len() == limit {
+            tail.pop_front();
+        }
+        tail.push_back(p);
+    }
+    tail
+}
+pub(super) fn empty(t: Tokens, _en: bool) -> Div {
+    stack().items_center().justify_center().size_full().child(
+        div()
+            .text_size(px(crate::theme::typography::FONT_SIZE_2XL))
+            .text_color(rgb(t.ink_muted))
+            .child("—"),
+    )
+}
+fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
+    div()
+        .text_size(px(crate::theme::typography::FONT_SIZE_SM))
+        .text_color(rgb(t.ink_muted))
+        .child(text.into())
+}
+pub(super) fn view(
+    feed: &Feed,
+    card: &Card,
+    widget: &Widget,
+    line: &Line,
+    t: Tokens,
+    en: bool,
+    width: f32,
+    height: f32,
+) -> Div {
+    if !current(feed, card) {
+        return empty(t, en);
+    }
+    if card.kind == Kind::Heatmap {
+        return heatmap::render(card, feed, t, en, height);
+    }
+    let p = tail(feed.points(card.group, card.source.key()), 128);
+    let latest = p.back().and_then(|p| p.value);
+    match card.kind {
+        Kind::Latest => number::render(latest, &line.unit, t, en, width, height),
+        Kind::Gauge => gauge::render(&p, &line.unit, t, en, height, width),
+        Kind::Stats => stats::render(&p, &line.unit, t, en, width),
+        Kind::Table => table::render(&p, &line.unit, t, en),
+        Kind::Bits => bits::render(latest, widget.indicator, t, en, width),
+        _ => empty(t, en),
+    }
+}
+pub(super) fn grid(
+    feed: &Feed,
+    card: &Card,
+    widget: &Widget,
+    t: Tokens,
+    en: bool,
+    width: f32,
+) -> Div {
+    if !current(feed, card) {
+        return empty(t, en);
+    }
+    let keys = widget
+        .series
+        .iter()
+        .map(|line| line.field.key())
+        .collect::<Vec<_>>();
+    let rows = feed.recent_samples(card.group, &keys, 12);
+    table::render_grid(&rows, widget, t, en, width)
+}
+pub(super) fn xy_waiting(t: Tokens, en: bool) -> Div {
+    scatter::waiting(t, en)
+}
+pub(super) fn xy(
+    feed: &Feed,
+    card: &Card,
+    widget: &Widget,
+    t: Tokens,
+    en: bool,
+    height: f32,
+) -> Div {
+    if !current(feed, card) {
+        return empty(t, en);
+    }
+    if widget.series.len() != 2 {
+        return xy_waiting(t, en);
+    }
+    let keys = widget
+        .series
+        .iter()
+        .map(|line| line.field.key())
+        .collect::<Vec<_>>();
+    let rows = feed.recent_samples(card.group, &keys, 128);
+    scatter::render(&rows, widget, t, en, height)
+}
+pub(super) fn is_acceleration_unit(unit: &str) -> bool {
+    orientation::is_acceleration_unit(unit)
+}
+pub(super) fn multiview(
+    source: Option<(&Feed, &Card)>,
+    widget: &Widget,
+    t: Tokens,
+    en: bool,
+    width: f32,
+    height: f32,
+) -> Div {
+    let keys = widget
+        .series
+        .iter()
+        .map(|line| line.field.key())
+        .collect::<Vec<_>>();
+    let rows = source
+        .filter(|(feed, card)| current(feed, card))
+        .map(|(feed, card)| feed.recent_samples(card.group, &keys, 1))
+        .unwrap_or_default();
+    let latest = rows.last();
+    if widget.kind == Kind::NumberRows {
+        return number_rows::render(latest, widget, &widget.number_labels, t, en, width, height);
+    }
+    let values = latest.map(|r| r.values.as_slice()).unwrap_or(&[]);
+    let units = widget
+        .series
+        .iter()
+        .map(|line| line.unit.as_str())
+        .collect::<Vec<_>>();
+    match widget.kind {
+        Kind::Compass => compass::render(
+            values.first().copied().flatten(),
+            &widget.series[0].unit,
+            t,
+            en,
+            width,
+            height,
+        ),
+        Kind::Orientation3 => orientation::render_euler(values, &units, t, en, width, height),
+        Kind::Motion6 => orientation::render_motion6(values, &units, t, en, width, height),
+        _ => empty(t, en),
+    }
+}
+pub(super) fn kind_label(kind: Kind, en: bool) -> &'static str {
+    match kind {
+        Kind::Latest => word(en, "数值", "Value"),
+        Kind::Gauge => word(en, "仪表", "Gauge"),
+        Kind::Trend => word(en, "曲线", "Trend"),
+        Kind::Stats => word(en, "统计", "Stats"),
+        Kind::Table => word(en, "数据表", "Data Grid"),
+        Kind::Bits => word(en, "位域", "Bits"),
+        Kind::Heatmap => word(en, "热力", "Heatmap"),
+        Kind::Xy => word(en, "XY 散点", "XY scatter"),
+        Kind::Spectrum => word(en, "频谱", "Spectrum"),
+        Kind::NumberRows => word(en, "多行数字", "Numeric rows"),
+        Kind::Compass => word(en, "指南针", "Compass"),
+        Kind::Orientation3 => word(en, "3D 姿态", "3D orientation"),
+        Kind::Motion6 => word(en, "六轴运动", "6-axis motion"),
+    }
+}
+
+#[test]
+fn tail_is_bounded_and_keeps_missing_latest() {
+    let points = (0..200).map(|seq| Point {
+        seq,
+        time_ms: seq,
+        gap_before: seq == 199,
+        value: (seq != 199).then_some(Value::Unsigned(seq)),
+    });
+    let p = tail(points, 128);
+    assert_eq!(p.len(), 128);
+    assert_eq!(p.front().unwrap().seq, 72);
+    assert_eq!(p.back().unwrap().value, None);
+    assert!(p.back().unwrap().gap_before);
+}

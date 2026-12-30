@@ -1,0 +1,1028 @@
+use super::super::protocols::local_path;
+use super::*;
+use crate::{theme::glass, ui::design};
+use gpui_kit::{
+    AppContext, ScrollHandle,
+    base::{Scrollbar, ScrollbarMode},
+    component::{WindowExt as _, button::ButtonVariants as _},
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+const LIMIT: usize = 512 * 1024;
+const MAX_BOARDS: usize = 64;
+#[derive(Default)]
+struct Library {
+    boards: Vec<(Board, Vec<u8>)>,
+    damaged: bool,
+}
+fn encode(b: &Board) -> Result<Vec<u8>, ()> {
+    if !b.valid() {
+        return Err(());
+    }
+    let bytes = serde_json::to_vec_pretty(b).map_err(|_| ())?;
+    (bytes.len() <= LIMIT).then_some(bytes).ok_or(())
+}
+fn decode(bytes: &[u8]) -> Result<Board, ()> {
+    // Serde also accepts positional struct arrays. The interchange format is a
+    // versioned object; deserialize directly so duplicate keys remain errors.
+    if bytes.len() > LIMIT || bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(());
+    }
+    let board = match serde_json::from_slice::<Board>(bytes) {
+        Ok(b) => b,
+        Err(_) => {
+            let (protocol, cards) = fields::template::legacy(bytes)?;
+            if cards.is_empty() {
+                return Err(());
+            }
+            let mut b = Board::default();
+            b.slots.push(Slot {
+                id: 1,
+                protocol,
+                protocol_version: None,
+                label: "A".into(),
+                max_age_ms: None,
+            });
+            for c in cards {
+                b.append(1, 1, &c);
+            }
+            b
+        }
+    };
+    if !board.valid() {
+        return Err(());
+    }
+    Ok(board)
+}
+fn plain(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return false;
+        }
+    }
+    !m.file_type().is_symlink()
+}
+fn directory(root: &Path) -> Result<PathBuf, ()> {
+    if !local_path(root) || !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && plain(&m)) {
+        return Err(());
+    }
+    let canonical = root.canonicalize().map_err(|_| ())?;
+    local_path(&canonical).then_some(canonical).ok_or(())
+}
+fn json_path(path: &Path) -> bool {
+    local_path(path)
+        && path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| !s.contains(':'))
+}
+fn read(path: &Path) -> Result<Vec<u8>, ()> {
+    if !json_path(path)
+        || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && plain(&m))
+        || !local_path(&path.canonicalize().map_err(|_| ())?)
+    {
+        return Err(());
+    }
+    let file = fs::File::open(path).map_err(|_| ())?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && plain(&m) && m.len() <= LIMIT as u64)
+    {
+        return Err(());
+    }
+    let mut data = Vec::new();
+    file.take(LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| ())?;
+    (data.len() <= LIMIT).then_some(data).ok_or(())
+}
+fn path(root: &Path, id: Uuid) -> PathBuf {
+    root.join(format!("{id}.json"))
+}
+// tempfile::reopen on Windows uses ReOpenFile on the original handle, not
+// the directory entry. Compare a fresh path lookup to the still-live file.
+#[cfg(windows)]
+fn identity(file: &fs::File) -> Result<(u32, u32, u32), ()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: both the borrowed file and writable result outlive this call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| ())?;
+    if info.nNumberOfLinks != 1 || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) {
+        return Err(());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+#[cfg(unix)]
+fn identity(file: &fs::File) -> Result<(u64, u64), ()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().map_err(|_| ())?;
+    if meta.nlink() != 1 {
+        return Err(());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+fn verify_entry(file: &fs::File, path: &Path) -> Result<(), ()> {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && plain(&m)) {
+        return Err(());
+    }
+    let observed = fs::File::open(path).map_err(|_| ())?;
+    if identity(file)? != identity(&observed)? {
+        return Err(());
+    }
+    Ok(())
+}
+// Save and export both publish in the target directory. Only a library
+// update under the cooperating lock can supply an existing baseline.
+fn publish(target: &Path, data: &[u8], previous: Option<&[u8]>) -> Result<(), ()> {
+    if !json_path(target) {
+        return Err(());
+    }
+    let root = directory(target.parent().ok_or(())?)?;
+    let target = root.join(target.file_name().ok_or(())?);
+    let unchanged = || match previous {
+        Some(p) => read(&target).is_ok_and(|bytes| bytes == p),
+        None => {
+            matches!(fs::symlink_metadata(&target),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        }
+    };
+    if !unchanged() {
+        return Err(());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(&root).map_err(|_| ())?;
+    tmp.write_all(data).map_err(|_| ())?;
+    tmp.as_file().sync_all().map_err(|_| ())?;
+    if !unchanged() {
+        return Err(());
+    }
+    verify_entry(tmp.as_file(), tmp.path())?;
+    if previous.is_some() {
+        tmp.persist(&target).map_err(|_| ())?;
+    } else {
+        tmp.persist_noclobber(&target).map_err(|_| ())?;
+    }
+    Ok(())
+}
+fn save(root: &Path, board: &Board, previous: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+    let data = encode(board)?;
+    if !local_path(root) {
+        return Err(());
+    }
+    fs::create_dir_all(root).map_err(|_| ())?;
+    let root = directory(root)?;
+    let target = path(&root, board.board_id);
+    // Serialize additions as well as updates, so two windows cannot overfill the library.
+    let lp = root.join("boards.lock");
+    if fs::symlink_metadata(&lp).is_ok_and(|m| !m.is_file() || !plain(&m)) {
+        return Err(());
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lp)
+        .map_err(|_| ())?;
+    lock.try_lock().map_err(|_| ())?;
+    verify_entry(&lock, &lp)?;
+    if previous.is_none()
+        && fs::read_dir(&root)
+            .map_err(|_| ())?
+            .filter(|e| {
+                e.as_ref().map_or(true, |f| {
+                    f.path()
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+                })
+            })
+            .take(MAX_BOARDS)
+            .count()
+            >= MAX_BOARDS
+    {
+        return Err(());
+    }
+    publish(&target, &data, previous)?;
+    Ok(data)
+}
+fn library(root: &Path) -> Result<Library, ()> {
+    if !local_path(root) {
+        return Err(());
+    }
+    if matches!(fs::symlink_metadata(root),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        return Ok(Library::default());
+    }
+    let root = directory(root)?;
+    let mut result = Library::default();
+    for file in fs::read_dir(&root).map_err(|_| ())? {
+        let Ok(file) = file else {
+            result.damaged = true;
+            continue;
+        };
+        let entry = file.path();
+        if entry
+            .extension()
+            .is_none_or(|s| !s.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        if result.boards.len() >= MAX_BOARDS {
+            result.damaged = true;
+            break;
+        }
+        if let Some(id) = entry
+            .file_stem()
+            .and_then(|x| x.to_str()?.parse::<Uuid>().ok())
+            && entry == path(&root, id)
+            && let Ok(bytes) = read(&entry)
+            && let Ok(b) = decode(&bytes)
+            && b.board_id == id
+        {
+            result.boards.push((b, bytes))
+        } else {
+            result.damaged = true
+        }
+    }
+    result.boards.sort_by_key(|(b, _)| b.board_id);
+    Ok(result)
+}
+// The request owns a snapshot. In particular Save As may not change the
+// active UUID, history or the list of boards until publication succeeds.
+enum SaveMode {
+    Update,
+    Branch {
+        owner: Uuid,
+        archived: Option<Board>,
+    },
+}
+enum Selection {
+    Cancelled,
+    Exported,
+    Imported(Board),
+}
+
+// Build the review from the same portable model that encode consumes. Never
+// enrich it with device names, live values or the active connection.
+fn review_lines(board: &Board, en: bool) -> Vec<String> {
+    let tr = |zh, english| word(en, zh, english);
+    let mut lines = vec![board.label(en)];
+    for slot in &board.slots {
+        let mut line = format!("S{} · {}", slot.id, slot.protocol);
+        if !slot.label.is_empty() {
+            line.push_str(" · ");
+            line.push_str(&slot.label);
+        }
+        if let Some(ms) = slot.max_age_ms {
+            line.push_str(&format!(" · {ms} ms"));
+        }
+        lines.push(line);
+    }
+    for (i, section) in board.sections.iter().enumerate() {
+        let mut title = format!("{} {}", tr("分区", "Section"), i + 1);
+        if !section.title.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&section.title);
+        }
+        lines.push(title);
+        if let Some(slot) = section.filter {
+            lines.push(format!("{} · S{slot}", tr("筛选", "Filter")));
+        }
+        if let Some(rule) = &section.rule {
+            let op = match rule.op {
+                Comparison::Eq => "=",
+                Comparison::Ge => "≥",
+                Comparison::Le => "≤",
+            };
+            lines.push(format!(
+                "{} · {} {op} {}",
+                tr("筛选", "Filter"),
+                rule.key.caption(),
+                rule.value
+            ));
+        }
+        for (n, widget) in board
+            .widgets
+            .iter()
+            .filter(|w| w.section == section.id)
+            .enumerate()
+        {
+            let mut title = format!("{} {}", tr("组件", "Widget"), n + 1);
+            if !widget.title.is_empty() {
+                title.push_str(" · ");
+                title.push_str(&widget.title);
+            }
+            if let Some(panel) = widget.panel {
+                title.push_str(&format!(" · S{}", panel.slot));
+            }
+            lines.push(title);
+            lines.extend(widget.series.iter().map(Line::caption));
+        }
+    }
+    lines
+}
+pub(super) fn export_button(app: &JanusApp, cx: &Context<JanusApp>) -> Button {
+    let en = app.language == Language::English;
+    ui::regular_button(Button::new("board-out"))
+        .label(word(en, "导出", "Export"))
+        .disabled(app.dashboard.busy || app.dashboard.root.is_none())
+        .on_click(cx.listener(|app, _, window, cx| {
+            let w = &app.dashboard;
+            if w.busy || w.root.is_none() {
+                return;
+            }
+            let owner = w.doc.board_id;
+            let revision = w.revision;
+            let view = cx.weak_entity();
+            let scroll = ScrollHandle::new();
+            let snapshot = w.doc.clone();
+            let origin = window.window_handle();
+            window.open_dialog(cx, move |dialog, window, cx| {
+                let (en, t, ready) = view
+                    .read_with(cx, |a, _| {
+                        let w = &a.dashboard;
+                        let t = a
+                            .preferences
+                            .appearance_for(crate::Route::Dashboard)
+                            .appearance_tokens(Tokens::for_theme(a.theme));
+                        (
+                            a.language == Language::English,
+                            t,
+                            !w.busy && w.doc.board_id == owner && w.revision == revision,
+                        )
+                    })
+                    .unwrap_or((false, Tokens::LIGHT, false));
+                let material = glass::Glass::overlay(window);
+                let confirm = view.clone();
+                let footer = material.scope(t, 0, || {
+                    row()
+                        .flex_wrap()
+                        .justify_end()
+                        .child(
+                            ui::regular_button(Button::new("board-export-cancel"))
+                                .label(word(en, "取消", "Cancel"))
+                                .on_click(|_, win, cx| win.close_dialog(cx)),
+                        )
+                        .child(
+                            ui::regular_button(Button::new("board-export-confirm"))
+                                .primary()
+                                .label(word(en, "导出", "Export"))
+                                .disabled(!ready)
+                                .on_click(move |_, win, cx| {
+                                    if win.window_handle() != origin {
+                                        return;
+                                    }
+                                    win.close_dialog(cx);
+                                    let _ = confirm.update(cx, |app, cx| {
+                                        let w = &mut app.dashboard;
+                                        if w.doc.board_id == owner
+                                            && w.revision == revision
+                                            && !w.busy
+                                        {
+                                            w.choose(true, cx);
+                                            cx.notify()
+                                        }
+                                    });
+                                }),
+                        )
+                });
+                let lines = review_lines(&snapshot, en);
+                let scroll = scroll.clone();
+                dialog
+                    .title(word(en, "导出", "Export"))
+                    .centered()
+                    .width(
+                        px(design::shell::CLOSE_DIALOG_WIDTH)
+                            .min(window.viewport_size().width - px(space::PAGE)),
+                    )
+                    .bg(glass::control::overlay_fill(t, &material))
+                    .text_color(rgb(t.ink))
+                    .border_color(rgb(t.line))
+                    .rounded(if material.enabled {
+                        design::glass::PANEL_RADIUS
+                    } else {
+                        design::corner::LG
+                    })
+                    .content(move |content, win, _| {
+                        let body = div()
+                            .id("dashboard-export-lines")
+                            .size_full()
+                            .min_h_0()
+                            .pr(px(space::MD))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .children(lines.iter().cloned().map(|line| {
+                                div()
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .py(px(space::XS))
+                                    .child(line)
+                            }));
+                        content.child(
+                            div()
+                                .relative()
+                                .min_w_0()
+                                .h(win.viewport_size().height * 0.5)
+                                .child(body)
+                                .child(Scrollbar::vertical(&scroll).mode(ScrollbarMode::Always)),
+                        )
+                    })
+                    .footer(footer)
+            });
+        }))
+}
+impl Workspace {
+    pub(super) fn init_library(&mut self, root: Option<PathBuf>, cx: &mut Context<JanusApp>) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        self.focus = Some(cx.focus_handle());
+        self.section = self.doc.sections[0].id;
+        let Some(root) = root else { return };
+        self.root = Some(root.clone());
+        self.busy = true;
+        cx.spawn(async move |app, cx| {
+            let result = cx.background_spawn(async move { library(&root) }).await;
+            let _ = app.update(cx, |a, cx| {
+                let w = &mut a.dashboard;
+                w.busy = false;
+                match result {
+                    Err(()) => w.failed = true,
+                    Ok(library) => {
+                        if library.damaged {
+                            w.error = Some(Problem::Invalid)
+                        }
+                        for (b, bytes) in library.boards {
+                            w.saved.insert(b.board_id, bytes);
+                            w.others.push(b);
+                        }
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    pub(super) fn persist(&mut self, cx: &mut Context<JanusApp>) {
+        self.persist_board(self.doc.clone(), cx)
+    }
+    pub(super) fn save_as(&mut self, cx: &mut Context<JanusApp>) {
+        if self.busy || self.root.is_none() {
+            return;
+        }
+        if self.others.len() >= MAX_BOARDS || self.saved.len() >= MAX_BOARDS {
+            self.error = Some(Problem::Invalid);
+            return;
+        }
+        let owner = self.doc.board_id;
+        let Ok(archived) = self
+            .saved
+            .get(&owner)
+            .map(|bytes| decode(bytes))
+            .transpose()
+        else {
+            self.error = Some(Problem::Invalid);
+            return;
+        };
+        let mut next = self.doc.clone();
+        next.board_id = Uuid::new_v4();
+        self.start_save(next, SaveMode::Branch { owner, archived }, cx)
+    }
+    pub(super) fn persist_board(&mut self, board: Board, cx: &mut Context<JanusApp>) {
+        self.start_save(board, SaveMode::Update, cx)
+    }
+    fn start_save(&mut self, board: Board, mode: SaveMode, cx: &mut Context<JanusApp>) {
+        if self.busy {
+            return;
+        }
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let id = board.board_id;
+        if id == self.doc.board_id {
+            self.auto_at = None
+        }
+        let revision = self.revision;
+        let previous = match &mode {
+            SaveMode::Update => self.saved.get(&id).cloned(),
+            SaveMode::Branch { .. } => None,
+        };
+        if previous.is_none() && self.saved.len() >= MAX_BOARDS {
+            self.error = Some(Problem::Invalid);
+            return;
+        }
+        self.busy = true;
+        cx.spawn(async move |app, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    save(&root, &board, previous.as_deref()).map_err(|_| {
+                        let target = path(&root, id);
+                        if previous.is_some_and(|last| read(&target).ok() != Some(last)) {
+                            Some(Problem::Conflict)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .await;
+            let _ = app.update(cx, |a, cx| {
+                a.dashboard.finish_save(id, revision, mode, result);
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    fn finish_save(
+        &mut self,
+        id: Uuid,
+        revision: u64,
+        mode: SaveMode,
+        result: Result<Vec<u8>, Option<Problem>>,
+    ) {
+        self.busy = false;
+        self.failed = result.is_err();
+        self.error = None;
+        match result {
+            Ok(bytes) => {
+                if let SaveMode::Branch { owner, archived } = mode {
+                    if self.doc.board_id != owner || self.revision != revision {
+                        // Keep a newer active draft intact even if the UI later
+                        // allows switching or editing during a background save.
+                        if let Ok(copy) = decode(&bytes) {
+                            self.others.push(copy);
+                        }
+                        self.saved.insert(id, bytes);
+                        return;
+                    }
+                    if let Some(old) = archived {
+                        self.others.push(old)
+                    }
+                    self.doc.board_id = id;
+                    self.undo.clear();
+                    self.redo.clear();
+                    self.revision += 1;
+                    self.dirty = false;
+                    self.auto_at = None;
+                } else if self.revision == revision {
+                    self.drafts.remove(&id);
+                    if self.doc.board_id == id {
+                        self.dirty = false;
+                        self.auto_at = None;
+                    }
+                }
+                self.saved.insert(id, bytes);
+            }
+            Err(problem) => self.error = problem,
+        }
+    }
+    pub(super) fn choose(&mut self, export: bool, cx: &mut Context<JanusApp>) {
+        if self.busy {
+            return;
+        }
+        let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into())) else {
+            self.failed = true;
+            return;
+        };
+        let write = export.then(|| cx.prompt_for_new_path(&dir, Some("dashboard.json")));
+        let open = (!export).then(|| {
+            cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            })
+        });
+        let b = self.doc.clone();
+        let owner = b.board_id;
+        self.busy = true;
+        cx.spawn(async move |app, cx| {
+            let result = if let Some(p) = write {
+                match p.await {
+                    Ok(Ok(Some(file))) => {
+                        cx.background_spawn(async move {
+                            publish(&file, &encode(&b)?, None)?;
+                            Ok(Selection::Exported)
+                        })
+                        .await
+                    }
+                    Ok(Ok(None)) => Ok(Selection::Cancelled),
+                    _ => Err(()),
+                }
+            } else if let Some(p) = open {
+                match p.await {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                        cx.background_spawn(async move {
+                            decode(&read(&paths[0])?).map(Selection::Imported)
+                        })
+                        .await
+                    }
+                    Ok(Ok(None)) => Ok(Selection::Cancelled),
+                    _ => Err(()),
+                }
+            } else {
+                Err(())
+            };
+            let _ = app.update(cx, |a, cx| {
+                let w = &mut a.dashboard;
+                w.busy = false;
+                if w.doc.board_id == owner && !matches!(result, Ok(Selection::Cancelled)) {
+                    w.failed = result.is_err();
+                    w.error = (result.is_err() && !export).then_some(Problem::Invalid);
+                    if let Ok(Selection::Imported(mut b)) = result {
+                        b.board_id = Uuid::new_v4();
+                        w.open(b);
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+}
+impl JanusApp {
+    pub(crate) fn guard_dashboard_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let w = &mut self.dashboard;
+        if w.root.is_none() || w.allow_close || !w.has_unsaved() {
+            return false;
+        }
+        if w.asking || w.busy {
+            return true;
+        }
+        w.asking = true;
+        let revision = w.revision;
+        let en = self.language == Language::English;
+        let parent = window.window_handle();
+        let choice = window.prompt(
+            crate::gpui::PromptLevel::Info,
+            word(en, "仪表盘有未保存的更改", "Unsaved dashboard changes"),
+            None,
+            &[
+                word(en, "取消", "Cancel"),
+                word(en, "保存", "Save"),
+                word(en, "放弃更改", "Discard changes"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = choice.await.ok();
+            let request = this
+                .update(cx, |app, cx| {
+                    let w = &mut app.dashboard;
+                    w.asking = false;
+                    if !matches!(answer, Some(1 | 2)) || w.revision != revision || w.busy {
+                        return None;
+                    }
+                    w.busy = true;
+                    cx.notify();
+                    let boards = std::iter::once(&w.doc)
+                        .chain(&w.others)
+                        .filter(|b| {
+                            answer == Some(1)
+                                && ((b.board_id == w.doc.board_id && w.dirty)
+                                    || w.drafts.contains(&b.board_id))
+                        })
+                        .map(|b| (b.clone(), w.saved.get(&b.board_id).cloned()))
+                        .collect::<Vec<_>>();
+                    Some((w.root.clone()?, boards))
+                })
+                .ok()
+                .flatten();
+            let Some((root, boards)) = request else {
+                return;
+            };
+            let results = cx
+                .background_spawn(async move {
+                    boards
+                        .into_iter()
+                        .map(|(d, previous)| (d.board_id, save(&root, &d, previous.as_deref())))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = cx.update(|cx| {
+                parent.update(cx, |_, win, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        let w = &mut app.dashboard;
+                        w.busy = false;
+                        w.failed = false;
+                        for (id, result) in results {
+                            if let Ok(bytes) = result {
+                                w.saved.insert(id, bytes);
+                                if w.revision == revision {
+                                    w.queue.remove(&id);
+                                    w.drafts.remove(&id);
+                                    if id == w.doc.board_id {
+                                        w.dirty = false;
+                                        w.auto_at = None
+                                    }
+                                }
+                            } else {
+                                w.failed = true
+                            }
+                        }
+                        if w.failed || w.revision != revision {
+                            app.goto(crate::Route::Dashboard);
+                            cx.notify();
+                            return;
+                        }
+                        // Re-enter the ordinary close path. In particular, never bypass
+                        // factory cleanup or a resident MCP/tray prompt.
+                        w.allow_close = true;
+                        #[cfg(windows)]
+                        let close = app.request_primary_close(win, cx);
+                        #[cfg(not(windows))]
+                        let close = !app.guard_factory_close(win, cx);
+                        app.dashboard.allow_close = false;
+                        if close {
+                            win.remove_window()
+                        } else {
+                            cx.notify()
+                        }
+                    });
+                })
+            });
+        })
+        .detach();
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn review_covers_aliases_titles_every_trace_and_filter_without_changing_export() {
+        let mut board=decode(br#"{"version":1,"protocol":"rpc","cards":[{"stream":{"rpc":7},"source":{"signal":"first"},"kind":"trend","span":8}]}"#).unwrap();
+        board.name = "My dashboard".into();
+        board.slots[0].label = "Bench A".into();
+        board.sections[0].title = "测试".into();
+        let w = &mut board.widgets[0];
+        w.title = "Trace pair".into();
+        w.series[0].unit = "m/s".into();
+        let mut line = w.series[0].clone();
+        line.field = fields::Source::Signal("second".into());
+        line.unit = "Hz".into();
+        w.series.push(line.clone());
+        line.field = fields::Source::Signal("threshold".into());
+        board.sections[0].rule = Some(Rule {
+            key: line,
+            op: Comparison::Ge,
+            value: "23.5".into(),
+        });
+        let before = encode(&board).unwrap();
+        for en in [false, true, false] {
+            let text = review_lines(&board, en).join("\n");
+            for item in [
+                "My dashboard",
+                "Bench A",
+                "rpc",
+                "测试",
+                "Trace pair",
+                "RPC 7 · first [m/s]",
+                "RPC 7 · second [Hz]",
+                "threshold [Hz] ≥ 23.5",
+                word(en, "分区", "Section"),
+                word(en, "组件", "Widget"),
+                word(en, "筛选", "Filter"),
+            ] {
+                assert!(text.contains(item), "{item}");
+            }
+            assert!(!text.contains(&board.board_id.to_string()));
+            assert_eq!(encode(&board).unwrap(), before);
+        }
+    }
+    #[test]
+    fn save_as_commits_history_and_identity_only_after_success() {
+        let mut w = Workspace::default();
+        let original = w.doc.clone();
+        let owner = original.board_id;
+        w.saved.insert(owner, encode(&original).unwrap());
+        let mut draft = original.clone();
+        draft.name = "draft".into();
+        assert!(w.commit(draft.clone()));
+        let revision = w.revision;
+        let mode = || SaveMode::Branch {
+            owner,
+            archived: Some(original.clone()),
+        };
+        let mut copy = draft.clone();
+        copy.board_id = Uuid::new_v4();
+        let id = copy.board_id;
+        let deadline = w.auto_at;
+        w.busy = true;
+        w.finish_save(id, revision, mode(), Err(None));
+        assert!(w.failed && w.dirty && !w.busy);
+        assert_eq!(w.doc, draft);
+        assert_eq!(w.undo, std::slice::from_ref(&original));
+        assert_eq!(w.auto_at, deadline);
+        assert!(w.others.is_empty());
+        assert_eq!(w.revision, revision);
+        assert!(!w.saved.contains_key(&id));
+        w.finish_save(id, revision, mode(), Ok(encode(&copy).unwrap()));
+        assert_eq!(w.doc, copy);
+        assert_eq!(w.others, std::slice::from_ref(&original));
+        assert!(!w.has_unsaved() && w.undo.is_empty() && w.auto_at.is_none());
+        assert_eq!(decode(&w.saved[&owner]).unwrap(), original);
+        assert_eq!(decode(&w.saved[&id]).unwrap(), copy);
+    }
+    #[test]
+    fn earlier_write_never_clears_a_newer_draft() {
+        let mut w = Workspace::default();
+        let earlier = w.doc.clone();
+        let rev = w.revision;
+        let mut newer = earlier.clone();
+        newer.name = "new".into();
+        assert!(w.commit(newer.clone()));
+        let bytes = encode(&earlier).unwrap();
+        w.finish_save(earlier.board_id, rev, SaveMode::Update, Ok(bytes.clone()));
+        assert_eq!(w.saved[&earlier.board_id], bytes);
+        assert!(w.dirty);
+        assert_eq!(w.doc, newer);
+        let mut copy = earlier.clone();
+        copy.board_id = Uuid::new_v4();
+        w.finish_save(
+            copy.board_id,
+            rev,
+            SaveMode::Branch {
+                owner: earlier.board_id,
+                archived: None,
+            },
+            Ok(encode(&copy).unwrap()),
+        );
+        assert_eq!(w.others, vec![copy]);
+        assert!(w.dirty);
+        assert_eq!(w.doc, newer);
+    }
+    #[test]
+    fn quoted_objects_only_and_nonempty_legacy_import() {
+        let b = Board::default();
+        let array = serde_json::json!([2, b.board_id, "", [], b.sections, []]);
+        assert!(decode(&serde_json::to_vec(&array).unwrap()).is_err());
+        assert!(decode(br#"{"version":1,"protocol":"rpc","cards":[]}"#).is_err());
+    }
+    #[test]
+    fn verify_identity_not_only_contents_and_export_never_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bytes = encode(&Board::default()).unwrap();
+        let p = root.join("export.JSON");
+        publish(&p, &bytes, None).unwrap();
+        let handle = fs::File::open(&p).unwrap();
+        verify_entry(&handle, &p).unwrap();
+        let q = root.join("different.json");
+        fs::write(&q, &bytes).unwrap();
+        assert!(verify_entry(&handle, &q).is_err());
+        assert!(publish(&p, b"other", None).is_err());
+        assert_eq!(read(&p).unwrap(), bytes);
+        assert!(publish(&root.join("bad.ext"), &bytes, None).is_err());
+        assert!(publish(&root.join("data:other.json"), &bytes, None).is_err());
+        assert!(library(root).unwrap().damaged);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn reject_linked_directory_lock_and_board() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let b = Board::default();
+        let p = path(root, b.board_id);
+        let original = root.join("original");
+        let bytes = encode(&b).unwrap();
+        fs::write(&original, &bytes).unwrap();
+        symlink(&original, &p).unwrap();
+        assert!(read(&p).is_err());
+        assert!(save(root, &b, Some(&bytes)).is_err());
+        let link = root.join("linked");
+        symlink(root, &link).unwrap();
+        assert!(library(&link).is_err());
+        assert!(save(&link, &Board::default(), None).is_err());
+        let other = tempfile::tempdir().unwrap();
+        symlink(&original, other.path().join("boards.lock")).unwrap();
+        assert!(save(other.path(), &Board::default(), None).is_err());
+        assert_eq!(fs::read(original).unwrap(), bytes);
+    }
+    #[test]
+    fn conflicts_and_corruption_preserve_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Board::default();
+        let d = save(dir.path(), &b, None).unwrap();
+        assert_eq!(decode(&d).unwrap(), b);
+        b.name = "next".into();
+        assert!(save(dir.path(), &b, None).is_err());
+        save(dir.path(), &b, Some(&d)).unwrap();
+        assert!(save(dir.path(), &b, Some(&d)).is_err());
+        let p = path(dir.path(), b.board_id);
+        fs::write(&p, b"{").unwrap();
+        assert!(save(dir.path(), &b, Some(&d)).is_err());
+        assert_eq!(fs::read(p).unwrap(), b"{");
+        assert!(decode(&vec![0; LIMIT + 1]).is_err());
+    }
+    #[test]
+    fn v1_rebinds_logically() {
+        let b=decode(br#"{"version":1,"protocol":"rpc","cards":[{"stream":{"rpc":null},"source":{"signal":"x"},"kind":"trend","span":8}]}"#).unwrap();
+        assert_eq!(b.widgets[0].rect.w, 8);
+        assert_eq!(b.widgets[0].series[0].group, Channel::Rpc(None));
+        assert!(b.slots[0].protocol_version.is_none());
+    }
+    #[test]
+    fn damaged_sibling_does_not_hide_valid_boards_or_allow_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let b = Board::default();
+        let bytes = save(root, &b, None).unwrap();
+        let broken = root.join("broken.json");
+        fs::write(&broken, b"{").unwrap();
+        let library = library(root).unwrap();
+        assert!(library.damaged);
+        assert_eq!(library.boards, vec![(b.clone(), bytes.clone())]);
+        for i in 2..MAX_BOARDS {
+            fs::write(root.join(format!("{i}.json")), b"{}").unwrap()
+        }
+        assert!(save(root, &Board::default(), None).is_err());
+        let mut next = b.clone();
+        next.name = "Changed".to_owned();
+        save(root, &next, Some(&bytes)).unwrap();
+        assert_eq!(fs::read(broken).unwrap(), b"{");
+    }
+    #[test]
+    fn locked_writer_and_untrusted_input_never_replace_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut b = Board::default();
+        let prior = save(root, &b, None).unwrap();
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .read(true)
+            .open(root.join("boards.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        b.name = "other".into();
+        assert!(save(root, &b, Some(&prior)).is_err());
+        assert_eq!(fs::read(path(root, b.board_id)).unwrap(), prior);
+        let json = String::from_utf8(prior).unwrap();
+        for bad in [
+            json.replacen('{', "{\"session_id\":3,", 1),
+            json.replacen('{', "{\"version\":2,", 1),
+            json.replace("\"version\": 2", "\"version\": 3"),
+            json.replace("\"name\": \"\"", "\"name\": \"token=x\""),
+        ] {
+            assert!(decode(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn migrated_widgets_round_trip_without_live_lease_or_device() {
+        let fixtures = [
+            ("latest", "signal"),
+            ("table", "text"),
+            ("stats", "signal"),
+            ("gauge", "signal"),
+            ("trend", "signal"),
+            ("heatmap", "signal"),
+            ("bits", "flag"),
+        ];
+        for (i, (kind, key)) in fixtures.iter().enumerate() {
+            let span = [8, 12, 24][i % 3];
+            let field = if *key == "flag" {
+                serde_json::json!(0)
+            } else {
+                serde_json::json!("ch[0]")
+            };
+            let bytes=serde_json::to_vec(&serde_json::json!({"version":1,"protocol":"gh-rpc","cards":[{"stream":{"rpc":7},"source":{*key:field},"kind":kind,"span":span}]})).unwrap();
+            let doc = decode(&bytes).unwrap();
+            assert_eq!(doc.widgets[0].rect.w, span);
+            let encoded = encode(&doc).unwrap();
+            assert_eq!(decode(&encoded).unwrap(), doc);
+            let text = std::str::from_utf8(&encoded).unwrap();
+            for forbidden in [
+                "session",
+                "device_id",
+                "generation",
+                "route",
+                "password",
+                "raw_bytes",
+                "snapshot",
+                "run_id",
+            ] {
+                assert!(!text.contains(forbidden))
+            }
+        }
+    }
+}

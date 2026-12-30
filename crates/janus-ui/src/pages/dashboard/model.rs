@@ -1,0 +1,732 @@
+use super::{
+    fields::{Card, Kind, Source},
+    layout::{self, Areas, Rect},
+};
+use janus_services::dashboard::Group;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+type Id = u32;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Channel {
+    Generic,
+    Rpc(Option<u8>),
+    Gh(u8),
+}
+impl From<Group> for Channel {
+    fn from(g: Group) -> Self {
+        match g {
+            Group::Generic => Self::Generic,
+            Group::Rpc(id) => Self::Rpc(id),
+            Group::Gh { function, .. } => Self::Gh(function),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Line {
+    pub slot: Id,
+    pub group: Channel,
+    pub field: Source,
+    pub axis: Option<u8>,
+    #[serde(default)]
+    pub unit: String,
+}
+impl Line {
+    pub fn new(slot: Id, c: &Card) -> Self {
+        Self {
+            slot,
+            group: c.group.into(),
+            field: c.source.clone(),
+            axis: None,
+            unit: String::new(),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        safe(&self.field.label())
+            && match &self.field {
+                Source::Signal(k) | Source::Text(k) | Source::Meta(k) => !k.trim().is_empty(),
+                Source::Agc(i) | Source::Flag(i) | Source::Algo(i) => *i < 1024,
+                _ => true,
+            }
+            && valid_unit(&self.unit)
+            && self.axis.is_none_or(|n| n < 4)
+    }
+    pub fn caption(&self) -> String {
+        let s = format!("S{} · {}", self.slot, self.label());
+        if self.unit.is_empty() {
+            s
+        } else {
+            format!("{s} [{}]", self.unit)
+        }
+    }
+    pub fn matches(&self, c: &Card) -> bool {
+        self.group == Channel::from(c.group) && self.field == c.source
+    }
+    pub fn label(&self) -> String {
+        let key = self.field.label();
+        match self.group {
+            Channel::Generic => key,
+            Channel::Gh(f) => format!("F{f} · {key}"),
+            Channel::Rpc(Some(id)) => format!("RPC {id} · {key}"),
+            Channel::Rpc(None) => format!("RPC · {key}"),
+        }
+    }
+    pub fn kinds(&self) -> Vec<Kind> {
+        let mut c = Card {
+            group: Group::Generic,
+            source: self.field.clone(),
+            kind: Kind::Latest,
+            span: 12,
+        };
+        let mut kinds = vec![];
+        for _ in 0..Kind::COUNT {
+            kinds.push(c.kind);
+            c.kind = c.next();
+            if c.kind == Kind::Latest {
+                break;
+            }
+        }
+        if kinds.contains(&Kind::Trend) {
+            kinds.push(Kind::Xy);
+            kinds.extend([
+                Kind::Spectrum,
+                Kind::NumberRows,
+                Kind::Compass,
+                Kind::Orientation3,
+                Kind::Motion6,
+            ]);
+        }
+        kinds
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Widget {
+    pub id: Id,
+    pub section: Id,
+    pub rect: Rect,
+    pub title: String,
+    pub kind: Kind,
+    pub series: Vec<Line>,
+    pub transparent: bool,
+    pub panel: Option<Panel>,
+    pub indicator: Option<Indicator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectrum: Option<super::widgets::SpectrumSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub number_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub motion_rate_hz: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Indicator {
+    pub bit: u8,
+    pub invert: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub slot: Id,
+    pub task: bool,
+}
+impl Widget {
+    pub fn uses(&self, slot: Id) -> bool {
+        self.panel.is_some_and(|p| p.slot == slot) || self.series.iter().any(|l| l.slot == slot)
+    }
+    // Waveforms may use independent explicit sources. Grid columns instead
+    // represent the very same record: no cross-source/time pairing.
+    pub fn supports_series(kind: Kind, series: &[Line]) -> bool {
+        let max = match kind {
+            Kind::Trend | Kind::Table | Kind::NumberRows => 4,
+            Kind::Xy => 2,
+            Kind::Orientation3 => 3,
+            Kind::Motion6 => 6,
+            _ => 1,
+        };
+        !series.is_empty()
+            && series.len() <= max
+            && series.iter().all(|line| {
+                line.kinds().contains(&kind)
+                    && (!matches!(
+                        kind,
+                        Kind::Table
+                            | Kind::Xy
+                            | Kind::NumberRows
+                            | Kind::Orientation3
+                            | Kind::Motion6
+                    ) || (line.slot == series[0].slot && line.group == series[0].group))
+            })
+    }
+    pub fn accepts_line(&self, line: &Line) -> bool {
+        if self.panel.is_some()
+            || !matches!(
+                self.kind,
+                Kind::Trend
+                    | Kind::Table
+                    | Kind::Xy
+                    | Kind::NumberRows
+                    | Kind::Orientation3
+                    | Kind::Motion6
+            )
+            || self
+                .series
+                .iter()
+                .any(|p| p.slot == line.slot && p.group == line.group && p.field == line.field)
+        {
+            return false;
+        }
+        let mut series = self.series.clone();
+        series.push(line.clone());
+        Self::supports_series(self.kind, &series)
+    }
+    pub fn min_width(&self) -> f32 {
+        if self.panel.is_some() {
+            return 352.;
+        }
+        match self.kind {
+            Kind::Trend => 264. + 56. * self.series.len() as f32,
+            Kind::Table
+            | Kind::Heatmap
+            | Kind::Xy
+            | Kind::Spectrum
+            | Kind::Orientation3
+            | Kind::Motion6 => 320.,
+            Kind::NumberRows | Kind::Compass => 240.,
+            Kind::Stats | Kind::Bits => 240.,
+            _ => 160.,
+        }
+    }
+    pub fn height(kind: Kind) -> u32 {
+        match kind {
+            Kind::Latest => 4,
+            Kind::Bits => 5,
+            Kind::Gauge => 6,
+            Kind::Compass => 8,
+            Kind::Motion6 => 12,
+            _ => 9,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub id: Id,
+    pub protocol: String,
+    pub protocol_version: Option<u16>,
+    pub label: String,
+    pub max_age_ms: Option<u32>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub key: Line,
+    pub op: Comparison,
+    pub value: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    Eq,
+    Ge,
+    Le,
+}
+impl Rule {
+    pub fn valid(&self) -> bool {
+        self.key.valid()
+            && self.key.kinds().contains(&Kind::Trend)
+            && self.value.len() <= 32
+            && self.value.parse::<f64>().is_ok_and(f64::is_finite)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Section {
+    pub id: Id,
+    pub title: String,
+    pub collapsed: bool,
+    pub filter: Option<Id>,
+    pub rule: Option<Rule>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Board {
+    pub version: u8,
+    pub board_id: Uuid,
+    pub name: String,
+    pub slots: Vec<Slot>,
+    pub sections: Vec<Section>,
+    pub widgets: Vec<Widget>,
+}
+// Units may be ratios. Never flatten slashes before checking for absolute
+// paths, drive prefixes, traversal or URL components.
+fn valid_unit(unit: &str) -> bool {
+    if unit.len() > 32 {
+        return false;
+    }
+    let trimmed = unit.trim();
+    !trimmed.contains(":/")
+        && trimmed.split('/').all(|part| {
+            let s = part.trim();
+            (!s.is_empty() || unit.is_empty()) && !matches!(s, "." | "..")
+        })
+        && safe(&unit.replace('/', " "))
+}
+pub fn safe(s: &str) -> bool {
+    if s.len() > 256 || s.chars().any(char::is_control) || s.contains(['\\', '/']) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("private key")
+        || lower.contains("begin certificate")
+        || lower.contains("bearer ")
+    {
+        return false;
+    }
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    ![
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "api_key",
+        "api-key",
+        "apikey",
+        "authorization",
+    ]
+    .iter()
+    .any(|key| {
+        compact
+            .match_indices(*key)
+            .any(|(i, _)| compact[i + key.len()..].starts_with(['=', ':']))
+    })
+}
+fn unique(it: impl Iterator<Item = u32>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    it.into_iter()
+        .all(|k| k > 0 && k < 1_000_000 && seen.insert(k))
+}
+impl Default for Board {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            board_id: Uuid::new_v4(),
+            name: String::new(),
+            slots: vec![],
+            sections: vec![Section {
+                id: 1,
+                title: String::new(),
+                collapsed: false,
+                filter: None,
+                rule: None,
+            }],
+            widgets: vec![],
+        }
+    }
+}
+impl Board {
+    pub fn is_blank(&self) -> bool {
+        self.widgets.is_empty()
+            && self.name.is_empty()
+            && self.slots.is_empty()
+            && self.sections.len() == 1
+            && self.sections[0].title.is_empty()
+            && !self.sections[0].collapsed
+    }
+    pub fn label(&self, en: bool) -> String {
+        if self.name.is_empty() {
+            super::word(en, "仪表盘", "Dashboard").to_owned()
+        } else {
+            self.name.clone()
+        }
+    }
+    pub fn areas(&self, section: Id) -> Areas {
+        self.widgets
+            .iter()
+            .filter(|c| c.section == section)
+            .map(|c| (c.id, c.rect))
+            .collect()
+    }
+    pub fn get(&self, id: Id) -> Option<&Widget> {
+        self.widgets.iter().find(|c| c.id == id)
+    }
+    pub fn widget(&mut self, id: Id) -> Option<&mut Widget> {
+        self.widgets.iter_mut().find(|c| c.id == id)
+    }
+    pub fn valid(&self) -> bool {
+        if self.version != 2
+            || self.board_id.is_nil()
+            || !safe(&self.name)
+            || self.slots.len() > 16
+            || self.sections.is_empty()
+            || self.sections.len() > 32
+            || self.widgets.len() > 64
+        {
+            return false;
+        }
+        let slot = |id| self.slots.iter().any(|s| s.id == id);
+        unique(self.slots.iter().map(|s| s.id))
+            && unique(self.sections.iter().map(|s| s.id))
+            && unique(self.widgets.iter().map(|w| w.id))
+            && self.slots.iter().all(|s| {
+                safe(&s.label)
+                    && !s.protocol.is_empty()
+                    && s.protocol.len() <= 64
+                    && s.protocol
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            && self.slots.iter().all(|s| s.max_age_ms != Some(0))
+            && self.sections.iter().all(|s| {
+                safe(&s.title)
+                    && s.filter.is_none_or(slot)
+                    && s.rule
+                        .as_ref()
+                        .is_none_or(|r| slot(r.key.slot) && r.valid())
+                    && layout::valid(&self.areas(s.id))
+            })
+            && self.widgets.iter().all(|w| {
+                safe(&w.title)
+                    && self.sections.iter().any(|s| s.id == w.section)
+                    && w.rect.h >= 3
+                    && w.panel.map_or(!w.series.is_empty(), |p| {
+                        slot(p.slot)
+                            && w.kind == Kind::Latest
+                            && w.series.is_empty()
+                            && w.indicator.is_none()
+                    })
+                    && (w.panel.is_some() || Widget::supports_series(w.kind, &w.series))
+                    && w.spectrum.as_ref().map_or(w.kind != Kind::Spectrum, |s| {
+                        w.kind == Kind::Spectrum && s.valid()
+                    })
+                    && (w.motion_rate_hz.is_empty()
+                        || (w.kind == Kind::Motion6
+                            && super::widgets::motion_rate(&w.motion_rate_hz).is_some()))
+                    && (w.number_labels.is_empty()
+                        || (w.kind == Kind::NumberRows
+                            && w.number_labels.len() <= w.series.len()
+                            && w.number_labels
+                                .iter()
+                                .all(|s| safe(s) && s.chars().count() <= 64)))
+                    && w.indicator
+                        .is_none_or(|lamp| lamp.bit < 32 && w.kind == Kind::Bits)
+                    && w.series.iter().enumerate().all(|(i, l)| {
+                        slot(l.slot)
+                            && l.valid()
+                            && l.kinds().contains(&w.kind)
+                            && !w.series[..i].iter().any(|p| {
+                                p.slot == l.slot && p.group == l.group && p.field == l.field
+                            })
+                    })
+            })
+    }
+    pub fn arrange(&mut self, id: Id, section: Id, rect: Rect) -> bool {
+        if !self.sections.iter().any(|s| s.id == section) {
+            return false;
+        }
+        let Some(areas) = layout::place(&self.areas(section), id, rect) else {
+            return false;
+        };
+        if self.get(id).is_none() {
+            return false;
+        }
+        for (key, r) in areas {
+            let c = self.widget(key).unwrap();
+            c.rect = r;
+            c.section = section;
+        }
+        true
+    }
+    pub fn append(&mut self, section: Id, slot: Id, c: &Card) -> Id {
+        self.insert(Widget {
+            id: 0,
+            section,
+            title: String::new(),
+            kind: c.kind,
+            transparent: false,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: c.span as u32,
+                h: Widget::height(c.kind),
+            },
+            series: vec![Line::new(slot, c)],
+            indicator: None,
+            spectrum: (c.kind == Kind::Spectrum).then(Default::default),
+            number_labels: Vec::new(),
+            motion_rate_hz: String::new(),
+            panel: None,
+        })
+    }
+    pub fn insert(&mut self, mut widget: Widget) -> Id {
+        let section = widget.section;
+        let id = self.widgets.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+        let (mut x, mut y, mut bottom) = (0, 0, 0);
+        for (_, r) in self.areas(section) {
+            bottom = bottom.max(r.y + r.h);
+            if r.y > y {
+                y = r.y;
+                x = 0
+            }
+            if r.y == y {
+                x = x.max(r.x + r.w)
+            }
+        }
+        let w = widget.rect.w;
+        if x + w > 24
+            || self
+                .areas(section)
+                .iter()
+                .any(|(_, r)| r.y < y && r.y + r.h > y)
+        {
+            x = 0;
+            y = bottom
+        }
+        widget.id = id;
+        widget.rect.x = x;
+        widget.rect.y = y;
+        self.widgets.push(widget);
+        id
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn credentials_paths_and_malformed_units_are_not_exportable() {
+        for s in [
+            "Authorization : x",
+            "Api-Key = x",
+            "password : x",
+            "SECRET = x",
+            "token\u{a0}= x",
+            "Bearer abc",
+            "-----BEGIN CERTIFICATE-----",
+            "x\ny",
+        ] {
+            assert!(!safe(s), "{s}");
+        }
+        for unit in [
+            " /etc/passwd",
+            "C:/Temp",
+            "../secret",
+            "s/../x",
+            "https://host",
+            "s//v",
+            "A\\s",
+            "token = x",
+        ] {
+            assert!(!valid_unit(unit), "{unit}");
+        }
+        for unit in ["", "m/s²", "1/s", "°C", "μV / √Hz", "kg/m/s"] {
+            assert!(valid_unit(unit), "{unit}");
+        }
+        assert!(safe("Token count · 采样率"));
+    }
+    #[test]
+    fn grid_columns_are_bounded_and_share_exact_slot_and_channel() {
+        let mut b = Board::default();
+        b.slots.push(Slot {
+            id: 1,
+            label: "A".into(),
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            max_age_ms: None,
+        });
+        b.slots.push(Slot {
+            id: 2,
+            ..b.slots[0].clone()
+        });
+        let card = Card {
+            source: Source::Signal("CH1".into()),
+            kind: Kind::Table,
+            span: 12,
+            group: Group::Generic,
+        };
+        let id = b.append(1, 1, &card);
+        let new_line = |slot, group, name: &str| Line {
+            slot,
+            group,
+            field: Source::Signal(name.into()),
+            axis: None,
+            unit: String::new(),
+        };
+        let w = b.widget(id).unwrap();
+        assert!(!w.accepts_line(&new_line(2, Channel::Generic, "CH2")));
+        assert!(!w.accepts_line(&new_line(1, Channel::Rpc(Some(1)), "CH2")));
+        assert!(!w.accepts_line(&new_line(1, Channel::Generic, "CH1")));
+        for k in ["CH2", "CH3", "CH4"] {
+            let line = new_line(1, Channel::Generic, k);
+            assert!(w.accepts_line(&line));
+            w.series.push(line);
+        }
+        assert!(!w.accepts_line(&new_line(1, Channel::Generic, "CH5")));
+        assert!(Widget::supports_series(Kind::Trend, &w.series));
+        assert!(b.valid());
+        let roundtrip: Board = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(b, roundtrip);
+        b.widget(id).unwrap().series[1].slot = 2;
+        assert!(!b.valid());
+    }
+    #[test]
+    fn xy_requires_two_numeric_fields_from_one_source_and_supports_empty_y_draft() {
+        let x = Line {
+            slot: 1,
+            group: Channel::Generic,
+            field: Source::Signal("x".into()),
+            axis: None,
+            unit: "V".into(),
+        };
+        let y = Line {
+            field: Source::Signal("y".into()),
+            unit: "mA".into(),
+            ..x.clone()
+        };
+        assert!(Widget::supports_series(Kind::Xy, std::slice::from_ref(&x)));
+        assert!(Widget::supports_series(Kind::Xy, &[x.clone(), y.clone()]));
+        assert!(!Widget::supports_series(
+            Kind::Xy,
+            &[
+                x.clone(),
+                Line {
+                    field: Source::Text("state".into()),
+                    ..y.clone()
+                }
+            ]
+        ));
+        assert!(!Widget::supports_series(
+            Kind::Xy,
+            &[
+                x.clone(),
+                Line {
+                    slot: 2,
+                    ..y.clone()
+                }
+            ]
+        ));
+        assert!(!Widget::supports_series(Kind::Xy, &[x.clone(), y, x]));
+    }
+    #[test]
+    fn spectrum_portable_options_require_positive_rate_and_numeric_field() {
+        let mut board = Board::default();
+        board.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "A".into(),
+            max_age_ms: None,
+        });
+        let card = Card {
+            group: Group::Generic,
+            kind: Kind::Spectrum,
+            span: 12,
+            source: Source::Signal("CH1".into()),
+        };
+        let id = board.append(1, 1, &card);
+        assert!(board.valid()); // unconfigured draft stays portable
+        board.widget(id).unwrap().spectrum.as_mut().unwrap().rate_hz = "25".into();
+        assert!(board.valid());
+        let encoded = serde_json::to_vec(&board).unwrap();
+        let restored: Board = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored, board);
+        board.widget(id).unwrap().spectrum.as_mut().unwrap().rate_hz = "NaN".into();
+        assert!(!board.valid());
+        board.widget(id).unwrap().spectrum.as_mut().unwrap().rate_hz = "25".into();
+        board.widget(id).unwrap().series[0].field = Source::Text("note".into());
+        assert!(!board.valid());
+        board.widget(id).unwrap().series[0].field = Source::Signal("CH1".into());
+        board.widget(id).unwrap().kind = Kind::Gauge;
+        assert!(!board.valid()); // unrelated data not retained by other widget kinds
+    }
+    #[test]
+    fn numeric_labels_and_six_axis_mapping_are_portable_and_bound() {
+        let mut board = Board::default();
+        board.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "A".into(),
+            max_age_ms: None,
+        });
+        let card = Card {
+            group: Group::Generic,
+            source: Source::Signal("CH1".into()),
+            kind: Kind::NumberRows,
+            span: 12,
+        };
+        let id = board.append(1, 1, &card);
+        let line = |i| Line {
+            slot: 1,
+            group: Channel::Generic,
+            field: Source::Signal(format!("CH{i}")),
+            axis: None,
+            unit: "g".into(),
+        };
+        for i in 2..=4 {
+            board.widget(id).unwrap().series.push(line(i));
+        }
+        board.widget(id).unwrap().number_labels = vec!["电压".into(), "".into(), "电流".into()];
+        assert!(board.valid());
+        assert_eq!(
+            serde_json::from_slice::<Board>(&serde_json::to_vec(&board).unwrap()).unwrap(),
+            board
+        );
+        board
+            .widget(id)
+            .unwrap()
+            .number_labels
+            .push("token=x".into());
+        assert!(!board.valid());
+        let w = board.widget(id).unwrap();
+        w.number_labels.clear();
+        w.kind = Kind::Motion6;
+        w.series.push(line(5));
+        w.series.push(line(6));
+        w.motion_rate_hz = "50".into();
+        assert!(board.valid());
+        board.widget(id).unwrap().series.push(line(7));
+        assert!(!board.valid());
+        board.widget(id).unwrap().series.pop();
+        board.widget(id).unwrap().series[5].group = Channel::Rpc(Some(1));
+        assert!(!board.valid());
+        board.widget(id).unwrap().series[5].group = Channel::Generic;
+        board.widget(id).unwrap().motion_rate_hz = "0".into();
+        assert!(!board.valid());
+    }
+    #[test]
+    fn strict_layout() {
+        let mut d = Board::default();
+        d.slots.push(Slot {
+            id: 1,
+            label: "A".into(),
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            max_age_ms: None,
+        });
+        let card = Card {
+            source: Source::Signal("CH1".into()),
+            kind: Kind::Trend,
+            span: 12,
+            group: Group::Generic,
+        };
+        let a = d.append(1, 1, &card);
+        let b = d.append(1, 1, &card);
+        assert!(d.valid());
+        let old = d.clone();
+        assert!(!d.arrange(b, 8, old.get(a).unwrap().rect));
+        assert_eq!(d, old);
+        assert!(d.arrange(b, 1, old.get(a).unwrap().rect));
+        assert!(d.valid());
+        assert_eq!(d.get(a).unwrap().rect.y, 9);
+        d.widget(a).unwrap().rect.y = 0;
+        assert!(!d.valid());
+        d = old.clone();
+        d.widget(a).unwrap().series[0].slot = 8;
+        assert!(!d.valid());
+        d = old;
+        d.name = "token=abc".into();
+        assert!(!d.valid());
+    }
+}

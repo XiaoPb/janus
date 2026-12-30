@@ -782,7 +782,31 @@ pub(super) fn render(
     // Preserve its Waveform action; the expanded layout has inline parameters.
     let uses_device_sidebar = session_sidebar::supported(s.kind);
     let uart_parameters = s.hardware && s.online && s.kind == "uart";
-    let count = TRACKS + OPTIONS + usize::from(uart_parameters) + usize::from(reset.is_some());
+    let board = waveform_session(s, s.epoch).then(|| {
+        let label = if en {
+            "Open dashboard"
+        } else {
+            "打开仪表盘"
+        };
+        let trigger = Button::new(("terminal-board", s.id))
+            .small()
+            .ghost()
+            .p_0()
+            .accessibility_label(label)
+            .tooltip(label);
+        compact_contents(trigger, Icon::new(IconId::Dashboard)).on_click(JanusApp::window_listener(
+            cx,
+            |app, _, _, cx| {
+                app.goto(crate::Route::Dashboard);
+                cx.notify()
+            },
+        ))
+    });
+    let count = TRACKS
+        + OPTIONS
+        + usize::from(uart_parameters)
+        + usize::from(reset.is_some())
+        + usize::from(board.is_some());
     let waveform = || {
         let label = if en { "Waveform" } else { "波形" };
         let trigger = Button::new(("terminal-waveform", s.id))
@@ -834,6 +858,7 @@ pub(super) fn render(
                         .into_iter()
                         .flatten()
                     }))
+                    .children(board)
                     .children(reset),
             ),
     );

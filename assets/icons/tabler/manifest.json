@@ -43,6 +43,12 @@
       "sha256": "529cb17a770ad722e480c3d1bd9f27acfd36a50fb6fabf657314eeee1639f6b7"
     },
     {
+      "key": "Dashboard",
+      "name": "layout-dashboard",
+      "upstreamPath": "icons/outline/layout-dashboard.svg",
+      "sha256": "8210661405d0e6b7b5ea671a136c59e3e8fcc5e708a9fa332601bbf4a3d2b91a"
+    },
+    {
       "key": "Plot",
       "name": "chart-line",
       "upstreamPath": "icons/outline/chart-line.svg",

@@ -360,6 +360,23 @@ impl PlotMetadata for IndexedData {
     }
 }
 
+pub(super) fn wheel_range(
+    (a, b): (i64, i64),
+    (left, right): (i64, i64),
+    anchor: i64,
+    up: bool,
+) -> (i64, i64) {
+    let width = b - a;
+    let new_width = if up {
+        width.saturating_sub((width / 5).max(1)).max(1)
+    } else {
+        width.saturating_add((width / 4).max(1)).min(right - left)
+    };
+    let anchor = anchor.clamp(a, b);
+    let prefix = ((anchor - a) as i128 * new_width as i128 / width as i128) as i64;
+    let start = anchor.saturating_sub(prefix).clamp(left, right - new_width);
+    (start, start + new_width)
+}
 impl Dataset {
     pub fn extent(&self) -> (i64, i64) {
         let last = *self.x.last().expect("checked dataset");
@@ -369,13 +386,29 @@ impl Dataset {
         };
         (self.x[0], last.saturating_add(step))
     }
-    pub fn window(&self, column: usize, (start, end): (i64, i64), delta: i64) -> WindowData {
+    pub fn window(&self, column: usize, range: (i64, i64), delta: i64) -> WindowData {
+        self.window_with_breaks(column, range, delta, &[])
+    }
+    // Some protocols mark a discontinuity before an otherwise valid sample.
+    // Keep those row ordinals separate from missing Y cells, even at equal X.
+    pub(super) fn window_with_breaks(
+        &self,
+        column: usize,
+        (start, end): (i64, i64),
+        delta: i64,
+        breaks: &[usize],
+    ) -> WindowData {
         let mut output = WindowData::default();
         let shift = |v: i64| v as i128 + delta as i128;
         let first = self.x.partition_point(|&v| shift(v) < start as i128);
         let last = self.x.partition_point(|&v| shift(v) < end as i128);
         let mut gap = true;
+        let mut breaks = &breaks[breaks.partition_point(|&i| i < first)..];
         for row in first..last {
+            if breaks.first() == Some(&row) {
+                gap = true;
+                breaks = &breaks[1..];
+            }
             let Some(v) = self.values[column][row].filter(|v| v.is_finite()) else {
                 gap = true;
                 continue;
@@ -1430,6 +1463,7 @@ pub(super) struct Document {
     pub stale: bool,
     pub show_stats: bool,
     pub is_example: bool,
+    pub dashboard_snapshot: Option<DashboardSnapshot>,
     pub import: Option<(usize, bool)>,
     pub original_file: Option<Import>,
     pub segment: Option<CsvSegmentSelection>,
@@ -1450,6 +1484,12 @@ pub(super) struct Document {
     pub repeat: bool,
     pub follow: bool,
 }
+#[derive(Debug, Clone)]
+pub(super) struct DashboardSnapshot {
+    pub extent: (i64, i64),
+    pub breaks: Vec<Vec<usize>>,
+}
+
 impl Document {
     pub fn build(data: Dataset) -> Self {
         Self::build_with(data, None)
@@ -1500,6 +1540,7 @@ impl Document {
             stale: false,
             show_stats: true,
             is_example: false,
+            dashboard_snapshot: None,
             import: None,
             original_file: None,
             segment: None,
@@ -1567,7 +1608,9 @@ impl Document {
         self.metadata().coordinate_bounds()
     }
     pub fn extent(&self) -> (i64, i64) {
-        self.metadata().extent()
+        self.dashboard_snapshot
+            .as_ref()
+            .map_or_else(|| self.metadata().extent(), |snapshot| snapshot.extent)
     }
     pub fn missing_counts(&self) -> (usize, usize) {
         self.metadata().missing_counts()
@@ -1737,19 +1780,9 @@ impl Document {
             chart.scale = (chart.scale * if up { 1.25 } else { 0.8 }).clamp(0.125, 32.);
             return;
         }
-        let (a, b) = self.charts[id].range;
-        let width = b - a;
-        let (left, right) = self.extent();
-        let new_width = if up {
-            width.saturating_sub((width / 5).max(1)).max(1)
-        } else {
-            width.saturating_add((width / 4).max(1)).min(right - left)
-        };
-        let anchor = anchor.clamp(a, b);
-        let prefix = ((anchor - a) as i128 * new_width as i128 / width as i128) as i64;
-        let start = anchor.saturating_sub(prefix).clamp(left, right - new_width);
+        let (start, end) = wheel_range(self.charts[id].range, self.extent(), anchor, up);
         self.running = false;
-        self.navigate(id, start, start + new_width)
+        self.navigate(id, start, end)
     }
     #[cfg(test)]
     pub fn reset_viewports(&mut self) {

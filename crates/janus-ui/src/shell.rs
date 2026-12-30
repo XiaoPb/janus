@@ -32,6 +32,7 @@ impl JanusApp {
                 }
             }
             Route::Plot => self.plot_workspace.tab_status(en),
+            Route::Dashboard => self.dashboard.status(en),
             Route::Settings => self.preferences.tab_status(locale_id(self.language)),
             Route::Tools => self
                 .toolbox
@@ -346,6 +347,7 @@ impl JanusApp {
                 pages::protocols::render(&self.protocol_panel, t, self.language, cx)
                     .into_any_element()
             }
+            Route::Dashboard => return pages::dashboard::render(self, window, t, cx),
             Route::Plot => return self.render_plot_page(t, cx),
             Route::Tools if self.toolbox.record_picker_open() => {
                 pages::tools::render_record_picker(self, t, cx)

@@ -45,7 +45,7 @@ fn encode(protocol: &str, cards: &[Card]) -> Result<Vec<u8>, ()> {
     encode_layout(protocol, cards)
 }
 fn encode_layout(protocol: &str, cards: &[Card]) -> Result<Vec<u8>, ()> {
-    if cards.len() > LIMIT {
+    if cards.len() > LIMIT || cards.iter().any(|c| c.kind.independent()) {
         return Err(());
     }
     let template = Template {
@@ -76,7 +76,7 @@ fn parse_layout(protocol: &str, bytes: &[u8]) -> Result<Template, ()> {
         return Err(());
     }
     for widget in &template.cards {
-        if !SPANS.contains(&widget.span) {
+        if widget.kind.independent() || !SPANS.contains(&widget.span) {
             return Err(());
         }
         let mut card = Card {
@@ -95,6 +95,30 @@ fn parse_layout(protocol: &str, bytes: &[u8]) -> Result<Template, ()> {
     }
     Ok(template)
 }
+#[test]
+fn legacy_board_rejects_independent_xy_widget() {
+    let card = Card {
+        group: Group::Generic,
+        source: Source::Signal("CH1".into()),
+        kind: Kind::Xy,
+        span: 12,
+    };
+    assert!(encode_layout("justfloat", &[card]).is_err());
+    let bytes = br#"{"version":1,"protocol":"justfloat","cards":[{"stream":"generic","source":{"signal":"CH1"},"kind":"xy","span":12}]}"#;
+    assert!(parse_layout("justfloat", bytes).is_err());
+}
+#[test]
+fn legacy_board_rejects_independent_spectrum_widget() {
+    let card = Card {
+        group: Group::Generic,
+        source: Source::Signal("CH1".into()),
+        kind: Kind::Spectrum,
+        span: 12,
+    };
+    assert!(encode_layout("justfloat", &[card]).is_err());
+    let bytes=br#"{"version":1,"protocol":"justfloat","cards":[{"stream":"generic","source":{"signal":"CH1"},"kind":"spectrum","span":12}]}"#;
+    assert!(parse_layout("justfloat", bytes).is_err());
+}
 fn decode(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, ()> {
     let cards = decode_layout(protocol, choices, bytes)?;
     if cards.is_empty() {
@@ -102,12 +126,39 @@ fn decode(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, (
     }
     Ok(cards)
 }
+
+/// The independent workspace resolves revisions only after explicit binding.
+pub(crate) fn legacy(bytes: &[u8]) -> Result<(String, Vec<Card>), ()> {
+    if bytes.len() > MAX_BYTES {
+        return Err(());
+    }
+    let original: Template = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let layout = parse_layout(&original.protocol, bytes)?;
+    let cards = layout
+        .cards
+        .into_iter()
+        .map(|w| Card {
+            group: match w.stream {
+                Stream::Generic => Group::Generic,
+                Stream::Rpc(id) => Group::Rpc(id),
+                Stream::Gh(function) => Group::Gh {
+                    function,
+                    revision: 0,
+                },
+            },
+            source: w.source,
+            kind: w.kind,
+            span: w.span,
+        })
+        .collect();
+    Ok((layout.protocol, cards))
+}
 fn decode_layout(protocol: &str, choices: &[Card], bytes: &[u8]) -> Result<Vec<Card>, ()> {
     parse_layout(protocol, bytes)?
         .cards
         .into_iter()
         .map(|widget| {
-            if !SPANS.contains(&widget.span) {
+            if widget.kind.independent() || !SPANS.contains(&widget.span) {
                 return Err(());
             }
             let mut card = choices

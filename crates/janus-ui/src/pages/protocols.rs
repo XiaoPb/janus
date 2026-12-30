@@ -24,6 +24,7 @@ mod parity;
 use parity::View;
 mod live;
 pub(crate) use live::publish_local;
+pub(crate) use live::{board_fields, local_path};
 pub(crate) mod modbus;
 pub(crate) use live::{
     TargetCaption, applied_protocol_name, live_library, protocol_display_name, protocol_sidebar,

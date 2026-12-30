@@ -213,6 +213,7 @@ pub struct JanusApp {
     toolbox: pages::tools::Toolbox,
     devices_ui: pages::connect::DeviceWorkspace,
     protocol_panel: pages::protocols::ProtocolPanel,
+    dashboard: pages::dashboard::Workspace,
     plot_workspace: pages::plot::PlotWorkspace,
     searching: bool,
     search: Entity<InputState>,
@@ -288,14 +289,22 @@ impl JanusApp {
         }
         // Window manager interruptions may not deliver a final mouse event
         // to the shell (including a native resize during a held drag).
-        cx.observe_window_activation(window, |app, window, _| {
+        cx.observe_window_activation(window, |app, window, cx| {
             if !window.is_window_active() {
                 app.rail.end_resize();
+                if app.dashboard.cancel_drag() {
+                    cx.notify()
+                }
             }
         })
         .detach();
-        cx.observe_window_bounds(window, |app, _, _| app.rail.end_resize())
-            .detach();
+        cx.observe_window_bounds(window, |app, _, cx| {
+            app.rail.end_resize();
+            if app.dashboard.cancel_drag() {
+                cx.notify()
+            }
+        })
+        .detach();
         preferences.restore_artwork(cx);
         let startup = preferences.applied();
         let automation_root = startup.storage_root();
@@ -421,7 +430,15 @@ impl JanusApp {
                     }
                     view.drain_event_slice(started, cx.background_executor().now())
                         .publish(cx);
-                    view.event_refresh.next_deadline()
+                    view.event_refresh
+                        .next_deadline()
+                        .into_iter()
+                        .chain(
+                            (view.route == Route::Dashboard)
+                                .then(|| view.dashboard.deadline())
+                                .flatten(),
+                        )
+                        .min()
                 }) else {
                     break;
                 };
@@ -520,7 +537,9 @@ impl JanusApp {
                     view.remote_modbus_pending = next_pending;
                     view.collect_network_notices();
                     view.poll_protocol_csv_errors();
-                    let dashboard_changed = view.route == Route::Protocols && view.poll_dashboard();
+                    let dashboard_changed = (view.route == Route::Protocols
+                        && view.poll_dashboard())
+                        | view.poll_board(cx);
                     view.flush_operation_notices(cx);
                     if (!view.is_mock()
                         && (view.validate_live_repeats(cx)
@@ -636,6 +655,7 @@ impl JanusApp {
             toolbox: pages::tools::Toolbox::with_automation_root(automation_root),
             devices_ui: Default::default(),
             protocol_panel: pages::protocols::ProtocolPanel::new(window, cx),
+            dashboard: Default::default(),
             plot_workspace: pages::plot::PlotWorkspace::new(window, cx, offline),
             searching: false,
             search,
@@ -1124,6 +1144,9 @@ impl JanusApp {
     }
 
     pub fn goto(&mut self, route: Route) {
+        if self.route == Route::Dashboard && route != self.route {
+            self.dashboard.finish_edit();
+        }
         if route != self.route {
             self.retire_primary_stream_ime();
         }
@@ -1405,6 +1428,14 @@ impl JanusApp {
             }
         }
         let samples_due = self.event_refresh.take_due(refresh_now);
+        let mut board_changed = false;
+        if self.route == Route::Dashboard {
+            let before = self.dashboard.deadline();
+            board_changed = self.dashboard.present(&self.service, refresh_now, changed);
+            if before != self.dashboard.deadline() && self.dashboard.deadline().is_some() {
+                let _ = self.event_continue.try_send(());
+            }
+        }
         let frozen_before = (hardware && samples_due && !changed)
             .then(|| self.plot_workspace.frozen_device_windows());
         if (changed || samples_due) && hardware {
@@ -1423,6 +1454,9 @@ impl JanusApp {
             return EventRefresh::General;
         }
         if !samples_due {
+            if board_changed {
+                return EventRefresh::General;
+            }
             return EventRefresh::None;
         }
         if let Some(before) = frozen_before.filter(|before| !before.is_empty()) {
@@ -2002,7 +2036,7 @@ pub fn run() {
                     let app=app.downgrade();
                     let _=cx.update(|cx|handle.update(cx,|_,window,cx|{
                         window.on_window_should_close(cx,move|window,cx|{
-                            app.update(cx,|app,cx|!app.guard_factory_close(window,cx)).unwrap_or(true)
+                            app.update(cx,|app,cx|!app.guard_factory_close(window,cx)&&!app.guard_dashboard_close(window,cx)).unwrap_or(true)
                         });
                     }));
                 }

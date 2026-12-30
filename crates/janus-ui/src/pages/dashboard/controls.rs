@@ -1,0 +1,1266 @@
+use super::super::choice::select;
+use super::*;
+use gpui_kit::{App, RenderOnce, WeakEntity, base::input::InputState};
+
+// Unknown or conflicting units require a deliberate choice. Changing axis
+// groups never rescales samples or changes the user's unit strings.
+fn axis_review(lines: &[Line], index: usize) -> Option<String> {
+    let selected = lines.get(index)?;
+    let group = selected.axis?;
+    let members = lines
+        .iter()
+        .filter(|l| l.axis == Some(group))
+        .collect::<Vec<_>>();
+    if members.len() < 2
+        || (!selected.unit.trim().is_empty()
+            && members
+                .iter()
+                .all(|l| l.unit.trim() == selected.unit.trim()))
+    {
+        return None;
+    }
+    Some(
+        members
+            .iter()
+            .map(|l| {
+                if l.unit.trim().is_empty() {
+                    format!("{} [—]", l.caption())
+                } else {
+                    l.caption()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+#[test]
+fn sharing_requires_review_for_unknown_or_mixed_units_only() {
+    let mut lines = [1, 2, 3].map(|slot| Line {
+        slot,
+        group: Channel::Generic,
+        field: fields::Source::Signal("CH1".into()),
+        axis: None,
+        unit: String::new(),
+    });
+    lines[0].axis = Some(0);
+    assert!(axis_review(&lines, 0).is_none());
+    lines[1].axis = Some(0);
+    assert!(axis_review(&lines, 1).unwrap().contains("[—]"));
+    lines[0].unit = "V".into();
+    lines[1].unit = "mV".into();
+    assert!(axis_review(&lines, 1).unwrap().contains("[mV]"));
+    lines[1].unit = "V".into();
+    assert!(axis_review(&lines, 1).is_none());
+    lines[1].axis = None;
+    assert!(axis_review(&lines, 1).is_none());
+}
+fn tr(app: &JanusApp) -> impl Fn(&'static str, &'static str) -> &'static str + use<> {
+    let en = app.language == Language::English;
+    move |z, e| word(en, z, e)
+}
+pub(super) fn toolbar(
+    app: &JanusApp,
+    window: &Window,
+    l: bool,
+    r: bool,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let b = &app.dashboard;
+    let say = tr(app);
+    let en = app.language == Language::English;
+    let mut boards = std::iter::once(&b.doc).chain(&b.others).collect::<Vec<_>>();
+    boards.sort_by_key(|v| v.board_id);
+    let switch = select(
+        "board-picker",
+        say("仪表盘", "Dashboard"),
+        "",
+        Some(b.doc.board_id),
+        boards
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                (
+                    v.board_id,
+                    format!(
+                        "{} · {}{}",
+                        i + 1,
+                        v.label(en),
+                        if v.board_id == b.doc.board_id && b.dirty || b.drafts.contains(&v.board_id)
+                        {
+                            " *"
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+            })
+            .collect(),
+        |a, id, _, cx| {
+            let w = &mut a.dashboard;
+            if !w.busy
+                && let Some(i) = w.others.iter().position(|d| d.board_id == id)
+            {
+                let next = w.others.remove(i);
+                w.open(next);
+                cx.notify()
+            }
+        },
+        cx,
+    );
+    let file =
+        |id: &'static str, label: &'static str, f: fn(&mut Workspace, &mut Context<JanusApp>)| {
+            ui::regular_button(Button::new(id))
+                .label(label)
+                .disabled(b.busy || b.root.is_none())
+                .on_click(cx.listener(move |a, _, _, cx| {
+                    f(&mut a.dashboard, cx);
+                    cx.notify()
+                }))
+        };
+    let mut bar = row()
+        .flex_wrap()
+        .justify_end()
+        .flex_none()
+        .child(
+            row()
+                .min_w(px(PANEL.min(
+                    (super::super::workspace_width(app, window) - 2. * space::MD).max(0.),
+                )))
+                .flex_1()
+                .child(div().flex_1().min_w_0().max_w(px(PANEL)).child(switch))
+                .child(
+                    action(
+                        "edit",
+                        if b.editing {
+                            say("完成", "Done")
+                        } else {
+                            say("编辑", "Edit")
+                        },
+                        cx,
+                        |w| {
+                            if w.editing {
+                                w.finish_edit()
+                            } else {
+                                w.editing = true
+                            }
+                        },
+                    )
+                    .selected(b.editing),
+                ),
+        )
+        .child(
+            action("new", say("新建", "New"), cx, |w| {
+                if !w.busy {
+                    w.open(Board::default());
+                    w.editing = true
+                }
+            })
+            .disabled(b.busy),
+        )
+        .child(file("board-save", say("保存", "Save"), Workspace::persist))
+        .child(file(
+            "board-copy",
+            say("另存为", "Save as"),
+            Workspace::save_as,
+        ))
+        .child(file("board-in", say("导入", "Import"), |w, cx| {
+            w.choose(false, cx)
+        }))
+        .child(storage::export_button(app, cx))
+        .child(
+            action(
+                "pause",
+                if b.paused {
+                    say("恢复", "Resume")
+                } else {
+                    say("暂停", "Pause")
+                },
+                cx,
+                |w| {
+                    w.paused = !w.paused;
+                    w.hub.pause(w.paused)
+                },
+            )
+            .selected(b.paused),
+        );
+    if b.editing {
+        bar = bar
+            .child(
+                action("sources", say("数据源", "Sources"), cx, |w| {
+                    w.toggle(false)
+                })
+                .selected(l),
+            )
+            .child(action("props", say("属性", "Properties"), cx, |w| w.toggle(true)).selected(r))
+            .child(
+                action("undo", say("撤销", "Undo"), cx, |w| w.history(false))
+                    .disabled(b.undo.is_empty() || b.busy),
+            )
+            .child(
+                action("redo", say("重做", "Redo"), cx, |w| w.history(true))
+                    .disabled(b.redo.is_empty() || b.busy),
+            )
+    }
+    bar.child(
+        ui::regular_button(Button::new("board-full"))
+            .label(if window.is_fullscreen() {
+                say("退出全屏", "Exit full screen")
+            } else {
+                say("全屏", "Full screen")
+            })
+            .on_click(cx.listener(|_, _, win, cx| {
+                win.toggle_fullscreen();
+                cx.notify()
+            })),
+    )
+}
+pub(super) fn sources_panel(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
+    let w = &app.dashboard;
+    let say = tr(app);
+    let rev = w.revision;
+    let slot = w.slot;
+    let live = slot
+        .and_then(|id| w.hub.slots.get(&id))
+        .filter(|s| !s.invalid);
+    let names = sources::names(app);
+    let mut result = stack()
+        .child(select(
+            "board-slot",
+            say("数据源", "Sources"),
+            "+",
+            Some(slot),
+            std::iter::once((None, "+".into()))
+                .chain(
+                    w.doc
+                        .slots
+                        .iter()
+                        .map(|s| (Some(s.id), format!("{} · {}", s.label, s.protocol))),
+                )
+                .collect(),
+            move |a, s, _, cx| {
+                if a.dashboard.revision == rev {
+                    a.dashboard.slot = s;
+                    a.dashboard.candidate = None;
+                    a.dashboard.candidate_group = None;
+                    cx.notify()
+                }
+            },
+            cx,
+        ))
+        .child(select(
+            "board-stream",
+            say("绑定", "Bind"),
+            say("绑定", "Bind"),
+            live.map(|s| s.target.clone()),
+            names
+                .into_iter()
+                .filter(|(target, _)| {
+                    slot.is_none_or(|id| w.doc.slots.iter().any(|s| s.id == id && target.fits(s)))
+                })
+                .collect(),
+            move |a, t, _, cx| {
+                let w = &mut a.dashboard;
+                if w.revision == rev && w.slot == slot {
+                    w.candidate = None;
+                    w.attach(&a.service, t, slot);
+                    cx.notify()
+                }
+            },
+            cx,
+        ));
+    let Some(id) = slot else { return result };
+    if let Some(s) = w.doc.slots.iter().find(|s| s.id == id) {
+        result = result
+            .child(say("标题", "Title"))
+            .child(Name {
+                field: NameField::Slot(id),
+                view: cx.weak_entity(),
+                owner: w.doc.board_id,
+                value: s.label.clone(),
+            })
+            .child(format!("{} · ms", say("有效期", "Maximum age")))
+            .child(Name {
+                field: NameField::Age(id),
+                view: cx.weak_entity(),
+                owner: w.doc.board_id,
+                value: s.max_age_ms.map(|v| v.to_string()).unwrap_or_default(),
+            });
+    }
+    if !w.doc.widgets.iter().any(|c| c.uses(id)) {
+        result = result.child(action("forget", say("删除", "Delete"), cx, move |w| {
+            let mut b = w.doc.clone();
+            b.slots.retain(|s| s.id != id);
+            for s in &mut b.sections {
+                if s.filter == Some(id) {
+                    s.filter = None
+                }
+                if s.rule.as_ref().is_some_and(|r| r.key.slot == id) {
+                    s.rule = None
+                }
+            }
+            w.commit(b);
+        }))
+    }
+    let Some(live) = live else { return result };
+    let target = live.target.clone();
+    if let Some(warning) = live.warning(app.language == Language::English) {
+        result = result.child(
+            ui::regular_button(Button::new("board-recover"))
+                .label(say("绑定", "Bind"))
+                .tooltip(warning)
+                .on_click(cx.listener({
+                    let t = target.clone();
+                    move |a, _, _, cx| {
+                        if a.dashboard.revision == rev {
+                            a.dashboard.attach(&a.service, t.clone(), Some(id));
+                            cx.notify()
+                        }
+                    }
+                })),
+        )
+    }
+    for task in [false, true] {
+        if task && !cfg!(feature = "factory-engineering") {
+            continue;
+        }
+        let p = Panel { slot: id, task };
+        if fields::Projection::available(app, target.binding, task) {
+            result = result.child(
+                ui::regular_button(Button::new(format!("board-capture-{task}")))
+                    .label(Workspace::panel_title(p, app.language == Language::English))
+                    .disabled(w.busy || w.paused)
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        a.capture_projection(p, None, rev);
+                        cx.notify()
+                    })),
+            )
+        }
+    }
+    // Keep the full stream revision in the menu key. Display labels alone
+    // cannot distinguish RPC without an ID from RPC 0, or a retired GH mask.
+    use janus_services::dashboard::Group;
+    let mut groups = Vec::new();
+    for card in live.catalog.iter().filter(|c| live.active(c)) {
+        if !groups.contains(&card.group) {
+            groups.push(card.group);
+        }
+    }
+    let group = w.candidate_group.filter(|v| groups.contains(v));
+    if groups.len() > 1 {
+        result = result.child(select(
+            "board-group",
+            say("筛选", "Filter"),
+            "",
+            Some(group),
+            std::iter::once((None, say("全部", "All").to_owned()))
+                .chain(groups.into_iter().map(|g| {
+                    (
+                        Some(g),
+                        match g {
+                            Group::Generic => target.binding.protocol.id.to_owned(),
+                            Group::Rpc(None) => "RPC".into(),
+                            Group::Rpc(Some(n)) => format!("RPC {n}"),
+                            Group::Gh { function, .. } => format!("F{function}"),
+                        },
+                    )
+                }))
+                .collect(),
+            move |a, g, _, cx| {
+                let w = &mut a.dashboard;
+                if w.slot == Some(id) && w.revision == rev {
+                    w.candidate_group = g;
+                    w.candidate = None;
+                    cx.notify();
+                }
+            },
+            cx,
+        ));
+    }
+    result = result.child(select(
+        "board-field",
+        say("字段", "Field"),
+        say("字段", "Field"),
+        w.candidate.clone(),
+        live.catalog
+            .iter()
+            .filter(|c| live.active(c) && group.is_none_or(|g| g == c.group))
+            .map(|c| (c.clone(), c.label()))
+            .collect(),
+        move |a, c, _, cx| {
+            let w = &mut a.dashboard;
+            if w.slot == Some(id) && w.revision == rev && group.is_none_or(|g| g == c.group) {
+                w.candidate = Some(c);
+                cx.notify()
+            }
+        },
+        cx,
+    ));
+    let Some(card) = w.candidate.as_ref().filter(|c| live.active(c)) else {
+        return result;
+    };
+    let selected = w.selected.and_then(|widget_id| w.doc.get(widget_id));
+    let grid_selected = selected.is_some_and(|c| c.kind == Kind::Table);
+    let xy_selected = selected.is_some_and(|c| c.kind == Kind::Xy);
+    let multi_selected = selected.is_some_and(|c| {
+        matches!(
+            c.kind,
+            Kind::NumberRows | Kind::Orientation3 | Kind::Motion6
+        )
+    });
+    let add = |append: bool| {
+        let target = target.clone();
+        let card = card.clone();
+        ui::regular_button(Button::new(if append {
+            "board-append"
+        } else {
+            "board-add"
+        }))
+        .label(if append && xy_selected {
+            say("添加 Y 字段", "Add Y field")
+        } else if append && grid_selected {
+            say("添加列", "Add column")
+        } else if append && multi_selected {
+            say("添加字段", "Add field")
+        } else if append {
+            say("添加曲线", "Add trace")
+        } else {
+            say("添加", "Add")
+        })
+        .disabled(w.paused || w.busy)
+        .on_click(cx.listener(move |a, _, _, cx| {
+            if a.dashboard.revision == rev
+                && sources::Target::read(&a.service, target.binding).as_ref() == Some(&target)
+            {
+                a.dashboard.add_field(id, &target, &card, append);
+                cx.notify()
+            }
+        }))
+    };
+    result = result.child(add(false));
+    let key = Line::new(id, card);
+    if key.kinds().contains(&Kind::Trend) {
+        result = result.child(action(
+            "add-filter",
+            say("筛选", "Filter"),
+            cx,
+            move |w| {
+                if w.revision == rev {
+                    let mut b = w.doc.clone();
+                    if let Some(s) = b.sections.iter_mut().find(|s| s.id == w.section) {
+                        s.rule = Some(Rule {
+                            key: key.clone(),
+                            op: Comparison::Ge,
+                            value: "0".into(),
+                        });
+                        if w.commit(b) {
+                            w.right = true;
+                            w.last_right = true
+                        }
+                    }
+                }
+            },
+        ))
+    }
+    if selected.is_some_and(|c| c.accepts_line(&Line::new(id, card))) {
+        result = result.child(add(true))
+    }
+    result
+}
+
+#[derive(IntoElement)]
+struct Name {
+    view: WeakEntity<JanusApp>,
+    owner: Uuid,
+    field: NameField,
+    value: String,
+}
+#[derive(Debug, Clone, Copy)]
+enum NameField {
+    Board,
+    Section(u32),
+    Widget(u32),
+    Slot(u32),
+    Unit(u32, usize),
+    Age(u32),
+    Threshold(u32),
+    SpectrumRate(u32),
+    NumberLabel(u32, usize),
+    MotionRate(u32),
+}
+impl RenderOnce for Name {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            view,
+            owner,
+            field,
+            value,
+        } = self;
+        let apply = view
+            .read_with(cx, |a, _| {
+                word(a.language == Language::English, "确定", "OK")
+            })
+            .unwrap_or("✓");
+        let input = window.use_keyed_state(
+            format!("board-name-{owner}-{field:?}-{value}"),
+            cx,
+            |window, cx| InputState::new(window, cx).default_value(value.clone()),
+        );
+        row()
+            .flex_none()
+            .child(div().flex_1().min_w_0().child(ui::regular_input(&input)))
+            .child(
+                ui::regular_button(Button::new(format!("board-rename-{field:?}")))
+                    .label("✓")
+                    .accessibility_label(apply)
+                    .on_click(move |_, _, cx| {
+                        let text = input.read(cx).value().trim().to_string();
+                        let _ = view.update(cx, |app, cx| {
+                            let w = &mut app.dashboard;
+                            if !w.editing || w.doc.board_id != owner {
+                                return;
+                            }
+                            let mut b = w.doc.clone();
+                            let target = match field {
+                                NameField::Board => Some(&mut b.name),
+                                NameField::Section(id) => b
+                                    .sections
+                                    .iter_mut()
+                                    .find(|s| s.id == id)
+                                    .map(|s| &mut s.title),
+                                NameField::Widget(id) => b.widget(id).map(|c| &mut c.title),
+                                NameField::Slot(id) => b
+                                    .slots
+                                    .iter_mut()
+                                    .find(|s| s.id == id)
+                                    .map(|s| &mut s.label),
+                                NameField::Unit(id, i) => b
+                                    .widget(id)
+                                    .and_then(|c| c.series.get_mut(i))
+                                    .map(|l| &mut l.unit),
+                                NameField::Threshold(id) => b
+                                    .sections
+                                    .iter_mut()
+                                    .find(|s| s.id == id)
+                                    .and_then(|s| s.rule.as_mut())
+                                    .map(|r| &mut r.value),
+                                NameField::NumberLabel(id, index) => {
+                                    if let Some(card) = b.widget(id).filter(|c| {
+                                        c.kind == Kind::NumberRows && index < c.series.len()
+                                    }) {
+                                        let current = card
+                                            .number_labels
+                                            .get(index)
+                                            .map(String::as_str)
+                                            .unwrap_or_default();
+                                        if current != value {
+                                            return;
+                                        }
+                                        card.number_labels.resize(card.series.len(), String::new());
+                                        card.number_labels[index] = text;
+                                        while card
+                                            .number_labels
+                                            .last()
+                                            .is_some_and(String::is_empty)
+                                        {
+                                            card.number_labels.pop();
+                                        }
+                                        w.commit(b);
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                NameField::MotionRate(id) => {
+                                    if let Some(card) =
+                                        b.widget(id).filter(|c| c.kind == Kind::Motion6)
+                                    {
+                                        if card.motion_rate_hz != value {
+                                            return;
+                                        }
+                                        if !text.is_empty() && widgets::motion_rate(&text).is_none()
+                                        {
+                                            w.error = Some(Problem::Invalid);
+                                        } else {
+                                            card.motion_rate_hz = text;
+                                            w.commit(b);
+                                        }
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                NameField::SpectrumRate(id) => {
+                                    if let Some(settings) =
+                                        b.widget(id).and_then(|w| w.spectrum.as_mut())
+                                    {
+                                        if settings.rate_hz != value {
+                                            return;
+                                        }
+                                        settings.rate_hz = text;
+                                        if !settings.valid() {
+                                            w.error = Some(Problem::Invalid);
+                                        } else {
+                                            w.commit(b);
+                                        }
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                NameField::Age(id) => {
+                                    if let Some(slot) = b.slots.iter_mut().find(|s| s.id == id) {
+                                        if text.is_empty() {
+                                            slot.max_age_ms = None
+                                        } else if let Ok(ms) = text.parse::<u32>() {
+                                            slot.max_age_ms = Some(ms)
+                                        } else {
+                                            w.error = Some(Problem::Invalid);
+                                            cx.notify();
+                                            return;
+                                        }
+                                        w.commit(b);
+                                        cx.notify()
+                                    }
+                                    return;
+                                }
+                            };
+                            if let Some(s) = target
+                                && *s == value
+                            {
+                                *s = text;
+                                w.commit(b);
+                                cx.notify()
+                            }
+                        });
+                    }),
+            )
+    }
+}
+fn kind(k: Kind, en: bool) -> &'static str {
+    let w = |z, e| word(en, z, e);
+    match k {
+        Kind::Latest => w("最新值", "Latest"),
+        Kind::Trend => w("趋势", "Trend"),
+        Kind::Bits => w("位图", "Bits"),
+        Kind::Stats => w("统计", "Statistics"),
+        Kind::Gauge => w("观测范围", "Observed range"),
+        Kind::Table => w("表格", "Table"),
+        Kind::Heatmap => w("热力图", "Heatmap"),
+        Kind::Xy => w("XY 散点", "XY scatter"),
+        Kind::Spectrum => w("频谱", "Spectrum"),
+        Kind::NumberRows => w("多行数字", "Numeric rows"),
+        Kind::Compass => w("指南针", "Compass"),
+        Kind::Orientation3 => w("3D 姿态", "3D orientation"),
+        Kind::Motion6 => w("六轴运动", "6-axis motion"),
+    }
+}
+pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
+    let w = &app.dashboard;
+    let say = tr(app);
+    let en = app.language == Language::English;
+    let rev = w.revision;
+    let section = w.section;
+    let view = cx.weak_entity();
+    let name = |field, value: &str| Name {
+        field,
+        value: value.into(),
+        owner: w.doc.board_id,
+        view: view.clone(),
+    };
+    let mut panel = stack()
+        .child(say("仪表盘", "Dashboard"))
+        .child(name(NameField::Board, &w.doc.name))
+        .child(
+            action(
+                "section",
+                format!("+ {}", say("分区", "Section")),
+                cx,
+                |w| {
+                    let mut b = w.doc.clone();
+                    let id = b.sections.iter().map(|s| s.id).max().unwrap_or_default() + 1;
+                    b.sections.push(Section {
+                        id,
+                        title: String::new(),
+                        collapsed: false,
+                        filter: None,
+                        rule: None,
+                    });
+                    if w.commit(b) {
+                        w.section = id;
+                        w.selected = None
+                    }
+                },
+            )
+            .disabled(w.doc.sections.len() >= 32),
+        );
+    if let Some(s) = w.doc.sections.iter().find(|s| s.id == section) {
+        panel = panel
+            .child(format!("{} {section}", say("分区", "Section")))
+            .child(name(NameField::Section(section), &s.title))
+            .child(select(
+                "board-filter",
+                say("筛选", "Filter"),
+                "",
+                Some(s.filter),
+                std::iter::once((None, say("全部", "All").to_string()))
+                    .chain(w.doc.slots.iter().map(|s| (Some(s.id), s.label.clone())))
+                    .collect(),
+                move |a, v, _, cx| {
+                    let w = &mut a.dashboard;
+                    let mut b = w.doc.clone();
+                    if w.revision == rev
+                        && let Some(s) = b.sections.iter_mut().find(|s| s.id == section)
+                    {
+                        s.filter = v;
+                        w.commit(b);
+                        cx.notify()
+                    }
+                },
+                cx,
+            ));
+        if let Some(rule) = &s.rule {
+            panel = panel
+                .child(rule.key.caption())
+                .child(select(
+                    "board-op",
+                    say("筛选", "Filter"),
+                    "",
+                    Some(rule.op),
+                    vec![
+                        (Comparison::Ge, "≥".into()),
+                        (Comparison::Le, "≤".into()),
+                        (Comparison::Eq, "=".into()),
+                    ],
+                    move |a, op, _, cx| {
+                        let w = &mut a.dashboard;
+                        let mut b = w.doc.clone();
+                        if w.revision == rev
+                            && let Some(r) = b
+                                .sections
+                                .iter_mut()
+                                .find(|s| s.id == section)
+                                .and_then(|s| s.rule.as_mut())
+                        {
+                            r.op = op;
+                            w.commit(b);
+                            cx.notify()
+                        }
+                    },
+                    cx,
+                ))
+                .child(name(NameField::Threshold(section), &rule.value))
+                .child(action(
+                    "clear-filter",
+                    say("清空", "Clear"),
+                    cx,
+                    move |w| {
+                        let mut b = w.doc.clone();
+                        if let Some(s) = b.sections.iter_mut().find(|s| s.id == section) {
+                            s.rule = None;
+                            w.commit(b);
+                        }
+                    },
+                ))
+        }
+        if w.doc.sections.len() > 1 {
+            let mut moves = row().flex_none();
+            for (label, step) in [("↑", -1isize), ("↓", 1)] {
+                moves = moves.child(
+                    action(format!("move-section-{step}"), label, cx, move |w| {
+                        let mut b = w.doc.clone();
+                        if let Some(i) = b.sections.iter().position(|s| s.id == section)
+                            && let Some(j) = i.checked_add_signed(step)
+                            && j < b.sections.len()
+                        {
+                            b.sections.swap(i, j);
+                            w.commit(b);
+                        }
+                    })
+                    .accessibility_label(say("位置", "Position")),
+                )
+            }
+            panel = panel.child(moves)
+        }
+        if w.doc.sections.len() > 1 && w.doc.areas(section).is_empty() {
+            panel = panel.child(action(
+                "remove-section",
+                say("删除", "Delete"),
+                cx,
+                move |w| {
+                    let mut b = w.doc.clone();
+                    b.sections.retain(|s| s.id != section);
+                    w.commit(b);
+                },
+            ))
+        }
+    }
+    let Some(c) = w.selected.and_then(|id| w.doc.get(id)) else {
+        return panel;
+    };
+    let id = c.id;
+    panel = panel
+        .child(say("标题", "Title"))
+        .child(name(NameField::Widget(id), &c.title));
+    if let Some(p) = c.panel {
+        if !p.task || cfg!(feature = "factory-engineering") {
+            panel = panel.child(
+                ui::regular_button(Button::new("board-link-panel"))
+                    .label(say("绑定", "Bind"))
+                    .disabled(w.paused || w.busy)
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        a.capture_projection(p, Some(id), rev);
+                        cx.notify()
+                    })),
+            )
+        }
+    } else {
+        panel = panel.child(select(
+            "board-kind",
+            say("组件", "Widget"),
+            "",
+            Some(c.kind),
+            c.series[0]
+                .kinds()
+                .into_iter()
+                .filter(|k| Widget::supports_series(*k, &c.series))
+                .map(|k| (k, kind(k, en).into()))
+                .collect(),
+            move |a, k, _, cx| {
+                let w = &mut a.dashboard;
+                let mut b = w.doc.clone();
+                if w.revision == rev
+                    && let Some(c) = b.widget(id)
+                {
+                    c.kind = k;
+                    c.indicator = None;
+                    c.spectrum = (k == Kind::Spectrum).then(Default::default);
+                    c.number_labels.clear();
+                    c.motion_rate_hz.clear();
+                    let mut r = c.rect;
+                    r.h = Widget::height(k);
+                    if b.arrange(id, section, r) {
+                        w.commit(b);
+                        cx.notify()
+                    }
+                }
+            },
+            cx,
+        ));
+    }
+    panel = panel.child(select(
+        "board-section",
+        say("分区", "Section"),
+        "",
+        Some(section),
+        w.doc
+            .sections
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    if s.title.is_empty() {
+                        format!("{} {}", say("分区", "Section"), s.id)
+                    } else {
+                        s.title.clone()
+                    },
+                )
+            })
+            .collect(),
+        move |a, to, _, cx| {
+            let w = &mut a.dashboard;
+            let mut b = w.doc.clone();
+            if w.revision == rev
+                && let Some(c) = b.get(id)
+                && b.arrange(id, to, c.rect)
+                && w.commit(b)
+            {
+                w.section = to;
+                cx.notify()
+            }
+        },
+        cx,
+    ));
+    for (idx, label, n, end) in [
+        (0, say("宽度", "Width"), c.rect.w, 24),
+        (1, say("高度", "Height"), c.rect.h, 48),
+        (2, "X", c.rect.x, 24 - c.rect.w),
+        (3, "Y", c.rect.y, layout::BOTTOM - c.rect.h),
+    ] {
+        let start = match idx {
+            0 => 1,
+            1 => c.min_rows(),
+            _ => 0,
+        };
+        let n = n.max(start);
+        let key = format!("board-size-{idx}");
+        let numbers = if idx == 3 {
+            (n.saturating_sub(24)..=end.min(n + 24)).collect::<Vec<_>>()
+        } else {
+            (start..=end.max(n)).collect()
+        };
+        panel = panel.child(
+            row()
+                .flex_none()
+                .child(label)
+                .child(div().flex_1().child(select(
+                    key,
+                    label,
+                    "",
+                    Some(n),
+                    numbers.into_iter().map(|i| (i, i.to_string())).collect(),
+                    move |a, v, _, cx| {
+                        let w = &mut a.dashboard;
+                        let mut b = w.doc.clone();
+                        if w.revision != rev {
+                            return;
+                        }
+                        if let Some(c) = b.get(id) {
+                            let mut r = c.rect;
+                            match idx {
+                                0 => {
+                                    r.w = v;
+                                    r.x = r.x.min(24 - v)
+                                }
+                                1 => r.h = v,
+                                2 => r.x = v,
+                                _ => r.y = v,
+                            }
+                            if b.arrange(id, section, r) {
+                                w.commit(b);
+                                cx.notify()
+                            }
+                        }
+                    },
+                    cx,
+                ))),
+        )
+    }
+    if c.kind == Kind::Orientation3 {
+        panel = panel
+            .child(say("三轴角度或加速度", "Three angle or acceleration axes"))
+            .child(say("单位例：512LSB/G", "Unit example: 512LSB/G"));
+    }
+    if c.kind == Kind::Motion6 {
+        panel = panel
+            .child(say("采样率 Hz", "Sample rate Hz"))
+            .child(name(NameField::MotionRate(id), &c.motion_rate_hz))
+            .child(say(
+                "校准六轴；相对航向会漂移",
+                "Calibrated axes; relative yaw drifts",
+            ))
+            .child(say("单位例：512LSB/G", "Unit example: 512LSB/G"));
+    }
+    if c.kind == Kind::Spectrum {
+        let settings = c.spectrum.clone().unwrap_or_default();
+        panel = panel
+            .child(say("采样率 Hz", "Sample rate Hz"))
+            .child(name(NameField::SpectrumRate(id), &settings.rate_hz))
+            .child(say("样本数", "Samples"))
+            .child(select(
+                "board-fft-size",
+                say("样本数", "Samples"),
+                "",
+                Some(settings.samples),
+                [16u16, 32, 64, 128]
+                    .into_iter()
+                    .map(|n| (n, n.to_string()))
+                    .collect(),
+                move |a, n, _, cx| {
+                    let w = &mut a.dashboard;
+                    let mut b = w.doc.clone();
+                    if w.revision == rev
+                        && let Some(s) = b.widget(id).and_then(|c| c.spectrum.as_mut())
+                    {
+                        s.samples = n;
+                        w.commit(b);
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .child(select(
+                "board-fft-window",
+                say("窗函数", "Window"),
+                "",
+                Some(settings.hann),
+                vec![
+                    (true, "Hann".into()),
+                    (false, say("矩形窗", "Rectangular").into()),
+                ],
+                move |a, hann, _, cx| {
+                    let w = &mut a.dashboard;
+                    let mut b = w.doc.clone();
+                    if w.revision == rev
+                        && let Some(s) = b.widget(id).and_then(|c| c.spectrum.as_mut())
+                    {
+                        s.hann = hann;
+                        w.commit(b);
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .child(select(
+                "board-fft-mode",
+                say("频谱", "Spectrum"),
+                "",
+                Some(settings.density),
+                vec![
+                    (false, say("幅值", "Amplitude").into()),
+                    (true, say("功率谱密度", "PSD").into()),
+                ],
+                move |a, density, _, cx| {
+                    let w = &mut a.dashboard;
+                    let mut b = w.doc.clone();
+                    if w.revision == rev
+                        && let Some(s) = b.widget(id).and_then(|c| c.spectrum.as_mut())
+                    {
+                        s.density = density;
+                        w.commit(b);
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
+    }
+    if c.kind == Kind::Bits {
+        panel = panel.child(
+            action("indicator", say("状态灯", "Indicator"), cx, move |w| {
+                let mut b = w.doc.clone();
+                if let Some(c) = b.widget(id) {
+                    c.indicator = c.indicator.is_none().then_some(Indicator {
+                        bit: 0,
+                        invert: false,
+                    });
+                    let mut r = c.rect;
+                    r.h = r.h.max(c.min_rows());
+                    if b.arrange(id, section, r) {
+                        w.commit(b);
+                    }
+                }
+            })
+            .selected(c.indicator.is_some()),
+        );
+        if let Some(lamp) = c.indicator {
+            panel = panel
+                .child(select(
+                    "board-bit",
+                    say("位", "Bit"),
+                    "",
+                    Some(lamp.bit),
+                    (0..32)
+                        .map(|n| (n, format!("{} {n}", say("位", "Bit"))))
+                        .collect(),
+                    move |a, n, _, cx| {
+                        let w = &mut a.dashboard;
+                        let mut b = w.doc.clone();
+                        if w.revision == rev
+                            && let Some(p) = b.widget(id).and_then(|c| c.indicator.as_mut())
+                        {
+                            p.bit = n;
+                            w.commit(b);
+                            cx.notify()
+                        }
+                    },
+                    cx,
+                ))
+                .child(
+                    action("invert", say("反相", "Invert"), cx, move |w| {
+                        let mut b = w.doc.clone();
+                        if let Some(p) = b.widget(id).and_then(|c| c.indicator.as_mut()) {
+                            p.invert = !p.invert;
+                            w.commit(b);
+                        }
+                    })
+                    .selected(lamp.invert),
+                );
+        }
+    }
+    if c.series.len() == 1
+        && !matches!(
+            c.kind,
+            Kind::Trend | Kind::Xy | Kind::NumberRows | Kind::Orientation3 | Kind::Motion6
+        )
+    {
+        panel = panel
+            .child(say("单位", "Unit"))
+            .child(name(NameField::Unit(id, 0), &c.series[0].unit));
+    }
+    if (c.kind == Kind::Table && c.series.len() > 1)
+        || matches!(
+            c.kind,
+            Kind::Xy | Kind::NumberRows | Kind::Orientation3 | Kind::Motion6
+        )
+    {
+        for (i, line) in c.series.iter().enumerate() {
+            panel =
+                panel
+                    .child(
+                        row()
+                            .flex_none()
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                if c.kind == Kind::Xy {
+                                    format!("{} · {}", if i == 0 { "X" } else { "Y" }, line.label())
+                                } else if c.kind == Kind::Orientation3 {
+                                    let axes = if c
+                                        .series
+                                        .iter()
+                                        .any(|l| widgets::is_acceleration_unit(&l.unit))
+                                    {
+                                        ["AX", "AY", "AZ"]
+                                    } else {
+                                        ["Roll", "Pitch", "Yaw"]
+                                    };
+                                    format!("{} · {}", axes[i], line.label())
+                                } else if c.kind == Kind::Motion6 {
+                                    format!(
+                                        "{} · {}",
+                                        ["AX", "AY", "AZ", "GX", "GY", "GZ"][i],
+                                        line.label()
+                                    )
+                                } else {
+                                    line.label()
+                                },
+                            ))
+                            .child(
+                                action(format!("remove-column-{i}"), "×", cx, move |w| {
+                                    if w.revision == rev {
+                                        let mut b = w.doc.clone();
+                                        if let Some(c) = b.widget(id) {
+                                            c.series.remove(i);
+                                            if i < c.number_labels.len() {
+                                                c.number_labels.remove(i);
+                                            }
+                                            w.commit(b);
+                                        }
+                                    }
+                                })
+                                .accessibility_label(say("删除", "Delete"))
+                                .disabled(
+                                    c.series.len() <= 1
+                                        || (matches!(c.kind, Kind::Orientation3 | Kind::Motion6)
+                                            && i + 1 != c.series.len()),
+                                ),
+                            ),
+                    )
+                    .child(say("单位", "Unit"))
+                    .child(name(NameField::Unit(id, i), &line.unit));
+            if c.kind == Kind::NumberRows {
+                panel = panel.child(say("标签", "Label")).child(name(
+                    NameField::NumberLabel(id, i),
+                    c.number_labels.get(i).map(String::as_str).unwrap_or(""),
+                ));
+            }
+        }
+    }
+    if c.kind == Kind::Trend {
+        panel = panel.child(
+            action(
+                "legend",
+                say("透明图例", "Transparent legend"),
+                cx,
+                move |w| {
+                    let mut b = w.doc.clone();
+                    if let Some(c) = b.widget(id) {
+                        c.transparent = !c.transparent;
+                        w.commit(b);
+                    }
+                },
+            )
+            .selected(c.transparent),
+        );
+        for (i, line) in c.series.iter().enumerate() {
+            let mut tools = row().flex_none().child(
+                div().flex_1().child(select(
+                    format!("board-axis-{i}"),
+                    "Y",
+                    "",
+                    Some(line.axis),
+                    std::iter::once((None, say("独立", "Own").to_string()))
+                        .chain(
+                            (0..4)
+                                .map(|n| (Some(n), format!("{} {}", say("共享", "Shared"), n + 1))),
+                        )
+                        .collect(),
+                    move |a, v, window, cx| {
+                        let w = &mut a.dashboard;
+                        let mut b = w.doc.clone();
+                        if w.revision == rev
+                            && let Some(l) = b.widget(id).and_then(|c| c.series.get_mut(i))
+                        {
+                            if l.axis == v {
+                                return;
+                            }
+                            l.axis = v;
+                            if let Some(detail) =
+                                b.get(id).and_then(|widget| axis_review(&widget.series, i))
+                            {
+                                let en = a.language == Language::English;
+                                let choice = window.prompt(
+                                    crate::gpui::PromptLevel::Info,
+                                    word(en, "共享 Y 轴", "Share Y axis"),
+                                    Some(&detail),
+                                    &[word(en, "取消", "Cancel"), word(en, "确定", "OK")],
+                                    cx,
+                                );
+                                cx.spawn(async move |this, cx| {
+                                    let accepted = choice.await.ok() == Some(1);
+                                    let _ = this.update(cx, |a, cx| {
+                                        let w = &mut a.dashboard;
+                                        if accepted
+                                            && a.route == crate::Route::Dashboard
+                                            && w.editing
+                                            && w.revision == rev
+                                            && w.doc.board_id == b.board_id
+                                            && w.selected == Some(id)
+                                        {
+                                            w.commit(b);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                return;
+                            }
+                            w.commit(b);
+                            cx.notify()
+                        }
+                    },
+                    cx,
+                )),
+            );
+            if c.series.len() > 1 {
+                tools = tools.child(
+                    action(format!("remove-{i}"), "−", cx, move |w| {
+                        if w.revision == rev {
+                            let mut b = w.doc.clone();
+                            b.widget(id).unwrap().series.remove(i);
+                            w.commit(b);
+                        }
+                    })
+                    .accessibility_label(say("删除", "Delete")),
+                )
+            }
+            panel = panel
+                .child(format!("S{} · {}", line.slot, line.label()))
+                .child(tools)
+                .child(say("单位", "Unit"))
+                .child(name(NameField::Unit(id, i), &line.unit))
+        }
+    }
+    panel
+        .child(
+            action("duplicate", say("复制", "Duplicate"), cx, move |w| {
+                let mut b = w.doc.clone();
+                if let Some(c) = b.get(id).cloned() {
+                    let next = b.insert(c);
+                    if w.commit(b) {
+                        w.selected = Some(next)
+                    }
+                }
+            })
+            .disabled(w.doc.widgets.len() >= 64),
+        )
+        .child(action("remove", say("删除", "Delete"), cx, move |w| {
+            let mut b = w.doc.clone();
+            b.widgets.retain(|x| x.id != id);
+            w.commit(b);
+        }))
+}

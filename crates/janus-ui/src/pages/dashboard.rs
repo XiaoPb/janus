@@ -1,0 +1,327 @@
+//! Online read-only dashboard. Device and protocol ownership stays in AppService.
+use gpui_kit::InteractiveElement;
+mod layout;
+mod model;
+mod sources;
+pub(crate) use sources::shortcut;
+mod controls;
+mod query;
+mod state;
+mod storage;
+mod widgets;
+pub(crate) use widgets::compact_number;
+mod canvas;
+#[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+mod integration;
+#[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+mod native;
+use super::protocols::board_fields as fields;
+use crate::{
+    JanusApp,
+    ui::{
+        self, Tokens,
+        design::{control, space},
+    },
+};
+use fields::{Card, Kind};
+use gpui_kit::StatefulInteractiveElement;
+use gpui_kit::{
+    AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window,
+    base::{Disableable, Selectable},
+    component::button::Button,
+    div,
+    prelude::FluentBuilder,
+    px, rgb,
+};
+use janus_services::Language;
+use model::*;
+use std::{collections::HashMap, path::PathBuf};
+use uuid::Uuid;
+
+const PANEL: f32 = 240.;
+const KEEP_CANVAS: f32 = 640.;
+
+#[derive(Default)]
+pub(crate) struct Workspace {
+    doc: Board,
+    others: Vec<Board>,
+    saved: HashMap<Uuid, Vec<u8>>,
+    root: Option<PathBuf>,
+    initialized: bool,
+    busy: bool,
+    failed: bool,
+    hub: sources::Hub,
+    paused: bool,
+    slot: Option<u32>,
+    next_slot: u32,
+    selected: Option<u32>,
+    section: u32,
+    revision: u64,
+    undo: Vec<Board>,
+    redo: Vec<Board>,
+    dirty: bool,
+    drafts: std::collections::BTreeSet<Uuid>,
+    queue: std::collections::BTreeSet<Uuid>,
+    asking: bool,
+    allow_close: bool,
+    auto_at: Option<std::time::Instant>,
+    editing: bool,
+    left: bool,
+    right: bool,
+    last_right: bool,
+    drag: Option<canvas::Drag>,
+    candidate: Option<Card>,
+    candidate_group: Option<janus_services::dashboard::Group>,
+    pub(crate) charts: super::plot::board::Views,
+    projections: HashMap<u32, fields::Projection>,
+    board_scroll: gpui_kit::ScrollHandle,
+    grids: canvas::GridCache,
+    spectra: std::cell::RefCell<widgets::SpectrumCache>,
+    motion: std::cell::RefCell<widgets::MotionCache>,
+    cadence: state::Cadence,
+    focus: Option<gpui_kit::FocusHandle>,
+    #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+    probe: Option<native::Probe>,
+    error: Option<Problem>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Problem {
+    Invalid,
+    Unavailable,
+    Conflict,
+}
+
+impl Workspace {
+    pub(crate) fn has_unsaved(&self) -> bool {
+        self.busy || self.dirty || !self.drafts.is_empty()
+    }
+    fn mark_pending(&mut self) {
+        if self.dirty {
+            let id = self.doc.board_id;
+            self.drafts.insert(id);
+            if self.saved.contains_key(&id) && self.auto_at.is_some() {
+                self.queue.insert(id);
+            }
+        }
+    }
+    pub(crate) fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+    pub(crate) fn finish_edit(&mut self) {
+        self.drag = None;
+        self.candidate = None;
+        self.candidate_group = None;
+        self.editing = false;
+        self.left = false;
+        self.right = false;
+    }
+    fn toggle(&mut self, right: bool) {
+        if !self.editing {
+            return;
+        }
+        self.drag = None;
+        self.last_right = right;
+        if right {
+            self.right = !self.right
+        } else {
+            self.left = !self.left
+        }
+    }
+    fn panels(&self, width: f32) -> (bool, bool, bool) {
+        let n = u8::from(self.left) + u8::from(self.right);
+        if !self.editing || n == 0 {
+            return (false, false, false);
+        }
+        if width - (PANEL + space::SM) * f32::from(n) >= KEEP_CANVAS {
+            return (self.left, self.right, false);
+        }
+        let r = self.right && (!self.left || self.last_right);
+        (!r, r, true)
+    }
+    pub(crate) fn status(&self, en: bool) -> String {
+        if let Some(e) = self.error {
+            return match e {
+                Problem::Invalid => word(en, "布局无效", "Invalid layout"),
+                Problem::Unavailable => word(en, "来源失效", "Source unavailable"),
+                Problem::Conflict => word(en, "保存冲突", "Save conflict"),
+            }
+            .into();
+        }
+        if self.failed {
+            return word(
+                en,
+                "布局保存失败或已被其他标签修改",
+                "Layout could not be saved or was edited in another tab",
+            )
+            .into();
+        }
+        let unavailable = self
+            .doc
+            .slots
+            .iter()
+            .filter(|s| self.hub.slots.get(&s.id).is_none_or(|v| v.invalid))
+            .count();
+        if unavailable > 0 {
+            return format!(
+                "{} · {unavailable}",
+                word(en, "来源失效", "Source unavailable")
+            );
+        }
+        for slot in &self.doc.slots {
+            if let Some(l) = self.hub.slots.get(&slot.id)
+                && let Some(problem) = l.warning(en)
+            {
+                return format!("{} · {problem}", slot.label);
+            }
+        }
+        self.doc.label(en)
+    }
+}
+fn word(en: bool, zh: &'static str, english: &'static str) -> &'static str {
+    if en { english } else { zh }
+}
+fn action(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    cx: &Context<JanusApp>,
+    f: impl Fn(&mut Workspace) + 'static,
+) -> Button {
+    ui::regular_button(Button::new(format!("board-{}", id.into())))
+        .label(label.into())
+        .on_click(cx.listener(move |app, _, _, cx| {
+            f(&mut app.dashboard);
+            cx.notify()
+        }))
+}
+fn row() -> Div {
+    div().flex().items_center().gap(px(space::SM))
+}
+fn stack() -> Div {
+    div().flex().flex_col().min_h_0().gap(px(space::SM))
+}
+pub(crate) fn render(
+    app: &JanusApp,
+    window: &Window,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> AnyElement {
+    let en = app.language == Language::English;
+    let tr = |z, e| word(en, z, e);
+    let b = &app.dashboard;
+    let width = (super::workspace_width(app, window) - 2. * space::MD).max(1.);
+    let (l, r, overlay) = b.panels(width);
+    let bar = controls::toolbar(app, window, l, r, cx);
+    let center = canvas::render(
+        app,
+        window,
+        t,
+        width
+            - if overlay {
+                0.
+            } else {
+                (l as u8 + r as u8) as f32 * (PANEL + space::SM)
+            },
+        cx,
+    );
+    let mut panel = |right: bool| {
+        let body = if right {
+            controls::properties(app, cx)
+        } else {
+            controls::sources_panel(app, cx)
+        };
+        ui::card(
+            &t,
+            Some(
+                if right {
+                    tr("属性", "Properties")
+                } else {
+                    tr("数据源", "Sources")
+                }
+                .into(),
+            ),
+            body.id(if right { "board-right" } else { "board-left" })
+                .overflow_y_scroll()
+                .flex_1()
+                .into_any_element(),
+        )
+        .w(px(PANEL.min(width)))
+        .h_full()
+        .flex_none()
+    };
+    let main = row()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .when(l && !overlay, |d| d.child(panel(false)))
+        .child(center)
+        .when(r && !overlay, |d| d.child(panel(true)))
+        .when(overlay, |d| {
+            d.child(
+                panel(r)
+                    .absolute()
+                    .top_0()
+                    .when(r, |x| x.right_0())
+                    .when(l, |x| x.left_0())
+                    .occlude(),
+            )
+        });
+    #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+    let (bar, main) = if let Some(p) = &b.probe {
+        (p.observe(true, bar), p.observe(false, main))
+    } else {
+        (bar, main)
+    };
+    stack()
+        .size_full()
+        .p(px(space::MD))
+        .text_color(rgb(t.ink))
+        .child(bar)
+        .child(main)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn switch_keeps_unsaved_sections_and_queues_saved_layouts() {
+        let mut w = Workspace::default();
+        let mut b = w.doc.clone();
+        b.sections[0].title = "Power".into();
+        assert!(w.commit(b.clone()));
+        w.open(Board::default());
+        assert_eq!(w.others[0], b);
+        assert!(w.has_unsaved());
+        assert!(!w.dirty);
+        let old = w.others.remove(0);
+        w.open(old);
+        assert!(w.dirty);
+        w.saved.insert(b.board_id, serde_json::to_vec(&b).unwrap());
+        b.sections[0].collapsed = true;
+        assert!(w.commit(b.clone()));
+        w.open(Board::default());
+        assert!(w.queue.contains(&b.board_id));
+        assert!(w.drafts.contains(&b.board_id));
+        let old = w.others.remove(0);
+        w.open(old);
+        assert!(w.auto_at.is_some());
+        assert!(w.queue.is_empty());
+        assert!(w.doc.sections[0].collapsed);
+    }
+    #[test]
+    fn panels_never_consume_browse_space() {
+        let mut b = Workspace::default();
+        b.toggle(false);
+        assert_eq!(b.panels(1440.), (false, false, false));
+        b.editing = true;
+        assert_eq!(b.panels(1440.), (false, false, false));
+        b.toggle(false);
+        b.toggle(true);
+        assert_eq!(b.panels(1342.), (true, true, false));
+        assert_eq!(b.panels(782.), (false, true, true));
+        assert_eq!(b.panels(1342.), (true, true, false));
+        b.finish_edit();
+        b.editing = true;
+        assert_eq!(b.panels(1342.), (false, false, false));
+    }
+}

@@ -49,6 +49,15 @@ pub struct Point<'a> {
     pub gap_before: bool,
     pub value: Option<Value<'a>>,
 }
+// One bounded, exact-record read for tables and synchronized multi-field views.
+// Missing fields remain absent; no nearest-point or cross-source matching.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleRow<'a> {
+    pub seq: u64,
+    pub time_ms: u64,
+    pub gap_before: bool,
+    pub values: Vec<Option<Value<'a>>>,
+}
 pub fn group(row: &ProtocolRecord) -> Group {
     if let Some(r) = &row.rpc {
         Group::Rpc(r.id)
@@ -128,6 +137,48 @@ impl Window {
             }
         }
         self.cursor = history.stats.records;
+    }
+    fn recent_samples<'a>(
+        &'a self,
+        source: Group,
+        fields: &[Field<'_>],
+        limit: usize,
+    ) -> Vec<SampleRow<'a>> {
+        // A single extra row establishes whether the oldest displayed record
+        // follows a real predecessor even when the presentation is truncated.
+        let limit = limit.min(128);
+        if limit == 0 || fields.is_empty() || fields.len() > 6 {
+            return Vec::new();
+        }
+        let rows = self
+            .rows
+            .iter()
+            .rev()
+            .filter(|r| group(r) == source)
+            .take(limit + 1)
+            .collect::<Vec<_>>();
+        let mut previous = None;
+        let mut output = Vec::with_capacity(rows.len().min(limit));
+        for (i, row) in rows.iter().rev().enumerate() {
+            let gap = previous.is_none()
+                || row.gh.is_some_and(|g| g.discontinuity)
+                || row.rpc.as_ref().is_some_and(|s| {
+                    previous.is_some_and(|n: u32| n.wrapping_add(1) != s.frame_cnt)
+                })
+                || self.filtered_breaks.contains(&row.seq);
+            // Generic and GH records still have a predecessor even without RPC.
+            previous = Some(row.rpc.as_ref().map_or(0, |s| s.frame_cnt));
+            if rows.len() > limit && i == 0 {
+                continue;
+            }
+            output.push(SampleRow {
+                seq: row.seq,
+                time_ms: row.time_ms,
+                gap_before: gap,
+                values: fields.iter().map(|&field| read(row, field)).collect(),
+            });
+        }
+        output
     }
     fn points<'a>(
         &'a self,
@@ -272,6 +323,17 @@ impl Feed {
     ) -> impl Iterator<Item = Point<'a>> + 'a {
         self.window.points(source, field)
     }
+    /// Up to 128 recent exact-group records, oldest first, for one to six
+    /// fields. Each cell refers to that original record, including missing
+    /// cells and exact integer values. No sampling or alignment by time.
+    pub fn recent_samples<'a>(
+        &'a self,
+        source: Group,
+        fields: &[Field<'_>],
+        limit: usize,
+    ) -> Vec<SampleRow<'a>> {
+        self.window.recent_samples(source, fields, limit)
+    }
     pub fn rows(&self) -> impl DoubleEndedIterator<Item = &ProtocolRecord> {
         self.window.rows.iter().map(Arc::as_ref)
     }
@@ -333,6 +395,60 @@ mod tests {
             Some(Value::Unsigned(u64::MAX))
         );
         assert_eq!(w.points(Group::Rpc(None), Field::Frame).count(), 1);
+    }
+    #[test]
+    fn recent_samples_keep_exact_rows_and_missing_cells() {
+        let mut h = History::default();
+        for (id, n, v) in [
+            (Some(1), u32::MAX, Some(-2)),
+            (Some(2), 1, Some(99)),
+            (Some(1), 0, None),
+            (Some(1), 2, Some(3)),
+        ] {
+            h.event(
+                "a",
+                5,
+                StructuredEvent::RpcSample(Sample {
+                    id,
+                    frame_cnt: n,
+                    algo: v.into_iter().collect(),
+                    timestamp: Some(u64::MAX),
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut w = Window::default();
+        w.update(&h, "a");
+        let fields = [Field::Frame, Field::Algorithm(0), Field::DeviceTime];
+        let rows = w.recent_samples(Group::Rpc(Some(1)), &fields, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].seq, 3);
+        assert_eq!(
+            rows[0].values,
+            [
+                Some(Value::Unsigned(0)),
+                None,
+                Some(Value::Unsigned(u64::MAX)),
+            ]
+        );
+        assert!(!rows[0].gap_before);
+        assert_eq!(rows[1].seq, 4);
+        assert_eq!(rows[1].values[1], Some(Value::Signed(3)));
+        assert!(rows[1].gap_before);
+        assert!(w.recent_samples(Group::Rpc(Some(1)), &[], 12).is_empty());
+        assert!(
+            w.recent_samples(Group::Rpc(Some(1)), &[Field::Frame; 7], 12)
+                .is_empty()
+        );
+        assert!(w.recent_samples(Group::Rpc(Some(1)), &fields, 0).is_empty());
+        assert_eq!(
+            w.recent_samples(Group::Rpc(Some(1)), &[Field::Frame; 6], 1)[0]
+                .values
+                .len(),
+            6
+        );
+        w.filtered_breaks.insert(3);
+        assert!(w.recent_samples(Group::Rpc(Some(1)), &fields, 2)[0].gap_before);
     }
     #[test]
     fn two_live_sources_pause_and_rebind_independently() {

@@ -21,7 +21,16 @@ fn module_entry_and_glyph_stay_paired_in_both_languages() {
         assert_eq!(route.pinned(SimplifiedChinese), zh);
         assert_eq!(route.pinned(English), en);
     }
-    for route in [Route::Home, Route::Protocols, Route::Tools, Route::Settings] {
+    assert_eq!(Route::Dashboard.title(SimplifiedChinese), "仪表盘");
+    assert_eq!(Route::Dashboard.title(English), "Dashboard");
+    assert!(!Route::Dashboard.is_device());
+    for route in [
+        Route::Home,
+        Route::Protocols,
+        Route::Dashboard,
+        Route::Tools,
+        Route::Settings,
+    ] {
         for lang in [English, SimplifiedChinese] {
             assert_eq!(route.pinned(lang), route.title(lang));
         }
@@ -36,6 +45,7 @@ fn module_entry_and_glyph_stay_paired_in_both_languages() {
             IconId::Terminal,
             IconId::Mqtt,
             IconId::Protocols,
+            IconId::Dashboard,
             IconId::Plot,
             IconId::Tools,
             IconId::Settings,

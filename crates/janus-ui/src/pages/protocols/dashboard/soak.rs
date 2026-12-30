@@ -6,10 +6,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Pair(Entity<JanusApp>);
+type Counter<T> = std::rc::Rc<std::cell::Cell<T>>;
+struct Pair(
+    Entity<JanusApp>,
+    Counter<usize>,
+    Counter<Option<[usize; 2]>>,
+    Counter<[usize; 2]>,
+);
 impl Render for Pair {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.1.set(self.1.get() + 1);
         self.0.update(cx, |app, cx| {
+            if app.route == Route::Dashboard {
+                let board = crate::pages::dashboard::render(app, win, Tokens::LIGHT, cx);
+                if self.2.get().is_some() {
+                    let seq = std::array::from_fn(|lane| {
+                        app.dashboard.soak_feed(lane).watermark().0 as usize
+                    });
+                    self.2.set(Some(seq));
+                    self.3.set(std::array::from_fn(|lane| {
+                        if seq[lane] < 2 {
+                            return 0;
+                        }
+                        app.dashboard.soak_mixed_marks(lane, seq[lane], RATE)
+                    }));
+                }
+                return board;
+            }
             stack()
                 .size_full()
                 .children(app.protocol_panel.live.desk.tabs.iter().enumerate().map(
@@ -18,13 +41,34 @@ impl Render for Pair {
                             .debug_selector(move || format!("board-{lane}"))
                     },
                 ))
+                .into_any_element()
         })
     }
 }
 
 const RATE: usize = 100;
 const CHANNELS: usize = 32;
-fn value(lane: usize, frame: usize, channel: usize) -> f32 {
+fn value(case: Case, lane: usize, frame: usize, channel: usize) -> f32 {
+    if case == Case::Mixed {
+        // One calibrated gravity vector, opposite yaw rates, and distinct
+        // bin-centred quadrature pairs for the XY and 128-sample FFT cards.
+        match channel {
+            0 | 1 | 3 | 4 => return 0.,
+            2 => return 512.,
+            5 => return if lane == 0 { 1440. } else { -1440. },
+            6 | 7 => {
+                let period = 16usize >> lane;
+                let phase = std::f64::consts::TAU * (frame % period) as f64 / period as f64;
+                return (3 + lane) as f32
+                    * if channel == 6 {
+                        phase.sin()
+                    } else {
+                        phase.cos()
+                    } as f32;
+            }
+            _ => {}
+        }
+    }
     let x = (frame * CHANNELS + channel + 1) as f32;
     if lane == 0 { x } else { -x }
 }
@@ -40,6 +84,43 @@ fn percentile(samples: &mut [u64], rank: usize) -> u64 {
 #[gpui_kit::test]
 #[ignore = "explicit 30 minute loopback soak; run with scripts/test-dashboard-soak.ps1"]
 fn dual_dashboard_soak(cx: &mut TestAppContext) {
+    run(cx, Case::Legacy)
+}
+#[gpui_kit::test]
+#[ignore = "explicit software loopback only, scripts/test-dashboard-soak.ps1 -Workspace"]
+fn dual_workspace_soak(cx: &mut TestAppContext) {
+    run(cx, Case::Workspace)
+}
+#[gpui_kit::test]
+#[ignore = "software loopback baseline with verification cursors only"]
+fn dual_baseline_soak(cx: &mut TestAppContext) {
+    run(cx, Case::Baseline)
+}
+
+#[gpui_kit::test]
+#[ignore = "software loopback stress with twelve four-line plots"]
+fn dual_four_line_soak(cx: &mut TestAppContext) {
+    run(cx, Case::FourLine)
+}
+
+#[gpui_kit::test]
+#[ignore = "explicit software loopback with P1 widgets, scripts/test-dashboard-soak.ps1 -Mixed"]
+fn dual_mixed_soak(cx: &mut TestAppContext) {
+    run(cx, Case::Mixed)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Baseline,
+    Legacy,
+    Workspace,
+    FourLine,
+    Mixed,
+}
+fn run(cx: &mut TestAppContext, case: Case) {
+    let workspace = matches!(case, Case::Workspace | Case::FourLine | Case::Mixed);
+    let mixed = case == Case::Mixed;
+    let mut verification = Vec::new();
     let smoke = std::env::var_os("JANUS_DASHBOARD_SOAK_SMOKE").is_some();
     let seconds = if smoke { 8 } else { 1800 };
     let frames = seconds * RATE;
@@ -51,22 +132,37 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
     let mut log = create("progress.csv");
     writeln!(log, "elapsed_ms,draws,a,b,last_a_us,last_b_us").unwrap();
     cx.update(|cx| gpui_kit::init(cx));
+    let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+    let displayed = Counter::new(std::cell::Cell::new(None));
+    let fft_displayed = Counter::new(std::cell::Cell::new([0; 2]));
     let (probe, visual) = cx.add_window_view(|win, cx| {
-        Pair(cx.new(|cx| {
-            JanusApp::new(
-                win,
-                cx,
-                AppService::with_mode(ServiceMode::Mock),
-                crate::pages::settings::Preferences::fixture(),
-            )
-        }))
+        Pair(
+            cx.new(|cx| {
+                JanusApp::new(
+                    win,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            }),
+            renders.clone(),
+            displayed.clone(),
+            fft_displayed.clone(),
+        )
     });
     let owner = visual.update(|_, cx| probe.read(cx).0.clone());
     let mut peers = Vec::new();
     visual.update(|_, cx| {
         owner.update(cx, |app, cx| {
             app.service = AppService::new();
-            app.goto(Route::Protocols);
+            if workspace {
+                app.events = app.service.subscribe(janus_services::EventFilter::all())
+            }
+            app.goto(if workspace {
+                Route::Dashboard
+            } else {
+                Route::Protocols
+            });
             for _ in 0..2 {
                 let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
                 let id = app
@@ -88,12 +184,7 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
                     .unwrap();
                 peer.write_all(&f32::INFINITY.to_le_bytes()).unwrap();
                 peers.push(peer);
-                let lease = Lease::read(app, b).unwrap();
-                let desk = &mut app.protocol_panel.live.desk;
-                desk.open(lease, None);
-                let board = &mut desk.lookup(desk.current().unwrap().id).unwrap().board;
-                board.feed = Feed::attach(&app.service, b);
-                board.layout.cards = [
+                let cards = [
                     Kind::Latest,
                     Kind::Trend,
                     Kind::Stats,
@@ -110,11 +201,31 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
                     span: 8,
                 })
                 .collect();
+                if workspace {
+                    app.dashboard.soak_attach(
+                        &app.service,
+                        b,
+                        cards,
+                        case == Case::FourLine,
+                        mixed.then_some(RATE),
+                    );
+                } else if case == Case::Baseline {
+                    verification.push((b, Feed::attach(&app.service, b).unwrap()));
+                } else {
+                    let lease = Lease::read(app, b).unwrap();
+                    let desk = &mut app.protocol_panel.live.desk;
+                    desk.open(lease, None);
+                    let board = &mut desk.lookup(desk.current().unwrap().id).unwrap().board;
+                    board.feed = Feed::attach(&app.service, b);
+                    board.layout.cards = cards;
+                }
             }
             cx.notify();
         })
     });
-    visual.simulate_resize(size(px(1920.), px(1600.)));
+    // Two 12-row motion cards require six additional 40px grid steps.
+    let viewport_height = if mixed { 1840. } else { 1600. };
+    visual.simulate_resize(size(px(1920.), px(viewport_height)));
     draw(visual);
     draw(visual);
     let start = Instant::now() + Duration::from_millis(200);
@@ -129,7 +240,8 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
                     thread::sleep(deadline.saturating_duration_since(Instant::now()));
                     let mut bytes = [0u8; 132];
                     for k in 0..CHANNELS {
-                        bytes[k * 4..k * 4 + 4].copy_from_slice(&value(lane, i, k).to_le_bytes());
+                        bytes[k * 4..k * 4 + 4]
+                            .copy_from_slice(&value(case, lane, i, k).to_le_bytes());
                     }
                     bytes[128..].copy_from_slice(&f32::INFINITY.to_le_bytes());
                     peer.write_all(&bytes).unwrap();
@@ -142,8 +254,17 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
     let mut checked = [0usize; 2];
     let mut latency = [Vec::with_capacity(frames), Vec::with_capacity(frames)];
     let mut draws = 0;
+    let initial_renders = renders.get();
     let mut next_log = 0;
+    let mut next_tick = start;
     let mut coalesced = [0; 2];
+    let mut last_fft = [0; 2];
+    let mut updates = [0; 2];
+    let mut max_lag = [0; 2];
+    let mut clock = start;
+    if mixed {
+        displayed.set(Some([0; 2]));
+    }
     thread::sleep(start.saturating_duration_since(Instant::now()));
     while start.elapsed() < due(frames) || checked != [frames; 2] {
         let before = Instant::now();
@@ -152,12 +273,46 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
             "drain timeout: {checked:?}"
         );
         let old = checked;
+        let rendered_before = renders.get();
+        if mixed {
+            // Drive the test executor by elapsed wall time only. The actual
+            // FFT completion may notify and render in addition to our draw.
+            visual
+                .executor()
+                .advance_clock(before.saturating_duration_since(clock));
+            clock = before;
+            visual.run_until_parked();
+        }
         visual.update(|_, cx| {
             owner.update(cx, |app, cx| {
                 app.service.pump();
-                for (lane, tab) in app.protocol_panel.live.desk.tabs.iter_mut().enumerate() {
-                    tab.board.refresh(&app.service);
-                    let feed = tab.board.feed.as_ref().unwrap();
+                if workspace {
+                    let now = Instant::now();
+                    // Active executor callbacks schedule against GPUI's clock.
+                    // Wall-clock fixture setup time must not shift deadlines.
+                    let refresh = if mixed {
+                        cx.background_executor().now()
+                    } else {
+                        now
+                    };
+                    let _ = app.drain_event_slice(now, refresh);
+                    if !mixed && now >= next_tick {
+                        app.poll_board(cx);
+                        next_tick = now + Duration::from_millis(100)
+                    }
+                }
+                for lane in 0..2 {
+                    let feed = if workspace {
+                        app.dashboard.soak_feed(lane)
+                    } else if case == Case::Baseline {
+                        let feed = &mut verification[lane].1;
+                        assert!(feed.refresh(&app.service));
+                        &*feed
+                    } else {
+                        let tab = &mut app.protocol_panel.live.desk.tabs[lane];
+                        tab.board.refresh(&app.service);
+                        tab.board.feed.as_ref().unwrap()
+                    };
                     assert!(!feed.closed());
                     assert_eq!(feed.lost(), 0);
                     let count = feed.rows().next_back().map_or(0, |r| r.seq as usize);
@@ -166,17 +321,35 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
                         assert_eq!(r.fields.len(), CHANNELS);
                         for (k, (key, n)) in r.fields.iter().enumerate() {
                             assert_eq!(*key, format!("CH{}", k + 1));
-                            assert_eq!(*n, value(lane, i, k) as f64);
+                            assert_eq!(*n, value(case, lane, i, k) as f64);
                         }
                     }
                     checked[lane] = count;
                 }
-                cx.notify();
             })
         });
-        draw(visual);
+        // An executor wake can itself have drawn the entire board. Count
+        // that draw only if both exact watermarks match this sample.
+        if renders.get() == rendered_before || displayed.get() != Some(checked) {
+            draw(visual);
+        }
+        if mixed {
+            assert_eq!(displayed.get(), Some(checked));
+        }
         draws += 1;
         let elapsed = start.elapsed();
+        if mixed {
+            for (lane, mark) in fft_displayed.get().into_iter().enumerate() {
+                assert!(mark >= last_fft[lane], "regressing FFT sequence");
+                if mark > last_fft[lane] {
+                    last_fft[lane] = mark;
+                    updates[lane] += 1;
+                }
+                if mark > 0 {
+                    max_lag[lane] = max_lag[lane].max(checked[lane] - mark)
+                }
+            }
+        }
         for lane in 0..2 {
             coalesced[lane] += (checked[lane] - old[lane]).saturating_sub(1);
             for i in old[lane]..checked[lane] {
@@ -199,14 +372,101 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
         thread::sleep(Duration::from_millis(16).saturating_sub(before.elapsed()));
     }
     let duration = start.elapsed();
-    let top = visual.debug_bounds("board-0").unwrap();
-    let bottom = visual.debug_bounds("board-1").unwrap();
-    assert!(
-        top.size.height > px(0.)
-            && bottom.size.height > px(0.)
-            && top.bottom() <= bottom.top()
-            && bottom.bottom() <= px(1600.)
+    eprintln!(
+        "draw calls={draws}, root renders={}",
+        renders.get() - initial_renders
     );
+    if mixed {
+        assert!(renders.get() - initial_renders >= draws);
+        for name in [
+            "board-move-1",
+            "board-move-2",
+            "board-move-3",
+            "board-move-4",
+            "board-move-5",
+            "board-move-6",
+            "board-move-7",
+            "board-move-8",
+            "board-move-9",
+            "board-move-10",
+            "board-move-11",
+            "board-move-12",
+        ] {
+            let header = visual.debug_bounds(name).expect("visible mixed card");
+            assert!(
+                header.size.height > px(0.)
+                    && header.top() >= px(0.)
+                    && header.bottom() <= px(viewport_height),
+                "{name}: {header:?}"
+            );
+        }
+        visual.update(|_, cx| owner.read(cx).dashboard.verify_mixed_fields());
+        assert!(
+            updates.iter().all(|n| *n >= 2),
+            "FFT did not refresh during the run"
+        );
+        // Benchmarked latency is raw feed -> draw, never FFT publication.
+        // Require a rendered final answer after the separate 250ms throttle.
+        let drain = Instant::now();
+        let final_fft = loop {
+            assert!(
+                drain.elapsed() < Duration::from_secs(3),
+                "final FFT did not settle: displayed {:?}, expected {frames}",
+                fft_displayed.get()
+            );
+            let now = Instant::now();
+            visual
+                .executor()
+                .advance_clock(now.saturating_duration_since(clock));
+            clock = now;
+            visual.run_until_parked();
+            // No more input or forced redraws. The worker/timer must wake
+            // the normal event loop to publish the final transform.
+            let marks = fft_displayed.get();
+            if marks == [frames; 2] {
+                break marks;
+            }
+            thread::sleep(Duration::from_millis(8));
+        };
+        let mut stats = create("spectra.csv");
+        writeln!(stats,"lane,updates_during_run,last_seq_during_run,max_lag_after_first_fft_frames,final_seq,drain_ms").unwrap();
+        for lane in 0..2 {
+            writeln!(
+                stats,
+                "{lane},{},{},{},{},{}",
+                updates[lane],
+                last_fft[lane],
+                max_lag[lane],
+                final_fft[lane],
+                drain.elapsed().as_millis()
+            )
+            .unwrap();
+        }
+    } else {
+        assert_eq!(
+            renders.get() - initial_renders,
+            draws,
+            "expected one full root render per sample"
+        );
+    }
+    if case != Case::Baseline {
+        let top = visual
+            .debug_bounds(if workspace { "board-move-1" } else { "board-0" })
+            .unwrap();
+        let bottom = visual
+            .debug_bounds(if workspace {
+                "board-move-12"
+            } else {
+                "board-1"
+            })
+            .unwrap();
+        assert!(
+            top.size.height > px(0.)
+                && bottom.size.height > px(0.)
+                && top.bottom() <= bottom.top()
+                && bottom.bottom() <= px(viewport_height)
+        );
+    }
     let mut result = create("result.csv");
     writeln!(result,"lane,elapsed_ms,frames,fields,draws,coalesced,p50_us,p95_us,p99_us,max_us,send_p95_us,history_evictions,errors").unwrap();
     let mut pass = true;
@@ -215,7 +475,13 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
         let summary = visual.update(|_, cx| {
             let app = owner.read(cx);
             app.service
-                .protocol_summary(app.protocol_panel.live.desk.tabs[lane].lease.binding)
+                .protocol_summary(if workspace {
+                    app.dashboard.soak_binding(lane)
+                } else if case == Case::Baseline {
+                    verification[lane].0
+                } else {
+                    app.protocol_panel.live.desk.tabs[lane].lease.binding
+                })
                 .unwrap()
         });
         assert_eq!(summary.records, frames as u64);
@@ -223,7 +489,11 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
         assert_eq!(summary.errors, 0);
         let l = &mut latency[lane];
         let p95 = percentile(l, 95);
-        pass &= p95 <= 200_000;
+        pass &= if workspace {
+            p95 <= 50_000 && percentile(l, 99) <= 100_000
+        } else {
+            p95 <= 200_000
+        };
         writeln!(
             result,
             "{lane},{},{},{},{draws},{},{},{p95},{},{},{},{},{}",
@@ -240,5 +510,8 @@ fn dual_dashboard_soak(cx: &mut TestAppContext) {
         )
         .unwrap();
     }
-    assert!(pass, "presentation P95 exceeded 200 ms");
+    assert!(
+        pass,
+        "presentation latency exceeded the selected dashboard budget"
+    );
 }

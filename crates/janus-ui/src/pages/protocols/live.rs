@@ -229,6 +229,7 @@ mod profile;
 #[path = "workspace.rs"]
 mod workspace;
 pub(crate) use workspace::publish_local;
+pub(crate) use workspace::{dashboard as board_fields, local_path};
 
 #[path = "sidebar.rs"]
 mod sidebar;

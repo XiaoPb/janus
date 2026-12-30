@@ -47,6 +47,7 @@ serde.workspace = true
 anyhow.workspace = true
 rust-i18n.workspace = true
 tempfile = "3"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [build-dependencies]
 base64 = "0.22"

@@ -183,6 +183,21 @@
 - 参考对比 / Reference comparison；设备字段 / Device field；参考字段 / Reference field；设备单位 / Device unit；参考单位 / Reference unit；主机单调时间 / Monotonic host time；最大配对间隔 / Maximum pairing interval；有效期 / Maximum age；绑定 / Bind；取消绑定 / Unbind；清空 / Clear；设备值 / Device value；参考值 / Reference value；差值 / Difference；未匹配 / Unmatched；配对参数无效 / Invalid pairing settings；来源失效 / Source unavailable。允许实际设备标识、字段、单位、读数、时间及毫秒间隔。
 - 只读产测组件可显示产测步骤 / Factory steps；事件 / Events；结果矩阵 / Result matrix；阈值 / Threshold；已断开 / Disconnected；设备拒绝 / Device rejected；通信异常 / Communication error；响应无效 / Invalid response；等待超时 / Timeout；结果未发布 / Result unavailable；初始化失败 / Initialization failed；标识为空 / Empty UID。复用产测状态和项目名称，显示实际进度、用时、通道值、阈值与判定。
 
+### 独立仪表盘
+
+- 关闭确认使用「仪表盘有未保存的更改 / Unsaved dashboard changes」「取消 / Cancel」「保存 / Save」「放弃更改 / Discard changes」。板名旁可用序号区分同名板，星号标记未保存的更改。
+
+- 主导航、首页、固定标签和搜索使用「仪表盘 / Dashboard」。设备和协议入口使用「打开仪表盘 / Open dashboard」「添加到仪表盘 / Add to dashboard」。
+- 顶栏使用实际板名、新建 / New、保存 / Save、另存为 / Save as、重做 / Redo、全屏 / Full screen、退出全屏 / Exit full screen，其他动作复用已有仪表盘文案。
+- 编辑时可使用数据源 / Sources、属性 / Properties、分区 / Section、筛选 / Filter、标题 / Title、高度 / Height、位置 / Position、宽度 / Width、绑定 / Bind、曲线 / Trace、添加曲线 / Add trace、数据表 / Data Grid、添加列 / Add column、XY 散点 / XY scatter、添加 Y 字段 / Add Y field、需要两个数值字段 / Two numeric fields required、频谱 / Spectrum、采样率 Hz / Sample rate Hz、样本数 / Samples、窗函数 / Window、Hann、矩形窗 / Rectangular、幅值 / Amplitude、功率谱密度 / PSD、频谱快照 / Spectrum snapshot、频谱计算中 / Computing spectrum、更新中 / Updating、请设置有效采样率/窗口 / Set sample rate/window、等待足够样本 / Waiting for samples、窗口内有缺测 / Missing in window、窗口内有断点 / Gap in window、频谱超出数值范围 / Spectrum overflow、频点 / Bin、峰值 / Peak、数值²/Hz / value²/Hz、多行数字 / Numeric rows、指南针 / Compass、3D 姿态 / 3D orientation、六轴运动 / 6-axis motion、校准六轴；相对航向会漂移 / Calibrated axes; relative yaw drifts、三轴角度或加速度 / Three angle or acceleration axes、单位例：512LSB/G / Unit example: 512LSB/G、角度单位须为度 / Use degree angle unit、北为 0° · 顺时针 / 0° north · clockwise、R/P/Y 须使用度 / Use degree R/P/Y、右手角 · Rz·Ry·Rx / Right-hand · Rz·Ry·Rx、六轴原值 · 未融合 / Six raw axes · no fusion、重力校正 · 航向相对 / Gravity corrected · relative yaw、角速度积分 · 航向相对 / Gyro integration · relative yaw、相对航向可能漂移 / Relative yaw may drift、重力倾角 · 航向未知 / Gravity tilt · yaw unknown、加速度偏离重力 / Acceleration outside gravity、需统一角度或加速度单位 / Use all angles or acceleration、N/E/S/W/NE/SE/SW/NW、ACC/GYRO、添加字段 / Add field、标签 / Label、Roll、Pitch、Yaw、AX、AY、AZ、GX、GY、GZ、独立 / Own、共享 / Shared、透明图例 / Transparent legend、在绘图中打开 / Open in Plot，以及布局数字、已选来源与实际协议字段。无绑定不展示示例值。
+- 文件与编辑操作可使用导入 / Import、导出 / Export、恢复 / Resume、添加 / Add、复制 / Duplicate、删除 / Delete。允许板名旁的未保存标记 `*`，以及添加、移除、确认、展开、折叠、调整大小和打开绘图的操作图标。
+- 数据源与组件可使用全部 / All、字段 / Field、组件 / Widget、状态灯 / Indicator、位 / Bit、反相 / Invert、单位 / Unit、差值 / Difference。允许 X、Y、分区和来源序号、共享轴组号、已选连接的显示名、协议名、接收通道、组名、字段名、单位、用户标题及实际读数。统计、观测范围、热力图、参考对比与工程只读任务沿用上文对应文案及可见范围。
+- 图表操作和绘图标签可使用仪表盘快照 / Dashboard snapshot、框选 / Box zoom、重置 / Reset、历史范围已失效 / History expired。图例、刻度、十字线和选区可显示实际曲线名、时间、数值及科学计数法。缺测使用 `—`。
+- 合轴复核用共享 Y 轴 / Share Y axis，列出要合并的字段及其原始单位。来源有效期 / Maximum age 用毫秒。模板导出复核复用板名、分区、来源、组件、字段、单位、筛选和导出操作。
+- 原始读数可用完整数值 / Full value、点击复制 / Click to copy。表格列用序号 / Seq、时间 ms / Time ms、数值 / Value。统计与状态可用当前 / Current、差值 / Delta、有效 / Valid、最近 / Last、当前缺测 / Current missing、非有限值 / Non-finite、开启 / On、关闭 / Off、未知 / Unknown、反相 / Inverted。热力图按通道 × 记录 / Channel × record 显示，缺测 / Missing 单独标识。
+- 来源反馈可使用来源失效 / Source unavailable、来源已过期 / Source stale、丢帧 / Frames lost、解析错误 / Decode error、已断开 / Disconnected，以及对应的实际数量。
+- 布局读写反馈可使用布局无效 / Invalid layout、保存冲突 / Save conflict、布局保存失败或已被其他标签修改 / Layout could not be saved or was edited in another tab。
+
 ### GH3220 本地统计与录制偏好
 
 - 通信统计 / Statistics、统计值 / Counters、本机会话 / Host session、清除统计 / Clear statistics、清零 / Reset。本标签显示的 RX/TX 字节数。 / RX/TX bytes displayed in this tab. 仅清零本标签显示的 RX/TX 字节数。 / Reset the displayed RX/TX byte counts in this tab only.

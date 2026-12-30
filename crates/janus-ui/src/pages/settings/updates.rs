@@ -923,6 +923,7 @@ fn safe_to_restart(app: &JanusApp, cx: &App) -> bool {
     !app.is_mock()
         && !app.preferences.memory_only
         && app.preferences.state.applied == app.preferences.state.draft
+        && !app.dashboard.has_unsaved()
         && !app.preferences.storage_picker_pending
         && !app.preferences.mcp_resident.busy_for_restart()
         && app.service.idle_for_restart()

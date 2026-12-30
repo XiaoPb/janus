@@ -1,0 +1,231 @@
+//! A section mask is computed once per draw, shared by every affected view.
+//! Numeric samples keep host timestamps and real gaps. Displays never own an RX cursor.
+use super::*;
+use janus_services::dashboard::Feed;
+use std::time::Instant;
+
+type Sample = (Instant, Option<f64>, bool);
+pub(super) struct Query<'a> {
+    workspace: &'a Workspace,
+    mask: Option<(&'a Rule, Option<Feed>)>,
+    traces: Vec<(&'a Line, Vec<Sample>)>,
+}
+impl<'a> Query<'a> {
+    pub fn new(w: &'a Workspace, s: &'a Section) -> Self {
+        let mask = s.rule.as_ref().map(|rule| {
+            let line = &rule.key;
+            let filtered = w
+                .hub
+                .slots
+                .get(&line.slot)
+                .and_then(|l| l.query(line, Kind::Latest))
+                .and_then(|(feed, c)| {
+                    let limit = rule.value.parse::<f64>().ok()?;
+                    Some(feed.select_rows(c.group, c.source.key(), |v| {
+                        fields::numeric(v).is_some_and(|v| match rule.op {
+                            Comparison::Eq => v == limit,
+                            Comparison::Le => v <= limit,
+                            Comparison::Ge => v >= limit,
+                        })
+                    }))
+                });
+            (rule, filtered)
+        });
+        Self {
+            workspace: w,
+            mask,
+            traces: vec![],
+        }
+    }
+    pub fn field(&self, line: &Line, kind: Kind) -> Option<(&Feed, Card)> {
+        let (feed, c) = self
+            .workspace
+            .hub
+            .slots
+            .get(&line.slot)?
+            .query(line, kind)?;
+        if let Some((rule, masked)) = &self.mask
+            && rule.key.slot == line.slot
+            && rule.key.group == line.group
+        {
+            return masked.as_ref().map(|m| (m, c));
+        }
+        Some((feed, c))
+    }
+    pub fn trace(&mut self, line: &'a Line) -> Vec<Sample> {
+        if let Some((_, cached)) = self
+            .traces
+            .iter()
+            .find(|(k, _)| k.slot == line.slot && k.group == line.group && k.field == line.field)
+        {
+            return cached.clone();
+        }
+        let points = self
+            .field(line, Kind::Trend)
+            .map(|(feed, c)| {
+                feed.points(c.group, c.source.key())
+                    .filter_map(|p| {
+                        Some((
+                            feed.host_time(p.time_ms)?,
+                            fields::numeric(p.value),
+                            p.gap_before,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.traces.push((line, points.clone()));
+        points
+    }
+    pub fn spectrum(
+        &self,
+        c: &Widget,
+        t: Tokens,
+        language: Language,
+        height: f32,
+        cx: &mut Context<JanusApp>,
+    ) -> Div {
+        let en = language == Language::English;
+        let line = &c.series[0];
+        let Some((feed, card)) = self.field(line, c.kind) else {
+            self.workspace.spectra.borrow_mut().forget(c.id);
+            return widgets::empty(t, en);
+        };
+        self.workspace.spectra.borrow_mut().view(
+            self.workspace,
+            c,
+            line,
+            feed,
+            &card,
+            t,
+            en,
+            height,
+            cx,
+        )
+    }
+
+    pub fn value(
+        &self,
+        c: &Widget,
+        line: &Line,
+        t: Tokens,
+        language: Language,
+        width: f32,
+        height: f32,
+    ) -> Div {
+        let en = language == Language::English;
+        if c.kind == Kind::Motion6 {
+            if let Some((feed, card)) = c.series.iter().find_map(|line| self.field(line, c.kind)) {
+                return self.workspace.motion.borrow_mut().view(
+                    self.workspace,
+                    c,
+                    feed,
+                    &card,
+                    t,
+                    en,
+                    width,
+                    height,
+                );
+            }
+            self.workspace.motion.borrow_mut().forget(c.id);
+            return widgets::multiview(None, c, t, en, width, height);
+        }
+        if matches!(
+            c.kind,
+            Kind::NumberRows | Kind::Compass | Kind::Orientation3
+        ) {
+            let anchor = c.series.iter().find_map(|line| self.field(line, c.kind));
+            let source = anchor.as_ref().map(|(feed, card)| (*feed, card));
+            return widgets::multiview(source, c, t, en, width, height);
+        }
+        if c.kind == Kind::Xy {
+            if c.series.len() < 2 {
+                return widgets::xy_waiting(t, en);
+            }
+            let Some((feed, card)) = c.series.iter().find_map(|line| self.field(line, c.kind))
+            else {
+                return widgets::empty(t, en);
+            };
+            return widgets::xy(feed, &card, c, t, en, height);
+        }
+        if c.kind == Kind::Table && c.series.len() > 1 {
+            // A template can contain a column that has not appeared in the
+            // current feed yet. Anchor on any known field of this exact group;
+            // the absent column still occupies a stable position in the grid.
+            let Some((feed, card)) = c.series.iter().find_map(|line| self.field(line, c.kind))
+            else {
+                return widgets::empty(t, en);
+            };
+            return widgets::grid(feed, &card, c, t, en, width);
+        }
+        let Some((feed, card)) = self.field(line, c.kind) else {
+            return widgets::empty(t, en);
+        };
+        widgets::view(feed, &card, c, line, t, en, width, height)
+    }
+}
+
+impl Workspace {
+    pub(super) fn panel_title(p: Panel, en: bool) -> &'static str {
+        if p.task {
+            word(en, "产测步骤", "Factory steps")
+        } else {
+            word(en, "参考对比", "Reference comparison")
+        }
+    }
+}
+impl JanusApp {
+    pub(super) fn capture_projection(&mut self, p: Panel, existing: Option<u32>, rev: u64) {
+        let w = &self.dashboard;
+        if w.revision != rev
+            || !w.editing
+            || w.busy
+            || w.paused
+            || p.task && !cfg!(feature = "factory-engineering")
+        {
+            return;
+        }
+        let Some(l) = w.hub.slots.get(&p.slot).filter(|l| !l.invalid) else {
+            return;
+        };
+        let Some(projection) = fields::Projection::capture(self, l.target.binding, p.task) else {
+            self.dashboard.error = Some(Problem::Unavailable);
+            return;
+        };
+        let w = &mut self.dashboard;
+        let id = if let Some(id) = existing {
+            if w.doc.get(id).and_then(|c| c.panel) != Some(p) {
+                return;
+            }
+            id
+        } else {
+            let mut doc = w.doc.clone();
+            let id = doc.insert(Widget {
+                id: 0,
+                section: w.section,
+                rect: layout::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 12,
+                    h: if p.task { 9 } else { 6 },
+                },
+                title: String::new(),
+                kind: Kind::Latest,
+                series: Vec::new(),
+                transparent: false,
+                panel: Some(p),
+                indicator: None,
+                spectrum: None,
+                number_labels: Vec::new(),
+                motion_rate_hz: String::new(),
+            });
+            if !w.commit(doc) {
+                return;
+            }
+            id
+        };
+        w.projections.insert(id, projection);
+        w.selected = Some(id);
+        w.error = None;
+    }
+}

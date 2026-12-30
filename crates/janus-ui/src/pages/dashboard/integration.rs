@@ -1,0 +1,737 @@
+use super::*;
+use gpui_kit::{
+    AppContext, Entity, MouseButton, Render, TestAppContext, VisualTestContext, point, size,
+};
+use janus_services::{AppService, ServiceMode};
+use std::{
+    io::Write,
+    net::{TcpListener, TcpStream},
+    time::{Duration, Instant},
+};
+
+struct Probe(Entity<JanusApp>);
+impl Workspace {
+    pub(crate) fn soak_attach(
+        &mut self,
+        service: &AppService,
+        b: janus_services::StreamBinding,
+        cards: Vec<Card>,
+        four_line: bool,
+        mixed_rate: Option<usize>,
+    ) {
+        self.initialized = true;
+        self.section = 1;
+        self.editing = true;
+        self.attach(service, sources::Target::read(service, b).unwrap(), None);
+        let slot = self.slot.unwrap();
+        let mut d = self.doc.clone();
+        for (i, mut card) in cards.into_iter().enumerate() {
+            if let Some(rate) = mixed_rate {
+                let (kind, first, count) = [
+                    (Kind::Table, 7, 4),
+                    (Kind::Xy, 7, 2),
+                    (Kind::Spectrum, 7, 1),
+                    (Kind::Motion6, 1, 6),
+                    (Kind::Trend, 7, 4),
+                    (Kind::NumberRows, 9, 4),
+                ][i];
+                card.kind = kind;
+                let id = d.append(1, slot, &card);
+                let widget = d.widget(id).unwrap();
+                widget.series = (first..first + count)
+                    .map(|n| Line {
+                        slot,
+                        group: Channel::Generic,
+                        field: fields::Source::Signal(format!("CH{n}")),
+                        axis: None,
+                        unit: match n {
+                            1..=3 => "512LSB/G",
+                            4..=6 => "16LSB/(deg/s)",
+                            _ => "V",
+                        }
+                        .into(),
+                    })
+                    .collect();
+                if let Some(settings) = &mut widget.spectrum {
+                    settings.rate_hz = rate.to_string();
+                    settings.hann = false;
+                    settings.samples = 128;
+                }
+                if kind == Kind::Motion6 {
+                    widget.motion_rate_hz = rate.to_string();
+                }
+                if kind == Kind::NumberRows {
+                    widget.number_labels = widget.series.iter().map(Line::label).collect();
+                }
+                continue;
+            }
+            if four_line {
+                card.kind = Kind::Trend;
+                card.source = fields::Source::Signal(format!("CH{}", 4 * i + 1));
+            }
+            let id = d.append(1, slot, &card);
+            if four_line {
+                for n in 2..=4 {
+                    card.source = fields::Source::Signal(format!("CH{}", 4 * i + n));
+                    d.widget(id).unwrap().series.push(Line::new(slot, &card));
+                }
+                assert_eq!(d.get(id).unwrap().series.len(), 4);
+            }
+        }
+        assert!(self.commit(d));
+        self.finish_edit();
+    }
+    pub(crate) fn soak_feed(&self, lane: usize) -> &janus_services::dashboard::Feed {
+        self.hub.slots[&(lane as u32 + 1)].shown().unwrap()
+    }
+    pub(crate) fn soak_binding(&self, lane: usize) -> janus_services::StreamBinding {
+        self.hub.slots[&(lane as u32 + 1)].target.binding
+    }
+    // Inspect the normal render caches. A valid feed alone would not prove
+    // that the estimator ran or a background transform ever completed.
+    pub(crate) fn soak_mixed_marks(&self, lane: usize, seq: usize, rate: usize) -> usize {
+        let base = 6 * lane as u32;
+        let (motion, angles) = self
+            .motion
+            .borrow()
+            .test_angles(base + 4)
+            .expect("six-axis estimate");
+        assert_eq!(motion as usize, seq);
+        assert!(angles.iter().all(|x| x.is_finite()));
+        let Some((mark, peak)) = self.spectra.borrow().test_snapshot(base + 3) else {
+            return 0;
+        };
+        let (hz, amp) = peak.expect("mixed workload tone");
+        assert!((hz - rate as f64 / (16 >> lane) as f64).abs() < 1e-6);
+        assert!((amp - (3 + lane) as f64).abs() < 1e-5);
+        assert!(mark as usize <= seq);
+        mark as usize
+    }
+    pub(crate) fn verify_mixed_fields(&self) {
+        let query = query::Query::new(self, &self.doc.sections[0]);
+        assert_eq!(self.doc.widgets.len(), 12);
+        for widget in &self.doc.widgets {
+            for line in &widget.series {
+                let (feed, card) = query.field(line, widget.kind).expect("bound mixed field");
+                let latest = feed.points(card.group, card.source.key()).last().unwrap();
+                assert_eq!(latest.seq, feed.watermark().0);
+                assert!(fields::numeric(latest.value).is_some());
+            }
+        }
+    }
+}
+impl Render for Probe {
+    fn render(&mut self, win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0.update(cx, |a, cx| {
+            render(
+                a,
+                win,
+                if a.language == Language::English {
+                    Tokens::DARK
+                } else {
+                    Tokens::LIGHT
+                },
+                cx,
+            )
+        })
+    }
+}
+fn draw(v: &mut VisualTestContext) {
+    v.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+    });
+}
+fn write(peer: &mut TcpStream, n: f32) {
+    for value in [n, n * 2., n * 3., n * 4., f32::INFINITY] {
+        peer.write_all(&value.to_le_bytes()).unwrap()
+    }
+}
+fn receive(a: &mut JanusApp, count: u64) {
+    let start = Instant::now();
+    loop {
+        a.service.pump();
+        a.dashboard.refresh_sources(&a.service);
+        if a.dashboard
+            .hub
+            .slots
+            .values()
+            .all(|s| !s.invalid && s.feed.watermark().0 >= count)
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(4), "loopback timeout");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+fn setup(a: &mut JanusApp) -> Vec<TcpStream> {
+    a.service = AppService::new();
+    a.goto(crate::Route::Dashboard);
+    a.dashboard.editing = true;
+    a.dashboard.section = 1;
+    a.dashboard.initialized = true;
+    let mut peers = vec![];
+    for sign in [1., -1.] {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let id = a.service.connect_tcp(server.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = server.accept().unwrap();
+        peer.set_nodelay(true).unwrap();
+        let binding = a
+            .service
+            .bind_protocol(a.service.stream_binding(id).unwrap(), "justfloat", 1, None)
+            .unwrap();
+        let target = sources::Target::read(&a.service, binding).unwrap();
+        a.dashboard.attach(&a.service, target, None);
+        peer.write_all(&f32::INFINITY.to_le_bytes()).unwrap();
+        write(&mut peer, sign);
+        write(&mut peer, sign * 2.);
+        peers.push(peer);
+    }
+    receive(a, 2);
+    let w = &mut a.dashboard;
+    assert_eq!(w.hub.slots.len(), 2);
+    for (i, (slot, col)) in [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let live = &w.hub.slots[&slot];
+        let card = live.catalog[col].clone();
+        let target = live.target.clone();
+        w.add_field(slot, &target, &card, i != 0);
+        if i == 0 {
+            let mut d = w.doc.clone();
+            let c = &mut d.widgets[0];
+            c.kind = Kind::Trend;
+            c.rect.w = 12;
+            c.rect.h = 9;
+            assert!(w.commit(d))
+        }
+    }
+    assert_eq!(w.doc.widgets[0].series.len(), 4);
+    w.undo.clear();
+    w.slot = Some(1);
+    peers
+}
+#[gpui_kit::test]
+fn section_filter_preserves_gaps_and_reconnect_requires_explicit_target(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (app, v) = cx.add_window_view(|win, cx| {
+        JanusApp::new(
+            win,
+            cx,
+            AppService::with_mode(ServiceMode::Mock),
+            crate::pages::settings::Preferences::fixture(),
+        )
+    });
+    v.update(|_, cx| {
+        app.update(cx, |a, _| {
+            let mut peers = setup(a);
+            write(&mut peers[0], 1.);
+            write(&mut peers[1], -3.);
+            receive(a, 3);
+            let w = &mut a.dashboard;
+            let signal = |slot| Line {
+                slot,
+                group: Channel::Generic,
+                field: fields::Source::Signal("CH1".into()),
+                axis: None,
+                unit: String::new(),
+            };
+            let (first, second) = (signal(1), signal(2));
+            let mut section = w.doc.sections[0].clone();
+            section.rule = Some(Rule {
+                key: first.clone(),
+                op: Comparison::Eq,
+                value: "1".into(),
+            });
+            let mut q = query::Query::new(w, &section);
+            let masked = q.trace(&first);
+            assert_eq!(masked.len(), 2);
+            assert_eq!(masked[1].1, Some(1.));
+            assert!(masked[1].2);
+            assert_eq!(
+                q.trace(&second).iter().map(|p| p.1).collect::<Vec<_>>(),
+                [Some(-1.), Some(-2.), Some(-3.)]
+            );
+            let original = query::Query::new(w, &w.doc.sections[0]).trace(&first);
+            assert_eq!(original.len(), 3);
+            assert_eq!(original[1].1, Some(2.));
+            let old = w.hub.slots[&1].target.clone();
+            let other = w.hub.slots[&2].target.clone();
+            a.service.disconnect(old.binding.device_id).unwrap();
+            w.refresh_sources(&a.service);
+            let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let id = a.service.connect_tcp(server.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = server.accept().unwrap();
+            let binding = a
+                .service
+                .bind_protocol(a.service.stream_binding(id).unwrap(), "justfloat", 1, None)
+                .unwrap();
+            let next = sources::Target::read(&a.service, binding).unwrap();
+            assert_ne!(next, old);
+            peer.write_all(&f32::INFINITY.to_le_bytes()).unwrap();
+            write(&mut peer, 19.);
+            w.refresh_sources(&a.service);
+            assert!(w.hub.slots[&1].shown().is_none());
+            w.attach(&a.service, other.clone(), Some(1));
+            w.attach(&a.service, old, Some(1));
+            assert!(w.hub.slots[&1].shown().is_none());
+            w.attach(&a.service, next.clone(), Some(1));
+            receive(a, 1);
+            let w = &a.dashboard;
+            assert_eq!(w.hub.slots[&1].target, next);
+            assert_eq!(w.hub.slots[&2].target, other);
+            let mut q = query::Query::new(w, &w.doc.sections[0]);
+            let current = q.trace(&first);
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].1, Some(19.));
+            assert_eq!(q.trace(&second).len(), 3);
+        })
+    });
+}
+#[gpui_kit::test]
+fn online_board_pause_rebind_projection_and_pointer_ownership(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, v) = cx.add_window_view(|win, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                win,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let owner = v.update(|_, cx| probe.read(cx).0.clone());
+    let mut peers = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let p = setup(a);
+            cx.notify();
+            p
+        })
+    });
+    let snapshot = |v: &mut VisualTestContext| {
+        v.update(|_, cx| {
+            let w = &owner.read(cx).dashboard;
+            (w.doc.clone(), w.undo.len())
+        })
+    };
+    let initial = snapshot(v);
+    let resize = |v: &mut VisualTestContext, width| {
+        v.simulate_resize(size(px(width), px(950.)));
+        draw(v);
+        draw(v)
+    };
+    resize(v, 1550.);
+    for width in [1450., 760., 1450.] {
+        v.update(|_, cx| {
+            owner.update(cx, |a, cx| {
+                a.dashboard.left = true;
+                a.dashboard.right = true;
+                a.language = Language::English;
+                cx.notify()
+            })
+        });
+        resize(v, width);
+        assert_eq!(snapshot(v), initial);
+    }
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            a.dashboard.finish_edit();
+            a.dashboard.editing = true;
+            a.language = Language::SimplifiedChinese;
+            cx.notify()
+        })
+    });
+    resize(v, 1550.);
+    assert_eq!(snapshot(v), initial);
+    let drag = |v: &mut VisualTestContext, name: &'static str, x: f32, y: f32| {
+        let from = v
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .center();
+        let to = point(from.x + px(x), from.y + px(y));
+        let before = snapshot(v);
+        v.simulate_mouse_move(from, None, Default::default());
+        v.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        v.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        draw(v);
+        assert_eq!(snapshot(v), before);
+        v.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        draw(v);
+    };
+    drag(v, "board-plot-1", 45., 0.);
+    assert_eq!(snapshot(v), initial);
+    drag(v, "board-move-1", 110., 40.);
+    assert_eq!(snapshot(v).1, 1);
+    drag(v, "board-size-1", 90., 40.);
+    assert_eq!(snapshot(v).1, 2);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let w = &mut a.dashboard;
+            w.history(false);
+            w.history(false);
+            assert_eq!(w.doc, initial.0);
+            w.paused = true;
+            w.hub.pause(true);
+            for (peer, n) in peers.iter_mut().zip([7., -7.]) {
+                write(peer, n)
+            }
+            receive(a, 3);
+            let w = &mut a.dashboard;
+            for (&id, s) in &w.hub.slots {
+                assert_eq!(s.shown().unwrap().watermark().0, 2);
+                assert_eq!(
+                    s.feed.rows().last().unwrap().fields[0].1,
+                    if id == 1 { 7. } else { -7. }
+                );
+            }
+            w.paused = false;
+            w.hub.pause(false);
+            assert_eq!(w.hub.slots[&1].shown().unwrap().watermark().0, 3);
+            let old = w.hub.slots[&1].target.clone();
+            a.service.disconnect(old.binding.device_id).unwrap();
+            w.refresh_sources(&a.service);
+            assert!(w.hub.slots[&1].shown().is_none());
+            assert!(w.hub.slots[&2].shown().is_some());
+            assert!(sources::Target::read(&a.service, old.binding).is_none());
+            cx.notify()
+        })
+    });
+    draw(v);
+}
+
+#[gpui_kit::test]
+fn same_record_grid_columns_pause_and_missing_value(cx: &mut TestAppContext) {
+    use janus_services::dashboard::{Field, Group, Value};
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, v) = cx.add_window_view(|win, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                win,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let owner = v.update(|_, cx| probe.read(cx).0.clone());
+    let mut peers = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let peers = setup(a);
+            let w = &mut a.dashboard;
+            let connect = |w: &Workspace, slot: u32, col: usize| {
+                let live = &w.hub.slots[&slot];
+                (live.target.clone(), live.catalog[col].clone())
+            };
+            let (target, _) = connect(w, 1, 0);
+            // The catalog uses its default kinds. Create through the normal Add
+            // path, then switch kind exactly as the property selector does.
+            let (_, original) = connect(w, 1, 0);
+            w.add_field(1, &target, &original, false);
+            let id = w.selected.unwrap();
+            let mut board = w.doc.clone();
+            board.widget(id).unwrap().kind = Kind::Table;
+            assert!(w.commit(board));
+            let (target, second) = connect(w, 1, 1);
+            w.add_field(1, &target, &second, true);
+            let (other, other_card) = connect(w, 2, 2);
+            w.add_field(2, &other, &other_card, true);
+            w.add_field(1, &target, &second, true);
+            assert_eq!(w.doc.get(id).unwrap().series.len(), 2);
+            assert_eq!(w.doc.get(id).unwrap().series[0].slot, 1);
+            assert_eq!(w.doc.get(id).unwrap().series[1].slot, 1);
+            assert!(w.doc.valid());
+            let (target, first) = connect(w, 1, 0);
+            w.add_field(1, &target, &first, false);
+            let xy = w.selected.unwrap();
+            let mut board = w.doc.clone();
+            board.widget(xy).unwrap().kind = Kind::Xy;
+            let section = w.section;
+            let rect = board.get(xy).unwrap().rect;
+            assert!(board.arrange(xy, section, layout::Rect { h: 9, ..rect }));
+            assert!(w.commit(board));
+            w.add_field(1, &target, &second, true);
+            w.add_field(2, &other, &other_card, true);
+            assert_eq!(w.doc.get(xy).unwrap().series.len(), 2);
+            assert!(w.doc.valid());
+            cx.notify();
+            peers
+        })
+    });
+    // A legal short frame contains CH1 only: CH2 may not inherit its previous
+    // sample, nor borrow any similarly timed observation from the other slot.
+    peers[0].write_all(&7f32.to_le_bytes()).unwrap();
+    peers[0].write_all(&f32::INFINITY.to_le_bytes()).unwrap();
+    write(&mut peers[1], -7.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 3);
+            let w = &a.dashboard;
+            let fields = [Field::Signal("CH1"), Field::Signal("CH2")];
+            let samples =
+                w.hub.slots[&1]
+                    .shown()
+                    .unwrap()
+                    .recent_samples(Group::Generic, &fields, 12);
+            assert_eq!(samples.len(), 3);
+            assert_eq!(
+                samples[1].values,
+                [Some(Value::Number(2.)), Some(Value::Number(4.))]
+            );
+            assert_eq!(samples[2].values, [Some(Value::Number(7.)), None]);
+            a.dashboard.paused = true;
+            a.dashboard.hub.pause(true);
+            cx.notify();
+        })
+    });
+    write(&mut peers[0], 8.);
+    write(&mut peers[1], -8.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 4);
+            let fields = [Field::Signal("CH1"), Field::Signal("CH2")];
+            let rows = a.dashboard.hub.slots[&1].shown().unwrap().recent_samples(
+                Group::Generic,
+                &fields,
+                12,
+            );
+            assert_eq!(rows.last().unwrap().values, [Some(Value::Number(7.)), None]);
+            cx.notify();
+        })
+    });
+    draw(v);
+    v.simulate_resize(size(px(760.), px(720.)));
+    draw(v);
+}
+
+#[gpui_kit::test]
+fn background_spectrum_uses_explicit_rate_and_frozen_exact_source(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, v) = cx.add_window_view(|win, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                win,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let owner = v.update(|_, cx| probe.read(cx).0.clone());
+    let (mut peers, id) = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let peers = setup(a);
+            let w = &mut a.dashboard;
+            let live = &w.hub.slots[&1];
+            let target = live.target.clone();
+            let card = live
+                .catalog
+                .iter()
+                .find(|c| matches!(&c.source, fields::Source::Signal(s) if s=="CH1"))
+                .unwrap()
+                .clone();
+            w.add_field(1, &target, &card, false);
+            let id = w.selected.unwrap();
+            let mut d = w.doc.clone();
+            let card = d.widget(id).unwrap();
+            card.kind = Kind::Spectrum;
+            card.spectrum = Some(widgets::SpectrumSettings {
+                rate_hz: "32".into(),
+                samples: 16,
+                hann: true,
+                density: false,
+            });
+            let rect = d.get(id).unwrap().rect;
+            assert!(d.arrange(id, w.section, layout::Rect { h: 9, ..rect }));
+            assert!(w.commit(d));
+            // Keep this spectrum visible in the viewport and exercise the normal renderer.
+            let mut d = w.doc.clone();
+            d.widgets.retain(|c| c.id == id);
+            assert!(d.arrange(
+                id,
+                w.section,
+                layout::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 24,
+                    h: 9
+                }
+            ));
+            assert!(w.commit(d));
+            w.finish_edit();
+            cx.notify();
+            (peers, id)
+        })
+    });
+    for i in 0..16 {
+        let x = 3. * (std::f64::consts::TAU * 2. * i as f64 / 16.).sin() as f32;
+        write(&mut peers[0], x);
+        write(&mut peers[1], 999.);
+    }
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 18);
+            cx.notify();
+        })
+    });
+    draw(v);
+    v.run_until_parked();
+    draw(v);
+    let snapshot = |v: &mut VisualTestContext| {
+        v.update(|_, cx| owner.read(cx).dashboard.spectra.borrow().test_snapshot(id))
+    };
+    let start = Instant::now();
+    let (seq, peak) = loop {
+        if let Some((seq, Some(peak))) = snapshot(v) {
+            break (seq, Some(peak));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "background spectrum completed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        v.executor().advance_clock(Duration::from_millis(20));
+        v.run_until_parked();
+        draw(v);
+    };
+    let (hz, amp) = peak.expect("nonconstant tone peak");
+    assert!((hz - 4.).abs() < 1e-9);
+    assert!((amp - 3.).abs() < 1e-5);
+    v.update(|_, cx| {
+        owner.update(cx, |a, _| {
+            a.dashboard.paused = true;
+            a.dashboard.hub.pause(true);
+        })
+    });
+    write(&mut peers[0], 77.);
+    write(&mut peers[1], 88.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 19);
+            cx.notify();
+        })
+    });
+    draw(v);
+    v.run_until_parked();
+    assert_eq!(snapshot(v), Some((seq, Some((hz, amp)))));
+}
+
+#[gpui_kit::test]
+fn six_axis_motion_uses_nominal_interval_and_pause_gap_reset(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, v) = cx.add_window_view(|win, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                win,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let owner = v.update(|_, cx| probe.read(cx).0.clone());
+    let mut peers = v.update(|_, cx| owner.update(cx, |a, _| setup(a)));
+    let send = |peer: &mut TcpStream, values: &[f32]| {
+        for n in values.iter().copied().chain([f32::INFINITY]) {
+            peer.write_all(&n.to_le_bytes()).unwrap();
+        }
+    };
+    for _ in 0..26 {
+        send(&mut peers[0], &[0., 0., 512., 0., 0., 1440.]);
+        write(&mut peers[1], 999.);
+    }
+    let id = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 28);
+            let w = &mut a.dashboard;
+            let l = &w.hub.slots[&1];
+            let target = l.target.clone();
+            let first = l
+                .catalog
+                .iter()
+                .find(|c| matches!(&c.source,fields::Source::Signal(s) if s=="CH1"))
+                .unwrap()
+                .clone();
+            w.add_field(1, &target, &first, false);
+            let id = w.selected.unwrap();
+            let mut d = w.doc.clone();
+            let c = d.widget(id).unwrap();
+            c.kind = Kind::Motion6;
+            c.motion_rate_hz = "25".into();
+            c.series = (1..=6)
+                .map(|i| Line {
+                    slot: 1,
+                    group: Channel::Generic,
+                    field: fields::Source::Signal(format!("CH{i}")),
+                    axis: None,
+                    unit: if i <= 3 { "512LSB/G" } else { "16LSB/(deg/s)" }.into(),
+                })
+                .collect();
+            d.widgets.retain(|c| c.id == id);
+            assert!(d.arrange(
+                id,
+                w.section,
+                layout::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 24,
+                    h: 12
+                }
+            ));
+            assert!(w.commit(d));
+            w.finish_edit();
+            cx.notify();
+            id
+        })
+    });
+    draw(v);
+    let snapshot = |v: &mut VisualTestContext| {
+        v.update(|_, cx| owner.read(cx).dashboard.motion.borrow().test_angles(id))
+    };
+    let (seq, rpy) = snapshot(v).expect("valid calibrated six-axis estimate");
+    assert!(rpy[0].abs() < 1e-6 && rpy[1].abs() < 1e-6);
+    assert!((rpy[2] - 90.).abs() < 1e-5);
+    v.update(|_, cx| {
+        owner.update(cx, |a, _| {
+            a.dashboard.paused = true;
+            a.dashboard.hub.pause(true);
+        })
+    });
+    send(&mut peers[0], &[0., 0., 512., 0., 0., 2880.]);
+    write(&mut peers[1], 1000.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 29);
+            cx.notify();
+        })
+    });
+    draw(v);
+    assert_eq!(snapshot(v), Some((seq, rpy)));
+    v.update(|_, cx| {
+        owner.update(cx, |a, _| {
+            a.dashboard.paused = false;
+            a.dashboard.hub.pause(false);
+        })
+    });
+    send(&mut peers[0], &[0., 0., 512., 0., 0.]); // latest original record misses GZ
+    write(&mut peers[1], 1001.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 30);
+            cx.notify();
+        })
+    });
+    draw(v);
+    assert!(snapshot(v).is_none());
+    send(&mut peers[0], &[0., 0., 512., 0., 0., 1440.]);
+    write(&mut peers[1], 1002.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 31);
+            cx.notify();
+        })
+    });
+    draw(v);
+    assert!(snapshot(v).unwrap().1[2].abs() < 1e-6); // no fabricated yaw across gap
+}

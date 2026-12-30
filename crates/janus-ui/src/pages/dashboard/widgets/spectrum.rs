@@ -1,0 +1,540 @@
+//! FFT card presentation. The analysis cache/job owner must provide a checked
+//! snapshot and explicit nominal sample rate; do not compute per GPUI paint.
+use super::*;
+use gpui_kit::{
+    AppContext, Bounds, Pixels, canvas, component::tooltip::Tooltip, fill, point, size,
+};
+use std::{cell::Cell, rc::Rc};
+
+#[path = "spectrum_math.rs"]
+pub(super) mod math;
+use math::{Bin, Error, Mode, Spectrum};
+
+// The portable board stores explicit user input, never a guessed host receive
+// rate. 128 is the current bounded display window (Feed::recent_samples).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    pub rate_hz: String,
+    pub samples: u16,
+    pub hann: bool,
+    pub density: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            rate_hz: String::new(),
+            samples: 128,
+            hann: true,
+            density: false,
+        }
+    }
+}
+impl Settings {
+    pub fn rate(&self) -> Option<f64> {
+        self.rate_hz
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0. && *n / f64::from(self.samples) > 0.)
+    }
+    pub fn valid(&self) -> bool {
+        [16, 32, 64, 128].contains(&self.samples)
+            && self.rate_hz.len() <= 32
+            && (self.rate_hz.is_empty() || self.rate().is_some())
+    }
+    pub fn window(&self) -> math::Window {
+        if self.hann {
+            math::Window::Hann
+        } else {
+            math::Window::Rectangular
+        }
+    }
+    pub fn mode(&self) -> Mode {
+        if self.density {
+            Mode::PowerDensity
+        } else {
+            Mode::Amplitude
+        }
+    }
+}
+#[test]
+fn rate_settings_are_explicit_and_bounded() {
+    let mut s = Settings::default();
+    assert!(s.valid());
+    assert!(s.rate().is_none());
+    s.rate_hz = "25".into();
+    assert_eq!(s.rate(), Some(25.));
+    for bad in ["0", "-1", "nan", "inf", "nonnumeric"] {
+        s.rate_hz = bad.into();
+        assert!(!s.valid());
+    }
+    s.rate_hz = "25".into();
+    s.samples = 256;
+    assert!(!s.valid());
+}
+// All analysis work uses owned numeric data and runs off the UI thread. The
+// card's cache is bounded by the board's 64-widget limit and keyed by exact
+// board revision, stream identity, group, field and settings.
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+type Watermark = (u64, u64, u64);
+type Answer = Arc<Result<Spectrum, Error>>;
+const CADENCE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Identity {
+    owner: uuid::Uuid,
+    revision: u64,
+    target: sources::Target,
+    group: janus_services::dashboard::Group,
+    error_epoch: (u64, u64),
+    line: Line,
+    settings: Settings,
+}
+struct Completed {
+    mark: Watermark,
+    seq: Option<u64>,
+    result: Answer,
+}
+struct Entry {
+    identity: Identity,
+    next: Instant,
+    pending: Option<Watermark>,
+    wake: bool,
+    result: Option<Completed>,
+}
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    entries: HashMap<u32, Entry>,
+    redraw: bool,
+}
+impl Cache {
+    // Several workers and their timers can finish together. Wake the existing
+    // UI event loop once and let it present the whole board at its deadline.
+    fn request_redraw(&mut self, wake: &flume::Sender<()>) {
+        if !std::mem::replace(&mut self.redraw, true) {
+            let _ = wake.try_send(());
+        }
+    }
+    pub(crate) fn redraw_pending(&self) -> bool {
+        self.redraw
+    }
+    pub(crate) fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.redraw)
+    }
+    #[cfg(test)]
+    pub fn test_snapshot(&self, id: u32) -> Option<(u64, Option<(f64, f64)>)> {
+        let r = self.entries.get(&id)?.result.as_ref()?;
+        Some((
+            r.seq?,
+            r.result
+                .as_ref()
+                .as_ref()
+                .ok()?
+                .peak
+                .map(|p| (p.hz, p.value)),
+        ))
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.redraw = false;
+    }
+    pub fn forget(&mut self, id: u32) {
+        self.entries.remove(&id);
+    }
+    fn complete(
+        &mut self,
+        id: u32,
+        identity: &Identity,
+        mark: Watermark,
+        seq: Option<u64>,
+        result: Result<Spectrum, Error>,
+    ) -> bool {
+        let Some(e) = self
+            .entries
+            .get_mut(&id)
+            .filter(|e| &e.identity == identity && e.pending == Some(mark))
+        else {
+            return false;
+        };
+        e.pending = None;
+        e.result = Some(Completed {
+            mark,
+            seq,
+            result: Arc::new(result),
+        });
+        true
+    }
+    pub fn view(
+        &mut self,
+        w: &Workspace,
+        widget: &Widget,
+        line: &Line,
+        feed: &Feed,
+        card: &Card,
+        t: Tokens,
+        en: bool,
+        height: f32,
+        cx: &mut Context<JanusApp>,
+    ) -> Div {
+        let id = widget.id;
+        let settings = widget.spectrum.clone().unwrap_or_default();
+        let Some(rate) = settings.rate().filter(|_| settings.valid()) else {
+            self.forget(id);
+            return render(
+                Err(Error::InvalidConfig),
+                settings.mode(),
+                &line.unit,
+                t,
+                en,
+                height,
+            );
+        };
+        let Some(live) = w.hub.slots.get(&line.slot) else {
+            self.forget(id);
+            return empty(t, en);
+        };
+        if !current(feed, card) {
+            self.forget(id);
+            return empty(t, en);
+        }
+        let mark = feed.watermark();
+        let identity = Identity {
+            owner: w.doc.board_id,
+            revision: w.revision,
+            target: live.target.clone(),
+            group: card.group,
+            error_epoch: (mark.1, mark.2),
+            line: line.clone(),
+            settings: settings.clone(),
+        };
+        let now = Instant::now();
+        // A removed/rebound card will never receive the previous job result.
+        // A newly mounted id may have the same board id but not the revision.
+        let e = self.entries.entry(id).or_insert_with(|| Entry {
+            identity: identity.clone(),
+            next: now,
+            pending: None,
+            wake: false,
+            result: None,
+        });
+        if e.identity != identity {
+            *e = Entry {
+                identity: identity.clone(),
+                next: now,
+                pending: None,
+                wake: false,
+                result: None,
+            };
+        }
+        if e.pending.is_none() && !e.result.as_ref().is_some_and(|r| r.mark == mark) {
+            if now >= e.next {
+                let n = usize::from(settings.samples);
+                let rows = feed.recent_samples(card.group, &[card.source.key()], n);
+                let seq = rows.last().map(|r| r.seq);
+                let samples = rows
+                    .iter()
+                    .map(|r| math::Sample {
+                        value: fields::numeric(r.values[0]),
+                        gap_before: r.gap_before,
+                    })
+                    .collect::<Vec<_>>();
+                let mode = settings.mode();
+                let window = settings.window();
+                e.next = now + CADENCE;
+                e.pending = Some(mark);
+                let key = identity.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(
+                            async move { math::compute(&samples, n, rate, window, mode) },
+                        )
+                        .await;
+                    let _ = this.update(cx, |app, _| {
+                        let cache = app.dashboard.spectra.get_mut();
+                        if cache.complete(id, &key, mark, seq, result)
+                            && app.route == crate::Route::Dashboard
+                        {
+                            cache.request_redraw(&app.event_continue);
+                        }
+                    });
+                })
+                .detach();
+            } else if !e.wake {
+                // If a stream stops during throttling, the final unread
+                // watermark still gets processed; only one timer per card.
+                e.wake = true;
+                let delay = e.next.saturating_duration_since(now);
+                let key = identity.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = this.update(cx, |app, _| {
+                        let cache = app.dashboard.spectra.get_mut();
+                        if let Some(e) = cache.entries.get_mut(&id).filter(|e| e.identity == key) {
+                            e.wake = false;
+                            if e.pending.is_none() && app.route == crate::Route::Dashboard {
+                                cache.request_redraw(&app.event_continue);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        let Some(last) = e.result.as_ref() else {
+            return stack()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(hint(word(en, "频谱计算中", "Computing spectrum"), t));
+        };
+        // Keep the explicit sequence marker even when a newer request is
+        // processing. Never imply a previous snapshot contains new frames.
+        let label = match last.seq {
+            Some(n) => format!("{} #{n}", word(en, "频谱快照", "Spectrum snapshot")),
+            None => word(en, "频谱快照", "Spectrum snapshot").to_owned(),
+        };
+        let status = if last.mark != mark {
+            format!("{label} · {}", word(en, "更新中", "Updating"))
+        } else {
+            label
+        };
+        let result = last.result.as_ref().as_ref().map_err(|e| *e);
+        stack()
+            .w_full()
+            .gap(px(space::XS))
+            .child(
+                hint(status, t)
+                    .h(px(LABEL_H))
+                    .line_height(px(LABEL_H))
+                    .flex_none()
+                    .truncate(),
+            )
+            .child(render(
+                result,
+                settings.mode(),
+                &line.unit,
+                t,
+                en,
+                (height - LABEL_H - space::XS).max(0.),
+            ))
+    }
+}
+// The snapshot, scale, X labels and peak must all use the same line budget.
+const LABEL_H: f32 = 20.;
+const MIN_PLOT_H: f32 = 64.;
+
+fn plot_height(height: f32) -> f32 {
+    (height - 3. * LABEL_H - 3. * space::XS).max(MIN_PLOT_H)
+}
+
+#[test]
+fn concurrent_transforms_share_one_wake_and_publish_even_without_more_rx() {
+    let (tx, rx) = flume::bounded(1);
+    let mut w = Workspace::default();
+    let service = janus_services::AppService::with_mode(janus_services::ServiceMode::Mock);
+    let now = Instant::now();
+    w.spectra.get_mut().request_redraw(&tx);
+    rx.try_recv().unwrap();
+    w.spectra.get_mut().request_redraw(&tx);
+    assert!(rx.is_empty());
+    assert!(w.present(&service, now, false));
+    assert!(!w.present(&service, now, false));
+    let step = crate::event_budget::SAMPLE_REFRESH_INTERVAL;
+    w.spectra.get_mut().request_redraw(&tx);
+    rx.try_recv().unwrap();
+    assert!(!w.present(&service, now + step / 2, false));
+    assert_eq!(w.deadline(), Some(now + step));
+    assert!(w.present(&service, now + step, false));
+    assert!(w.deadline().is_none());
+    assert!(!w.present(&service, now + step * 2, false));
+}
+
+#[test]
+fn spectrum_card_reserves_axis_and_status_rows() {
+    assert_eq!(plot_height(0.), MIN_PLOT_H);
+    for rows in 6..=12 {
+        let (_, body) = content_size(
+            440.,
+            rows as f32 * crate::pages::dashboard::layout::STEP - space::SM,
+        );
+        let line = LABEL_H + space::XS;
+        let graph = plot_height(body - line);
+        assert!(graph >= MIN_PLOT_H && graph + 4. * line <= body);
+    }
+}
+
+pub(super) fn render(
+    result: Result<&Spectrum, Error>,
+    mode: Mode,
+    unit: &str,
+    t: Tokens,
+    en: bool,
+    height: f32,
+) -> Div {
+    let spectrum = match result {
+        Ok(s) => s,
+        Err(e) => {
+            let message = match e {
+                Error::InvalidConfig => word(en, "请设置有效采样率/窗口", "Set sample rate/window"),
+                Error::Insufficient => word(en, "等待足够样本", "Waiting for samples"),
+                Error::Missing => word(en, "窗口内有缺测", "Missing in window"),
+                Error::Gap => word(en, "窗口内有断点", "Gap in window"),
+                Error::Overflow => word(en, "频谱超出数值范围", "Spectrum overflow"),
+            };
+            return stack()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::typography::FONT_SIZE_2XL))
+                        .text_color(rgb(t.ink_muted))
+                        .child("—"),
+                )
+                .child(hint(message, t));
+        }
+    };
+    // Immutable analysis snapshot: all plotted points and their hover values
+    // originate in the same calculation, no interpolation or fabricated bins.
+    let bins: Rc<[Bin]> = Rc::from(spectrum.bins.clone());
+    let max = bins.iter().map(|b| b.value).fold(0., f64::max);
+    let top = if max > 0. { max } else { 1. };
+    let plot_height = plot_height(height);
+    let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+    let pre = bounds.clone();
+    let hover_bounds = bounds.clone();
+    let paint_bins = bins.clone();
+    let hover_bins = bins;
+    let suffix = match mode {
+        Mode::Amplitude => unit.to_owned(),
+        Mode::PowerDensity if unit.is_empty() => word(en, "数值²/Hz", "value²/Hz").to_string(),
+        Mode::PowerDensity => format!("{unit}²/Hz"),
+    };
+    let hover_unit = suffix.clone();
+    let graph = canvas(
+        move |b, _, _| pre.set(Some(b)),
+        move |b, _, win, _| {
+            if paint_bins.is_empty() || b.size.width <= px(0.) || b.size.height <= px(0.) {
+                return;
+            }
+            // Four horizontal level marks and the baseline remain readable in
+            // all materials. Bars use the theme accent; no PASS/FAIL semantics.
+            for level in 0..=4 {
+                let y = b.origin.y + (b.size.height - px(space::HAIRLINE)) * (level as f32 / 4.);
+                win.paint_quad(fill(
+                    Bounds {
+                        origin: point(b.origin.x, y),
+                        size: size(b.size.width, px(space::HAIRLINE)),
+                    },
+                    rgb(t.line),
+                ));
+            }
+            let dx = b.size.width / paint_bins.len() as f32;
+            for (i, f) in paint_bins.iter().enumerate() {
+                let h = b.size.height * (f.value / top).clamp(0., 1.) as f32;
+                // A zero bin is zero, not an unlabelled one-pixel magnitude.
+                if h <= px(0.) {
+                    continue;
+                }
+                win.paint_quad(fill(
+                    Bounds {
+                        origin: point(b.origin.x + dx * i as f32, b.origin.y + b.size.height - h),
+                        size: size((dx - px(0.5)).max(px(0.1)).min(dx), h),
+                    },
+                    rgb(t.accent),
+                ));
+            }
+        },
+    )
+    .w_full()
+    .h(px(plot_height))
+    .flex_none();
+    let tooltip = move |win: &mut Window, cx: &mut gpui_kit::App| {
+        let text = hover_bounds
+            .get()
+            .and_then(|b| {
+                let cursor = win.mouse_position();
+                if !b.contains(&cursor) || b.size.width <= px(0.) {
+                    return None;
+                }
+                let fraction = f32::from(cursor.x - b.origin.x) / f32::from(b.size.width);
+                let k = ((fraction * hover_bins.len() as f32).floor() as usize)
+                    .min(hover_bins.len().saturating_sub(1));
+                let bin = hover_bins.get(k)?;
+                Some(format!(
+                    "{} · {} Hz · {} {}",
+                    word(en, "频点", "Bin"),
+                    bin.hz,
+                    bin.value,
+                    hover_unit
+                ))
+            })
+            .unwrap_or_else(|| word(en, "频谱", "Spectrum").to_owned());
+        Tooltip::new(text).build(win, cx)
+    };
+    let mode_label = match mode {
+        Mode::Amplitude => word(en, "幅值", "Amplitude"),
+        Mode::PowerDensity => word(en, "功率谱密度", "PSD"),
+    };
+    let peak = spectrum.peak.map_or_else(
+        || word(en, "峰值 —", "Peak —").to_owned(),
+        |p| {
+            format!(
+                "{} {} Hz · {} {}",
+                word(en, "峰值", "Peak"),
+                format::compact(p.hz),
+                format::compact(p.value),
+                suffix
+            )
+        },
+    );
+    stack()
+        .w_full()
+        .gap(px(space::XS))
+        .line_height(px(LABEL_H))
+        .child(
+            row()
+                .h(px(LABEL_H))
+                .flex_none()
+                .gap(px(space::SM))
+                .justify_between()
+                .child(
+                    hint(
+                        format!(
+                            "{} · N={} · Fs={} Hz",
+                            mode_label,
+                            spectrum.samples,
+                            format::compact(spectrum.rate_hz)
+                        ),
+                        t,
+                    )
+                    .truncate(),
+                )
+                .child(hint(format!("{} {}", format::compact(max), suffix), t).truncate()),
+        )
+        .child(
+            div()
+                .id("dashboard-spectrum-plot")
+                .w_full()
+                .child(graph)
+                .tooltip(tooltip),
+        )
+        .child(
+            row()
+                .h(px(LABEL_H))
+                .flex_none()
+                .justify_between()
+                .child(hint("0 Hz", t))
+                .child(hint(
+                    format!("{} Hz", format::compact(spectrum.rate_hz / 2.)),
+                    t,
+                )),
+        )
+        .child(hint(peak, t).h(px(LABEL_H)).flex_none().truncate())
+}

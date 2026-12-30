@@ -161,6 +161,7 @@ module_tcp: TCP / UDP
 module_rtt: RTT
 module_mqtt: MQTT
 module_protocols: Protocols
+module_dashboard: Dashboard
 module_plot: Plot
 module_tools: Tools
 module_settings: Settings

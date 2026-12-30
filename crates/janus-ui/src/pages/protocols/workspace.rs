@@ -6,13 +6,13 @@ const FILE_LABEL_WIDTH: f32 = 148.;
 #[path = "commands.rs"]
 mod commands;
 #[path = "dashboard.rs"]
-mod dashboard;
+pub(crate) mod dashboard;
 #[path = "simple.rs"]
 pub(super) mod simple;
 use crate::state::navigation::Tabs;
 use gpui_kit::component::checkbox::Checkbox;
 use janus_services::SessionKey;
-fn local_path(p: &std::path::Path) -> bool {
+pub(crate) fn local_path(p: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -730,6 +730,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     let b = tab.lease.binding;
     let mut root = stack().w_full().gap(px(space::MD));
     let valid = tab.lease.valid(app);
+    if valid {
+        root = root.children(crate::pages::dashboard::shortcut(app, b, cx));
+    }
     let declared = valid.then(|| app.service.bound_profile(b).ok()).flatten();
     let form = simple_schema::builtin(b.protocol.id);
     for &section in sections(

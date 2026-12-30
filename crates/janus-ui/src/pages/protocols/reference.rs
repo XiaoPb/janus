@@ -1,27 +1,32 @@
 //! Dashboard-only projections. Neither view can submit a command or publish a result.
 use super::*;
 use janus_services::dashboard::reference::{self as live, Limits, Pair, Snapshot, Status, Value};
+use janus_services::factory::{Item, profile::Channel};
+use janus_services::factory_mpt::{Fault, Phase, Recovery};
+use std::{cell::RefCell, rc::Weak};
 
 #[derive(Default)]
 pub(super) struct State {
     token: Rc<()>,
     editor: Option<Editor>,
-    pair: Option<Box<Pair>>,
+    // The protocol tab owns the only comparison cursor. Views freeze their own
+    // snapshots and never keep the cursor alive after an explicit unbind.
+    pair: Option<Rc<RefCell<Pair>>>,
     snapshot: Option<Snapshot>,
-    invalid: bool,
+    invalid: Cell<bool>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct Selection {
     source: live::Source,
     caption: Option<TargetCaption>,
-    binding: StreamBinding,
+    lease: Lease,
 }
 
 impl Selection {
     fn label(&self, language: Language) -> String {
         let title = self.caption.as_ref().map_or_else(
-            || protocol_display_name(self.binding.protocol, language).to_owned(),
+            || protocol_display_name(self.lease.binding.protocol, language).to_owned(),
             |caption| caption.render(language),
         );
         format!("{title} · {}", self.source.label())
@@ -72,17 +77,22 @@ impl Editor {
 }
 
 impl State {
+    fn read_pair(&self, app: &janus_services::AppService) -> Option<Snapshot> {
+        let next = self.pair.as_ref()?.borrow_mut().refresh(app).ok();
+        self.invalid.set(next.is_none());
+        next
+    }
+
     pub(super) fn refresh(&mut self, app: &janus_services::AppService) -> bool {
-        let Some(pair) = self.pair.as_mut() else {
+        if self.pair.is_none() {
             return false;
-        };
-        let next = pair.refresh(app).ok();
+        }
+        let next = self.read_pair(app);
         if next.is_none() {
             self.pair = None;
-            self.invalid = true;
             self.token = Rc::new(());
         }
-        let changed = self.snapshot != next || self.invalid;
+        let changed = self.snapshot != next || self.invalid.get();
         self.snapshot = next;
         changed
     }
@@ -132,13 +142,13 @@ fn button(tab: &Tab, label: &'static str, action: Action, cx: &Context<JanusApp>
                         .editor
                         .as_mut()
                         .and_then(|e| e.start(&app.service, cx))
-                        .map(Box::new);
-                    state.invalid = state.pair.is_none();
+                        .map(|pair| Rc::new(RefCell::new(pair)));
+                    state.invalid.set(state.pair.is_none());
                     state.refresh(&app.service);
                 }
                 Action::Clear => {
                     if let Some(pair) = state.pair.as_mut() {
-                        let _ = pair.clear(&app.service);
+                        let _ = pair.borrow_mut().clear(&app.service);
                         state.refresh(&app.service);
                     }
                 }
@@ -170,7 +180,7 @@ fn selector(
             let selection = Selection {
                 source,
                 caption: other.caption.clone(),
-                binding: other.lease.binding,
+                lease: other.lease.clone(),
             };
             let label = selection.label(app.language);
             options.push((selection, label));
@@ -200,7 +210,7 @@ fn selector(
                 } else {
                     editor.reference = Some(source);
                 }
-                state.invalid = false;
+                state.invalid.set(false);
                 cx.notify()
             }
         },
@@ -217,6 +227,50 @@ fn reading(value: Option<janus_services::factory::reference::Reading>) -> String
     "—".to_owned()
 }
 
+fn comparison(
+    snapshot: &Snapshot,
+    dut: &Selection,
+    reference: &Selection,
+    limits: Limits,
+    language: Language,
+    t: Tokens,
+) -> Div {
+    let tr = |zh, en| wf(language, zh, en);
+    let info = format!(
+        "{} · {} {} ms · {} {} ms · {}",
+        tr("主机单调时间", "Monotonic host time"),
+        tr("最大配对间隔", "Maximum pairing interval"),
+        limits.max_pair_ms,
+        tr("有效期", "Maximum age"),
+        limits.max_age_ms,
+        snapshot.unit
+    );
+    let values = row()
+        .flex_wrap()
+        .child(plain(format!(
+            "{} · {} · {}",
+            tr("设备值", "Device value"),
+            dut.label(language),
+            reading(snapshot.dut)
+        )))
+        .child(plain(format!(
+            "{} · {} · {}",
+            tr("参考值", "Reference value"),
+            reference.label(language),
+            reading(snapshot.reference)
+        )))
+        .child(match snapshot.delta {
+            Some(delta) if snapshot.status == Status::Paired => {
+                plain(format!("{} · {delta}", tr("差值", "Difference")))
+            }
+            _ => plain(tr("未匹配", "Unmatched")).text_color(rgb(t.warn)),
+        });
+    stack()
+        .gap(px(space::SM))
+        .child(hint(info, t))
+        .child(values)
+}
+
 pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let state = &tab.board.reference;
     let tr = |zh, en| wf(app.language, zh, en);
@@ -228,44 +282,14 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     let mut body = stack().gap(px(space::SM));
     let interval = tr("最大配对间隔", "Maximum pairing interval");
     let age = tr("有效期", "Maximum age");
-    if let Some(snapshot) = state.snapshot.as_ref() {
+    if let (Some(snapshot), Some(dut), Some(reference), Some(limits)) = (
+        &state.snapshot,
+        &editor.dut,
+        &editor.reference,
+        editor.limits,
+    ) {
         controls = controls.child(button(tab, tr("清空", "Clear"), Action::Clear, cx));
-        let limits = editor.limits.unwrap();
-        let source = |key: &Option<Selection>| {
-            key.as_ref()
-                .map_or(String::new(), |s| s.label(app.language))
-        };
-        body = body.child(hint(
-            format!(
-                "{} · {interval} {} ms · {age} {} ms · {}",
-                tr("主机单调时间", "Monotonic host time"),
-                limits.max_pair_ms,
-                limits.max_age_ms,
-                snapshot.unit
-            ),
-            t,
-        ));
-        let mut values = row()
-            .flex_wrap()
-            .child(plain(format!(
-                "{} · {} · {}",
-                tr("设备值", "Device value"),
-                source(&editor.dut),
-                reading(snapshot.dut)
-            )))
-            .child(plain(format!(
-                "{} · {} · {}",
-                tr("参考值", "Reference value"),
-                source(&editor.reference),
-                reading(snapshot.reference)
-            )));
-        values = values.child(match snapshot.delta {
-            Some(delta) if snapshot.status == Status::Paired => {
-                plain(format!("{} · {delta}", tr("差值", "Difference")))
-            }
-            _ => plain(tr("未匹配", "Unmatched")).text_color(rgb(t.warn)),
-        });
-        body = body.child(values);
+        body = comparison(snapshot, dut, reference, limits, app.language, t);
     } else if editor.limits.is_none() {
         let mut fields = row().flex_wrap();
         for (label, dut, selected) in [
@@ -306,7 +330,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 || editor.reference.is_none(),
         ));
     }
-    if state.invalid {
+    if state.invalid.get() {
         let message = if editor.limits.is_none() {
             tr("配对参数无效", "Invalid pairing settings")
         } else {
@@ -336,91 +360,476 @@ fn fault_label(fault: janus_services::factory_mpt::Fault, language: Language) ->
 }
 
 pub(super) fn task(app: &JanusApp, tab: &Tab, t: Tokens) -> Option<Div> {
-    use commands::factory_job::{name, task_status, threshold_text};
-    let (plan, task) = tab.queries.dashboard_task(&app.service)?;
-    let planned = match task {
-        janus_services::FactoryTask::Rpc(run) => run.planned_steps(),
-        janus_services::FactoryTask::Mpt(_) => &plan.steps,
-    };
-    let tr = |zh, en| wf(app.language, zh, en);
-    let en = app.language == Language::English;
-    let mut steps = row()
-        .flex_wrap()
-        .child(plain(tr("产测步骤", "Factory steps")))
-        .child(plain(format!("{}/{}", task.rows().len(), planned.len())))
-        .child(plain(task_status(task, en)));
-    let mut matrix = stack().gap(px(space::SM));
-    let mut events = row().flex_wrap().child(plain(tr("事件", "Events")));
-    let mut has_events = false;
-    for step in planned {
-        let label = name(step.item, en);
-        let result = task.rows().iter().find(|r| r.item == step.item);
-        let Some(result) = result else {
-            steps = steps.child(hint(label, t));
-            continue;
-        };
-        let status = if result.fault.is_some() {
-            "FAIL"
-        } else {
-            "PASS"
-        };
-        steps = steps.child(plain(format!(
-            "{label} · {status} · {} ms",
-            result.elapsed_ms
-        )));
-        if let Some(fault) = result.fault {
-            has_events = true;
-            events = events.child(
-                plain(format!("{label} · {}", fault_label(fault, app.language)))
-                    .text_color(rgb(t.warn)),
-            );
+    let (_, task) = tab.queries.dashboard_task(&app.service)?;
+    Some(TaskView::capture(task).render(panel(t), app.language, t))
+}
+
+#[derive(PartialEq)]
+struct Progress {
+    phase: Phase,
+    recovery: Recovery,
+    fault: Option<Fault>,
+    completed: usize,
+}
+
+impl Progress {
+    fn read(task: &janus_services::FactoryTask) -> Self {
+        Self {
+            phase: task.phase(),
+            recovery: task.recovery(),
+            fault: task.fault(),
+            completed: task.rows().len(),
         }
-        if result.channels.is_empty() {
-            continue;
+    }
+}
+
+struct ResultRow {
+    channels: Vec<Channel>,
+    fault: Option<Fault>,
+    elapsed_ms: u64,
+}
+
+struct TaskStep {
+    item: Item,
+    unit: String,
+    result: Option<ResultRow>,
+}
+
+struct TaskView {
+    progress: Progress,
+    steps: Vec<TaskStep>,
+}
+
+impl TaskView {
+    fn capture(task: &janus_services::FactoryTask) -> Self {
+        let planned = match task {
+            janus_services::FactoryTask::Rpc(run) => run.planned_steps(),
+            janus_services::FactoryTask::Mpt(run) => &run.profile().steps,
+        };
+        let steps = planned
+            .iter()
+            .map(|step| TaskStep {
+                item: step.item,
+                unit: step.unit.clone(),
+                result: task
+                    .rows()
+                    .iter()
+                    .find(|r| r.item == step.item)
+                    .map(|r| ResultRow {
+                        channels: r.channels.clone(),
+                        fault: r.fault,
+                        elapsed_ms: r.elapsed_ms,
+                    }),
+            })
+            .collect();
+        Self {
+            progress: Progress::read(task),
+            steps,
         }
-        let mut values = row().flex_wrap().child(plain(label));
-        for channel in &result.channels {
-            let value = channel
-                .value
-                .map_or_else(|| "—".to_owned(), |v| v.to_string());
-            let text = format!(
-                "{} · {value} {} · {} · {}",
-                channel.index,
-                step.unit,
-                threshold_text(channel.threshold, en),
-                if channel.passed { "PASS" } else { "FAIL" }
-            );
-            values = values.child(if channel.passed {
-                hint(text, t)
+    }
+
+    fn render(&self, root: Div, language: Language, t: Tokens) -> Div {
+        use commands::factory_job::{name, phase_label, threshold_text};
+        let tr = |zh, en| wf(language, zh, en);
+        let en = language == Language::English;
+        let p = &self.progress;
+        let mut steps = row()
+            .flex_wrap()
+            .child(plain(tr("产测步骤", "Factory steps")))
+            .child(plain(format!("{}/{}", p.completed, self.steps.len())))
+            .child(plain(phase_label(p.phase, p.recovery, p.fault, en)));
+        let mut matrix = stack().gap(px(space::SM));
+        let mut events = row().flex_wrap().child(plain(tr("事件", "Events")));
+        let mut has_events = false;
+        let mut has_results = false;
+        for step in &self.steps {
+            let label = name(step.item, en);
+            let Some(result) = &step.result else {
+                steps = steps.child(hint(label, t));
+                continue;
+            };
+            let status = if result.fault.is_some() {
+                "FAIL"
             } else {
-                plain(text).text_color(rgb(t.warn))
-            });
+                "PASS"
+            };
+            steps = steps.child(plain(format!(
+                "{label} · {status} · {} ms",
+                result.elapsed_ms
+            )));
+            if let Some(fault) = result.fault {
+                has_events = true;
+                events = events.child(
+                    plain(format!("{label} · {}", fault_label(fault, language)))
+                        .text_color(rgb(t.warn)),
+                );
+            }
+            if result.channels.is_empty() {
+                continue;
+            }
+            has_results = true;
+            let mut values = row().flex_wrap().child(plain(label));
+            for channel in &result.channels {
+                let value = channel
+                    .value
+                    .map_or_else(|| "—".to_owned(), |v| v.to_string());
+                let text = format!(
+                    "{} · {value} {} · {} · {}",
+                    channel.index,
+                    step.unit,
+                    threshold_text(channel.threshold, en),
+                    if channel.passed { "PASS" } else { "FAIL" }
+                );
+                values = values.child(if channel.passed {
+                    hint(text, t)
+                } else {
+                    plain(text).text_color(rgb(t.warn))
+                });
+            }
+            matrix = matrix.child(values);
         }
-        matrix = matrix.child(values);
+        if let Some(fault) = p.fault
+            && !self
+                .steps
+                .iter()
+                .any(|s| s.result.as_ref().is_some_and(|r| r.fault == Some(fault)))
+        {
+            has_events = true;
+            events = events.child(plain(fault_label(fault, language)).text_color(rgb(t.warn)));
+        }
+        let mut body = root.child(steps);
+        if has_events {
+            body = body.child(events);
+        }
+        if has_results {
+            body = body
+                .child(plain(tr("结果矩阵", "Result matrix")))
+                .child(matrix);
+        }
+        body
     }
-    if let Some(fault) = task.fault()
-        && !task.rows().iter().any(|r| r.fault == Some(fault))
-    {
-        has_events = true;
-        events = events.child(plain(fault_label(fault, app.language)).text_color(rgb(t.warn)));
+}
+
+// A projection pins the selected tab *and* the exact comparison or run.
+// Removing a source retires the projection permanently, including its snapshot.
+pub(crate) struct Projection {
+    id: u64,
+    lease: Lease,
+    source: Option<Projected>,
+}
+
+struct ComparisonView {
+    pair: Weak<RefCell<Pair>>,
+    dut: Selection,
+    reference: Selection,
+    limits: Limits,
+    snapshot: Snapshot,
+}
+
+enum Projected {
+    Reference(Box<ComparisonView>),
+    #[cfg(feature = "factory-engineering")]
+    Task(janus_services::factory_mpt::Owner, TaskView),
+}
+
+impl Projection {
+    /// A toolbar probe never advances cursors or copies a result matrix.
+    pub(crate) fn available(app: &JanusApp, b: StreamBinding, task: bool) -> bool {
+        Self::candidate(app, b, task).is_some()
     }
-    let mut body = panel(t).child(steps);
-    if has_events {
-        body = body.child(events);
+
+    fn candidate(app: &JanusApp, b: StreamBinding, task: bool) -> Option<&Tab> {
+        if app.is_mock() || task && !cfg!(feature = "factory-engineering") {
+            return None;
+        }
+        let lease = Lease::read(app, b)?;
+        let mut tabs = app
+            .protocol_panel
+            .live
+            .desk
+            .tabs
+            .iter()
+            .filter(|t| t.lease == lease);
+        let tab = tabs.next()?;
+        if tabs.next().is_some() {
+            return None;
+        }
+        if task {
+            #[cfg(feature = "factory-engineering")]
+            app.service
+                .factory_task(tab.queries.dashboard_owner(&lease)?)?;
+        } else {
+            let state = &tab.board.reference;
+            let editor = state.editor.as_ref()?;
+            if state.invalid.get()
+                || state.pair.is_none()
+                || editor.limits.is_none()
+                || editor.dut.as_ref()?.lease != lease
+                || !editor.reference.as_ref()?.lease.valid(app)
+            {
+                return None;
+            }
+        }
+        Some(tab)
     }
-    if task.rows().iter().any(|r| !r.channels.is_empty()) {
-        body = body
-            .child(plain(tr("结果矩阵", "Result matrix")))
-            .child(matrix);
+
+    pub(crate) fn capture(app: &JanusApp, b: StreamBinding, task: bool) -> Option<Self> {
+        let tab = Self::candidate(app, b, task)?;
+        let lease = tab.lease.clone();
+        let source = if task {
+            #[cfg(not(feature = "factory-engineering"))]
+            return None;
+            #[cfg(feature = "factory-engineering")]
+            {
+                let owner = tab.queries.dashboard_owner(&lease)?;
+                let task = app.service.factory_task(owner)?;
+                Projected::Task(owner.clone(), TaskView::capture(task))
+            }
+        } else {
+            let state = &tab.board.reference;
+            let editor = state.editor.as_ref()?;
+            let pair = state.pair.as_ref()?;
+            // Validate both live sources and age at capture, even if the
+            // protocol page has not been visible for several seconds.
+            let snapshot = state.read_pair(&app.service)?;
+            Projected::Reference(Box::new(ComparisonView {
+                pair: Rc::downgrade(pair),
+                dut: editor.dut.clone()?,
+                reference: editor.reference.clone()?,
+                limits: editor.limits?,
+                snapshot,
+            }))
+        };
+        Some(Self {
+            id: tab.id,
+            lease,
+            source: Some(source),
+        })
     }
-    Some(body)
+
+    pub(crate) fn refresh(&mut self, app: &mut JanusApp) -> bool {
+        if self.source.is_none() {
+            return false;
+        }
+        match self.refresh_live(app) {
+            Some(changed) => changed,
+            None => {
+                self.source = None;
+                true
+            }
+        }
+    }
+
+    fn refresh_live(&mut self, app: &JanusApp) -> Option<bool> {
+        if app.is_mock() || !self.lease.valid(app) {
+            return None;
+        }
+        let tab = app
+            .protocol_panel
+            .live
+            .desk
+            .tabs
+            .iter()
+            .find(|t| t.id == self.id && t.lease == self.lease)?;
+        match self.source.as_mut()? {
+            Projected::Reference(view) => {
+                let pair = tab.board.reference.pair.as_ref()?;
+                if !view.pair.ptr_eq(&Rc::downgrade(pair)) {
+                    return None;
+                }
+                let next = tab.board.reference.read_pair(&app.service)?;
+                let changed = view.snapshot != next;
+                view.snapshot = next;
+                Some(changed)
+            }
+            #[cfg(feature = "factory-engineering")]
+            Projected::Task(owner, view) => {
+                if tab.queries.dashboard_owner(&self.lease)? != owner {
+                    return None;
+                }
+                let task = app.service.factory_task(owner)?;
+                // Rows for one immutable run are append-only. Do not clone the
+                // result matrix on every display tick.
+                if view.progress == Progress::read(task) {
+                    return Some(false);
+                }
+                *view = TaskView::capture(task);
+                Some(true)
+            }
+        }
+    }
+
+    pub(crate) fn render(&self, lang: Language, t: Tokens) -> Div {
+        match self.source.as_ref() {
+            Some(Projected::Reference(view)) => comparison(
+                &view.snapshot,
+                &view.dut,
+                &view.reference,
+                view.limits,
+                lang,
+                t,
+            ),
+            #[cfg(feature = "factory-engineering")]
+            Some(Projected::Task(_, view)) => view.render(stack().gap(px(space::SM)), lang, t),
+            None => stack()
+                .child(plain(wf(lang, "来源失效", "Source unavailable")).text_color(rgb(t.warn))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use janus_services::factory::reference::Reading;
-    use janus_services::factory_mpt::Fault;
+
+    #[cfg(all(feature = "fixture-driver", debug_assertions))]
+    #[gpui_kit::test]
+    fn dashboard_reference_freezes_then_retires_without_following_a_new_pair(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use janus_services::{AppService, ServiceMode};
+        use std::{
+            io::Write,
+            net::{TcpListener, TcpStream},
+            time::{Duration, Instant},
+        };
+
+        fn send(
+            service: &mut AppService,
+            binding: StreamBinding,
+            peer: &mut TcpStream,
+            value: u32,
+        ) {
+            let before = service.protocol_summary(binding).unwrap().records;
+            writeln!(peer, "x={value}").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while service.protocol_summary(binding).unwrap().records == before {
+                service.pump();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        struct Probe(Entity<JanusApp>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let (probe, visual) = cx.add_window_view(|win, cx| {
+            Probe(cx.new(|cx| {
+                JanusApp::new(
+                    win,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                )
+            }))
+        });
+        let owner = visual.update(|_, cx| probe.read(cx).0.clone());
+        visual.update(|win, cx| {
+            owner.update(cx, |app, cx| {
+                app.service = AppService::new();
+                let mut source = || {
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let id = app
+                        .service
+                        .connect_tcp(listener.local_addr().unwrap())
+                        .unwrap();
+                    let (mut peer, _) = listener.accept().unwrap();
+                    let binding = app
+                        .service
+                        .bind_protocol(
+                            app.service.stream_binding(id).unwrap(),
+                            "wave-text",
+                            1,
+                            None,
+                        )
+                        .unwrap();
+                    send(&mut app.service, binding, &mut peer, 1);
+                    let lease = Lease::read(app, binding).unwrap();
+                    app.protocol_panel.live.desk.open(lease.clone(), None);
+                    let selection = Selection {
+                        source: live::sources(&app.service, binding).pop().unwrap(),
+                        caption: None,
+                        lease,
+                    };
+                    (selection, peer)
+                };
+                let (dut, mut left) = source();
+                let (reference, mut right) = source();
+                let a = dut.lease.binding;
+                let b = reference.lease.binding;
+                assert!(!Projection::available(app, a, false));
+                assert!(!Projection::available(app, a, true));
+                assert!(Projection::capture(app, a, false).is_none());
+                assert!(Projection::capture(app, a, true).is_none());
+
+                let mut editor = Editor::new(win, cx);
+                editor.dut = Some(dut);
+                editor.reference = Some(reference);
+                for (input, value) in [
+                    (&editor.dut_unit, "V"),
+                    (&editor.reference_unit, "V"),
+                    (&editor.interval, "10000"),
+                    (&editor.age, "10000"),
+                ] {
+                    input.update(cx, |input, cx| input.set_value(value, win, cx));
+                }
+                let pair = editor.start(&app.service, cx).unwrap();
+                let state = &mut app.protocol_panel.live.desk.tabs[0].board.reference;
+                state.editor = Some(editor);
+                state.pair = Some(Rc::new(RefCell::new(pair)));
+                assert!(Projection::available(app, a, false));
+                assert!(!Projection::available(app, b, false));
+                let mut view = Projection::capture(app, a, false).unwrap();
+                assert!(Projection::capture(app, b, false).is_none());
+                std::thread::sleep(Duration::from_millis(3));
+                send(&mut app.service, a, &mut left, 0);
+                send(&mut app.service, b, &mut right, 2);
+                assert!(view.refresh(app));
+                let delta = |v: &Projection| match v.source.as_ref() {
+                    Some(Projected::Reference(view)) => view.snapshot.delta,
+                    _ => panic!("expected reference"),
+                };
+                assert_eq!(delta(&view), Some(-2.));
+                send(&mut app.service, a, &mut left, 9);
+                app.protocol_panel.live.desk.tabs[0]
+                    .board
+                    .reference
+                    .refresh(&app.service);
+                for lang in [
+                    Language::SimplifiedChinese,
+                    Language::English,
+                    Language::SimplifiedChinese,
+                ] {
+                    let _ = view.render(lang, Tokens::LIGHT);
+                    assert_eq!(delta(&view), Some(-2.));
+                }
+                assert!(view.refresh(app));
+                assert_eq!(delta(&view), Some(7.));
+                let state = &mut app.protocol_panel.live.desk.tabs[0].board.reference;
+                let new = state
+                    .editor
+                    .as_mut()
+                    .unwrap()
+                    .start(&app.service, cx)
+                    .unwrap();
+                state.pair = Some(Rc::new(RefCell::new(new)));
+                assert!(view.refresh(app));
+                assert!(view.source.is_none());
+                assert!(!view.refresh(app));
+                let mut replacement = Projection::capture(app, a, false).unwrap();
+                app.service.disconnect(b.device_id).unwrap();
+                assert!(!Projection::available(app, a, false));
+                assert!(replacement.refresh(app));
+                assert!(replacement.source.is_none());
+                assert!(Projection::capture(app, a, false).is_none());
+                app.service.disconnect(a.device_id).unwrap();
+            })
+        });
+    }
 
     #[test]
     fn reference_display_preserves_zero_and_missing_and_localizes_errors() {

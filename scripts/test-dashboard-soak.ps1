@@ -1,10 +1,19 @@
 # Explicit Windows benchmark, run with pwsh from the workspace root.
 [CmdletBinding()]
-param([switch]$Smoke)
+param([switch]$Smoke,[switch]$Workspace,[switch]$Baseline,[switch]$FourLine,[switch]$Mixed,[switch]$Public,[switch]$Release)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'The process sampler currently targets Windows.' }
 $root = (Resolve-Path "$PSScriptRoot/..").Path
 $kind = if ($Smoke) { 'smoke' } else { '30min' }
+if ($Workspace) { $kind = "workspace-$kind" }
+if (([int]$Workspace.IsPresent + [int]$Baseline.IsPresent + [int]$FourLine.IsPresent + [int]$Mixed.IsPresent) -gt 1) {
+    throw 'Select one workload.'
+}
+if ($Baseline) { $kind = "baseline-$kind" }
+if ($FourLine) { $kind = "four-line-$kind" }
+if ($Mixed) { $kind = "mixed-$kind" }
+if ($Public) { $kind = "public-$kind" }
+if ($Release) { $kind = "release-$kind" }
 $out = Join-Path $root "target/factory-checks/dashboard-$kind-$(Get-Date -Format yyyyMMdd-HHmmss-fff)"
 New-Item -ItemType Directory -Path $out | Out-Null
 Write-Output $out
@@ -20,7 +29,14 @@ $info.Environment['TMP'] = $out
 $info.Environment['JANUS_DASHBOARD_SOAK_DIR'] = $out
 $null = $info.Environment.Remove('JANUS_DASHBOARD_SOAK_SMOKE')
 if ($Smoke) { $info.Environment['JANUS_DASHBOARD_SOAK_SMOKE'] = '1' }
-$info.Arguments = 'test --locked -p janus-ui --features factory-engineering,fixture-driver --lib dual_dashboard_soak -- --ignored --nocapture --test-threads=1'
+$case = if ($Workspace) { 'workspace' } elseif ($Baseline) { 'baseline' } elseif ($FourLine) { 'four_line' } elseif ($Mixed) { 'mixed' } else { 'dashboard' }
+$features = if ($Public) { '--features fixture-driver' } else { '--all-features' }
+# The fixture is gated by debug_assertions, and GPUI records the visible
+# selectors only under the same gate. Its inspector macros require parity.
+$profile = if ($Release) {
+    '--release --config profile.release.package.janus-ui.debug-assertions=true --config profile.release.package.gpui.debug-assertions=true --config profile.release.package.gpui-macros.debug-assertions=true'
+} else { '' }
+$info.Arguments = "test --locked $profile -j 2 -p janus-ui $features --lib dual_${case}_soak -- --ignored --nocapture --test-threads=1"
 $process = [Diagnostics.Process]::Start($info)
 $stdout = $process.StandardOutput.ReadToEndAsync()
 $stderr = $process.StandardError.ReadToEndAsync()

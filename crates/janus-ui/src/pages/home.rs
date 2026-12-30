@@ -468,6 +468,11 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             IconId::Protocols,
             word("协议管理", "Protocols"),
         ),
+        (
+            Route::Dashboard,
+            IconId::Dashboard,
+            word("仪表盘", "Dashboard"),
+        ),
         (Route::Plot, IconId::Plot, word("绘图分析", "Plot analysis")),
         (Route::Tools, IconId::Tools, word("工具箱", "Toolbox")),
         (Route::Settings, IconId::Settings, word("设置", "Settings")),

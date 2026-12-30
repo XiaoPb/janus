@@ -161,6 +161,7 @@ module_tcp: TCP / UDP
 module_rtt: RTT
 module_mqtt: MQTT
 module_protocols: 设备协议
+module_dashboard: 仪表盘
 module_plot: 绘图
 module_tools: 工具箱
 module_settings: 设置

@@ -29,6 +29,7 @@ pub(crate) fn resolve_recording_root(folder: &str, home: Option<PathBuf>) -> Opt
 
 pub(crate) mod choice;
 pub mod connect;
+pub(crate) mod dashboard;
 #[cfg(windows)]
 #[path = "plot/workspace/csv_picker.rs"]
 mod file_picker;
@@ -100,12 +101,13 @@ pub enum Route {
     Rtt,
     Mqtt,
     Protocols,
+    Dashboard,
     Plot,
     Tools,
     Settings,
 }
 impl Route {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Home,
         Self::Uart,
         Self::Ble,
@@ -113,6 +115,7 @@ impl Route {
         Self::Rtt,
         Self::Mqtt,
         Self::Protocols,
+        Self::Dashboard,
         Self::Plot,
         Self::Tools,
         Self::Settings,
@@ -126,6 +129,7 @@ impl Route {
             Self::Rtt => "rtt",
             Self::Mqtt => "mqtt",
             Self::Protocols => "protocols",
+            Self::Dashboard => "dashboard",
             Self::Plot => "plot",
             Self::Tools => "tools",
             Self::Settings => "settings",
@@ -140,6 +144,7 @@ impl Route {
             Self::Rtt => IconId::Terminal,
             Self::Mqtt => IconId::Mqtt,
             Self::Protocols => IconId::Protocols,
+            Self::Dashboard => IconId::Dashboard,
             Self::Plot => IconId::Plot,
             Self::Tools => IconId::Tools,
             Self::Settings => IconId::Settings,
@@ -180,7 +185,7 @@ mod tests {
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            10
+            11
         );
         for lang in [Language::English, Language::SimplifiedChinese] {
             for route in Route::ALL {

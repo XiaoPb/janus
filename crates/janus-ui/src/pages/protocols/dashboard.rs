@@ -10,8 +10,9 @@ use janus_services::dashboard::{Feed, Field as Key, Group, Value, group};
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 #[path = "reference.rs"]
 mod reference;
+pub(crate) use reference::Projection;
 #[path = "dashboard_template.rs"]
-mod template;
+pub(crate) mod template;
 
 const LIMIT: usize = 16;
 const PAGE: usize = 8;
@@ -22,7 +23,7 @@ const SPANS: [usize; 3] = [8, 12, 24];
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Source {
+pub(crate) enum Source {
     Signal(String),
     Text(String),
     Meta(String),
@@ -34,7 +35,7 @@ enum Source {
     Agc(usize),
 }
 impl Source {
-    fn key(&self) -> Key<'_> {
+    pub(crate) fn key(&self) -> Key<'_> {
         match self {
             Self::Signal(s) => Key::Signal(s),
             Self::Text(s) => Key::Text(s),
@@ -47,7 +48,7 @@ impl Source {
             Self::Agc(i) => Key::Agc(*i),
         }
     }
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Signal(s) => s.clone(),
             Self::Text(s) => format!("text.{s}"),
@@ -62,15 +63,15 @@ impl Source {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Card {
-    group: Group,
-    source: Source,
-    kind: Kind,
-    span: usize,
+pub(crate) struct Card {
+    pub(crate) group: Group,
+    pub(crate) source: Source,
+    pub(crate) kind: Kind,
+    pub(crate) span: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(crate) enum Kind {
     Latest,
     Trend,
     Table,
@@ -78,12 +79,31 @@ enum Kind {
     Stats,
     Gauge,
     Heatmap,
+    // Independent online workspace only; never part of the v1 cycle.
+    Xy,
+    Spectrum,
+    NumberRows,
+    Compass,
+    Orientation3,
+    Motion6,
 }
 impl Kind {
-    const COUNT: usize = 7;
+    // Legacy one-field board kinds only.
+    pub(crate) const COUNT: usize = 7;
+    pub(crate) fn independent(self) -> bool {
+        matches!(
+            self,
+            Self::Xy
+                | Self::Spectrum
+                | Self::NumberRows
+                | Self::Compass
+                | Self::Orientation3
+                | Self::Motion6
+        )
+    }
 }
 impl Card {
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         let key = self.source.label();
         match self.group {
             Group::Rpc(Some(id)) => format!("RPC {id} · {key}"),
@@ -92,7 +112,7 @@ impl Card {
             Group::Generic => key,
         }
     }
-    fn next(&self) -> Kind {
+    pub(crate) fn next(&self) -> Kind {
         match self.kind {
             Kind::Latest if matches!(self.source, Source::Text(_) | Source::Agc(_)) => Kind::Table,
             Kind::Latest => Kind::Trend,
@@ -109,7 +129,14 @@ impl Card {
             Kind::Table => Kind::Stats,
             Kind::Stats => Kind::Gauge,
             Kind::Gauge if self.source.channels().is_some() => Kind::Heatmap,
-            Kind::Gauge | Kind::Heatmap => Kind::Latest,
+            Kind::Gauge
+            | Kind::Heatmap
+            | Kind::Xy
+            | Kind::Spectrum
+            | Kind::NumberRows
+            | Kind::Compass
+            | Kind::Orientation3
+            | Kind::Motion6 => Kind::Latest,
         }
     }
 }
@@ -200,16 +227,35 @@ pub(super) struct Board {
     width: Rc<Cell<f32>>,
 }
 fn choices(feed: &Feed) -> Vec<Card> {
+    collect_choices(feed, false)
+}
+pub(crate) fn collect_choices(feed: &Feed, include_sparse: bool) -> Vec<Card> {
+    collect_after(feed, include_sparse, None)
+}
+pub(crate) fn collect_after(feed: &Feed, include_sparse: bool, since: Option<u64>) -> Vec<Card> {
     let mut seen = Vec::new();
     let mut result = vec![];
     for r in feed.rows().rev() {
+        if since.is_some_and(|seq| r.seq <= seq) {
+            break;
+        }
         let g = group(r);
-        if seen.iter().any(|s| same_stream(*s, g)) {
+        if seen
+            .iter()
+            .any(|s| same_stream(*s, g) && (!include_sparse || *s != g))
+        {
             continue;
         }
-        seen.push(g);
+        if !seen.contains(&g) {
+            seen.push(g);
+        }
         let mut add = |source| {
-            if result.len() < 1024 {
+            if result.len() < 1024
+                && (!include_sparse
+                    || !result
+                        .iter()
+                        .any(|c: &Card| c.group == g && c.source == source))
+            {
                 result.push(Card {
                     group: g,
                     source,
@@ -257,7 +303,7 @@ fn choices(feed: &Feed) -> Vec<Card> {
     result.sort_by_cached_key(Card::label);
     result
 }
-fn same_stream(a: Group, b: Group) -> bool {
+pub(crate) fn same_stream(a: Group, b: Group) -> bool {
     match (a, b) {
         (Group::Gh { function: x, .. }, Group::Gh { function: y, .. }) => x == y,
         _ => a == b,
@@ -419,19 +465,19 @@ fn display(v: Option<Value<'_>>) -> String {
     }
 }
 #[derive(Debug, PartialEq)]
-struct Stats {
-    records: usize,
-    valid: usize,
-    values: Option<StatsValues>,
+pub(crate) struct Stats {
+    pub(crate) records: usize,
+    pub(crate) valid: usize,
+    pub(crate) values: Option<StatsValues>,
 }
 #[derive(Debug, PartialEq)]
-struct StatsValues {
-    min: f64,
-    max: f64,
-    mean: f64,
-    std_dev: f64,
+pub(crate) struct StatsValues {
+    pub(crate) min: f64,
+    pub(crate) max: f64,
+    pub(crate) mean: f64,
+    pub(crate) std_dev: f64,
 }
-fn numeric(value: Option<Value<'_>>) -> Option<f64> {
+pub(crate) fn numeric(value: Option<Value<'_>>) -> Option<f64> {
     match value? {
         Value::Number(n) if n.is_finite() => Some(n),
         Value::Signed(n) => Some(n as f64),
@@ -439,7 +485,7 @@ fn numeric(value: Option<Value<'_>>) -> Option<f64> {
         _ => None,
     }
 }
-fn summarize(points: impl Iterator<Item = Option<f64>>) -> Stats {
+pub(crate) fn summarize(points: impl Iterator<Item = Option<f64>>) -> Stats {
     let mut tail = VecDeque::with_capacity(TRACE);
     for value in points {
         if tail.len() == TRACE {
@@ -496,13 +542,13 @@ fn summarize(points: impl Iterator<Item = Option<f64>>) -> Stats {
 // This gauge is deliberately relative to observed samples, not a rated
 // device range, threshold, percentage measurement, or production judgment.
 #[derive(Debug, PartialEq)]
-struct Gauge {
-    stats: Stats,
-    latest: Option<f64>,
-    position: Option<f32>,
+pub(crate) struct Gauge {
+    pub(crate) stats: Stats,
+    pub(crate) latest: Option<f64>,
+    pub(crate) position: Option<f32>,
 }
 
-fn gauge(points: impl Iterator<Item = Option<f64>>) -> Gauge {
+pub(crate) fn gauge(points: impl Iterator<Item = Option<f64>>) -> Gauge {
     let mut latest = None;
     let stats = summarize(points.inspect(|value| latest = value.filter(|n| n.is_finite())));
     let position = latest
@@ -515,7 +561,7 @@ fn gauge(points: impl Iterator<Item = Option<f64>>) -> Gauge {
     }
 }
 
-fn normalized(value: f64, min: f64, max: f64) -> Option<f32> {
+pub(crate) fn normalized(value: f64, min: f64, max: f64) -> Option<f32> {
     let width = max - min;
     if width == 0. {
         return None;
@@ -531,7 +577,7 @@ fn normalized(value: f64, min: f64, max: f64) -> Option<f32> {
 
 const CHANNELS: usize = 32;
 
-fn channel(key: &str) -> Option<(&str, usize)> {
+pub(crate) fn channel(key: &str) -> Option<(&str, usize)> {
     let (family, index) = key.strip_suffix(']')?.rsplit_once('[')?;
     let number: usize = index.parse().ok()?;
     (!family.is_empty()
@@ -542,7 +588,7 @@ fn channel(key: &str) -> Option<(&str, usize)> {
 }
 
 impl Source {
-    fn channels(&self) -> Option<(&str, usize)> {
+    pub(crate) fn channels(&self) -> Option<(&str, usize)> {
         match self {
             Self::Signal(key) => channel(key),
             Self::Algo(index) if *index < CHANNELS => Some(("algo", *index)),
@@ -673,7 +719,7 @@ fn stat_display(value: Option<f64>) -> String {
             .to_owned()
     }
 }
-fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language) -> Div {
+pub(crate) fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language) -> Div {
     let mut body = stack().w_full().overflow_hidden();
     let current = feed
         .rows()
@@ -685,6 +731,13 @@ fn value_view(card: &Card, feed: &Feed, t: Tokens, language: Language) -> Div {
     }
     let points = feed.points(card.group, card.source.key());
     match card.kind {
+        // XY requires two synchronized fields and is not a legacy card.
+        Kind::Xy
+        | Kind::Spectrum
+        | Kind::NumberRows
+        | Kind::Compass
+        | Kind::Orientation3
+        | Kind::Motion6 => body.child(plain("—")),
         Kind::Heatmap => heatmap_view(card, feed, t, language),
         Kind::Latest => body.child(plain(display(points.last().and_then(|p| p.value))).text_base()),
         Kind::Bits => {
@@ -1180,6 +1233,12 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 Kind::Stats => w("统计", "Statistics"),
                 Kind::Gauge => w("观测范围", "Observed range"),
                 Kind::Heatmap => w("热力图", "Heatmap"),
+                Kind::Xy
+                | Kind::Spectrum
+                | Kind::NumberRows
+                | Kind::Compass
+                | Kind::Orientation3
+                | Kind::Motion6 => w("最新值", "Latest"),
             };
             let mut tools = row().flex_wrap();
             for (j, (label, e, disabled)) in [
