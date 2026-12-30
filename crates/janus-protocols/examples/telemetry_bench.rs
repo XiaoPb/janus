@@ -1,7 +1,7 @@
 //! CPU-only L1 framing/decoding benchmark using production structured decoders.
 //! Run in Release. No device, UI, network, CSV, or drawing performance claim.
 use janus_protocols::{
-    line_rules::LineRule,
+    line_rules::{LineField, LineKind, LineRule, LineSource},
     session::{Session, SessionRegistry, StructuredEvent},
 };
 use std::time::Instant;
@@ -11,6 +11,9 @@ const CHUNKS: [usize; 3] = [64, 1024, 8192];
 
 #[derive(Clone, Copy, Debug)]
 enum Format {
+    WaveText,
+    Delimited,
+    FixedBinary,
     JustFloat,
     CobsMessagePack,
     SlipTlv,
@@ -22,7 +25,20 @@ fn value(frame: usize, channel: usize) -> u16 {
 
 fn decoder(format: Format, fields: usize) -> Session {
     let rule = match format {
-        Format::JustFloat => None,
+        Format::WaveText | Format::JustFloat => None,
+        Format::Delimited => Some(LineRule::comma(
+            (0..fields)
+                .map(|i| LineField {
+                    source: LineSource::Column(i),
+                    alias: format!("CH{}", i + 1),
+                    kind: LineKind::Number,
+                })
+                .collect(),
+        )),
+        Format::FixedBinary => Some(LineRule::WaveBinary {
+            layout: format!(">{fields}H"),
+            sync: "AA 55".into(),
+        }),
         Format::CobsMessagePack => Some(LineRule::NativeFrame {
             framing: "cobs".into(),
             mapping: format!(
@@ -43,10 +59,12 @@ fn decoder(format: Format, fields: usize) -> Session {
         }),
     };
     SessionRegistry::open_config(
-        if rule.is_some() {
-            "native-frame"
-        } else {
-            "justfloat"
+        match format {
+            Format::WaveText => "wave-text",
+            Format::Delimited => "line-delimited",
+            Format::FixedBinary => "wave-binary",
+            Format::JustFloat => "justfloat",
+            _ => "native-frame",
         },
         1,
         rule,
@@ -85,6 +103,22 @@ fn bytes(format: Format, frames: usize, fields: usize) -> Vec<u8> {
     for frame in 0..frames {
         payload.clear();
         match format {
+            Format::WaveText | Format::Delimited => {
+                use std::io::Write;
+                for channel in 0..fields {
+                    if channel > 0 {
+                        wire.push(b',');
+                    }
+                    write!(wire, "{}", value(frame, channel)).unwrap();
+                }
+                wire.push(b'\n');
+            }
+            Format::FixedBinary => {
+                wire.extend_from_slice(&[0xaa, 0x55]);
+                for channel in 0..fields {
+                    wire.extend_from_slice(&value(frame, channel).to_be_bytes());
+                }
+            }
             Format::JustFloat => {
                 for channel in 0..fields {
                     wire.extend_from_slice(&(value(frame, channel) as f32).to_le_bytes());
@@ -202,7 +236,14 @@ fn main() {
     println!(
         "format,fields,wire_bytes,frames,chunk_bytes,repeat,frames_per_s,fields_per_s,mib_per_s,chunk_p95_us,chunk_p99_us"
     );
-    for format in [Format::JustFloat, Format::CobsMessagePack, Format::SlipTlv] {
+    for format in [
+        Format::WaveText,
+        Format::Delimited,
+        Format::FixedBinary,
+        Format::JustFloat,
+        Format::CobsMessagePack,
+        Format::SlipTlv,
+    ] {
         for fields in FIELD_COUNTS {
             let trial = bytes(format, 1_000, fields);
             // Every field checked exactly, including zero and escaped byte values.

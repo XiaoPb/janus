@@ -25,3 +25,20 @@ For 1024-byte chunks, median-throughput run per configuration:
 | SLIP TLV | 32 | 579,531 | 18,544,984 | 71.43 | 13.800 | 18.600 |
 
 This test isolates CPU framing + decoder + synchronous event verification. This is not an end-to-end transport benchmark, CSV logging throughput, GPU FPS, nor a guarantee on another host or arbitrary schema. Field values, wire formats, and chunk sizes differ from third-party benchmarks; do not claim direct performance superiority. Keep a separate L2 real TCP pipeline/CSV correctness test and L3 mixed-dashboard performance acceptance. CI can run a small correctness smoke using 1000 frames; establish a stable dedicated-runner baseline before introducing a hard performance gate. No new dependency or released code path.
+
+## Extended baseline: legacy line and packed binary formats (16:49 Beijing)
+
+The same executable now also runs Wave Text comma-separated numeric samples, explicitly mapped Delimited lines (not a general RFC 4180 CSV parser), and Wave Binary packed big-endian u16 with the two-byte AA 55 synchronization word. No production decoder changes. The 1000-frame smoke and the 50000-frame full run both passed all exact value/order, frame/field count, checksum and EOF assertions. The full run has 162 measurements and 8,100,000 frames. Use this same-run table for comparisons rather than mixing the original three-format runs with the new runs. The results reflect normal workstation scheduling and are not a stable CI performance gate.
+
+Median-throughput run, 1024-byte chunks, 32 fields/frame:
+
+| Format | Frames/s | Fields/s | MiB/s | Chunk p95 (us) | Chunk p99 (us) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wave Text | 370,397 | 11,852,703 | 41.40 | 29.100 | 33.000 |
+| Delimited columns | 559,408 | 17,901,056 | 62.52 | 19.400 | 23.500 |
+| Wave Binary | 437,721 | 14,007,086 | 27.55 | 48.500 | 56.000 |
+| JustFloat | 376,750 | 12,056,000 | 47.43 | 29.700 | 31.700 |
+| COBS MessagePack | 641,965 | 20,542,871 | 44.58 | 31.700 | 39.300 |
+| SLIP TLV | 521,265 | 16,680,480 | 64.25 | 20.400 | 23.400 |
+
+Full ignored logs: target/dashboard-p1-check/invalid-visual-1548/native/telemetry-bench-expanded-smoke.log and telemetry-bench-expanded-final.log in the same directory. JSON pointer mapping, GH-specific formats, script parsers, and transport/UI/CSV end-to-end performance remain separate cases; these synthetic samples do not establish their throughput.
