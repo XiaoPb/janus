@@ -432,7 +432,7 @@ pub(super) fn sources_panel(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
     let xy_selected = selected.is_some_and(|c| c.kind == Kind::Xy);
     let multi_selected = selected.is_some_and(|c| {
         matches!(
-            c.kind,
+            families::append_kind(c.kind),
             Kind::NumberRows
                 | Kind::Orientation3
                 | Kind::Motion6
@@ -537,7 +537,7 @@ impl FilterTarget {
             return false;
         }
         let rule = if let Some(i) = self.row {
-            if card.kind != Kind::NumberRows || i >= card.series.len() {
+            if !families::numeric(card.kind) || i >= card.series.len() {
                 return false;
             }
             card.invalid
@@ -1042,15 +1042,15 @@ impl RenderOnce for Name {
 fn kind(k: Kind, en: bool) -> &'static str {
     let w = |z, e| word(en, z, e);
     match k {
-        Kind::Latest => w("最新值", "Latest"),
+        Kind::Latest => w("数值卡", "Numeric card"),
         Kind::Trend => w("趋势", "Trend"),
-        Kind::Bits => w("位图", "Bits"),
+        Kind::Bits => w("状态面板", "Status panel"),
         Kind::Stats => w("统计", "Statistics"),
-        Kind::Gauge => w("观测范围", "Observed range"),
+        Kind::Gauge => w("仪表", "Gauge"),
         Kind::Table => w("表格", "Table"),
         Kind::Heatmap => w("热力图", "Heatmap"),
         Kind::Xy => w("XY 散点", "XY scatter"),
-        Kind::Spectrum => w("频谱", "Spectrum"),
+        Kind::Spectrum => w("频谱分析", "Spectral analysis"),
         Kind::NumberRows => w("多行数字", "Numeric rows"),
         Kind::Compass => w("指南针", "Compass"),
         Kind::Orientation3 => w("3D 姿态", "3D orientation"),
@@ -1067,6 +1067,42 @@ fn kind(k: Kind, en: bool) -> &'static str {
         Kind::Trajectory3d => w("三维轨迹", "3D trajectory"),
     }
 }
+fn mode_label(mode: families::Mode, en: bool) -> &'static str {
+    use families::Mode;
+    match mode {
+        Mode::Kind(Kind::Latest) => word(en, "大数字", "Large number"),
+        Mode::Kind(Kind::NumberRows) => word(en, "单行/多行数字", "Numeric rows"),
+        Mode::Kind(Kind::Sparkline) => word(en, "迷你趋势", "Mini trend"),
+        Mode::Kind(Kind::Gauge) => word(en, "自动量程", "Auto range"),
+        Mode::Kind(Kind::FixedGauge) => word(en, "固定量程", "Fixed range"),
+        Mode::Kind(Kind::Bits) => word(en, "位图", "Bit grid"),
+        Mode::SingleLamp => word(en, "单灯", "Single lamp"),
+        Mode::Kind(Kind::LedPanel) => word(en, "多灯", "LED panel"),
+        Mode::Kind(Kind::Spectrum) => word(en, "实时频谱", "Live spectrum"),
+        Mode::Kind(Kind::Waterfall) => word(en, "历史瀑布", "Waterfall"),
+        Mode::Kind(other) => kind(other, en),
+    }
+}
+
+// Keep the operation revision fenced and preserve user allocation unless the
+// new mode actually needs more height. No selection silently drops fields.
+fn change_mode(w: &mut Workspace, id: u32, revision: u64, mode: families::Mode) -> bool {
+    if w.revision != revision || w.selected != Some(id) || !w.editing || w.busy {
+        return false;
+    }
+    let mut b = w.doc.clone();
+    let Some(card) = b.widget(id) else {
+        return false;
+    };
+    if !families::set_mode(card, mode) {
+        return false;
+    }
+    let section = card.section;
+    let mut rect = card.rect;
+    rect.h = rect.h.max(card.min_rows());
+    b.arrange(id, section, rect) && w.commit(b)
+}
+
 pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
     let w = &app.dashboard;
     let say = tr(app);
@@ -1227,34 +1263,51 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
             )
         }
     } else if c.kind != Kind::Terminal {
+        let group = families::family(c.kind);
+        let available = families::options(&c.series);
         panel = panel.child(select(
             "board-kind",
             say("组件", "Widget"),
             "",
-            Some(c.kind),
-            c.series[0]
-                .kinds()
+            Some(group),
+            available
                 .into_iter()
-                .filter(|k| Widget::supports_series(*k, &c.series))
-                .map(|k| (k, kind(k, en).into()))
+                .map(|f| (f, kind(f, en).into()))
                 .collect(),
-            move |a, k, _, cx| {
+            move |a, group, _, cx| {
                 let w = &mut a.dashboard;
-                let mut b = w.doc.clone();
-                if w.revision == rev
-                    && let Some(c) = b.widget(id)
-                {
-                    c.reset_kind(k);
-                    let mut r = c.rect;
-                    r.h = Widget::height(k);
-                    if b.arrange(id, section, r) {
-                        w.commit(b);
-                        cx.notify()
+                if let Some(c) = w.doc.get(id) {
+                    if families::family(c.kind) == group {
+                        return;
+                    }
+                    if let Some(mode) = families::modes(group, &c.series).first().copied()
+                        && change_mode(w, id, rev, mode)
+                    {
+                        cx.notify();
                     }
                 }
             },
             cx,
         ));
+        let modes = families::modes(group, &c.series);
+        if modes.len() > 1 {
+            panel = panel.child(say("显示模式", "Display mode")).child(select(
+                "board-display-mode",
+                say("显示模式", "Display mode"),
+                "",
+                Some(families::Mode::of(c)),
+                modes
+                    .into_iter()
+                    .map(|m| (m, mode_label(m, en).into()))
+                    .collect(),
+                move |a, mode, _, cx| {
+                    if change_mode(&mut a.dashboard, id, rev, mode) {
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
+        }
     }
     panel = panel.child(select(
         "board-section",
@@ -1498,23 +1551,6 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
             ));
     }
     if c.kind == Kind::Bits {
-        panel = panel.child(
-            action("indicator", say("状态灯", "Indicator"), cx, move |w| {
-                let mut b = w.doc.clone();
-                if let Some(c) = b.widget(id) {
-                    c.indicator = c.indicator.is_none().then_some(Indicator {
-                        bit: 0,
-                        invert: false,
-                    });
-                    let mut r = c.rect;
-                    r.h = r.h.max(c.min_rows());
-                    if b.arrange(id, section, r) {
-                        w.commit(b);
-                    }
-                }
-            })
-            .selected(c.indicator.is_some()),
-        );
         if let Some(lamp) = c.indicator {
             panel = panel
                 .child(select(
@@ -1568,6 +1604,9 @@ pub(super) fn properties(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
         panel = panel
             .child(say("单位", "Unit"))
             .child(name(NameField::Unit(id, 0), &c.series[0].unit));
+    }
+    if c.kind != Kind::NumberRows && families::numeric(c.kind) && !c.invalid.rows.is_empty() {
+        panel = panel.child(filter_editor(app, c, Some(0), cx));
     }
     if (c.kind == Kind::Table && c.series.len() > 1)
         || matches!(

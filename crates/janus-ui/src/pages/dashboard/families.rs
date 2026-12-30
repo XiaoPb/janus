@@ -1,0 +1,379 @@
+//! Picker-only widget families. Stored V2 kinds remain the exact renderer
+//! modes, so previously saved boards require no lossy schema rewrite.
+use super::{Kind, Line, Widget};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Kind(Kind),
+    SingleLamp,
+}
+impl Mode {
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Kind(kind) => kind,
+            Self::SingleLamp => Kind::Bits,
+        }
+    }
+    pub fn of(w: &Widget) -> Self {
+        if w.kind == Kind::Bits && w.indicator.is_some() {
+            Self::SingleLamp
+        } else {
+            Self::Kind(w.kind)
+        }
+    }
+}
+
+pub(super) fn family(kind: Kind) -> Kind {
+    match kind {
+        Kind::NumberRows | Kind::Sparkline => Kind::Latest,
+        Kind::FixedGauge => Kind::Gauge,
+        Kind::LedPanel => Kind::Bits,
+        Kind::Waterfall => Kind::Spectrum,
+        other => other,
+    }
+}
+
+pub(super) fn numeric(kind: Kind) -> bool {
+    family(kind) == Kind::Latest
+}
+
+pub(super) fn modes(group: Kind, series: &[Line]) -> Vec<Mode> {
+    let candidates: &[Mode] = match group {
+        Kind::Latest => &[
+            Mode::Kind(Kind::Latest),
+            Mode::Kind(Kind::NumberRows),
+            Mode::Kind(Kind::Sparkline),
+        ],
+        Kind::Gauge => &[Mode::Kind(Kind::Gauge), Mode::Kind(Kind::FixedGauge)],
+        Kind::Bits => &[
+            Mode::Kind(Kind::Bits),
+            Mode::SingleLamp,
+            Mode::Kind(Kind::LedPanel),
+        ],
+        Kind::Spectrum => &[Mode::Kind(Kind::Spectrum), Mode::Kind(Kind::Waterfall)],
+        _ => {
+            return vec![Mode::Kind(group)]
+                .into_iter()
+                .filter(|m| Widget::supports_series(m.kind(), series))
+                .collect();
+        }
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|m| Widget::supports_series(m.kind(), series))
+        .collect()
+}
+
+pub(super) fn options(series: &[Line]) -> Vec<Kind> {
+    let Some(line) = series.first() else {
+        return vec![];
+    };
+    let mut result = Vec::new();
+    for kind in line.kinds() {
+        let group = family(kind);
+        if !result.contains(&group) && !modes(group, series).is_empty() {
+            result.push(group);
+        }
+    }
+    result
+}
+
+pub(super) fn append_kind(kind: Kind) -> Kind {
+    match kind {
+        Kind::Latest | Kind::Sparkline => Kind::NumberRows,
+        Kind::Bits => Kind::LedPanel,
+        other => other,
+    }
+}
+
+// Preserve single-lamp selection in the same single-field panel entry.
+// A full bit grid is still a grid; an inactive entry never changes its values.
+fn remember_lamp(w: &mut Widget) {
+    let Some(lamp) = w.indicator else { return };
+    let settings = w.led_panel.get_or_insert_with(Default::default);
+    if settings.entries.is_empty() {
+        settings.entries.push(Default::default());
+    }
+    settings.entries[0].bit = Some(lamp.bit);
+    settings.entries[0].invert = lamp.invert;
+}
+
+fn set_lamp(w: &mut Widget, enabled: bool) {
+    if w.kind != Kind::Bits {
+        return;
+    }
+    if enabled {
+        if w.indicator.is_none() {
+            w.indicator = Some(
+                w.led_panel
+                    .as_ref()
+                    .and_then(|s| s.entries.first())
+                    .and_then(|e| {
+                        e.bit.filter(|bit| *bit < 32).map(|bit| super::Indicator {
+                            bit,
+                            invert: e.invert,
+                        })
+                    })
+                    .unwrap_or(super::Indicator {
+                        bit: 0,
+                        invert: false,
+                    }),
+            );
+        }
+    } else {
+        remember_lamp(w);
+        w.indicator = None;
+    }
+}
+
+/// Retain relevant settings across modes in a family. Cross-family type
+/// changes use the old reset behavior; unsupported modes never drop fields.
+pub(super) fn set_mode(w: &mut Widget, mode: Mode) -> bool {
+    let kind = mode.kind();
+    if w.panel.is_some() || w.kind == Kind::Terminal || !Widget::supports_series(kind, &w.series) {
+        return false;
+    }
+    if w.kind != kind {
+        let old_family = family(w.kind);
+        let new_family = family(kind);
+        if old_family == new_family {
+            if w.kind == Kind::Bits {
+                remember_lamp(w);
+            }
+            let previous = w.clone();
+            w.reset_kind(kind);
+            match new_family {
+                Kind::Latest => {
+                    w.number_labels = previous.number_labels;
+                    w.invalid.rows = previous.invalid.rows;
+                }
+                Kind::Gauge => {
+                    if previous.fixed_gauge.is_some() {
+                        w.fixed_gauge = previous.fixed_gauge;
+                    }
+                }
+                Kind::Bits => {
+                    if previous.led_panel.is_some() {
+                        w.led_panel = previous.led_panel;
+                    }
+                }
+                Kind::Spectrum => {
+                    w.spectrum = previous.spectrum.or(w.spectrum.take());
+                }
+                _ => {}
+            }
+        } else {
+            w.reset_kind(kind);
+        }
+    }
+    if kind == Kind::Bits {
+        set_lamp(w, mode == Mode::SingleLamp);
+    }
+    true
+}
+
+// Keep field insertion transactional and preserve existing mode options. The
+// normal numeric input can grow into rows without requiring a new component;
+// a single status can grow into a panel. Never pair different sources.
+pub(super) fn append(w: &mut Widget, line: Line) -> bool {
+    if !w.accepts_line(&line) {
+        return false;
+    }
+    let next = append_kind(w.kind);
+    if next != w.kind && !set_mode(w, Mode::Kind(next)) {
+        return false;
+    }
+    w.push_line(line);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pages::dashboard::{Board, Channel, RuleSet, Slot, fields};
+    use janus_services::dashboard::Group;
+
+    fn line(name: &str) -> Line {
+        Line {
+            slot: 1,
+            group: Channel::Generic,
+            field: fields::Source::Signal(name.into()),
+            axis: None,
+            unit: "mV".into(),
+        }
+    }
+
+    fn card(kind: Kind) -> (Board, u32) {
+        let mut b = Board::default();
+        b.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "A".into(),
+            max_age_ms: None,
+        });
+        let key = b.append(
+            1,
+            1,
+            &fields::Card {
+                group: Group::Generic,
+                source: if kind == Kind::Bits {
+                    fields::Source::Flag(0)
+                } else {
+                    line("CH1").field
+                },
+                kind,
+                span: 12,
+            },
+        );
+        (b, key)
+    }
+
+    #[test]
+    fn twenty_three_renderers_map_to_eighteen_families() {
+        let kinds = [
+            Kind::Latest,
+            Kind::Trend,
+            Kind::Table,
+            Kind::Bits,
+            Kind::Stats,
+            Kind::Gauge,
+            Kind::Heatmap,
+            Kind::Xy,
+            Kind::Spectrum,
+            Kind::NumberRows,
+            Kind::Compass,
+            Kind::Orientation3,
+            Kind::Motion6,
+            Kind::Bar,
+            Kind::FixedGauge,
+            Kind::LedPanel,
+            Kind::Histogram,
+            Kind::Waterfall,
+            Kind::Radar,
+            Kind::Sparkline,
+            Kind::Terminal,
+            Kind::GpsTrack,
+            Kind::Trajectory3d,
+        ];
+        let mut groups = Vec::new();
+        for k in kinds {
+            let f = family(k);
+            if !groups.contains(&f) {
+                groups.push(f);
+            }
+            assert_eq!(family(f), f);
+        }
+        assert_eq!(groups.len(), 18);
+        let offered = options(&[line("CH1")]);
+        assert_eq!(offered.iter().filter(|k| **k == Kind::Latest).count(), 1);
+        assert_eq!(offered.iter().filter(|k| **k == Kind::Gauge).count(), 1);
+        assert_eq!(offered.iter().filter(|k| **k == Kind::Spectrum).count(), 1);
+        for old in [
+            Kind::NumberRows,
+            Kind::Sparkline,
+            Kind::FixedGauge,
+            Kind::LedPanel,
+            Kind::Waterfall,
+        ] {
+            assert!(!offered.contains(&old));
+        }
+    }
+
+    #[test]
+    fn numeric_append_promotion_and_old_layout_preserve_data() {
+        let (mut b, id) = card(Kind::Latest);
+        let w = b.widget(id).unwrap();
+        w.title = "Value".into();
+        w.invalid.card = RuleSet {
+            enabled: true,
+            expression: "0".into(),
+        };
+        assert!(append(w, line("CH2")));
+        assert_eq!(w.kind, Kind::NumberRows);
+        assert_eq!(w.title, "Value");
+        assert_eq!(w.invalid.card.expression, "0");
+        assert_eq!(w.series.len(), 2);
+        assert!(!set_mode(w, Mode::Kind(Kind::Sparkline)));
+        assert!(!append(
+            w,
+            Line {
+                slot: 2,
+                ..line("CH3")
+            }
+        ));
+        w.remove_line(1);
+        w.number_labels = vec!["reading".into()];
+        w.invalid.rows = vec![RuleSet {
+            enabled: true,
+            expression: "-1".into(),
+        }];
+        let original = w.clone();
+        assert!(set_mode(w, Mode::Kind(Kind::Sparkline)));
+        assert_eq!(w.invalid.rows, original.invalid.rows);
+        assert_eq!(w.number_labels, original.number_labels);
+        assert!(b.valid());
+        let mut read: Board = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(read, b);
+        let w = read.widget(id).unwrap();
+        assert!(set_mode(w, Mode::Kind(Kind::NumberRows)));
+        assert_eq!(*w, original);
+    }
+
+    #[test]
+    fn gauge_spectrum_switches_keep_user_settings_and_serialization() {
+        let (mut b, id) = card(Kind::FixedGauge);
+        let w = b.widget(id).unwrap();
+        w.fixed_gauge.as_mut().unwrap().max = "255".into();
+        w.fixed_gauge.as_mut().unwrap().warning_high = "210".into();
+        let saved = w.fixed_gauge.clone();
+        assert!(set_mode(w, Mode::Kind(Kind::Gauge)));
+        assert_eq!(w.fixed_gauge, saved);
+        assert!(b.valid());
+        let mut b: Board = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        let w = b.widget(id).unwrap();
+        assert!(set_mode(w, Mode::Kind(Kind::FixedGauge)));
+        assert_eq!(w.fixed_gauge, saved);
+        assert!(set_mode(w, Mode::Kind(Kind::Spectrum)));
+        assert!(w.fixed_gauge.is_none());
+        let s = w.spectrum.as_mut().unwrap();
+        s.rate_hz = "25".into();
+        s.samples = 64;
+        s.hann = false;
+        s.density = true;
+        let saved = w.spectrum.clone();
+        assert!(set_mode(w, Mode::Kind(Kind::Waterfall)));
+        assert_eq!(w.spectrum, saved);
+        assert!(set_mode(w, Mode::Kind(Kind::Spectrum)));
+        assert_eq!(w.spectrum, saved);
+        assert!(b.valid());
+    }
+
+    #[test]
+    fn single_lamp_panel_and_grid_keep_bit_and_inversion() {
+        let (mut b, id) = card(Kind::Bits);
+        let w = b.widget(id).unwrap();
+        assert!(set_mode(w, Mode::SingleLamp));
+        w.indicator = Some(super::super::Indicator {
+            bit: 7,
+            invert: true,
+        });
+        assert!(set_mode(w, Mode::Kind(Kind::Bits)));
+        assert!(w.indicator.is_none());
+        assert!(set_mode(w, Mode::SingleLamp));
+        assert_eq!(w.indicator.unwrap().bit, 7);
+        assert!(w.indicator.unwrap().invert);
+        assert!(append(w, line("CH2")));
+        assert_eq!(w.kind, Kind::LedPanel);
+        let e = &w.led_panel.as_ref().unwrap().entries[0];
+        assert_eq!(e.bit, Some(7));
+        assert!(e.invert);
+        assert!(!set_mode(w, Mode::SingleLamp));
+        w.remove_line(1);
+        assert!(set_mode(w, Mode::SingleLamp));
+        assert_eq!(w.indicator.unwrap().bit, 7);
+        assert!(w.indicator.unwrap().invert);
+        assert!(b.valid());
+    }
+}

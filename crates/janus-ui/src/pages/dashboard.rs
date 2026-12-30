@@ -5,6 +5,7 @@ mod model;
 mod sources;
 pub(crate) use sources::shortcut;
 mod controls;
+mod families;
 mod invalid;
 mod invalid_rules;
 use invalid_rules::{InvalidFilters, RuleSet};

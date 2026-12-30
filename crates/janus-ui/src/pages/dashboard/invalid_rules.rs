@@ -33,7 +33,7 @@ impl InvalidFilters {
     pub fn valid_for(&self, w: &Widget) -> bool {
         self.is_empty()
             || (Self::supported(w)
-                && (self.rows.is_empty() || w.kind == Kind::NumberRows)
+                && (self.rows.is_empty() || super::families::numeric(w.kind))
                 && self.rows.len() <= w.series.len()
                 && self.card.valid()
                 && self.rows.iter().all(RuleSet::valid))

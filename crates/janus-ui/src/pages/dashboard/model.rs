@@ -250,7 +250,7 @@ impl Widget {
     pub fn accepts_line(&self, line: &Line) -> bool {
         if self.panel.is_some()
             || !matches!(
-                self.kind,
+                super::families::append_kind(self.kind),
                 Kind::Trend
                     | Kind::Table
                     | Kind::Xy
@@ -272,7 +272,7 @@ impl Widget {
         }
         let mut series = self.series.clone();
         series.push(line.clone());
-        Self::supports_series(self.kind, &series)
+        Self::supports_series(super::families::append_kind(self.kind), &series)
     }
     pub fn min_width(&self) -> f32 {
         if self.panel.is_some() {
@@ -516,10 +516,10 @@ impl Board {
                     && w.fixed_gauge
                         .as_ref()
                         .map_or(w.kind != Kind::FixedGauge, |s| {
-                            w.kind == Kind::FixedGauge && s.valid()
+                            super::families::family(w.kind) == Kind::Gauge && s.valid()
                         })
                     && w.led_panel.as_ref().map_or(w.kind != Kind::LedPanel, |s| {
-                        w.kind == Kind::LedPanel
+                        super::families::family(w.kind) == Kind::Bits
                             && s.valid()
                             && s.entries.len() <= w.series.len()
                             && s.entries.iter().all(|e| safe(&e.label))
@@ -537,7 +537,7 @@ impl Board {
                         || (w.kind == Kind::Motion6
                             && super::widgets::motion_rate(&w.motion_rate_hz).is_some()))
                     && (w.number_labels.is_empty()
-                        || (w.kind == Kind::NumberRows
+                        || (super::families::numeric(w.kind)
                             && w.number_labels.len() <= w.series.len()
                             && w.number_labels
                                 .iter()
@@ -1115,7 +1115,16 @@ mod tests {
         };
         for id in ids[..7].iter().copied() {
             board.widget(id).unwrap().invalid.card = rule.clone();
-            reject_widget_change(&board, id, |w| w.invalid.rows.push(rule.clone()));
+            if super::super::families::numeric(board.get(id).unwrap().kind) {
+                // The single-field numeric modes retain any row rule from
+                // their related numeric-rows mode, without changing its scope.
+                let mut copy = board.clone();
+                copy.widget(id).unwrap().invalid.rows.push(rule.clone());
+                assert!(copy.valid());
+                reject_widget_change(&copy, id, |w| w.invalid.rows.push(rule.clone()));
+            } else {
+                reject_widget_change(&board, id, |w| w.invalid.rows.push(rule.clone()));
+            }
         }
         assert!(board.valid());
         let mut json = serde_json::to_value(&board).unwrap();

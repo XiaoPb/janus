@@ -95,7 +95,7 @@ impl Views {
                 let seen = feed.watermark();
                 let old = entries.get(&key).filter(|e| {
                     e.group == group
-                        && e.kind == w.kind
+                        && e.kind == families::family(w.kind)
                         && e.feed.same_origin(feed)
                         && e.lines == lines
                         && e.mask.as_ref() == mask
@@ -139,7 +139,7 @@ impl Views {
                         key,
                         Entry {
                             lines: lines.to_vec(),
-                            kind: w.kind,
+                            kind: families::family(w.kind),
                             card: w.invalid.card.clone(),
                             row: row.cloned().unwrap_or_default(),
                             mask: mask.cloned(),
@@ -175,7 +175,7 @@ impl Views {
         let row = w.invalid.rows.get(i);
         (entry.feed.same_origin(original)
             && entry.seen == original.watermark()
-            && entry.kind == w.kind
+            && entry.kind == families::family(w.kind)
             && group == line.group
             && entry.lines == lines
             && entry.card == w.invalid.card

@@ -375,11 +375,17 @@ impl Workspace {
                 return;
             };
             let line = Line::new(id, card);
-            if !w.accepts_line(&line) {
+            if !families::append(w, line) {
                 return;
             }
-            w.push_line(line);
-            w.id
+            let key = w.id;
+            let section = w.section;
+            let mut rect = w.rect;
+            rect.h = rect.h.max(w.min_rows());
+            if !doc.arrange(key, section, rect) {
+                return;
+            }
+            key
         } else {
             doc.append(self.section, id, card)
         };
@@ -873,6 +879,112 @@ mod tests {
                 .map(|l| l.split_once(',').unwrap().1)
                 .collect::<Vec<_>>(),
             ["x,42,", "y,1,", "x,0,", "y,2,", "x,42,", "y,3,"]
+        );
+        app.disconnect(target.binding.device_id).unwrap();
+    }
+    #[test]
+    fn family_switch_retains_pinned_value_and_add_promotes_real_tcp_numeric_card() {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let mut app = AppService::new();
+        let (target, mut tx) = connect(&mut app);
+        let mut w = Workspace {
+            editing: true,
+            ..Default::default()
+        };
+        w.attach(&app, target.clone(), None);
+        let pump = |w: &mut Workspace, app: &mut AppService, count: u64| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while app.protocol_summary(target.binding).unwrap().records < count {
+                app.pump();
+                assert!(Instant::now() < end, "family switch TCP timeout");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            w.present(app, Instant::now(), true);
+        };
+        tx.write_all(b"x=42,y=1\n").unwrap();
+        pump(&mut w, &mut app, 1);
+        let pick = |w: &Workspace, name: &str| {
+            w.hub.slots[&1]
+                .catalog
+                .iter()
+                .find(|c| c.source == fields::Source::Signal(name.into()))
+                .unwrap()
+                .clone()
+        };
+        let mut x = pick(&w, "x");
+        x.kind = Kind::Latest;
+        let y = pick(&w, "y");
+        let mut b = w.doc.clone();
+        let id = b.append(1, 1, &x);
+        b.widget(id).unwrap().invalid.card = RuleSet {
+            enabled: true,
+            expression: "0".into(),
+        };
+        assert!(w.commit(b));
+        w.selected = Some(id);
+        let held = |w: &Workspace, i| {
+            let card = w.doc.get(id).unwrap();
+            let original = w.hub.slots[&1].shown().unwrap();
+            let p = w
+                .hub
+                .filtered
+                .feed(card, i, original)
+                .unwrap()
+                .points(Group::Generic, card.series[i].field.key())
+                .last()
+                .unwrap();
+            (p.seq, fields::numeric(p.value))
+        };
+        for n in 1..=4 {
+            tx.write_all(&b"x=0,y=2\n".repeat(100)).unwrap();
+            pump(&mut w, &mut app, 1 + n * 100);
+        }
+        // The prior valid sample is older than the feed's bounded history.
+        assert_eq!(held(&w, 0), (1, Some(42.)));
+        assert_eq!(w.hub.slots[&1].feed.lost(), 0);
+        let mut b = w.doc.clone();
+        assert!(families::set_mode(
+            b.widget(id).unwrap(),
+            families::Mode::Kind(Kind::Sparkline)
+        ));
+        assert!(w.commit(b));
+        assert_eq!(held(&w, 0), (1, Some(42.)));
+        assert!(
+            w.hub
+                .filtered
+                .status(w.doc.get(id).unwrap(), 0, true)
+                .unwrap()
+                .contains("#1")
+        );
+
+        // Actual Add-field command path, not merely a model fixture.
+        w.add_field(1, &target, &y, true);
+        let card = w.doc.get(id).unwrap();
+        assert_eq!(card.kind, Kind::NumberRows);
+        assert_eq!(card.series.len(), 2);
+        assert!(card.rect.h >= card.min_rows());
+        assert_eq!(held(&w, 0), (1, Some(42.)));
+        assert_eq!(held(&w, 1), (401, Some(2.)));
+        w.add_field(1, &target, &y, true);
+        assert_eq!(w.doc.get(id).unwrap().series.len(), 2);
+        w.history(false);
+        assert_eq!(w.doc.get(id).unwrap().kind, Kind::Sparkline);
+        assert_eq!(held(&w, 0), (1, Some(42.)));
+        w.history(true);
+        assert_eq!(w.doc.get(id).unwrap().kind, Kind::NumberRows);
+        assert_eq!(held(&w, 0), (1, Some(42.)));
+        tx.write_all(b"x=42,y=3\n").unwrap();
+        pump(&mut w, &mut app, 402);
+        assert_eq!(held(&w, 0), (402, Some(42.)));
+        assert_eq!(held(&w, 1), (402, Some(3.)));
+        assert!(
+            w.hub
+                .filtered
+                .status(w.doc.get(id).unwrap(), 0, true)
+                .is_none()
         );
         app.disconnect(target.binding.device_id).unwrap();
     }
