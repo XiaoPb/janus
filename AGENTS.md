@@ -269,3 +269,5 @@
 
 - 在线仪表盘多行数值和波形图例的列位由卡片尺寸、静态名称、单位和行列数决定。缺测、正负、科学计数、光标时间、框选差值不得改变字号、行高或相邻列。用同一窗口不同帧对照标签与单位位置。
 - GPUI 离屏压测按墙钟测耗时，驱动测试执行器时用同一执行器时钟设置刷新截止点。测试模式会自动绘制脏窗口，核对实际根渲染与各源序号。FFT 尾帧必须在停止输入后自行呈现。优化压测保留夹具和可见性断言，检查实际命中测试及结果文件。
+
+- Dashboard automatic vertical compaction: preserve x/w/h and independent section identity, pack by stable original y/x/id skyline without overlaps, fill avoidable holes on arrange/delete/resize and in legacy/narrow/filtered display; do not permit geometry projection to silently rewrite a saved layout solely by viewing. Keep edit preview and committed geometry consistent and undo/redo atomic. Static readout columns and 3D status groups remain centered without allowing live numbers or missing data to change geometry. Require native normal-Release visual review for layout changes; software or GPUI harness pass alone is not screenshot approval.
