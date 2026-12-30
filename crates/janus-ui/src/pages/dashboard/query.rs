@@ -307,6 +307,7 @@ impl JanusApp {
                 transparent: false,
                 panel: Some(p),
                 indicator: None,
+                lamp_memory: None,
                 spectrum: None,
                 number_labels: Vec::new(),
                 invalid: Default::default(),

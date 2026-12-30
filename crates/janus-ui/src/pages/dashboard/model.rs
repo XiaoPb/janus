@@ -125,6 +125,10 @@ pub struct Widget {
     pub transparent: bool,
     pub panel: Option<Panel>,
     pub indicator: Option<Indicator>,
+    // The single-lamp mode's inactive selection is independent of panel
+    // entries. Indicator remains the active-mode marker in legacy V2 boards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lamp_memory: Option<Indicator>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectrum: Option<super::widgets::SpectrumSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -177,6 +181,7 @@ impl Widget {
             self.invalid.card = Default::default();
         }
         self.indicator = None;
+        self.lamp_memory = None;
         self.spectrum = matches!(kind, Kind::Spectrum | Kind::Waterfall).then(Default::default);
         self.number_labels.clear();
         self.motion_rate_hz.clear();
@@ -202,6 +207,10 @@ impl Widget {
     }
     pub fn remove_line(&mut self, index: usize) {
         self.series.remove(index);
+        if index == 0 {
+            // Single-lamp memory belongs to the former first field.
+            self.lamp_memory = None;
+        }
         if index < self.invalid.rows.len() {
             self.invalid.rows.remove(index);
         }
@@ -555,6 +564,11 @@ impl Board {
                                 .all(|s| safe(s) && s.chars().count() <= 64)))
                     && w.indicator
                         .is_none_or(|lamp| lamp.bit < 32 && w.kind == Kind::Bits)
+                    && w.lamp_memory.is_none_or(|lamp| {
+                        lamp.bit < 32
+                            && super::families::family(w.kind) == Kind::Bits
+                            && !w.series.is_empty()
+                    })
                     && w.series.iter().enumerate().all(|(i, l)| {
                         slot(l.slot)
                             && l.valid()
@@ -611,6 +625,7 @@ impl Board {
             series: vec![Line::new(slot, c)],
             invalid: Default::default(),
             indicator: None,
+            lamp_memory: None,
             spectrum: matches!(c.kind, Kind::Spectrum | Kind::Waterfall).then(Default::default),
             number_labels: Vec::new(),
             motion_rate_hz: String::new(),
@@ -641,6 +656,7 @@ impl Board {
             transparent: false,
             panel: None,
             indicator: None,
+            lamp_memory: None,
             spectrum: None,
             number_labels: vec![],
             motion_rate_hz: String::new(),

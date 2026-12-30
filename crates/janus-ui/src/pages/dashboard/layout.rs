@@ -360,6 +360,7 @@ mod tests {
             transparent: false,
             panel: None,
             indicator: None,
+            lamp_memory: None,
             spectrum: None,
             number_labels: Vec::new(),
             invalid: Default::default(),

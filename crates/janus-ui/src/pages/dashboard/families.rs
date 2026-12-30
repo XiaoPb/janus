@@ -109,16 +109,11 @@ pub(super) fn append_kind(kind: Kind) -> Kind {
     }
 }
 
-// Preserve single-lamp selection in the same single-field panel entry.
-// A full bit grid is still a grid; an inactive entry never changes its values.
+// Inactive single-lamp state never writes into an existing panel entry.
 fn remember_lamp(w: &mut Widget) {
-    let Some(lamp) = w.indicator else { return };
-    let settings = w.led_panel.get_or_insert_with(Default::default);
-    if settings.entries.is_empty() {
-        settings.entries.push(Default::default());
+    if let Some(lamp) = w.indicator {
+        w.lamp_memory = Some(lamp);
     }
-    settings.entries[0].bit = Some(lamp.bit);
-    settings.entries[0].invert = lamp.invert;
 }
 
 fn set_lamp(w: &mut Widget, enabled: bool) {
@@ -128,14 +123,20 @@ fn set_lamp(w: &mut Widget, enabled: bool) {
     if enabled {
         if w.indicator.is_none() {
             w.indicator = Some(
-                w.led_panel
-                    .as_ref()
-                    .and_then(|s| s.entries.first())
-                    .and_then(|e| {
-                        e.bit.filter(|bit| *bit < 32).map(|bit| super::Indicator {
-                            bit,
-                            invert: e.invert,
-                        })
+                // V2 legacy boards stored inactive single-lamp settings in
+                // the first panel entry; use it only as an initial default
+                // when an independent selection has never been saved.
+                w.lamp_memory
+                    .or_else(|| {
+                        w.led_panel
+                            .as_ref()
+                            .and_then(|s| s.entries.first())
+                            .and_then(|e| {
+                                e.bit.filter(|bit| *bit < 32).map(|bit| super::Indicator {
+                                    bit,
+                                    invert: e.invert,
+                                })
+                            })
                     })
                     .unwrap_or(super::Indicator {
                         bit: 0,
@@ -176,8 +177,25 @@ pub(super) fn set_mode(w: &mut Widget, mode: Mode) -> bool {
                     }
                 }
                 Kind::Bits => {
-                    if previous.led_panel.is_some() {
+                    w.lamp_memory = previous.lamp_memory;
+                    let had_panel = previous.led_panel.is_some();
+                    if had_panel {
                         w.led_panel = previous.led_panel;
+                    }
+                    if kind == Kind::LedPanel
+                        && !had_panel
+                        && let Some(lamp) = w.lamp_memory
+                    {
+                        let settings = w.led_panel.get_or_insert_with(Default::default);
+                        // First promotion can carry the active/remembered
+                        // single lamp, but never overwrite a panel's own
+                        // existing bit, inversion, color or caption.
+                        if settings.entries.is_empty() {
+                            let mut entry = super::widgets::LedEntry::default();
+                            entry.bit = Some(lamp.bit);
+                            entry.invert = lamp.invert;
+                            settings.entries.push(entry);
+                        }
                     }
                 }
                 Kind::Spectrum => {
@@ -465,5 +483,111 @@ mod tests {
         assert_eq!(w.indicator.unwrap().bit, 7);
         assert!(w.indicator.unwrap().invert);
         assert!(b.valid());
+    }
+    #[test]
+    fn single_lamp_settings_do_not_overwrite_panel_first_entry() {
+        use super::super::{
+            Indicator,
+            widgets::{LampColor, LedEntry},
+        };
+        let (mut b, id) = card(Kind::Bits);
+        let w = b.widget(id).unwrap();
+        assert!(set_mode(w, Mode::Kind(Kind::LedPanel)));
+        let original = LedEntry {
+            label: "Alarm".into(),
+            color: LampColor::Red,
+            bit: Some(11),
+            invert: false,
+        };
+        w.led_panel.as_mut().unwrap().entries = vec![original.clone()];
+        assert!(set_mode(w, Mode::SingleLamp));
+        let single = Indicator {
+            bit: 4,
+            invert: true,
+        };
+        w.indicator = Some(single);
+        assert!(set_mode(w, Mode::Kind(Kind::Bits)));
+        assert!(w.indicator.is_none());
+        assert!(set_mode(w, Mode::Kind(Kind::LedPanel)));
+        assert_eq!(w.led_panel.as_ref().unwrap().entries[0], original);
+        assert!(set_mode(w, Mode::SingleLamp));
+        assert_eq!(w.indicator, Some(single));
+        assert!(append(w, line("CH2")));
+        assert_eq!(w.kind, Kind::LedPanel);
+        assert_eq!(w.led_panel.as_ref().unwrap().entries[0], original);
+        w.remove_line(1);
+        assert!(set_mode(w, Mode::SingleLamp));
+        assert_eq!(w.indicator, Some(single));
+        assert!(b.valid());
+        assert_eq!(
+            serde_json::from_str::<Board>(&serde_json::to_string(&b).unwrap()).unwrap(),
+            b
+        );
+    }
+    #[test]
+    fn legacy_indicator_and_default_panel_roundtrip_without_cross_mode_mutation() {
+        use super::super::{Indicator, widgets::LedEntry};
+        let (mut b, id) = card(Kind::Bits);
+        let w = b.widget(id).unwrap();
+        // Old V2 single-lamp boards have indicator but no memory field.
+        w.indicator = Some(Indicator {
+            bit: 3,
+            invert: true,
+        });
+        let old = serde_json::to_string(&b).unwrap();
+        assert!(!old.contains("\"lamp_memory\""));
+        let mut restored = serde_json::from_str::<Board>(&old).unwrap();
+        assert!(restored.valid());
+        let w = restored.widget(id).unwrap();
+        assert_eq!(Mode::of(w), Mode::SingleLamp);
+        assert!(set_mode(w, Mode::Kind(Kind::Bits)));
+        assert!(set_mode(w, Mode::SingleLamp));
+        assert_eq!(
+            w.indicator,
+            Some(Indicator {
+                bit: 3,
+                invert: true
+            })
+        );
+
+        // An existing panel can intentionally use the default nonzero rule
+        // with no explicit entries. It is not an uninitialized single lamp.
+        assert!(set_mode(w, Mode::Kind(Kind::LedPanel)));
+        w.led_panel.as_mut().unwrap().entries.clear();
+        assert!(set_mode(w, Mode::SingleLamp));
+        w.indicator = Some(Indicator {
+            bit: 9,
+            invert: false,
+        });
+        assert!(set_mode(w, Mode::Kind(Kind::LedPanel)));
+        assert!(w.led_panel.as_ref().unwrap().entries.is_empty());
+        assert!(append(w, line("CH2")));
+        w.led_panel.as_mut().unwrap().entries = vec![
+            LedEntry {
+                bit: Some(5),
+                ..Default::default()
+            },
+            LedEntry {
+                bit: Some(8),
+                invert: true,
+                ..Default::default()
+            },
+        ];
+        // Removing the old first source cannot carry its independent lamp
+        // state to the newly promoted first field.
+        w.remove_line(0);
+        assert!(w.lamp_memory.is_none());
+        // The new first field may not support Bits (a float signal); choose
+        // an actual flag field to exercise legitimate Bits mode promotion.
+        w.series[0].field = fields::Source::Flag(1);
+        assert!(set_mode(w, Mode::SingleLamp));
+        assert_eq!(
+            w.indicator,
+            Some(Indicator {
+                bit: 8,
+                invert: true
+            })
+        );
+        assert!(restored.valid());
     }
 }
