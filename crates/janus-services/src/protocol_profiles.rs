@@ -537,6 +537,15 @@ mod tests {
                 &[1, 2, 0xf6, 0xff, 0xc0][..],
                 vec![("temperature".into(), -10.)],
             ),
+            (
+                "json-line",
+                native(
+                    "line",
+                    r#"json;"/nested/0":x;"/volts":v;v>mv:unit:V:mV;x>avg:1:0:mean:3"#,
+                ),
+                &b"{\"nested\":[7],\"volts\":2}\r\n"[..],
+                vec![("x".into(), 7.), ("v".into(), 2.), ("mv".into(), 2000.)],
+            ),
         ] {
             save_protocol_profile(&path, name, "tcp/decode", &cfg).unwrap();
             let (route, loaded) = load_protocol_profile(&path, name).unwrap();

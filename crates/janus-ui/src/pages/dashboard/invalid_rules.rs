@@ -11,6 +11,74 @@ const MAX_BYTES: usize = 512;
 const MAX_ITEMS: usize = 32;
 const MAX_NUMBER_BYTES: usize = 64;
 
+// A numeric readout may show a bounded label without changing its sample,
+// invalid-filter membership, history, export, or clipboard representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayLimits {
+    pub min: String,
+    pub max: String,
+}
+
+pub(super) struct CompiledLimits<'a> {
+    low: Decimal,
+    high: Decimal,
+    setting: &'a DisplayLimits,
+}
+
+impl DisplayLimits {
+    pub fn supported(w: &Widget) -> bool {
+        matches!(w.kind, Kind::Latest | Kind::NumberRows)
+            && w.panel.is_none()
+            && w.series
+                .iter()
+                .any(|line| !matches!(line.field, Source::Text(_) | Source::Agc(_)))
+    }
+
+    pub fn compile(&self) -> Option<CompiledLimits<'_>> {
+        let low = Decimal::parse(&self.min)?;
+        let high = Decimal::parse(&self.max)?;
+        (low.compare(&high) != Ordering::Greater).then_some(CompiledLimits {
+            low,
+            high,
+            setting: self,
+        })
+    }
+
+    // Blank input is an explicit disable; malformed input must leave the
+    // previously committed board untouched.
+    pub fn parse(text: &str) -> Option<Option<Self>> {
+        if text.trim().is_empty() {
+            return Some(None);
+        }
+        let (min, max) = text.split_once(',')?;
+        let limits = Self {
+            min: min.trim().into(),
+            max: max.trim().into(),
+        };
+        limits.compile()?;
+        Some(Some(limits))
+    }
+
+    pub fn valid_for(&self, w: &Widget) -> bool {
+        Self::supported(w) && self.compile().is_some()
+    }
+}
+
+impl<'a> CompiledLimits<'a> {
+    // Compare represented integer values against decimal endpoints without
+    // first rounding either i64/u64 (or an integer f64) to a lossy f64.
+    pub fn bound(&self, value: Value<'_>) -> Option<&'a str> {
+        if self.low.order_of_value(value)? == Ordering::Less {
+            Some(&self.setting.min)
+        } else if self.high.order_of_value(value)? == Ordering::Greater {
+            Some(&self.setting.max)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvalidFilters {
@@ -192,6 +260,22 @@ impl Decimal {
             digits: digits.trim_end_matches('0').to_owned(),
         })
     }
+    fn order_of_value(&self, value: Value<'_>) -> Option<Ordering> {
+        let integer = match value {
+            Value::Signed(i) => i128::from(i),
+            Value::Unsigned(i) => i128::from(i),
+            Value::Number(x) if x.is_finite() => {
+                if x.fract() != 0. || x.abs() > 18_446_744_073_709_551_616.0 {
+                    return x.partial_cmp(&self.number);
+                }
+                x as i128
+            }
+            _ => return None,
+        };
+        let (whole, fraction) = self.truncated();
+        Some(integer.cmp(&whole).then_with(|| fraction.reverse()))
+    }
+
     fn compare(&self, other: &Self) -> Ordering {
         self.number
             .partial_cmp(&other.number)
@@ -237,6 +321,143 @@ mod tests {
     fn matched(expression: &str, value: Value<'_>) -> bool {
         rule(expression).compile().unwrap().matches(value)
     }
+    #[test]
+    fn display_limits_validate_and_disable_without_rounded_integer_endpoints() {
+        assert_eq!(DisplayLimits::parse("   "), Some(None));
+        for bad in [
+            "0",
+            "0,",
+            ",1",
+            "0,1,2",
+            "NaN,1",
+            "0,inf",
+            "2,1",
+            "18446744073709551616,18446744073709551615",
+            "1e-9999,1",
+        ] {
+            assert_eq!(DisplayLimits::parse(bad), None, "accepted {bad}");
+        }
+        assert!(DisplayLimits::parse("0,0").unwrap().is_some());
+        assert_eq!(
+            DisplayLimits::parse(" -2 , +3.0 ").unwrap().unwrap().max,
+            "+3.0"
+        );
+
+        let high = DisplayLimits::parse("18446744073709551613,18446744073709551614")
+            .unwrap()
+            .unwrap();
+        let c = high.compile().unwrap();
+        assert_eq!(
+            c.bound(Value::Unsigned(u64::MAX)),
+            Some("18446744073709551614")
+        );
+        assert_eq!(c.bound(Value::Unsigned(u64::MAX - 1)), None);
+        assert_eq!(c.bound(Value::Unsigned(u64::MAX - 2)), None);
+        assert_eq!(
+            c.bound(Value::Unsigned(u64::MAX - 3)),
+            Some("18446744073709551613")
+        );
+        assert_eq!(
+            c.bound(Value::Number(18446744073709551616.0)),
+            Some("18446744073709551614")
+        );
+
+        let bounds = DisplayLimits::parse("-1.5,2.01").unwrap().unwrap();
+        let c = bounds.compile().unwrap();
+        assert_eq!(c.bound(Value::Signed(-2)), Some("-1.5"));
+        assert_eq!(c.bound(Value::Signed(-1)), None);
+        assert_eq!(c.bound(Value::Unsigned(2)), None);
+        assert_eq!(c.bound(Value::Unsigned(3)), Some("2.01"));
+        assert_eq!(c.bound(Value::Number(-1.500001)), Some("-1.5"));
+        assert_eq!(c.bound(Value::Number(2.010001)), Some("2.01"));
+        assert_eq!(c.bound(Value::Number(-1.5)), None);
+        assert_eq!(c.bound(Value::Number(2.01)), None);
+        assert_eq!(c.bound(Value::Number(f64::NAN)), None);
+        assert_eq!(c.bound(Value::Number(f64::INFINITY)), None);
+        assert_eq!(c.bound(Value::Text("100")), None);
+        assert_eq!(c.bound(Value::Words(0, 999)), None);
+    }
+
+    #[test]
+    fn display_limits_board_round_trip_and_unsupported_reset() {
+        use super::super::{
+            Card,
+            model::{Board, Slot},
+        };
+        use janus_services::dashboard::Group;
+        let mut board = Board::default();
+        board.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "A".into(),
+            max_age_ms: None,
+        });
+        let id = board.append(
+            1,
+            1,
+            &Card {
+                group: Group::Generic,
+                source: Source::Signal("CH1".into()),
+                kind: Kind::Latest,
+                span: 12,
+            },
+        );
+        assert!(board.valid());
+        let original = serde_json::to_string(&board).unwrap();
+        assert!(!original.contains("display_limits"));
+        assert_eq!(serde_json::from_str::<Board>(&original).unwrap(), board);
+
+        let limits = DisplayLimits::parse("-1.5,2.01").unwrap().unwrap();
+        board.widget(id).unwrap().display_limits = Some(limits.clone());
+        assert!(board.valid());
+        let loaded: Board = serde_json::from_str(&serde_json::to_string(&board).unwrap()).unwrap();
+        assert_eq!(loaded, board);
+        let w = board.widget(id).unwrap();
+        let mut second = w.series[0].clone();
+        second.field = Source::Signal("CH2".into());
+        assert!(super::super::families::append(w, second));
+        assert_eq!(w.kind, Kind::NumberRows);
+        assert_eq!(w.display_limits, Some(limits.clone()));
+        assert!(board.valid());
+
+        let w = board.widget(id).unwrap();
+        w.remove_line(1);
+        assert!(super::super::families::set_mode(
+            w,
+            super::super::families::Mode::Kind(Kind::Latest),
+        ));
+        assert_eq!(w.display_limits, Some(limits.clone()));
+        assert!(super::super::families::set_mode(
+            w,
+            super::super::families::Mode::Kind(Kind::Sparkline),
+        ));
+        assert!(w.display_limits.is_none());
+        assert!(super::super::families::set_mode(
+            w,
+            super::super::families::Mode::Kind(Kind::Latest),
+        ));
+        assert!(w.display_limits.is_none());
+        w.display_limits = Some(limits.clone());
+        assert!(board.valid());
+
+        // Direct malformed persisted config is rejected, never silently
+        // ignored or converted into a valid number/engineering setting.
+        board.widget(id).unwrap().kind = Kind::Stats;
+        assert!(!board.valid());
+        board.widget(id).unwrap().reset_kind(Kind::Stats);
+        assert!(board.get(id).unwrap().display_limits.is_none());
+        assert!(board.valid());
+        assert!(!limits.valid_for(board.get(id).unwrap()));
+
+        let w = board.widget(id).unwrap();
+        w.reset_kind(Kind::Latest);
+        w.series[0].field = Source::Text("msg".into());
+        assert!(!DisplayLimits::supported(w));
+        w.display_limits = Some(limits);
+        assert!(!board.valid());
+    }
+
     #[test]
     fn ranges_points_and_overlaps_form_one_union() {
         for (text, left, right) in [

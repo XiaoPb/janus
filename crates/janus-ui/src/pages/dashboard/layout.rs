@@ -16,7 +16,8 @@ impl Widget {
             Kind::Latest | Kind::Table | Kind::Gauge => 4,
             Kind::Bits if self.indicator.is_some() => 4,
             Kind::Bits | Kind::Stats | Kind::Trend => 5,
-            Kind::Heatmap | Kind::Xy | Kind::Spectrum | Kind::Compass => 6,
+            Kind::Spectrum => 1 + 5 * self.series.len().max(1) as u32,
+            Kind::Heatmap | Kind::Xy | Kind::Compass => 6,
             Kind::NumberRows => 4 + self.series.len().saturating_sub(1) as u32,
             Kind::Orientation3
             | Kind::Motion6
@@ -87,6 +88,30 @@ fn pack(mut items: Areas) -> Option<Areas> {
         columns.fill(r.y + r.h);
     }
     items.sort_by_key(|(id, r)| (r.y, r.x, *id));
+    Some(items)
+}
+
+// Explicit section-level presets keep each card's height and its stable
+// row-major reading order. Shortest-column placement makes the result
+// compact and idempotent under the normal edit-time skyline pack.
+pub(super) fn preset(items: &[(u32, Rect)], columns: u32) -> Option<Areas> {
+    if !matches!(columns, 1..=4) || !valid(items) {
+        return None;
+    }
+    let span = TRACKS / columns;
+    let mut items = items.to_vec();
+    items.sort_by_key(|(id, r)| (r.y, r.x, *id));
+    let mut bottom = [0u32; 4];
+    for (_, r) in &mut items {
+        let col = (0..columns as usize).min_by_key(|&i| (bottom[i], i))?;
+        r.x = col as u32 * span;
+        r.w = span;
+        r.y = bottom[col];
+        if !r.valid() {
+            return None;
+        }
+        bottom[col] = r.y + r.h;
+    }
     Some(items)
 }
 
@@ -349,6 +374,79 @@ mod tests {
     }
 
     #[test]
+    fn column_presets_keep_heights_reading_order_and_compact_atomically() {
+        let items = vec![
+            (11, Rect { h: 6, ..r(0, 1, 8) }),
+            (12, Rect { h: 4, ..r(8, 1, 8) }),
+            (
+                13,
+                Rect {
+                    h: 8,
+                    ..r(16, 1, 8)
+                },
+            ),
+            (
+                14,
+                Rect {
+                    h: 5,
+                    ..r(0, 11, 24)
+                },
+            ),
+            (
+                15,
+                Rect {
+                    h: 12,
+                    ..r(0, 18, 12)
+                },
+            ),
+        ];
+        for count in 1..=4 {
+            let arranged = preset(&items, count).unwrap();
+            assert!(valid(&arranged));
+            assert_eq!(
+                arranged.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                [11, 12, 13, 14, 15]
+            );
+            assert!(
+                arranged
+                    .iter()
+                    .zip(&items)
+                    .all(|((_, a), (_, before))| a.h == before.h && a.w == TRACKS / count)
+            );
+            assert_eq!(compact(&arranged), Some(arranged.clone()));
+            assert_eq!(preset(&arranged, count), Some(arranged.clone()));
+            let mut reversed = items.clone();
+            reversed.reverse();
+            assert_eq!(preset(&reversed, count), Some(arranged));
+        }
+        assert!(preset(&items, 0).is_none());
+        assert!(preset(&items, 5).is_none());
+        assert!(
+            preset(
+                &[
+                    (
+                        1,
+                        Rect {
+                            h: BOTTOM,
+                            ..r(0, 0, 12)
+                        }
+                    ),
+                    (
+                        2,
+                        Rect {
+                            h: BOTTOM,
+                            ..r(12, 0, 12)
+                        }
+                    )
+                ],
+                1
+            )
+            .is_none()
+        );
+        assert!(preset(&[(1, r(0, 0, 12)), (1, r(12, 0, 12))], 2).is_none());
+    }
+
+    #[test]
     fn compact_cards_leave_space_for_their_required_content() {
         let mut card = Widget {
             id: 1,
@@ -364,6 +462,7 @@ mod tests {
             spectrum: None,
             number_labels: Vec::new(),
             invalid: Default::default(),
+            display_limits: None,
             motion_rate_hz: String::new(),
             orientation3_mode: None,
             fixed_gauge: None,

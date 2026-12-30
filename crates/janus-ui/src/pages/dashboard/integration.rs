@@ -110,8 +110,31 @@ impl Workspace {
                 }
             }
         }
+        // Exercise every intended renderer, not an accidental tall layout
+        // created by varying-height production insert/compact behavior. Each
+        // benchmark card retains its real requested height and 8-track span.
+        // Three fixed columns fit all 12 normal or 18 expanded cards in the
+        // benchmark's declared viewport; normal layout still compacts them.
+        let mut y = 0;
+        for row in d.widgets.chunks_mut(3) {
+            let row_height = row.iter().map(|widget| widget.rect.h).max().unwrap();
+            for (column, widget) in row.iter_mut().enumerate() {
+                assert_eq!(widget.rect.w, 8);
+                assert!(widget.rect.h >= widget.min_rows());
+                widget.rect.x = column as u32 * 8;
+                widget.rect.y = y;
+            }
+            y += row_height;
+        }
         assert!(self.commit(d));
         self.finish_edit();
+    }
+    pub(crate) fn soak_card_heights(&self) -> Vec<(u32, f32)> {
+        self.doc
+            .widgets
+            .iter()
+            .map(|widget| (widget.id, widget.rect.height()))
+            .collect()
     }
     pub(crate) fn soak_feed(&self, lane: usize) -> &janus_services::dashboard::Feed {
         self.hub.slots[&(lane as u32 + 1)].shown().unwrap()
@@ -795,6 +818,135 @@ fn background_spectrum_uses_explicit_rate_and_frozen_exact_source(cx: &mut TestA
     draw(v);
     v.run_until_parked();
     assert_eq!(snapshot(v), Some((seq, Some((hz, amp)))));
+}
+
+#[gpui_kit::test]
+fn multi_spectrum_reads_one_exact_record_and_freezes_all_channels(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (probe, v) = cx.add_window_view(|win, cx| {
+        Probe(cx.new(|cx| {
+            JanusApp::new(
+                win,
+                cx,
+                AppService::with_mode(ServiceMode::Mock),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        }))
+    });
+    let owner = v.update(|_, cx| probe.read(cx).0.clone());
+    let (mut peers, id) = v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            let peers = setup(a);
+            let w = &mut a.dashboard;
+            let live = &w.hub.slots[&1];
+            let target = live.target.clone();
+            let channels = ["CH1", "CH2"].map(|key| {
+                live.catalog
+                    .iter()
+                    .find(|c| matches!(&c.source, fields::Source::Signal(s) if s == key))
+                    .unwrap()
+                    .clone()
+            });
+            w.add_field(1, &target, &channels[0], false);
+            let id = w.selected.unwrap();
+            let mut doc = w.doc.clone();
+            let card = doc.widget(id).unwrap();
+            card.reset_kind(Kind::Spectrum);
+            card.spectrum = Some(widgets::SpectrumSettings {
+                rate_hz: "32".into(),
+                samples: 16,
+                hann: false,
+                density: false,
+            });
+            card.series[0].unit = "V".into();
+            let mut second = Line::new(1, &channels[1]);
+            second.unit = "mA".into();
+            assert!(families::append(card, second));
+            assert_eq!(card.series.len(), 2);
+            let h = card.min_rows();
+            doc.widgets.retain(|c| c.id == id);
+            assert!(doc.arrange(
+                id,
+                w.section,
+                layout::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 24,
+                    h
+                }
+            ));
+            assert!(w.commit(doc));
+            w.finish_edit();
+            cx.notify();
+            (peers, id)
+        })
+    });
+    for i in 0..16 {
+        let x = 3. * (std::f64::consts::TAU * 2. * i as f64 / 16.).sin() as f32;
+        let y = 7. * (std::f64::consts::TAU * 4. * i as f64 / 16.).sin() as f32;
+        for value in [x, y, 0., 0., f32::INFINITY] {
+            peers[0].write_all(&value.to_le_bytes()).unwrap();
+        }
+        write(&mut peers[1], 999.);
+    }
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 18);
+            cx.notify();
+        })
+    });
+    draw(v);
+    v.run_until_parked();
+    draw(v);
+    let snapshot = |v: &mut VisualTestContext| {
+        v.update(|_, cx| {
+            owner
+                .read(cx)
+                .dashboard
+                .spectra
+                .borrow()
+                .test_multi_snapshot(id)
+        })
+    };
+    let start = Instant::now();
+    let final_snapshot = loop {
+        if let Some((seq, peaks)) = snapshot(v)
+            && peaks.len() == 2
+            && peaks.iter().all(Option::is_some)
+        {
+            break (seq, peaks);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "multi-spectrum background job completed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        v.executor().advance_clock(Duration::from_millis(20));
+        v.run_until_parked();
+        draw(v);
+    };
+    for (peak, expected) in final_snapshot.1.iter().zip([(4., 3.), (8., 7.)]) {
+        let (hz, amp) = peak.unwrap();
+        assert!((hz - expected.0).abs() < 1e-9);
+        assert!((amp - expected.1).abs() < 1e-5);
+    }
+    v.update(|_, cx| {
+        owner.update(cx, |a, _| {
+            a.dashboard.paused = true;
+            a.dashboard.hub.pause(true);
+        })
+    });
+    write(&mut peers[0], 77.);
+    write(&mut peers[1], 88.);
+    v.update(|_, cx| {
+        owner.update(cx, |a, cx| {
+            receive(a, 19);
+            cx.notify();
+        })
+    });
+    draw(v);
+    v.run_until_parked();
+    assert_eq!(snapshot(v), Some(final_snapshot));
 }
 
 #[gpui_kit::test]

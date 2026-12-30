@@ -11,6 +11,18 @@ pub(super) enum Mode {
     SelectOverview,
 }
 
+// Both plotting hosts use the same modifier precedence. Shift measures a
+// range; Alt temporarily pans without changing the persistent box-zoom mode.
+pub(super) fn plot_mode(box_zoom: bool, shift: bool, alt: bool) -> Mode {
+    if shift {
+        Mode::SelectPlot
+    } else if box_zoom && !alt {
+        Mode::ZoomPlot
+    } else {
+        Mode::PanPlot
+    }
+}
+
 pub(super) fn hit_overview(x: f32, left: f32, right: f32, padding: f32) -> Mode {
     let edge = padding.min((right - left).max(0.) / 3.);
     // Expand the two ends outward, not into the center of a tiny lens.
@@ -67,6 +79,17 @@ pub(super) fn target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_hosts_share_modifier_precedence() {
+        for box_zoom in [false, true] {
+            assert_eq!(plot_mode(box_zoom, true, false), Mode::SelectPlot);
+            assert_eq!(plot_mode(box_zoom, true, true), Mode::SelectPlot);
+            assert_eq!(plot_mode(box_zoom, false, true), Mode::PanPlot);
+        }
+        assert_eq!(plot_mode(false, false, false), Mode::PanPlot);
+        assert_eq!(plot_mode(true, false, false), Mode::ZoomPlot);
+    }
 
     #[test]
     fn overview_prefers_the_nearest_edge_and_preserves_a_center_grab() {

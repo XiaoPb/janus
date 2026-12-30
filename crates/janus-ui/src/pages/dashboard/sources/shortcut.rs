@@ -192,6 +192,10 @@ impl Pending {
 
 impl Workspace {
     pub(in super::super) fn begin_add(&mut self, pending: Pending) {
+        if self.recording.is_some() {
+            self.error = Some(Problem::Unavailable);
+            return;
+        }
         self.cancel_drag();
         self.editing = true;
         self.left = true;
@@ -204,7 +208,12 @@ impl Workspace {
     }
 
     fn confirm_add(&mut self, app: &AppService, origin_open: bool) {
-        if self.busy || self.paused || !self.editing || self.doc.widgets.len() >= 64 {
+        if self.busy
+            || self.paused
+            || !self.editing
+            || self.recording.is_some()
+            || self.doc.widgets.len() >= 64
+        {
             return;
         }
         let Some(p) = &mut self.pending_add else {

@@ -44,7 +44,9 @@ mod radar;
 mod sparkline;
 mod stats;
 mod table;
+pub(super) use table::controls as table_controls;
 mod terminal;
+pub(super) use terminal::jump_control as terminal_jump_control;
 mod trajectory3d;
 pub(super) use trajectory3d::{View as TrajectoryView, render_interactive as trajectory_render};
 mod waterfall;
@@ -136,7 +138,15 @@ pub(super) fn view(
     let p = tail(feed.points(card.group, card.source.key()), limit);
     let latest = p.back().and_then(|p| p.value);
     match card.kind {
-        Kind::Latest => number::render(latest, &line.unit, t, en, width, height),
+        Kind::Latest => number::render(
+            latest,
+            widget.display_limits.as_ref(),
+            &line.unit,
+            t,
+            en,
+            width,
+            height,
+        ),
         Kind::Gauge => gauge::render(&p, &line.unit, t, en, height, width),
         Kind::Stats => stats::render(&p, &line.unit, t, en, width),
         Kind::Bits => bits::render(latest, widget.indicator, t, en, width),

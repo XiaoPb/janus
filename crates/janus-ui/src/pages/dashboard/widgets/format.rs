@@ -1,3 +1,4 @@
+use super::super::invalid_rules::CompiledLimits;
 use super::*;
 use gpui_kit::{ClipboardItem, FontWeight, component::tooltip::Tooltip};
 
@@ -52,23 +53,65 @@ pub(super) fn value(
     en: bool,
     size: f32,
 ) -> Div {
-    let label = visible(v);
+    value_with_limits(v, None, key, t, en, size)
+}
+
+pub(super) fn visible_limited(
+    v: Option<Value<'_>>,
+    limits: Option<&CompiledLimits<'_>>,
+) -> (String, bool) {
+    if let Some(bound) = limits.and_then(|l| v.and_then(|v| l.bound(v))) {
+        // Keep user-entered decimal precision; an exact u64 boundary must
+        // not first be rounded to f64 or displayed as the original sample.
+        (bound.to_owned(), true)
+    } else {
+        (visible(v), false)
+    }
+}
+
+pub(super) fn value_with_limits(
+    v: Option<Value<'_>>,
+    limits: Option<&CompiledLimits<'_>>,
+    key: impl Into<gpui_kit::ElementId>,
+    t: Tokens,
+    en: bool,
+    size: f32,
+) -> Div {
+    let (label, clamped) = visible_limited(v, limits);
+    let clamped_label = clamped.then(|| label.clone());
     let d = div()
         .w_full()
         .min_w_0()
         .text_size(px(size))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(if v.is_some() { t.ink } else { t.ink_muted }))
+        .text_color(rgb(if clamped {
+            t.warn
+        } else if v.is_some() {
+            t.ink
+        } else {
+            t.ink_muted
+        }))
         .truncate()
         .child(label);
     if let Some(v) = v {
         let exact = raw(v);
-        let tooltip = format!(
-            "{}: {} · {}",
-            word(en, "完整数值", "Full value"),
-            exact,
-            word(en, "点击复制", "Click to copy")
-        );
+        let tooltip = if let Some(clamped_label) = clamped_label {
+            format!(
+                "{}: {} · {}: {} · {}",
+                word(en, "显示限幅", "Display clamp"),
+                clamped_label,
+                word(en, "完整数值", "Full value"),
+                exact,
+                word(en, "点击复制原值", "Click to copy original")
+            )
+        } else {
+            format!(
+                "{}: {} · {}",
+                word(en, "完整数值", "Full value"),
+                exact,
+                word(en, "点击复制", "Click to copy")
+            )
+        };
         // Clipboard receives the exact original textual representation, never the compact label.
         return div().w_full().min_w_0().child(
             d.id(key)
@@ -105,4 +148,34 @@ fn six_digits_and_exact_integrals() {
         f64::MIN_POSITIVE.to_string()
     );
     assert_eq!(compact(f64::MAX), "1.79769e308");
+}
+
+#[test]
+fn display_clamp_label_is_separate_from_the_exact_original_copy_value() {
+    let limits = DisplayLimits::parse("10,18446744073709551614")
+        .unwrap()
+        .unwrap();
+    let c = limits.compile().unwrap();
+    let v = Value::Unsigned(u64::MAX);
+    assert_eq!(
+        visible_limited(Some(v), Some(&c)),
+        ("18446744073709551614".into(), true)
+    );
+    assert_eq!(raw(v), "18446744073709551615");
+    assert_eq!(visible_limited(Some(v), None), (raw(v), false));
+
+    let v = Value::Signed(-42);
+    assert_eq!(visible_limited(Some(v), Some(&c)), ("10".into(), true));
+    assert_eq!(raw(v), "-42");
+    assert_eq!(visible_limited(None, Some(&c)), ("—".into(), false));
+    for v in [
+        Value::Number(f64::NAN),
+        Value::Number(f64::INFINITY),
+        Value::Text("0"),
+    ] {
+        assert_eq!(
+            visible_limited(Some(v), Some(&c)),
+            (visible(Some(v)), false)
+        );
+    }
 }

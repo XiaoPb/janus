@@ -566,6 +566,55 @@ impl JanusApp {
             if en { "clients" } else { "个客户端" },
         ))
     }
+    /// The dashboard terminal has an exact accepted-session identity. Find
+    /// its existing navigation-only listener tab without selecting a peer.
+    pub(crate) fn dashboard_tcp_peer_tab(&self, key: SessionKey) -> Option<u64> {
+        if self.service.session_key(key.session_id) != Some(key)
+            || !self
+                .service
+                .live_session(key)
+                .is_some_and(|s| s.state == janus_services::TransportState::Open)
+            || !self
+                .devices_ui
+                .mock
+                .sessions
+                .get(&key.session_id)
+                .is_some_and(|s| {
+                    s.hidden_tcp_peer
+                        && s.epoch == key.epoch
+                        && s.network.as_ref().is_some_and(|l| l.key == key)
+                })
+        {
+            return None;
+        }
+        let net = self.devices_ui.network.as_ref()?;
+        net.tcp_server.rows.iter().find_map(|(&id, row)| {
+            let tab = listener_tab_id(id)?;
+            (!row.stopped
+                && !row.failed
+                && row.peers.iter().any(|(peer, _)| *peer == key)
+                && self.has_tcp_listener_tab(tab))
+            .then_some(tab)
+        })
+    }
+
+    /// Reuse the ordinary explicit peer selector, not an open/reconnect path.
+    pub(crate) fn select_dashboard_tcp_peer(&mut self, key: SessionKey, tab: u64) -> bool {
+        if self.dashboard_tcp_peer_tab(key) != Some(tab) {
+            return false;
+        }
+        let Some(id) = tab.checked_sub(LISTENER_TAB_BASE) else {
+            return false;
+        };
+        let ui = &mut self.devices_ui;
+        let Some(net) = ui.network.as_mut() else {
+            return false;
+        };
+        let mut tcp = std::mem::take(&mut net.tcp_server);
+        let changed = tcp.pick_peer(id, key, &self.service, ui);
+        ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+        changed
+    }
     pub(crate) fn has_tcp_listener_tab(&self, tab: u64) -> bool {
         tab.checked_sub(LISTENER_TAB_BASE)
             .and_then(|id| self.devices_ui.network.as_ref()?.tcp_server.rows.get(&id))
@@ -1649,6 +1698,90 @@ fn exact_tcp_fixture_peer_match_waits_for_missing_and_rejects_duplicates() {
     assert!(exact_fixture_tcp_peers(&[(ka, a), (ka, b)], &[a, b]).is_err());
 }
 
+#[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+#[gpui_kit::test]
+fn dashboard_jump_selects_exact_accepted_peer_without_opening_any_session(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use janus_services::AppService;
+    use std::net::TcpStream;
+    cx.update(|cx| gpui_kit::init(cx));
+    let (app, view) = cx.add_window_view(|win, cx| {
+        JanusApp::new(
+            win,
+            cx,
+            AppService::new(),
+            crate::pages::settings::Preferences::fixture(),
+        )
+    });
+    view.update(|_, cx| {
+        app.update(cx, |app, _| {
+            let prefs = crate::pages::settings::Values::default();
+            let mut server = ServerUi::default();
+            let listener = app
+                .service
+                .start_tcp_listener("127.0.0.1:0".parse().unwrap())
+                .unwrap();
+            let (id, endpoint) = (listener.id, listener.endpoint);
+            let tab = server.add_listener(listener, &mut app.devices_ui).unwrap();
+            let a = TcpStream::connect(endpoint).unwrap();
+            let b = TcpStream::connect(endpoint).unwrap();
+            let endpoints = [a.local_addr().unwrap(), b.local_addr().unwrap()];
+            let peers = wait_projected_tcp_peers(
+                &mut server,
+                &mut app.service,
+                &mut app.devices_ui,
+                &prefs,
+                id,
+                &endpoints,
+            );
+            let [first, second] = peers.as_slice() else {
+                panic!("two exact accepted peers")
+            };
+            app.devices_ui.network = Some(Network {
+                tcp_server: server,
+                ..Network::default()
+            });
+            assert_eq!(app.dashboard_tcp_peer_tab(*first), Some(tab));
+            assert_eq!(app.dashboard_tcp_peer_tab(*second), Some(tab));
+            assert_eq!(app.devices_ui.active_terminal_id("tcp"), None);
+            assert!(app.select_dashboard_tcp_peer(*first, tab));
+            assert_eq!(
+                app.devices_ui.active_terminal_id("tcp"),
+                Some(first.session_id)
+            );
+            assert!(app.select_dashboard_tcp_peer(*second, tab));
+            assert_eq!(
+                app.devices_ui.active_terminal_id("tcp"),
+                Some(second.session_id)
+            );
+            assert!(!app.select_dashboard_tcp_peer(*first, tab + 1));
+            let stale = SessionKey {
+                epoch: first.epoch.wrapping_add(1),
+                ..*first
+            };
+            assert_eq!(app.dashboard_tcp_peer_tab(stale), None);
+            assert!(!app.select_dashboard_tcp_peer(stale, tab));
+            assert_eq!(
+                app.devices_ui.active_terminal_id("tcp"),
+                Some(second.session_id)
+            );
+            assert_eq!(app.devices_ui.tabs("tcp", Language::English).len(), 1);
+            assert_eq!(app.devices_ui.mcp_tcp_sessions().len(), 2);
+            for key in [*first, *second] {
+                assert_eq!(app.service.session_key(key.session_id), Some(key));
+                assert_eq!(app.service.live_session(key).unwrap().tx_bytes, 0);
+            }
+            app.service.disconnect(first.session_id).unwrap();
+            assert_eq!(app.dashboard_tcp_peer_tab(*first), None);
+            assert!(!app.select_dashboard_tcp_peer(*first, tab));
+            assert_eq!(
+                app.devices_ui.active_terminal_id("tcp"),
+                Some(second.session_id)
+            );
+        })
+    });
+}
 #[test]
 fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     use janus_services::{AppService, ServiceMode};

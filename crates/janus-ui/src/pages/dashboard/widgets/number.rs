@@ -1,13 +1,19 @@
 use super::*;
 pub(super) fn render(
     v: Option<Value<'_>>,
+    limits: Option<&DisplayLimits>,
     unit: &str,
     t: Tokens,
     en: bool,
     width: f32,
     height: f32,
 ) -> Div {
-    let len = format::visible(v).chars().count().max(1) as f32;
+    let compiled = limits.and_then(DisplayLimits::compile);
+    let len = format::visible_limited(v, compiled.as_ref())
+        .0
+        .chars()
+        .count()
+        .max(1) as f32;
     let size = ((width - space::SM).max(0.) / (len * 0.57)).clamp(18., 36.);
     let size = if matches!(v, Some(Value::Text(_) | Value::Words(..))) {
         size.min(22.)
@@ -32,7 +38,14 @@ pub(super) fn render(
             div()
                 .w_full()
                 .text_center()
-                .child(format::value(v, "latest-value", t, en, size)),
+                .child(format::value_with_limits(
+                    v,
+                    compiled.as_ref(),
+                    "latest-value",
+                    t,
+                    en,
+                    size,
+                )),
         )
         .when(!unit.is_empty() || !status.is_empty(), |d| {
             d.child(

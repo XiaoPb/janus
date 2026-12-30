@@ -135,6 +135,73 @@ enum Case {
     Mixed,
     Expanded,
 }
+fn assert_workload_geometry(
+    visual: &mut VisualTestContext,
+    owner: &Entity<JanusApp>,
+    case: Case,
+    stride: u32,
+    viewport_height: f32,
+) {
+    if case == Case::Baseline {
+        return;
+    }
+    if case == Case::Legacy {
+        let top = visual
+            .debug_bounds("board-0")
+            .expect("legacy board 0 visible");
+        let bottom = visual
+            .debug_bounds("board-1")
+            .expect("legacy board 1 visible");
+        assert!(
+            top.size.height > px(0.)
+                && bottom.size.height > px(0.)
+                && top.bottom() <= bottom.top()
+                && bottom.bottom() <= px(viewport_height)
+        );
+        return;
+    }
+    let selectors = [
+        "board-move-1",
+        "board-move-2",
+        "board-move-3",
+        "board-move-4",
+        "board-move-5",
+        "board-move-6",
+        "board-move-7",
+        "board-move-8",
+        "board-move-9",
+        "board-move-10",
+        "board-move-11",
+        "board-move-12",
+        "board-move-13",
+        "board-move-14",
+        "board-move-15",
+        "board-move-16",
+        "board-move-17",
+        "board-move-18",
+    ];
+    let cards = visual.update(|_, cx| owner.read(cx).dashboard.soak_card_heights());
+    assert_eq!(cards.len(), (stride * 2) as usize);
+    let mut bounds = Vec::with_capacity(cards.len());
+    for ((id, height), selector) in cards.into_iter().zip(selectors) {
+        assert_eq!(id as usize, bounds.len() + 1);
+        let header = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("benchmark card {id} is not rendered"));
+        assert!(
+            header.size.width > px(0.)
+                && header.size.height > px(0.)
+                && header.top() >= px(0.)
+                // Conservative full-card check: the actual tile starts
+                // before its header due to the normal card inset.
+                && header.top() + px(height) <= px(viewport_height),
+            "benchmark card {id} not fully visible: header={header:?}, height={height}, viewport={viewport_height}"
+        );
+        bounds.push(header);
+    }
+    assert!(bounds.first().unwrap().bottom() <= bounds.last().unwrap().top());
+}
+
 fn run(cx: &mut TestAppContext, case: Case) {
     let workspace = matches!(
         case,
@@ -259,6 +326,9 @@ fn run(cx: &mut TestAppContext, case: Case) {
     visual.simulate_resize(size(px(1920.), px(viewport_height)));
     draw(visual);
     draw(visual);
+    // Fail before the timed run if virtualization removes any requested
+    // renderer; never benchmark a silently smaller set of cards.
+    assert_workload_geometry(visual, &owner, case, stride, viewport_height);
     let start = Instant::now() + Duration::from_millis(200);
     let senders: Vec<_> = peers
         .into_iter()
@@ -487,28 +557,7 @@ fn run(cx: &mut TestAppContext, case: Case) {
             "expected one full root render per sample"
         );
     }
-    if case != Case::Baseline {
-        let top = visual
-            .debug_bounds(if workspace { "board-move-1" } else { "board-0" })
-            .unwrap();
-        let bottom = visual
-            .debug_bounds(if workspace {
-                if expanded {
-                    "board-move-18"
-                } else {
-                    "board-move-12"
-                }
-            } else {
-                "board-1"
-            })
-            .unwrap();
-        assert!(
-            top.size.height > px(0.)
-                && bottom.size.height > px(0.)
-                && top.bottom() <= bottom.top()
-                && bottom.bottom() <= px(viewport_height)
-        );
-    }
+    assert_workload_geometry(visual, &owner, case, stride, viewport_height);
     let mut result = create("result.csv");
     writeln!(result,"lane,elapsed_ms,frames,fields,draws,coalesced,p50_us,p95_us,p99_us,max_us,send_p95_us,history_evictions,errors").unwrap();
     let mut pass = true;

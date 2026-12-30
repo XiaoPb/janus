@@ -152,7 +152,8 @@ pub(super) fn toolbar(
                             }
                         },
                     )
-                    .selected(b.editing),
+                    .selected(b.editing)
+                    .disabled(b.recording.is_some()),
                 ),
         )
         .child(
@@ -188,7 +189,8 @@ pub(super) fn toolbar(
                     w.hub.pause(w.paused)
                 },
             )
-            .selected(b.paused),
+            .selected(b.paused)
+            .disabled(b.recording.is_some()),
         );
     if b.editing {
         bar = bar
@@ -318,6 +320,7 @@ pub(super) fn sources_panel(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp
             cx,
         ));
     let Some(id) = slot else { return result };
+    result = result.child(replay::launch_button(app, id, cx));
     if let Some(s) = w.doc.slots.iter().find(|s| s.id == id) {
         result = result
             .child(field_label(t, say("源名称", "Source name")))
@@ -491,6 +494,7 @@ pub(super) fn sources_panel(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp
         matches!(
             families::append_kind(c.kind),
             Kind::NumberRows
+                | Kind::Spectrum
                 | Kind::Orientation3
                 | Kind::Motion6
                 | Kind::Bar
@@ -769,6 +773,57 @@ mod filter_tests {
     }
 
     #[test]
+    fn display_clamp_rejects_stale_same_id_card_and_selection() {
+        let mut w = workspace();
+        let target = |w: &Workspace| ClampTarget {
+            board: w.doc.board_id,
+            revision: w.revision,
+            id: w.selected.unwrap(),
+        };
+        let old = target(&w);
+        let old_id = old.id;
+        let mut removed = w.doc.clone();
+        removed.widgets.retain(|c| c.id != old_id);
+        assert!(w.commit(removed));
+        let mut replacement = w.doc.clone();
+        let id = replacement.append(
+            1,
+            1,
+            &Card {
+                group: janus_services::dashboard::Group::Generic,
+                source: fields::Source::Signal("CH3".into()),
+                kind: Kind::Latest,
+                span: 12,
+            },
+        );
+        assert_eq!(id, old_id);
+        assert!(w.commit(replacement));
+        w.selected = Some(id);
+        let history = w.undo.len();
+        assert_eq!(clamp_text(w.doc.get(id).unwrap()), Some(String::new()));
+        assert!(!old.edit(&mut w, "", "-10,100"));
+        assert_eq!(w.undo.len(), history);
+        assert!(w.doc.get(id).unwrap().display_limits.is_none());
+
+        let fresh = target(&w);
+        assert!(!fresh.edit(&mut w, "", "100,-10"));
+        assert_eq!(w.undo.len(), history);
+        assert!(w.doc.get(id).unwrap().display_limits.is_none());
+        assert!(fresh.edit(&mut w, "", "-10,100"));
+        assert_eq!(
+            clamp_text(w.doc.get(id).unwrap()).as_deref(),
+            Some("-10,100")
+        );
+
+        let clear = target(&w);
+        w.selected = None;
+        assert!(!clear.edit(&mut w, "-10,100", ""));
+        w.selected = Some(id);
+        assert!(clear.edit(&mut w, "-10,100", ""));
+        assert!(w.doc.get(id).unwrap().display_limits.is_none());
+    }
+
+    #[test]
     fn row_filter_follows_the_signal_and_rejects_stale_confirmation() {
         let mut w = workspace();
         assert!(target(&w, None).edit(&mut w, FilterEdit::Apply("0")));
@@ -789,6 +844,49 @@ mod filter_tests {
         assert!(target(&w, Some(0)).edit(&mut w, FilterEdit::Apply("")));
         assert!(w.doc.widgets[0].invalid.rows.is_empty());
         assert!(w.doc.widgets[0].invalid.card.enabled);
+    }
+}
+
+// The input's keyed state and callback must both include the board
+// revision. Widget IDs can be reused after deletion, even when both cards
+// have the same initially blank clamp setting.
+#[derive(Debug, Clone, Copy)]
+struct ClampTarget {
+    board: Uuid,
+    revision: u64,
+    id: u32,
+}
+fn clamp_text(card: &Widget) -> Option<String> {
+    DisplayLimits::supported(card).then(|| {
+        card.display_limits
+            .as_ref()
+            .map(|s| format!("{},{}", s.min, s.max))
+            .unwrap_or_default()
+    })
+}
+impl ClampTarget {
+    fn edit(self, w: &mut Workspace, expected: &str, text: &str) -> bool {
+        if !w.editing
+            || w.busy
+            || w.doc.board_id != self.board
+            || w.revision != self.revision
+            || w.selected != Some(self.id)
+        {
+            return false;
+        }
+        let mut board = w.doc.clone();
+        let Some(card) = board.widget(self.id) else {
+            return false;
+        };
+        if clamp_text(card).as_deref() != Some(expected) {
+            return false;
+        }
+        let Some(limits) = DisplayLimits::parse(text) else {
+            w.error = Some(Problem::Invalid);
+            return false;
+        };
+        card.display_limits = limits;
+        board == w.doc || w.commit(board)
     }
 }
 
@@ -919,6 +1017,7 @@ enum NameField {
     SpectrumRate(u32),
     NumberLabel(u32, usize),
     Invalid(FilterTarget),
+    DisplayLimits(ClampTarget),
     MotionRate(u32),
     Extra(u32, ExtraField),
 }
@@ -969,9 +1068,16 @@ impl RenderOnce for Name {
                                 cx.notify();
                                 return;
                             }
+                            if let NameField::DisplayLimits(target) = field {
+                                target.edit(w, &value, &text);
+                                cx.notify();
+                                return;
+                            }
                             let mut b = w.doc.clone();
                             let target = match field {
-                                NameField::Invalid(_) => unreachable!(),
+                                NameField::Invalid(_) | NameField::DisplayLimits(_) => {
+                                    unreachable!()
+                                }
                                 NameField::Board => Some(&mut b.name),
                                 NameField::Section(id) => b
                                     .sections
@@ -1198,6 +1304,74 @@ pub(super) fn property_tabs(app: &JanusApp, cx: &Context<JanusApp>) -> Div {
     )
 }
 
+fn apply_column_preset(w: &mut Workspace, section: u32, revision: u64, columns: u32) -> bool {
+    if !w.editing || w.busy || w.revision != revision || w.section != section {
+        return false;
+    }
+    let mut doc = w.doc.clone();
+    let Some(areas) = layout::preset(&doc.areas(section), columns) else {
+        return false;
+    };
+    if areas.is_empty() {
+        return false;
+    }
+    for (id, rect) in areas {
+        let Some(card) = doc.widget(id) else {
+            return false;
+        };
+        card.rect = rect;
+    }
+    w.commit(doc)
+}
+
+#[test]
+fn section_preset_is_one_layout_edit_and_fences_stale_actions() {
+    let mut w = Workspace::default();
+    w.editing = true;
+    w.section = 1;
+    w.doc.slots.push(Slot {
+        id: 1,
+        protocol: "justfloat".into(),
+        protocol_version: Some(1),
+        label: "A".into(),
+        max_age_ms: None,
+    });
+    let section = w.section;
+    w.doc.sections.push(Section {
+        id: section + 1,
+        title: String::new(),
+        collapsed: false,
+        filter: None,
+        rule: None,
+    });
+    let mut card = Card {
+        group: janus_services::dashboard::Group::Generic,
+        kind: Kind::Trend,
+        span: 12,
+        source: fields::Source::Signal("CH1".into()),
+    };
+    let one = w.doc.append(section, 1, &card);
+    card.source = fields::Source::Signal("CH2".into());
+    let two = w.doc.append(section, 1, &card);
+    let other = w.doc.append(section + 1, 1, &card);
+    let before = w.doc.clone();
+    let rev = w.revision;
+    assert!(apply_column_preset(&mut w, section, rev, 1));
+    assert_eq!(w.undo.len(), 1);
+    assert_eq!(w.doc.get(one).unwrap().rect.w, 24);
+    assert_eq!(w.doc.get(two).unwrap().rect.w, 24);
+    assert_eq!(w.doc.get(other), before.get(other));
+    assert_eq!(w.doc.slots, before.slots);
+    let after = w.doc.clone();
+    assert!(!apply_column_preset(&mut w, section, rev, 2));
+    let rev = w.revision;
+    assert!(!apply_column_preset(&mut w, section, rev, 1));
+    w.history(false);
+    assert_eq!(w.doc, before);
+    w.history(true);
+    assert_eq!(w.doc, after);
+}
+
 pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = &app.dashboard;
     let say = tr(app);
@@ -1276,6 +1450,32 @@ pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) 
                     },
                     cx,
                 ));
+            // The preset is an explicit section geometry edit, not a
+            // template replacement: all fields, sources and settings remain.
+            if !w.doc.areas(section).is_empty() {
+                let mut presets = row().w_full().flex_none();
+                for columns in 1..=4u32 {
+                    presets = presets.child(
+                        div().flex_1().min_w_0().child(
+                            action(
+                                format!("section-columns-{columns}"),
+                                columns.to_string(),
+                                cx,
+                                move |w| {
+                                    apply_column_preset(w, section, rev, columns);
+                                },
+                            )
+                            .w_full()
+                            .disabled(w.busy),
+                        ),
+                    );
+                }
+                panel = panel.child(compact_field(
+                    t,
+                    say("分区列数预设", "Section column presets"),
+                    presets,
+                ));
+            }
             if let Some(rule) = &s.rule {
                 panel = panel
                     .child(field_label(t, &rule.key.caption()))
@@ -1537,6 +1737,23 @@ pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) 
     }
     if InvalidFilters::supported(c) {
         panel = panel.child(filter_editor(app, c, None, cx));
+    }
+    if let Some(text) = clamp_text(c) {
+        panel = panel.child(compact_field(
+            t,
+            say(
+                "显示限幅（最小, 最大；空=关闭）",
+                "Display clamp (min, max; blank=off)",
+            ),
+            name(
+                NameField::DisplayLimits(ClampTarget {
+                    board: w.doc.board_id,
+                    revision: rev,
+                    id,
+                }),
+                &text,
+            ),
+        ));
     }
     if c.kind == Kind::FixedGauge {
         if let Some(text) = extra_value(c, ExtraField::FixedRange) {

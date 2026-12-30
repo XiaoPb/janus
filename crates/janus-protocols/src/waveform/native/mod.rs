@@ -1,37 +1,51 @@
-//! One COBS/SLIP frame carries exactly one MessagePack container or a TLV list.
+//! One native frame carries exactly one MessagePack container, TLV list or
+//! explicit JSON document. JSON can also be delimited by LF/CRLF.
 //! Buffers belong to the enclosing Wave decoder so CSV cutover sees partial frames.
 use super::{CodecError, LIMIT, NATIVE_FRAME, StructuredEvent};
-use payload::Value;
-use schema::Schema;
+use payload::{Value, Values};
+use schema::{Payload, Schema};
+use transform::State;
 
+mod json;
 mod payload;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod transform;
 
 #[derive(Clone, Copy)]
 enum Framing {
     Cobs,
     Slip,
+    Line,
 }
 
 pub(super) struct Decoder {
     framing: Framing,
     schema: Schema,
-    // Indexed by derived output. Only a successfully decoded frame advances history.
-    previous: [Option<f64>; LIMIT],
+    // Indexed by derived output; only complete, successfully decoded frames
+    // advance independent histories.
+    history: Vec<State>,
 }
 
 impl Decoder {
     pub(super) fn new(framing: &str, mapping: &str) -> Result<Self, CodecError> {
+        let schema = Schema::parse(mapping).ok_or(CodecError::InvalidField)?;
+        let framing = match framing {
+            "cobs" => Framing::Cobs,
+            "slip" => Framing::Slip,
+            "line" if matches!(schema.payload, Payload::Json) => Framing::Line,
+            _ => return Err(CodecError::InvalidField),
+        };
+        let history = schema
+            .derived
+            .iter()
+            .map(|field| State::new(field.operation))
+            .collect();
         Ok(Self {
-            framing: match framing {
-                "cobs" => Framing::Cobs,
-                "slip" => Framing::Slip,
-                _ => return Err(CodecError::InvalidField),
-            },
-            schema: Schema::parse(mapping).ok_or(CodecError::InvalidField)?,
-            previous: [None; LIMIT],
+            framing,
+            schema,
+            history,
         })
     }
 
@@ -46,7 +60,9 @@ impl Decoder {
     }
 
     pub(super) fn reset(&mut self) {
-        self.previous.fill(None);
+        for state in &mut self.history {
+            state.reset();
+        }
     }
 
     pub(super) fn push(
@@ -58,6 +74,7 @@ impl Decoder {
         let end = match self.framing {
             Framing::Cobs => 0,
             Framing::Slip => 0xc0,
+            Framing::Line => b'\n',
         };
         if b != end {
             if pending.len() < NATIVE_FRAME.max_frame_bytes - 1 {
@@ -67,8 +84,12 @@ impl Decoder {
             }
             return None;
         }
-        // Idle separators (including SLIP's optional leading END) are not samples.
-        if pending.is_empty() {
+        // Idle separators (including SLIP's optional leading END and empty
+        // JSON lines with either line ending) are not samples.
+        if pending.is_empty()
+            || (matches!(self.framing, Framing::Line) && pending.as_slice() == b"\r")
+        {
+            pending.clear();
             return None;
         }
         let event = if std::mem::take(overflow) {
@@ -77,6 +98,10 @@ impl Decoder {
             let decoded = match self.framing {
                 Framing::Cobs => cobs(pending),
                 Framing::Slip => slip(pending),
+                Framing::Line => {
+                    let body = pending.as_slice();
+                    Some(body.strip_suffix(b"\r").unwrap_or(body))
+                }
             };
             decoded
                 .and_then(|bytes| self.decode(bytes))
@@ -90,7 +115,17 @@ impl Decoder {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Option<StructuredEvent> {
-        let values = payload::decode(&self.schema, bytes)?;
+        if matches!(self.schema.payload, Payload::Json) {
+            let doc = json::parse(bytes)?;
+            let values = json::values(&self.schema, &doc)?;
+            self.emit(values)
+        } else {
+            let values = payload::decode(&self.schema, bytes)?;
+            self.emit(values)
+        }
+    }
+
+    fn emit(&mut self, values: Values<'_>) -> Option<StructuredEvent> {
         let mut fields = Vec::new();
         let mut text = Vec::new();
         for (source, value) in self.schema.sources.iter().zip(values.iter()) {
@@ -108,19 +143,12 @@ impl Decoder {
                 }
             }
         }
-        for (index, output) in self.schema.derived.iter().enumerate() {
+        for (output, state) in self.schema.derived.iter().zip(self.history.iter_mut()) {
             let current = match values[output.source] {
                 Value::Number(v) => Some(v * output.gain + output.offset).filter(|v| v.is_finite()),
                 _ => None,
             };
-            // Missing/overflowed inputs break the difference chain without losing raw fields.
-            let previous = std::mem::replace(&mut self.previous[index], current);
-            let value = if output.diff {
-                current.zip(previous).map(|(a, b)| a - b)
-            } else {
-                current
-            };
-            if let Some(value) = value.filter(|v| v.is_finite()) {
+            if let Some(value) = state.apply(output.operation, current) {
                 fields.push((output.name.clone(), value));
             }
         }

@@ -39,6 +39,9 @@ fn slow_frames_pay_only_one_visual_interval() {
 }
 impl Workspace {
     fn refresh_live(&mut self, s: &janus_services::AppService) -> bool {
+        if self.recording.is_some() {
+            return false;
+        }
         let changed = self.hub.refresh(s, self.editing);
         if changed || self.paused {
             self.hub.filtered.refresh(&self.doc, &self.hub.slots, false);
@@ -98,6 +101,7 @@ impl Workspace {
         self.release_views();
     }
     fn release_views(&mut self) {
+        self.stop_recording();
         self.cancel_drag();
         self.pending_add = None;
         self.candidate = None;
@@ -154,6 +158,7 @@ impl Workspace {
         self.finish_edit();
     }
     fn changed(&mut self, redo: bool) {
+        self.recording_setup = None;
         self.spectra.get_mut().clear();
         self.motion.get_mut().clear();
         self.terminal_views.get_mut().clear();
@@ -210,7 +215,7 @@ impl Workspace {
         }
     }
     pub(super) fn commit(&mut self, mut b: Board) -> bool {
-        if self.busy {
+        if self.busy || self.recording.is_some() {
             return false;
         }
         if !b.valid() {
@@ -230,7 +235,7 @@ impl Workspace {
         true
     }
     pub(super) fn history(&mut self, redo: bool) {
-        if self.busy {
+        if self.busy || self.recording.is_some() {
             return;
         }
         let (from, to) = if redo {

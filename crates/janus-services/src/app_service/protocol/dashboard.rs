@@ -6,6 +6,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 mod raw;
 pub mod reference;
+pub mod replay;
 pub use raw::RawRx;
 pub(crate) use raw::RawWindow;
 
@@ -223,12 +224,31 @@ struct ProjectionCursor {
     rejected: Option<u64>,
 }
 
+/// A recording generation is a process-local identity, not a connection ID.
+/// Its clones compare by allocation identity, even for the same selected file.
+#[derive(Clone, Debug)]
+pub struct RecordingIdentity(Arc<()>);
+impl PartialEq for RecordingIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for RecordingIdentity {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedOrigin {
+    Live {
+        session: SessionKey,
+        binding: StreamBinding,
+        route: String,
+    },
+    Recording(RecordingIdentity),
+}
+
 #[derive(Debug, Clone)]
 pub struct Feed {
-    session: SessionKey,
+    origin: FeedOrigin,
     started: std::time::Instant,
-    binding: StreamBinding,
-    route: String,
     window: Window,
     raw: RawWindow,
     raw_supported: bool,
@@ -275,10 +295,12 @@ impl Feed {
             return None;
         };
         let mut feed = Self {
-            session,
+            origin: FeedOrigin::Live {
+                session,
+                binding,
+                route,
+            },
             started: stream.started,
-            binding,
-            route,
             window: Window::default(),
             raw: RawWindow::default(),
             raw_supported: stream.dashboard_raw_route().is_some(),
@@ -297,20 +319,32 @@ impl Feed {
     pub fn closed(&self) -> bool {
         self.closed
     }
-    pub fn binding(&self) -> StreamBinding {
-        self.binding
+    pub fn binding(&self) -> Option<StreamBinding> {
+        match self.origin {
+            FeedOrigin::Live { binding, .. } => Some(binding),
+            FeedOrigin::Recording(_) => None,
+        }
     }
-    pub fn route(&self) -> &str {
-        &self.route
+    pub fn route(&self) -> Option<&str> {
+        match &self.origin {
+            FeedOrigin::Live { route, .. } => Some(route),
+            FeedOrigin::Recording(_) => None,
+        }
+    }
+    pub fn origin(&self) -> &FeedOrigin {
+        &self.origin
+    }
+    pub fn is_recording(&self) -> bool {
+        matches!(self.origin, FeedOrigin::Recording(_))
     }
     pub fn same_origin(&self, other: &Self) -> bool {
-        self.session == other.session
-            && self.binding == other.binding
-            && self.route == other.route
-            && self.started == other.started
+        self.origin == other.origin && self.started == other.started
     }
-    pub fn session(&self) -> SessionKey {
-        self.session
+    pub fn session(&self) -> Option<SessionKey> {
+        match self.origin {
+            FeedOrigin::Live { session, .. } => Some(session),
+            FeedOrigin::Recording(_) => None,
+        }
     }
     /// Host clock shared by independent connections. Preserve duplicate timestamps.
     pub fn host_time(&self, time_ms: u64) -> Option<std::time::Instant> {
@@ -398,10 +432,8 @@ impl Feed {
 
     fn empty_projection(&self, source: Group) -> Self {
         Self {
-            session: self.session,
+            origin: self.origin.clone(),
             started: self.started,
-            binding: self.binding,
-            route: self.route.clone(),
             window: Window {
                 errors: self.window.errors,
                 lost: self.window.lost,
@@ -495,24 +527,33 @@ impl Feed {
         held
     }
     pub fn refresh(&mut self, app: &AppService) -> bool {
+        let FeedOrigin::Live {
+            session,
+            binding,
+            route,
+        } = &self.origin
+        else {
+            // A recording is never refreshed from, or matched to, AppService.
+            return false;
+        };
         if self.closed {
             return false;
         }
-        if app.session_key(self.binding.device_id) != Some(self.session)
+        if app.session_key(binding.device_id) != Some(*session)
             || !app
-                .live_session(self.session)
+                .live_session(*session)
                 .is_some_and(|s| s.state == TransportState::Open)
-            || app.protocol_route(self.binding).ok().as_ref() != Some(&self.route)
+            || app.protocol_route(*binding).ok().as_ref() != Some(route)
         {
             self.closed = true;
             return false;
         }
         if !self.paused {
-            let Ok(history) = app.protocol_history(self.binding) else {
+            let Ok(history) = app.protocol_history(*binding) else {
                 self.closed = true;
                 return false;
             };
-            self.window.update(history, &self.route);
+            self.window.update(history, route);
             if self.raw.mark() != history.dashboard_raw.mark() {
                 self.raw = history.dashboard_raw.clone();
             }

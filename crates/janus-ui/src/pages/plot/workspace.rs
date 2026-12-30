@@ -1713,6 +1713,7 @@ impl PlotWorkspace {
                             line.set_delta(stepped_offset(line.delta / quantum * quantum, data.axis.step(), quantum, span, 0));
                         }
                         chart.history.clear();
+                        chart.redo.clear();
                         chart.selection = None;
                         chart.cursor = None;
                         chart.channel_draft = None;
@@ -4107,7 +4108,12 @@ fn chart_canvas(
                     return;
                 }
                 let mods = e.keystroke.modifiers;
-                if e.keystroke.key == "escape" && w.pane.drag.take().is_some() {
+                if e.keystroke.key == "escape"
+                    && w.pane.drag.is_some_and(|drag| {
+                        (drag.tab, drag.chart, drag.number) == (tab, id, number)
+                    })
+                {
+                    w.pane.drag = None;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -4117,8 +4123,41 @@ fn chart_canvas(
                     && let Some(doc) = w.current_mut()
                     && doc.charts.get(id).is_some_and(|c| c.number == number)
                 {
-                    doc.undo(id);
+                    if mods.shift {
+                        doc.redo(id);
+                    } else {
+                        doc.undo(id);
+                    }
+                    w.pane.drag = None;
                     w.pane.zoom_wheel = None;
+                    w.pane.zoom_target = Some((tab, number));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if matches!(e.keystroke.key.as_str(), "home" | "up" | "down")
+                    && let Some(doc) = w.current_mut()
+                    && doc
+                        .charts
+                        .get(id)
+                        .is_some_and(|chart| chart.number == number)
+                {
+                    match e.keystroke.key.as_str() {
+                        "home" => {
+                            let (lo, hi) = doc.extent();
+                            doc.running = false;
+                            doc.navigate(id, lo, hi);
+                            doc.charts[id].scale = 1.;
+                            doc.charts[id].selection = None;
+                            doc.charts[id].cursor = None;
+                        }
+                        "up" => doc.wheel(id, 0, true, true),
+                        "down" => doc.wheel(id, 0, false, true),
+                        _ => unreachable!(),
+                    }
+                    w.pane.drag = None;
+                    w.pane.zoom_wheel = None;
+                    w.pane.zoom_target = Some((tab, number));
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -4145,6 +4184,9 @@ fn chart_canvas(
                     ) {
                         doc.running = false;
                         doc.navigate(id, lo, hi);
+                        w.pane.drag = None;
+                        w.pane.zoom_wheel = None;
+                        w.pane.zoom_target = Some((tab, number));
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -4305,7 +4347,13 @@ fn chart_canvas(
                 let Some(bounds) = down_bounds.get() else {
                     return;
                 };
-                if w.pane.active != tab {
+                if w.pane.active != tab
+                    || w.current().is_none_or(|doc| {
+                        doc.charts
+                            .get(id)
+                            .is_none_or(|chart| chart.number != number)
+                    })
+                {
                     return;
                 }
                 w.pane.zoom_wheel = None;
@@ -4317,6 +4365,10 @@ fn chart_canvas(
                         let (lo, hi) = doc.extent();
                         doc.running = false;
                         doc.navigate(id, lo, hi);
+                        // A full-range click also dismisses an existing brush.
+                        doc.charts[id].selection = None;
+                        doc.charts[id].cursor = None;
+                        doc.output = None;
                     }
                     cx.notify();
                     return;
@@ -4345,12 +4397,8 @@ fn chart_canvas(
                         project(view.1),
                         space::SM,
                     )
-                } else if e.modifiers.shift {
-                    zoom::Mode::SelectPlot
-                } else if chart.box_zoom {
-                    zoom::Mode::ZoomPlot
                 } else {
-                    zoom::Mode::PanPlot
+                    zoom::plot_mode(chart.box_zoom, e.modifiers.shift, e.modifiers.alt)
                 };
                 w.pane.drag = Some(ChartDrag {
                     tab,

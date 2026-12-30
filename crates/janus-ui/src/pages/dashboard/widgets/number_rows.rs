@@ -7,6 +7,8 @@ use gpui_kit::{FontWeight, component::tooltip::Tooltip};
 use janus_services::dashboard::SampleRow;
 
 const ROW_LIMIT: usize = 4;
+// The fixed marker is contiguous with the value columns; do not add another gap.
+const MARKER_GAP: f32 = 0.;
 const MIN_ROW_H: f32 = control::FORM;
 const MAX_ROW_H: f32 = control::FORM * 2.;
 // Six significant digits, two exponent digits, 'e', decimal point and
@@ -114,6 +116,10 @@ pub(super) fn render(
     width: f32,
     height: f32,
 ) -> Div {
+    let compiled = widget
+        .display_limits
+        .as_ref()
+        .and_then(DisplayLimits::compile);
     let count = widget.series.len().min(ROW_LIMIT);
     if count == 0 {
         return empty(t, en);
@@ -177,8 +183,9 @@ pub(super) fn render(
                     .flex_none()
                     .min_w_0()
                     .text_right()
-                    .child(format::value(
+                    .child(format::value_with_limits(
                         value,
+                        compiled.as_ref(),
                         format!("number-row-value-{}-{i}", widget.id),
                         t,
                         en,
@@ -227,7 +234,7 @@ pub(super) fn render(
                     .h(px(g.row_h))
                     .flex_none()
                     .items_center()
-                    .gap(px(0.))
+                    .gap(px(MARKER_GAP))
                     .child(item)
                     .child(marker),
             );

@@ -115,6 +115,24 @@ impl JanusApp {
         tab
     }
 
+    pub(crate) fn smoke_detach_dashboard_snapshot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> usize {
+        let tab = self.smoke_make_dashboard_snapshot();
+        self.detach_plot_beside(tab, window, cx);
+        assert!(self.plot_workspace.dock.reserved(tab));
+        tab
+    }
+
+    pub(crate) fn smoke_closed_snapshot_callback(&mut self, closed: WindowId, cx: &mut Cx<'_>) {
+        // A delayed pointer callback carries the originating native window ID.
+        // Even though the document now exists in the main pane, the old
+        // window must not be permitted to access it.
+        assert!(pane::scope(self, closed, cx, |_, _| ()).is_none());
+    }
+
     pub(crate) fn smoke_plot_child(&self, tab: usize) -> Option<AnyWindowHandle> {
         let target = self
             .plot_workspace

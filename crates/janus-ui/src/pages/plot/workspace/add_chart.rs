@@ -21,6 +21,7 @@ pub(super) fn append_empty(doc: &mut Document) -> bool {
         chart.range = first.range;
         if doc.linked {
             chart.history.clone_from(&first.history);
+            chart.redo.clone_from(&first.redo);
         }
     }
     doc.draft = None;

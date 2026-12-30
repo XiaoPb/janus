@@ -1,3 +1,4 @@
+pub(super) use super::invalid_rules::DisplayLimits;
 use super::{
     fields::{Card, Kind, Source},
     invalid_rules::InvalidFilters,
@@ -122,6 +123,8 @@ pub struct Widget {
     pub series: Vec<Line>,
     #[serde(default, skip_serializing_if = "InvalidFilters::is_empty")]
     pub invalid: InvalidFilters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_limits: Option<DisplayLimits>,
     pub transparent: bool,
     pub panel: Option<Panel>,
     pub indicator: Option<Indicator>,
@@ -177,6 +180,9 @@ impl Widget {
     pub fn reset_kind(&mut self, kind: Kind) {
         self.kind = kind;
         self.invalid.rows.clear();
+        if !DisplayLimits::supported(self) {
+            self.display_limits = None;
+        }
         if !InvalidFilters::supported(self) {
             self.invalid.card = Default::default();
         }
@@ -220,6 +226,9 @@ impl Widget {
         if !InvalidFilters::supported(self) {
             self.invalid = Default::default();
         }
+        if !DisplayLimits::supported(self) {
+            self.display_limits = None;
+        }
         if index < self.number_labels.len() {
             self.number_labels.remove(index);
         }
@@ -238,7 +247,7 @@ impl Widget {
     // represent the very same record: no cross-source/time pairing.
     pub fn supports_series(kind: Kind, series: &[Line]) -> bool {
         let max = match kind {
-            Kind::Trend | Kind::Table | Kind::NumberRows => 4,
+            Kind::Trend | Kind::Table | Kind::NumberRows | Kind::Spectrum => 4,
             Kind::Xy | Kind::GpsTrack => 2,
             Kind::Orientation3 | Kind::Trajectory3d => 3,
             Kind::Motion6 => 6,
@@ -253,6 +262,7 @@ impl Widget {
                     && (!matches!(
                         kind,
                         Kind::Table
+                            | Kind::Spectrum
                             | Kind::Xy
                             | Kind::GpsTrack
                             | Kind::Trajectory3d
@@ -271,6 +281,7 @@ impl Widget {
                 super::families::append_kind(self.kind),
                 Kind::Trend
                     | Kind::Table
+                    | Kind::Spectrum
                     | Kind::Xy
                     | Kind::GpsTrack
                     | Kind::Trajectory3d
@@ -508,6 +519,9 @@ impl Board {
             && self.widgets.iter().all(|w| {
                 safe(&w.title)
                     && w.invalid.valid_for(w)
+                    && w.display_limits
+                        .as_ref()
+                        .is_none_or(|limits| limits.valid_for(w))
                     && self.sections.iter().any(|s| s.id == w.section)
                     && w.rect.h >= 3
                     && (if w.kind == Kind::Terminal {
@@ -624,6 +638,7 @@ impl Board {
             },
             series: vec![Line::new(slot, c)],
             invalid: Default::default(),
+            display_limits: None,
             indicator: None,
             lamp_memory: None,
             spectrum: matches!(c.kind, Kind::Spectrum | Kind::Waterfall).then(Default::default),
@@ -653,6 +668,7 @@ impl Board {
             kind: Kind::Terminal,
             series: vec![],
             invalid: Default::default(),
+            display_limits: None,
             transparent: false,
             panel: None,
             indicator: None,
@@ -900,6 +916,54 @@ mod tests {
         board.widget(id).unwrap().kind = Kind::Gauge;
         assert!(!board.valid()); // unrelated data not retained by other widget kinds
     }
+    #[test]
+    fn multi_spectrum_is_same_record_bounded_and_portable() {
+        let mut board = Board::default();
+        board.slots.push(Slot {
+            id: 1,
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            label: "A".into(),
+            max_age_ms: None,
+        });
+        let mut card = Card {
+            group: Group::Generic,
+            kind: Kind::Spectrum,
+            span: 12,
+            source: Source::Signal("CH1".into()),
+        };
+        let id = board.append(1, 1, &card);
+        let w = board.widget(id).unwrap();
+        w.spectrum.as_mut().unwrap().rate_hz = "32".into();
+        for i in 2..=4 {
+            card.source = Source::Signal(format!("CH{i}"));
+            let mut line = Line::new(1, &card);
+            line.unit = if i == 2 { "mA" } else { "V" }.into();
+            assert!(!w.accepts_line(&Line {
+                slot: 2,
+                ..line.clone()
+            }));
+            assert!(!w.accepts_line(&Line {
+                group: Channel::Rpc(None),
+                ..line.clone()
+            }));
+            assert!(!w.accepts_line(&Line {
+                field: Source::Text("status".into()),
+                ..line.clone()
+            }));
+            assert!(w.accepts_line(&line));
+            w.push_line(line);
+        }
+        card.source = Source::Signal("CH5".into());
+        assert!(!w.accepts_line(&Line::new(1, &card)));
+        assert!(!Widget::supports_series(Kind::Waterfall, &w.series));
+        assert!(board.valid());
+        let restored: Board =
+            serde_json::from_str(&serde_json::to_string(&board).unwrap()).unwrap();
+        assert_eq!(restored, board);
+        assert!(restored.valid());
+    }
+
     #[test]
     fn numeric_labels_and_six_axis_mapping_are_portable_and_bound() {
         let mut board = Board::default();

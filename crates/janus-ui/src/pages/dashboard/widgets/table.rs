@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::{component::tooltip::Tooltip, uniform_list};
-use janus_services::dashboard::{Group, SampleRow};
+use janus_services::dashboard::{FeedOrigin, Group, SampleRow};
 use std::ops::Range;
 
 // Header and rows share one horizontal viewport. Sequence/time have fixed
@@ -64,6 +64,292 @@ fn visible_rows<'a>(
         .collect()
 }
 
+const MAX_CSV_BYTES: usize = 16 * 1024 * 1024;
+
+// A CSV is intended for spreadsheets as well as text editors. Only
+// untrusted textual cells/headers are protected against formula execution;
+// negative numeric values remain exactly numeric. Control characters are
+// shown explicitly, matching the existing protocol CSV text-cell policy.
+fn csv_text(text: &str) -> String {
+    let mut safe = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            safe.extend(c.escape_default());
+        } else {
+            safe.push(c);
+        }
+    }
+    if safe.trim_start().starts_with(['=', '+', '-', '@']) {
+        safe.insert(0, '\'');
+    }
+    if safe.contains([',', '"']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+#[derive(Debug)]
+struct CsvSnapshot {
+    text: String,
+    rows: usize,
+}
+
+fn serialize_csv(headers: &[String], rows: &[SampleRow<'_>]) -> Result<CsvSnapshot, &'static str> {
+    use std::fmt::Write;
+    let mut text = String::from("Seq,Time ms,Gap before");
+    for name in headers {
+        text.push(',');
+        text.push_str(&csv_text(name));
+    }
+    text.push_str("\r\n");
+    for row in rows {
+        let _ = write!(
+            text,
+            "{},{},{}",
+            row.seq,
+            row.time_ms,
+            u8::from(row.gap_before)
+        );
+        for col in 0..headers.len() {
+            text.push(',');
+            match row.values.get(col).copied().flatten() {
+                None => {}
+                Some(Value::Text(value)) => text.push_str(&csv_text(value)),
+                Some(value) => text.push_str(&format::raw(value)),
+            }
+            if text.len() > MAX_CSV_BYTES {
+                return Err("too large");
+            }
+        }
+        text.push_str("\r\n");
+        if text.len() > MAX_CSV_BYTES {
+            return Err("too large");
+        }
+    }
+    Ok(CsvSnapshot {
+        text,
+        rows: rows.len(),
+    })
+}
+
+fn snapshot(feed: &Feed, card: &Card, widget: &Widget) -> Result<CsvSnapshot, &'static str> {
+    let group_id = card.group;
+    let count = feed.rows().filter(|r| group(r) == group_id).count();
+    let columns = widget
+        .series
+        .iter()
+        .map(|line| line.field.clone())
+        .collect::<Vec<_>>();
+    let rows = visible_rows(feed, group_id, &columns, count, 0..count.min(HISTORY));
+    if rows.is_empty() {
+        return Err("empty");
+    }
+    let headers = widget
+        .series
+        .iter()
+        .map(|line| field_caption(line))
+        .collect::<Vec<_>>();
+    serialize_csv(&headers, &rows)
+}
+
+fn caption(line: &Line, count: usize, en: bool) -> String {
+    if count != 1 {
+        return field_caption(line);
+    }
+    let mut label = word(en, "数值", "Value").to_owned();
+    if !line.unit.is_empty() {
+        label.push_str(&format!(" ({})", line.unit));
+    }
+    label
+}
+
+fn field_caption(line: &Line) -> String {
+    let mut label = line.field.label();
+    if !line.unit.is_empty() {
+        label.push_str(&format!(" ({})", line.unit));
+    }
+    label
+}
+#[derive(Clone)]
+struct TableRequest {
+    board: Uuid,
+    revision: u64,
+    widget: u32,
+    origin: Option<FeedOrigin>,
+}
+
+impl TableRequest {
+    fn read(&self, app: &JanusApp) -> Result<CsvSnapshot, &'static str> {
+        let w = &app.dashboard;
+        if app.route != crate::Route::Dashboard
+            || w.editing
+            || w.busy
+            || w.doc.board_id != self.board
+            || w.revision != self.revision
+            || w.enlarged.is_some_and(|id| id != self.widget)
+        {
+            return Err("stale");
+        }
+        let widget = w
+            .doc
+            .get(self.widget)
+            .filter(|c| c.kind == Kind::Table)
+            .ok_or("stale")?;
+        let s = w
+            .doc
+            .sections
+            .iter()
+            .find(|s| {
+                s.id == widget.section
+                    && !s.collapsed
+                    && s.filter.is_none_or(|slot| widget.uses(slot))
+            })
+            .ok_or("stale")?;
+        // Read the exact same filtered, paused, or retained feed the table
+        // displays, not the underlying transport record history or a new source.
+        let mut query = super::super::query::Query::new(w, s);
+        query.select(widget);
+        let (feed, card) = query.table_source(widget).ok_or("empty")?;
+        self.read_source(feed, &card, widget)
+    }
+
+    fn read_source(
+        &self,
+        feed: &Feed,
+        card: &Card,
+        widget: &Widget,
+    ) -> Result<CsvSnapshot, &'static str> {
+        // A replay seek or reopen changes recording generation without
+        // changing the portable board revision. Fence the original source,
+        // but intentionally accept newer rows within that same generation.
+        if self.origin.as_ref() != Some(feed.origin()) {
+            return Err("stale");
+        }
+        if !current(feed, card) {
+            return Err("empty");
+        }
+        snapshot(feed, card, widget)
+    }
+}
+
+fn table_notice(app: &mut JanusApp, ok: bool, detail: String, en: bool) {
+    use crate::operation_notice::{Notice, NoticeKind};
+    app.enqueue_notice(Notice::new(
+        if ok {
+            NoticeKind::Success
+        } else {
+            NoticeKind::Warn
+        },
+        word(en, "数据表", "Data grid"),
+        detail,
+    ));
+}
+
+pub(in crate::pages::dashboard) fn controls(
+    app: &JanusApp,
+    widget: &Widget,
+    origin: Option<FeedOrigin>,
+    cx: &Context<JanusApp>,
+) -> Div {
+    use crate::components::app_icon::{Icon, IconId};
+    use gpui_kit::{AppContext, ClipboardItem, component::button::ButtonVariants as _};
+    let id = widget.id;
+    let request = TableRequest {
+        board: app.dashboard.doc.board_id,
+        revision: app.dashboard.revision,
+        widget: id,
+        origin,
+    };
+    let available = request.origin.is_some();
+    let copy_request = request.clone();
+    let en = app.language == Language::English;
+    let button = |key: &'static str, label: &'static str, glyph: IconId| {
+        Button::new((key, u64::from(id)))
+            .ghost()
+            .size(px(control::ICON_COMPACT))
+            .p_0()
+            .disabled(!available || app.dashboard.busy)
+            .tooltip(label)
+            .accessibility_label(label)
+            .child(Icon::new(glyph).size(px(control::INLINE_ICON)))
+    };
+    let copy = word(en, "复制表格 CSV", "Copy table as CSV");
+    let export = word(en, "导出表格 CSV", "Export table CSV");
+    row().flex_none().gap(px(space::XS))
+        .child(div().debug_selector(move || format!("board-table-copy-{id}")).child(
+            button("board-table-copy", copy, IconId::Copy).on_click(cx.listener(move |app, _, _, cx| {
+                let en = app.language == Language::English;
+                match copy_request.read(app) {
+                    Ok(data) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(data.text));
+                        table_notice(app, true, format!("{} {}", word(en, "已复制行数：", "Copied rows:"), data.rows), en);
+                    }
+                    Err(reason) => invalid_snapshot_notice(app, reason, en),
+                }
+                cx.stop_propagation();
+                cx.notify();
+            })),
+        ))
+        .child(div().debug_selector(move || format!("board-table-export-{id}")).child(
+            button("board-table-export", export, IconId::Export).on_click(cx.listener(move |app, _, _, cx| {
+                let en = app.language == Language::English;
+                let data = match request.read(app) {
+                    Ok(data) => data,
+                    Err(reason) => {
+                        invalid_snapshot_notice(app, reason, en);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into())) else {
+                    table_notice(app, false, word(en, "无法获取本地保存目录", "No local save directory").to_owned(), en);
+                    cx.notify();
+                    return;
+                };
+                let picker = cx.prompt_for_new_path(&dir, Some("dashboard-table.csv"));
+                cx.spawn(async move |this, cx| {
+                    let rows = data.rows;
+                    let result = match picker.await {
+                        Ok(Ok(Some(path))) => Some(cx.background_spawn(async move {
+                            janus_services::write_plot_export(&path, data.text.as_bytes(), "csv")
+                        }).await),
+                        Ok(Ok(None)) => None,
+                        _ => Some(Err(String::new())),
+                    };
+                    if let Some(result) = result {
+                        let _ = this.update(cx, |app, cx| {
+                            let en = app.language == Language::English;
+                            match result {
+                                Ok(()) => table_notice(app, true, format!("{} {}", word(en, "已导出行数：", "Exported rows:"), rows), en),
+                                Err(message) => {
+                                    // The shared service validates extension/local path,
+                                    // never overwrites, and reports write failures.
+                                    let detail = if en || message.is_empty() {
+                                        word(en, "无法保存本地 CSV，请检查路径、文件是否已存在及权限", "Could not save CSV. Check the local path, existing file, and permissions.").to_owned()
+                                    } else {
+                                        message
+                                    };
+                                    table_notice(app, false, detail, en);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                }).detach();
+                cx.stop_propagation();
+            })),
+        ))
+}
+
+fn invalid_snapshot_notice(app: &mut JanusApp, reason: &str, en: bool) {
+    let detail = match reason {
+        "too large" => word(en, "表格快照超过 16 MiB", "Table snapshot exceeds 16 MiB"),
+        "stale" => word(en, "表格已切换或失效", "Table changed or expired"),
+        _ => word(en, "没有可导出的显示数据", "No displayed data to export"),
+    };
+    table_notice(app, false, detail.to_owned(), en);
+}
 fn record(id: u32, sample: SampleRow<'_>, column: f32, t: Tokens, en: bool) -> Div {
     let mut item = row()
         .w_full()
@@ -137,14 +423,7 @@ pub(super) fn render(
                 .flex_none(),
         );
     for (i, line) in widget.series.iter().enumerate() {
-        let mut caption = if widget.series.len() == 1 {
-            word(en, "数值", "Value").to_owned()
-        } else {
-            line.field.label()
-        };
-        if !line.unit.is_empty() {
-            caption.push_str(&format!(" ({})", line.unit));
-        }
+        let caption = caption(line, widget.series.len(), en);
         let full = caption.clone();
         header = header.child(
             hint(caption, t)
@@ -305,4 +584,165 @@ fn virtual_grid_scrolls_the_same_record_window_without_crossing_columns() {
         }
     }
     assert!(visible_rows(&feed, Group::Generic, &columns, count, 128..130).is_empty());
+    let exported = serialize_csv(
+        &["CH1 (mV)".into(), "CH2 (mV)".into()],
+        &visible_rows(&feed, Group::Generic, &columns, count, 0..HISTORY),
+    )
+    .unwrap();
+    assert_eq!(exported.rows, 128);
+    let lines = exported.text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 129);
+    assert_eq!(lines[0], "Seq,Time ms,Gap before,CH1 (mV),CH2 (mV)");
+    for (line, seq) in lines[1..].iter().zip((23..=150).rev()) {
+        let cells = line.split(',').collect::<Vec<_>>();
+        assert_eq!(cells.len(), 5);
+        assert_eq!(cells[0].parse::<u64>().unwrap(), seq);
+        assert_eq!(cells[2], "0");
+        assert_eq!(cells[3].parse::<f64>().unwrap(), seq as f64);
+        assert_eq!(cells[4].parse::<f64>().unwrap(), -(seq as f64));
+    }
+}
+
+#[test]
+fn table_csv_preserves_exact_numeric_and_sparse_cells_and_sanitizes_text() {
+    let headers = [
+        "=formula".into(),
+        "Current (mA)".into(),
+        "missing".into(),
+        "msg".into(),
+        "quoted, header".into(),
+    ];
+    let rows = vec![
+        SampleRow {
+            seq: u64::MAX,
+            time_ms: 42,
+            gap_before: true,
+            values: vec![
+                Some(Value::Unsigned(u64::MAX)),
+                Some(Value::Number(-0.000012345678)),
+                None,
+                Some(Value::Text(" =cmd(1,2)")),
+                Some(Value::Text("a\"b\nc")),
+            ],
+        },
+        SampleRow {
+            seq: 3,
+            time_ms: 40,
+            gap_before: false,
+            values: vec![
+                Some(Value::Signed(-1)),
+                Some(Value::Number(0.0)),
+                Some(Value::Text("+test")),
+                None,
+                Some(Value::Words(1, u32::MAX)),
+            ],
+        },
+    ];
+    let csv = serialize_csv(&headers, &rows).unwrap();
+    assert_eq!(csv.rows, 2);
+    assert_eq!(
+        csv.text,
+        concat!(
+            "Seq,Time ms,Gap before,'=formula,Current (mA),missing,msg,\"quoted, header\"\r\n",
+            "18446744073709551615,42,1,18446744073709551615,-0.000012345678,,\"' =cmd(1,2)\",\"a\"\"b\\nc\"\r\n",
+            "3,40,0,-1,0,'+test,,00000001 FFFFFFFF\r\n",
+        )
+    );
+}
+
+#[test]
+fn table_request_rejects_old_recording_generation_but_accepts_new_rows_of_same_origin() {
+    use janus_services::dashboard::replay::{Clock, Format, Recording};
+    use std::{io::Cursor, sync::atomic::AtomicBool, time::Duration};
+
+    let cancel = AtomicBool::new(false);
+    let open = || {
+        Recording::new(
+            Cursor::new("TimeMs,CH1\n0,1\n100,2\n200,3\n"),
+            Format::Wide {
+                skip: 0,
+                clock: Clock::Milliseconds("TimeMs".into()),
+                fields: vec![],
+            },
+            &cancel,
+        )
+        .unwrap()
+    };
+    let mut board = Board::default();
+    board.slots.push(Slot {
+        id: 1,
+        label: "source".into(),
+        protocol: "justfloat".into(),
+        protocol_version: Some(1),
+        max_age_ms: None,
+    });
+    let card = Card {
+        group: Group::Generic,
+        source: fields::Source::Signal("CH1".into()),
+        kind: Kind::Table,
+        span: 12,
+    };
+    let id = board.append(1, 1, &card);
+    let widget = board.get(id).unwrap();
+    let capture = |feed: &Feed| TableRequest {
+        board: board.board_id,
+        revision: 0,
+        widget: id,
+        origin: Some(feed.origin().clone()),
+    };
+
+    let mut player = open();
+    player.play();
+    player.poll(Duration::ZERO, &cancel);
+    let old = capture(player.feed());
+    assert_eq!(
+        old.read_source(player.feed(), &card, widget).unwrap().rows,
+        1
+    );
+    // A new row before the click is accepted if it is the same exact source.
+    player.poll(Duration::from_millis(100), &cancel);
+    assert_eq!(
+        old.read_source(player.feed(), &card, widget).unwrap().rows,
+        2
+    );
+
+    // Seeking the same file changes only the recording generation, not the
+    // board, card id or revision. Even when the new watermark matches, reject.
+    player.seek(0, &cancel).unwrap();
+    assert_eq!(
+        old.read_source(player.feed(), &card, widget).unwrap_err(),
+        "stale"
+    );
+    player.play();
+    player.poll(Duration::from_millis(100), &cancel);
+    assert_eq!(
+        old.read_source(player.feed(), &card, widget).unwrap_err(),
+        "stale"
+    );
+    let after_seek = capture(player.feed());
+    assert_eq!(
+        after_seek
+            .read_source(player.feed(), &card, widget)
+            .unwrap()
+            .rows,
+        2
+    );
+
+    let mut reopened = open();
+    reopened.play();
+    reopened.poll(Duration::from_millis(100), &cancel);
+    assert_eq!(reopened.feed().watermark(), player.feed().watermark());
+    assert_eq!(
+        after_seek
+            .read_source(reopened.feed(), &card, widget)
+            .unwrap_err(),
+        "stale"
+    );
+    assert_eq!(
+        capture(reopened.feed())
+            .read_source(reopened.feed(), &card, widget)
+            .unwrap()
+            .rows,
+        2
+    );
 }

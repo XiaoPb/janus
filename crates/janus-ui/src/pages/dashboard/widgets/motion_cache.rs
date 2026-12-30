@@ -3,14 +3,14 @@
 //! does not equate host packet delivery time with the device sampling clock.
 use super::orientation::math::{self, Config, Estimate, Estimator};
 use super::*;
-use janus_services::dashboard::{Group, SampleRow};
+use janus_services::dashboard::{FeedOrigin, Group, SampleRow};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
     owner: uuid::Uuid,
     revision: u64,
-    target: sources::Target,
+    target: FeedOrigin,
     group: Group,
     error_epoch: (u64, u64),
     series: Vec<Line>,
@@ -76,15 +76,11 @@ impl MotionCache {
             self.forget(widget.id);
             return orientation::render_motion6(values, &units, t, en, width, height);
         };
-        let Some(live) = w.hub.slots.get(&widget.series[0].slot) else {
-            self.forget(widget.id);
-            return orientation::render_motion6(values, &units, t, en, width, height);
-        };
         let mark = feed.watermark();
         let identity = Identity {
             owner: w.doc.board_id,
             revision: w.revision,
-            target: live.target.clone(),
+            target: feed.origin().clone(),
             group: card.group,
             error_epoch: (mark.1, mark.2),
             series: widget.series.clone(),

@@ -109,11 +109,17 @@ impl Views {
         if edited {
             Self::remap(&mut self.live, doc);
         }
-        Self::update(&mut self.live, doc, slots, false);
+        Self::update(&mut self.live, doc, slots, None, false);
         if edited && let Some(view) = &mut self.frozen {
             Self::remap(view, doc);
-            Self::update(view, doc, slots, true);
+            Self::update(view, doc, slots, None, true);
         }
+    }
+    pub(super) fn refresh_recording(&mut self, doc: &Board, replay: &replay::Runtime) {
+        // Playback pause already owns a frozen display window. Do not retain
+        // another copy or mix the invalid-filter cache with parked live slots.
+        self.frozen = None;
+        Self::update(&mut self.live, doc, &HashMap::new(), Some(replay), false);
     }
     // Reindex before pruning. A surviving row may be holding the only Arc
     // left for an accepted sample that has aged out of the protocol ring.
@@ -135,7 +141,13 @@ impl Views {
             })
             .collect();
     }
-    fn update(entries: &mut Projections, doc: &Board, slots: &HashMap<u32, Live>, paused: bool) {
+    fn update(
+        entries: &mut Projections,
+        doc: &Board,
+        slots: &HashMap<u32, Live>,
+        replay: Option<&replay::Runtime>,
+        paused: bool,
+    ) {
         entries.retain(|&(id, i), _| {
             doc.get(id)
                 .is_some_and(|w| i < w.series.len() && (i == 0 || independent(w)) && enabled(w, i))
@@ -158,10 +170,15 @@ impl Views {
                 } else {
                     &w.series[..]
                 };
-                let Some((feed, group)) = slots
-                    .get(&line.slot)
-                    .and_then(|live| lines.iter().find_map(|l| live.projection_source(l, paused)))
-                else {
+                let source = match replay {
+                    Some(r) => lines
+                        .iter()
+                        .find_map(|l| r.query(l, w.kind).map(|(f, c)| (f, c.group))),
+                    None => slots.get(&line.slot).and_then(|live| {
+                        lines.iter().find_map(|l| live.projection_source(l, paused))
+                    }),
+                };
+                let Some((feed, group)) = source else {
                     entries.remove(&key);
                     continue;
                 };

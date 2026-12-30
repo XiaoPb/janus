@@ -152,6 +152,19 @@ fn verify_entry(file: &fs::File, path: &Path) -> Result<(), ()> {
 // Save and export both publish in the target directory. Only a library
 // update under the cooperating lock can supply an existing baseline.
 fn publish(target: &Path, data: &[u8], previous: Option<&[u8]>) -> Result<(), ()> {
+    publish_with(target, data, previous, |file, bytes| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+// Keep the staging barrier testable: a short write, disk-full error, or
+// sync failure must not publish a temporary file or modify the predecessor.
+fn publish_with(
+    target: &Path,
+    data: &[u8],
+    previous: Option<&[u8]>,
+    stage: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), ()> {
     if !json_path(target) {
         return Err(());
     }
@@ -167,8 +180,7 @@ fn publish(target: &Path, data: &[u8], previous: Option<&[u8]>) -> Result<(), ()
         return Err(());
     }
     let mut tmp = tempfile::NamedTempFile::new_in(&root).map_err(|_| ())?;
-    tmp.write_all(data).map_err(|_| ())?;
-    tmp.as_file().sync_all().map_err(|_| ())?;
+    stage(tmp.as_file_mut(), data).map_err(|_| ())?;
     if !unchanged() {
         return Err(());
     }
@@ -923,6 +935,85 @@ mod tests {
         symlink(&original, other.path().join("boards.lock")).unwrap();
         assert!(save(other.path(), &Board::default(), None).is_err());
         assert_eq!(fs::read(original).unwrap(), bytes);
+    }
+    #[test]
+    fn disk_full_after_partial_staging_preserves_original_and_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let original = Board::default();
+        let prior = save(root, &original, None).unwrap();
+        let p = path(root, original.board_id);
+        let mut draft = original.clone();
+        draft.name = "Recovered draft".into();
+        let next = encode(&draft).unwrap();
+        let new_copy = root.join("copy.json");
+        let fail = |file: &mut fs::File, bytes: &[u8]| {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        };
+        assert!(publish_with(&p, &next, Some(&prior), fail).is_err());
+        assert_eq!(read(&p).unwrap(), prior);
+        assert!(publish_with(&new_copy, &next, None, fail).is_err());
+        assert!(!new_copy.exists());
+        // NamedTempFile cleanup must not leave a damaged visible layout or
+        // abandoned staging entry; the lock file belongs to the library.
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        assert_eq!(
+            library(root).unwrap().boards,
+            vec![(original, prior.clone())]
+        );
+        save(root, &draft, Some(&prior)).unwrap();
+        assert_eq!(decode(&read(&p).unwrap()).unwrap(), draft);
+    }
+    #[test]
+    fn failed_sync_and_late_conflict_never_publish_staged_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let original = Board::default();
+        let prior = save(root, &original, None).unwrap();
+        let p = path(root, original.board_id);
+        let mut draft = original.clone();
+        draft.name = "Draft".into();
+        let next = encode(&draft).unwrap();
+        assert!(
+            publish_with(&p, &next, Some(&prior), |f, bytes| {
+                f.write_all(bytes)?;
+                Err(std::io::Error::other("simulated sync failure"))
+            })
+            .is_err()
+        );
+        assert_eq!(read(&p).unwrap(), prior);
+        let mut external = original.clone();
+        external.name = "Other window".into();
+        let external = encode(&external).unwrap();
+        assert!(
+            publish_with(&p, &next, Some(&prior), |f, bytes| {
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                fs::write(&p, &external)
+            })
+            .is_err()
+        );
+        assert_eq!(read(&p).unwrap(), external);
+    }
+    #[test]
+    fn corrupt_original_can_be_recovered_as_new_copy_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut board = Board::default();
+        let prior = save(root, &board, None).unwrap();
+        let old = path(root, board.board_id);
+        fs::write(&old, b"{broken").unwrap();
+        board.name = "Draft recovered to new UUID".into();
+        assert!(save(root, &board, Some(&prior)).is_err());
+        let id = board.board_id;
+        board.board_id = Uuid::new_v4();
+        let bytes = save(root, &board, None).unwrap();
+        assert_ne!(id, board.board_id);
+        assert_eq!(fs::read(&old).unwrap(), b"{broken");
+        let library = library(root).unwrap();
+        assert!(library.damaged);
+        assert_eq!(library.boards, vec![(board, bytes)]);
     }
     #[test]
     fn conflicts_and_corruption_preserve_file() {

@@ -58,7 +58,7 @@
     - { id: mapping, label: 同步头, label_en: Sync bytes, default: '', max_bytes: 64 }
 - id: native-frame
   version: 1
-  title: 原生二进制帧
+  title: 原生帧
   title_en: Native frame
   function: NativeFrame
   fields:

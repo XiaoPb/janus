@@ -1,13 +1,19 @@
 //! Examples: msgpack;ax:x;ay:y;x>g:0.5:0;x>dx:1:0:diff
 //!           msgpack;[0]:x;[1]/text:label
 //!           tlv-le;1/i16:x;2/f32:y
+//!           json;"/sensor/x":x;"/state":label:text;x>avg:1:0:mean:8
+//!           json;"/millivolts":mv;mv>volts:unit:mV:V
 //! Derived outputs can reference only raw numeric aliases. This also forbids cycles.
-use super::LIMIT;
+use super::{
+    LIMIT,
+    transform::{self, Operation},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Payload {
     MessagePack,
     Tlv { little: bool },
+    Json,
 }
 
 #[derive(PartialEq)]
@@ -15,6 +21,7 @@ pub(super) enum Key {
     Name(String),
     Index(usize),
     Tag(u8),
+    Pointer(String),
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +69,7 @@ pub(super) struct Derived {
     pub name: String,
     pub gain: f64,
     pub offset: f64,
-    pub diff: bool,
+    pub operation: Operation,
 }
 
 pub(super) struct Schema {
@@ -90,62 +97,156 @@ fn finite(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
+// A quoted JSON pointer can itself contain semicolons and delimiters. Split
+// only outside JSON string quotes; the serde parser below validates escapes.
+fn json_entries(spec: &str) -> Option<Vec<&str>> {
+    let mut result = Vec::new();
+    let (mut start, mut quoted, mut escape) = (0, false, false);
+    for (i, ch) in spec.char_indices() {
+        if escape {
+            escape = false;
+        } else if quoted && ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == ';' {
+            result.push(&spec[start..i]);
+            start = i + 1;
+        }
+    }
+    if quoted || escape {
+        return None;
+    }
+    result.push(&spec[start..]);
+    Some(result)
+}
+
+fn json_source(entry: &str) -> Option<(Key, Kind, &str)> {
+    let mut escape = false;
+    let end = entry.char_indices().skip(1).find_map(|(index, ch)| {
+        if escape {
+            escape = false;
+        } else if ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            return Some(index + 1);
+        }
+        None
+    })?;
+    let (quoted, tail) = entry.split_at(end);
+    let pointer: String = serde_json::from_str(quoted).ok()?;
+    let suffix = tail.strip_prefix(':')?;
+    let (output, kind) = match suffix.split_once(':') {
+        None => (suffix, Kind::Number),
+        Some((output, "text")) => (output, Kind::Text),
+        _ => return None,
+    };
+    if pointer.len() > 1024
+        || pointer.chars().any(char::is_control)
+        || (!pointer.is_empty() && !pointer.starts_with('/'))
+        || pointer
+            .split('~')
+            .skip(1)
+            .any(|tail| !tail.starts_with(['0', '1']))
+    {
+        return None;
+    }
+    Some((Key::Pointer(pointer), kind, output))
+}
+
 impl Schema {
     pub(super) fn parse(spec: &str) -> Option<Self> {
         if spec.len() > 4096 || spec.chars().any(char::is_control) {
             return None;
         }
-        let mut entries = spec.split(';').map(str::trim);
-        let payload = match entries.next()? {
+        let (format, entries) = spec.split_once(';')?;
+        let payload = match format.trim() {
             "msgpack" => Payload::MessagePack,
             "tlv-le" => Payload::Tlv { little: true },
             "tlv-be" => Payload::Tlv { little: false },
+            "json" => Payload::Json,
             _ => return None,
+        };
+        let entries = if matches!(payload, Payload::Json) {
+            json_entries(entries)?
+        } else {
+            entries.split(';').collect()
         };
         let mut schema = Self {
             payload,
             sources: Vec::new(),
             derived: Vec::new(),
         };
-        for entry in entries {
+        for entry in entries.into_iter().map(str::trim) {
             if schema.sources.len() + schema.derived.len() >= LIMIT {
                 return None;
             }
-            if let Some((input, expr)) = entry.split_once('>') {
+            if matches!(schema.payload, Payload::Json) && entry.starts_with('"') {
+                let (key, kind, output) = json_source(entry)?;
+                schema.add_source(key, kind, output)?;
+            } else if let Some((input, expr)) = entry.split_once('>') {
                 let mut parts = expr.split(':');
                 let output = schema.unique(parts.next()?)?;
                 let source = schema
                     .sources
                     .iter()
                     .position(|s| s.kind.numeric() && s.name == input.trim())?;
-                let gain = finite(parts.next()?)?;
-                let offset = finite(parts.next()?)?;
-                let diff = match parts.next() {
-                    None => false,
-                    Some("diff") if parts.next().is_none() => true,
-                    _ => return None,
+                let first = parts.next()?;
+                let (gain, offset, operation) = if first == "unit" {
+                    let (gain, offset) = transform::conversion(parts.next()?, parts.next()?)?;
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    (gain, offset, Operation::Affine)
+                } else {
+                    let gain = finite(first)?;
+                    let offset = finite(parts.next()?)?;
+                    let operation = match parts.next() {
+                        None => Operation::Affine,
+                        Some("diff") if parts.next().is_none() => Operation::Difference,
+                        Some("mean") => {
+                            let size = parts.next()?;
+                            if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) {
+                                return None;
+                            }
+                            let size: usize = size.parse().ok()?;
+                            if !(2..=transform::MAX_MEAN_WINDOW).contains(&size)
+                                || parts.next().is_some()
+                            {
+                                return None;
+                            }
+                            Operation::Mean(size)
+                        }
+                        _ => return None,
+                    };
+                    (gain, offset, operation)
                 };
                 schema.derived.push(Derived {
                     source,
                     name: output,
                     gain,
                     offset,
-                    diff,
+                    operation,
                 });
+            } else if matches!(schema.payload, Payload::Json) {
+                // JSON inputs must be explicit quoted RFC 6901 pointers.
+                return None;
             } else {
-                if !schema.derived.is_empty() {
-                    return None;
-                }
                 let (key, output) = entry.split_once(':')?;
                 let (key, kind) = schema.source(key.trim())?;
-                if schema.sources.iter().any(|s| s.key == key) {
-                    return None;
-                }
-                let name = schema.unique(output)?;
-                schema.sources.push(Source { key, kind, name });
+                schema.add_source(key, kind, output)?;
             }
         }
         (!schema.sources.is_empty()).then_some(schema)
+    }
+
+    fn add_source(&mut self, key: Key, kind: Kind, output: &str) -> Option<()> {
+        if !self.derived.is_empty() || self.sources.iter().any(|s| s.key == key) {
+            return None;
+        }
+        let name = self.unique(output)?;
+        self.sources.push(Source { key, kind, name });
+        Some(())
     }
 
     fn unique(&self, s: &str) -> Option<String> {

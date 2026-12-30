@@ -323,3 +323,186 @@ fn signed_integer_boundaries_and_tlv_exact_projection() {
         }
     }
 }
+
+#[test]
+fn json_native_maps_nested_array_and_escaped_pointers_in_declared_order() {
+    let mapping = r#"json;"/sensor/0/x":x;"/a~1b/~0":y;"/a;b:c>q":z;"/state":label:text"#;
+    let body =
+        br#"{"state":"o\u006b","a;b:c>q":4,"a/b":{"~":-2},"sensor":[{"x":3}],"ignored":true}"#;
+    let expected = Line {
+        fields: vec![("x".into(), 3.), ("y".into(), -2.), ("z".into(), 4.)],
+        text: vec![("label".into(), "ok".into())],
+    };
+    let mut cobs_wire = vec![u8::try_from(body.len() + 1).unwrap()];
+    cobs_wire.extend(body);
+    cobs_wire.push(0);
+    for (mode, wire) in [
+        ("line", [body.as_slice(), b"\r\n"].concat()),
+        ("slip", [body.as_slice(), &[0xc0]].concat()),
+        ("cobs", cobs_wire),
+    ] {
+        let mut d = Wave::new(ID, mode, mapping).unwrap();
+        assert_eq!(d.numeric_source_order(), ["x", "y", "z"]);
+        for split in 0..wire.len() {
+            assert!(feed(&mut d, &wire[..split]).is_empty());
+            assert_eq!(
+                feed(&mut d, &wire[split..]),
+                [expected.clone()],
+                "{mode}:{split}"
+            );
+        }
+    }
+    let mut d = Wave::new(ID, "line", r#"json;"":root"#).unwrap();
+    assert_eq!(feed(&mut d, b"\n\r\n42\n"), [row(&[("root", 42.)])]);
+}
+
+#[test]
+fn json_native_invalid_mapping_and_payload_recover_without_partial_output() {
+    for invalid in [
+        r#"json;"/~2":x"#,
+        r#"json;"path":x"#,
+        r#"json;"/x":x;"/x":y"#,
+        r#"json;"/x":x;"/y":x"#,
+        r#"json;"/x":x:bin"#,
+        r#"json;/x:x"#,
+        r#"json;"/x":x;x>y:1:0;"/y":y"#,
+        r#"json;"/bad":x:text;x>x2:1:0"#,
+        r#"json;"/unterminated:x"#,
+        r#"json;"/a\q":x"#,
+        r#"json;"/x":x;x>y:1:0:mean:0"#,
+        r#"json;"/x":x;x>y:1:0:mean:257"#,
+        r#"json;"/x":x;x>y:1:0:mean:3:extra"#,
+        r#"json;"/x":x;x>y:unit:mV:ms"#,
+        r#"json;"/x":x;x>y:unit:unknown:V"#,
+        r#"json;"/x":x;x>y:unit:V:mV:extra"#,
+    ] {
+        assert!(Wave::new(ID, "line", invalid).is_err(), "{invalid}");
+    }
+    assert!(Wave::new(ID, "line", "msgpack;ax:x").is_err());
+    assert!(Wave::new(ID, "line", "tlv-le;1/i16:x").is_err());
+    let mut d = Wave::new(ID, "line", r#"json;"/x":x;"/text":text:text"#).unwrap();
+    let sample = row(&[("x", 2.)]);
+    for invalid in [
+        &b"{\n"[..],
+        b"{\"x\":\"1\"}\n",
+        b"{\"x\":1,\"text\":true}\n",
+        b"{\"x\":1,\"x\":2}\n",
+        b"{\"x\":1,\"unmapped\":{\"a\":1,\"a\":2}}\n",
+        b"{\"x\":1e309}\n",
+        b"{\"x\":9007199254740993}\n",
+        b"{\"x\":18446744073709551616}\n",
+        b"{\"x\":-9223372036854775809}\n",
+        b"{\"x\":1} {\"x\":2}\n",
+        b"{\"x\":1,\"text\":\"\xff\"}\n",
+    ] {
+        assert_eq!(feed(&mut d, invalid), [BAD], "{invalid:?}");
+        assert_eq!(feed(&mut d, b"{\"x\":2}\n"), [sample.clone()]);
+    }
+    // Integer-looking text is not a numeric token. JSON strings preserve
+    // literal escapes and unrelated fields need not be mapped.
+    assert_eq!(
+        feed(
+            &mut d,
+            b"{\"x\":null,\"other\":\"1844674407370955161600\"}\n"
+        ),
+        [row(&[])]
+    );
+    assert_eq!(
+        feed(&mut d, b"{\"x\":9223372036854775808}\n"),
+        [row(&[("x", 9223372036854775808.)])]
+    );
+    let escaped_duplicate = br#"{"x":1,"\u0078":2}"#;
+    assert_eq!(
+        feed(&mut d, &[escaped_duplicate.as_slice(), b"\n"].concat()),
+        [BAD]
+    );
+    assert!(feed(&mut d, &vec![b' '; NATIVE_FRAME.max_frame_bytes]).is_empty());
+    assert_eq!(
+        feed(&mut d, b"\n{\"x\":2}\n"),
+        [Diagnostic(CodecError::FrameTooLong), sample]
+    );
+    assert!(feed(&mut d, b"{\"x\":3}").is_empty());
+    assert_eq!(d.finish(), Some(CodecError::IncompleteFrame));
+}
+
+#[test]
+fn moving_average_and_explicit_units_preserve_raw_fields_and_reset_independently() {
+    let mapping = r#"json;"/x":x;"/y":y;x>avg:1:0:mean:3;y>avgY:1:0:mean:2;x>mv:unit:V:mV"#;
+    let mut d = Wave::new(ID, "line", mapping).unwrap();
+    let mut other = Wave::new(ID, "line", mapping).unwrap();
+    assert_eq!(d.numeric_source_order(), ["x", "y", "avg", "avgY", "mv"]);
+    let first = row(&[("x", 1.), ("y", 2.), ("mv", 1000.)]);
+    assert_eq!(feed(&mut d, b"{\"x\":1,\"y\":2}\n"), [first.clone()]);
+    assert_eq!(feed(&mut other, b"{\"x\":1,\"y\":2}\n"), [first.clone()]);
+    assert_eq!(
+        feed(&mut d, b"{\"x\":2,\"y\":4}\n"),
+        [row(&[("x", 2.), ("y", 4.), ("avgY", 3.), ("mv", 2000.)])]
+    );
+    assert_eq!(
+        feed(&mut d, b"{\"x\":3,\"y\":null}\n"),
+        [row(&[("x", 3.), ("avg", 2.), ("mv", 3000.)])]
+    );
+    assert_eq!(feed(&mut d, b"{\"y\":6}\n"), [row(&[("y", 6.)])]);
+    assert_eq!(
+        feed(&mut d, b"{\"x\":1,\"y\":6}\n"),
+        [row(&[("x", 1.), ("y", 6.), ("avgY", 6.), ("mv", 1000.)])]
+    );
+    assert_eq!(feed(&mut d, b"invalid\n"), [BAD]);
+    assert_eq!(feed(&mut d, b"{\"x\":1,\"y\":2}\n"), [first.clone()]);
+    assert_eq!(d.finish(), None);
+    assert_eq!(feed(&mut d, b"{\"x\":1,\"y\":2}\n"), [first]);
+
+    // Moving mean is available on every native payload, not only JSON.
+    let mut binary = Wave::new(ID, "slip", "msgpack;[0]:x;x>smooth:2:1:mean:2").unwrap();
+    assert_eq!(feed(&mut binary, &[0x91, 1, 0xc0]), [row(&[("x", 1.)])]);
+    assert_eq!(
+        feed(&mut binary, &[0x91, 1, 0xc0]),
+        [row(&[("x", 1.), ("smooth", 3.)])]
+    );
+
+    let mut d = Wave::new(ID, "line", r#"json;"/x":x;x>avg:1e308:0:mean:2"#).unwrap();
+    assert_eq!(feed(&mut d, b"{\"x\":1}\n"), [row(&[("x", 1.)])]);
+    // Affine overflow resets only the affected derived output.
+    assert_eq!(feed(&mut d, b"{\"x\":2}\n"), [row(&[("x", 2.)])]);
+    assert_eq!(feed(&mut d, b"{\"x\":1}\n"), [row(&[("x", 1.)])]);
+    assert_eq!(
+        feed(&mut d, b"{\"x\":1}\n"),
+        [row(&[("x", 1.), ("avg", 1e308)])]
+    );
+    assert_eq!(
+        feed(&mut d, b"{\"x\":-1}\n"),
+        [row(&[("x", -1.), ("avg", 0.)])]
+    );
+}
+
+#[test]
+fn native_unit_conversion_uses_explicit_compatible_dimensions() {
+    let mut d = Wave::new(
+        ID,
+        "line",
+        r#"json;"/c":c;"/g":acc;"/ang":angle;"/speed":speed;c>fahrenheit:unit:C:F;acc>si:unit:g:m/s^2;angle>rad:unit:deg:rad;speed>ms:unit:km/h:m/s"#,
+    ).unwrap();
+    let [Line { fields, .. }] =
+        &feed(&mut d, b"{\"c\":100,\"g\":1,\"ang\":180,\"speed\":36}\n")[..]
+    else {
+        panic!("expected one complete sample");
+    };
+    let expected = [
+        ("c", 100.),
+        ("acc", 1.),
+        ("angle", 180.),
+        ("speed", 36.),
+        ("fahrenheit", 212.),
+        ("si", 9.80665),
+        ("rad", std::f64::consts::PI),
+        ("ms", 10.),
+    ];
+    assert_eq!(fields.len(), expected.len());
+    for ((actual_name, actual), (expected_name, expected)) in fields.iter().zip(expected) {
+        assert_eq!(actual_name, expected_name);
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "{actual_name}: {actual} != {expected}"
+        );
+    }
+}

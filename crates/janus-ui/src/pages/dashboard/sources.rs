@@ -394,7 +394,7 @@ impl Hub {
 }
 impl Workspace {
     pub(super) fn attach(&mut self, app: &AppService, target: Target, slot: Option<u32>) {
-        if self.busy || self.paused || !self.editing {
+        if self.busy || self.paused || !self.editing || self.recording.is_some() {
             return;
         }
         let b = target.binding;

@@ -2707,6 +2707,110 @@ pub fn run() {
                     }
                     assert_eq!(cx.update(|cx| state(app.read(cx))), expected, "redock must preserve edits");
                     eprintln!("JANUS_PLOT_TEAR_OFF_OK csv_and_live_returned=true linked_inline_chart_pause=true");
+                    // The actual Dashboard snapshot path must round-trip the
+                    // same immutable chart payload, not just an ordinary CSV.
+                    let snapshot_tab = cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| model.smoke_detach_dashboard_snapshot(window, cx))
+                        }).expect("detach Dashboard snapshot")
+                    });
+                    let payload = |cx: &mut App| app.read(cx).smoke_dashboard_snapshot(snapshot_tab);
+                    let viewport = |cx: &mut App| app.read(cx).smoke_dashboard_snapshot_view(snapshot_tab);
+                    let original = cx.update(payload).expect("snapshot payload");
+                    let initial = cx.update(viewport);
+                    assert!(initial.1.is_some());
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    let snapshot_child = loop {
+                        if let Some(child) = cx.update(|cx| app.read(cx).smoke_plot_child(snapshot_tab)) {
+                            break child;
+                        }
+                        assert!(Instant::now() < deadline, "detached snapshot did not appear");
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    };
+                    cx.update(|cx| {
+                        snapshot_child.update(cx, |_, window, _| {
+                            if window.viewport_size().width <= px(0.) {
+                                window.resize(size(px(760.), px(500.)));
+                            }
+                        }).expect("size hidden snapshot window");
+                    });
+                    while !cx.update(|cx| {
+                        snapshot_child.update(cx, |_, window, _| {
+                            let size = window.viewport_size();
+                            size.width > px(0.) && size.height > px(0.)
+                        }).unwrap_or(false)
+                    }) {
+                        assert!(Instant::now() < deadline, "snapshot viewport timed out");
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    assert_eq!(cx.update(payload).as_ref(), Some(&original));
+                    assert_eq!(cx.update(viewport), initial);
+                    // Search targets the existing child, not the primary tab or
+                    // a second document/source.
+                    cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| {
+                                model.goto(Route::Home);
+                                model.smoke_search_for_tab(Route::Plot, snapshot_tab as u64, window, cx);
+                            });
+                        }).expect("search detached snapshot");
+                    });
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                    assert_eq!(cx.update(|cx| app.read(cx).route), Route::Home);
+                    assert_eq!(cx.update(|cx| app.read(cx).plot_search_window(snapshot_tab as u64)), Some(snapshot_child));
+                    cx.update(|cx| {
+                        snapshot_child.update(cx, |_, window, cx| {
+                            plot_smoke::zoom_wheel(window, cx, true);
+                        }).expect("snapshot wheel");
+                    });
+                    let zoomed = cx.update(viewport);
+                    assert!(zoomed.0.1 - zoomed.0.0 < initial.0.1 - initial.0.0);
+                    assert_eq!(zoomed.3, initial.3 + 1);
+                    assert_eq!(cx.update(payload).as_ref(), Some(&original));
+                    // Close while a genuine native overview gesture is only a
+                    // preview. The gesture must not commit in the redocked tab.
+                    let fraction = ((zoomed.0.1 - initial.0.0) as f64
+                        / (initial.0.1 - initial.0.0) as f64) as f32;
+                    cx.update(|cx| {
+                        snapshot_child.update(cx, |_, window, cx| {
+                            plot_smoke::zoom_drag_edge(window, cx, fraction);
+                        }).expect("snapshot preview gesture");
+                    });
+                    assert_eq!(cx.update(viewport), zoomed);
+                    let old_window = snapshot_child.window_id();
+                    cx.update(|cx| {
+                        snapshot_child.update(cx, |_, window, _| window.remove_window())
+                            .expect("redock Dashboard snapshot");
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    while !cx.update(|cx| app.read(cx).smoke_plot_docked(snapshot_tab)) {
+                        assert!(Instant::now() < deadline, "snapshot did not redock");
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    cx.update(|cx| {
+                        app.update(cx, |model, cx| model.smoke_closed_snapshot_callback(old_window, cx));
+                    });
+                    assert_eq!(cx.update(viewport), zoomed);
+                    assert_eq!(cx.update(payload).as_ref(), Some(&original));
+                    cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| {
+                                model.goto(Route::Home);
+                                model.smoke_search_for_tab(Route::Plot, snapshot_tab as u64, window, cx);
+                            });
+                        }).expect("search redocked snapshot");
+                    });
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                    assert!(cx.update(|cx| app.read(cx).smoke_plot_docked(snapshot_tab)));
+                    cx.update(|cx| {
+                        app.update(cx, |model, cx| {
+                            model.plot_workspace.close_tab(snapshot_tab);
+                            assert!(model.smoke_dashboard_snapshot(snapshot_tab).is_none());
+                            assert!(!model.smoke_plot_search_hit(snapshot_tab as u64));
+                            cx.notify();
+                        });
+                    });
+                    eprintln!("JANUS_DASHBOARD_SNAPSHOT_TEAR_OFF_OK search_exact=true immutable_payload=true late_gesture_rejected=true close_removed=true");
                     Box::pin(help::smoke(&app, handle, cx)).await;
                     if focused_smoke {
                         cx.update(|cx| {

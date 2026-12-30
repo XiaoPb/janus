@@ -304,6 +304,8 @@ fn tile<'a>(
             c.series[0].slot,
             word(en, "XY 散点", "XY scatter")
         )
+    } else if c.kind == Kind::Spectrum && c.series.len() > 1 {
+        format!("S{} · {}", c.series[0].slot, word(en, "频谱", "Spectrum"))
     } else if c.kind == Kind::Table && c.series.len() > 1 {
         format!(
             "S{} · {}",
@@ -331,7 +333,11 @@ fn tile<'a>(
         .slots
         .iter()
         .any(|(slot, live)| c.uses(*slot) && live.disconnected);
-    let state = if disconnected {
+    let state = if let Some(recording) = &w.recording {
+        recording
+            .widget_status(c, en)
+            .unwrap_or(word(en, "未绑定", "Unbound"))
+    } else if disconnected {
         if w.paused {
             word(en, "暂停 · 已断开", "Paused · Disconnected")
         } else {
@@ -435,6 +441,16 @@ fn tile<'a>(
                 )
             },
         )
+        .when(!w.editing && c.kind == Kind::Table, |d| {
+            let origin = query
+                .table_source(c)
+                .filter(|(feed, card)| widgets::current(feed, card))
+                .map(|(feed, _)| feed.origin().clone());
+            d.child(widgets::table_controls(app, c, origin, cx))
+        })
+        .when(!w.editing && c.kind == Kind::Terminal, |d| {
+            d.child(widgets::terminal_jump_control(app, c, cx))
+        })
         .when(!w.editing, |d| {
             let (glyph, name) = if expanded {
                 (
@@ -500,6 +516,23 @@ fn tile<'a>(
         query.trajectory(c, t, app.language, content_width, content_height, cx)
     } else if c.kind == Kind::Trend {
         use super::super::plot::board;
+        let same_source = c
+            .series
+            .first()
+            .and_then(|first| {
+                query
+                    .field(first, Kind::Trend)
+                    .map(|(_, card)| (first, card.group))
+            })
+            .is_some_and(|(first, group)| {
+                c.series.iter().all(|line| {
+                    line.slot == first.slot
+                        && line.group == first.group
+                        && query
+                            .field(line, Kind::Trend)
+                            .is_some_and(|(_, card)| card.group == group)
+                })
+            });
         let signals = c
             .series
             .iter()
@@ -513,6 +546,7 @@ fn tile<'a>(
             app,
             id,
             signals,
+            same_source,
             content_width,
             content_height,
             c.transparent,

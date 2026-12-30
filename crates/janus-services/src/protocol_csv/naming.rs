@@ -688,6 +688,116 @@ mod tests {
     }
 
     #[test]
+    fn native_json_tcp_csv_and_raw_bytes_preserve_sources_across_gaps() {
+        use crate::{AppService, ProtocolConfig, dashboard::Feed, line_rules::LineRule};
+        use std::{
+            net::{Ipv4Addr, TcpListener},
+            time::{Duration, Instant},
+        };
+        fn wait(app: &mut AppService, done: impl Fn(&AppService) -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.pump();
+                if done(app) {
+                    return;
+                }
+                assert!(Instant::now() < end, "native JSON/CSV TCP timeout");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let root = Temp::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut app = AppService::new();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let binding = app
+            .bind_protocol_config(
+                app.stream_binding(id).unwrap(),
+                ProtocolConfig {
+                    id: "native-frame".into(),
+                    version: 1,
+                    line: Some(LineRule::NativeFrame {
+                        framing: "line".into(),
+                        mapping: r#"json;"/x":x;"/y":y;x>avg:1:0:mean:2;x>volts:unit:mV:V"#.into(),
+                    }),
+                },
+            )
+            .unwrap();
+        app.start_simple_protocol_csv(binding, &root.0, "Golden")
+            .unwrap();
+        let first = b"{\"x\":1000,\"y\":2";
+        let rest = b"}\r\n{\"x\":2000,\"y\":4}\n{\"x\":null,\"y\":6}\n{\"x\":4000,\"y\":8}\n{\"x\":1,\"x\":5}\n{\"x\":6000,\"y\":12}\n{\"x\":8000,\"y\":16}\n";
+        let prior = app.protocol_summary(binding).unwrap().last_rx_ms;
+        std::thread::sleep(Duration::from_millis(20));
+        peer.write_all(first).unwrap();
+        wait(&mut app, |a| {
+            a.protocol_summary(binding).unwrap().last_rx_ms != prior
+        });
+        let status = app.protocol_summary(binding).unwrap();
+        assert_eq!((status.records, status.errors), (0, 0));
+        peer.write_all(rest).unwrap();
+        wait(&mut app, |a| {
+            let s = a.protocol_summary(binding).unwrap();
+            s.records >= 6 && s.errors >= 1
+        });
+        let status = app.protocol_summary(binding).unwrap();
+        assert_eq!((status.records, status.errors), (6, 1));
+        let expected: &[&[(&str, f64)]] = &[
+            &[("x", 1000.), ("y", 2.), ("volts", 1.)],
+            &[("x", 2000.), ("y", 4.), ("avg", 1500.), ("volts", 2.)],
+            &[("y", 6.)],
+            &[("x", 4000.), ("y", 8.), ("volts", 4.)],
+            &[("x", 6000.), ("y", 12.), ("volts", 6.)],
+            &[("x", 8000.), ("y", 16.), ("avg", 7000.), ("volts", 8.)],
+        ];
+        let snap = app.protocol_snapshot(binding, 0).unwrap();
+        assert_eq!(snap.records.len(), expected.len());
+        for (actual, expected) in snap.records.iter().zip(expected) {
+            assert_eq!(
+                actual
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect::<Vec<_>>(),
+                *expected
+            );
+        }
+        let raw = Feed::attach(&app, binding).unwrap();
+        assert!(raw.raw_supported());
+        assert!(raw.raw_rows().all(|r| !r.truncated()));
+        let raw_bytes = raw
+            .raw_rows()
+            .flat_map(|r| r.bytes().iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(raw_bytes, [first.as_slice(), rest.as_slice()].concat());
+        app.stop_protocol_csv(binding).unwrap();
+        wait(&mut app, |a| {
+            a.protocol_csv_status(binding).unwrap().finished
+        });
+        let status = app.protocol_csv_status(binding).unwrap();
+        assert!(
+            status.error.is_none() && !status.publish_failed,
+            "{status:?}"
+        );
+        assert_eq!((status.queued, status.written, status.synced), (18, 18, 18));
+        assert_eq!(status.files.len(), 1);
+        let csv = fs::read_to_string(&status.files[0]).unwrap();
+        let mut lines = csv.lines();
+        assert_eq!(lines.next(), Some("TimeMs,Field,Value,Text"));
+        let expected_csv: Vec<String> = expected
+            .iter()
+            .flat_map(|row| row.iter().map(|(k, v)| format!("{k},{v},")))
+            .collect();
+        assert_eq!(
+            lines
+                .map(|line| line.split_once(',').unwrap().1)
+                .collect::<Vec<_>>(),
+            expected_csv.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        app.disconnect(id).unwrap();
+    }
+
+    #[test]
     fn device_names_preserve_labels_hide_ids_and_share_collision_sequence() {
         let dir = Temp::new();
         let make = |id, name| {

@@ -98,12 +98,12 @@ pub(in crate::pages::protocols::live) fn fields(
         let control = labeled(label, regular_input(state).aria_label(label), t);
         if form.id == "native-frame" {
             let help = if field.id == "pattern" {
-                "cobs / slip"
+                "cobs / slip / line (JSON)"
             } else {
                 wf(
                     lang,
-                    "先映射源字段，再按顺序派生。\nmsgpack;ax:x;ay:y;x>scaled:0.5:1\ntlv-le;1/i16:x;2/f32:y\ntlv-be;1/i16:x;2/f32:y",
-                    "Map source fields first, then derive in order.\nmsgpack;ax:x;ay:y;x>scaled:0.5:1\ntlv-le;1/i16:x;2/f32:y\ntlv-be;1/i16:x;2/f32:y",
+                    "先映射源字段，再按顺序派生；JSON 指针需双引号。\nmsgpack;ax:x;ay:y;x>scaled:0.5:1\ntlv-le;1/i16:x;2/f32:y\ntlv-be;1/i16:x;2/f32:y\njson;\"/x\":x;\"/y\":y;x>avg:1:0:mean:8;x>mv:unit:V:mV\nline 模式试解仍输入 HEX（包含 0A）。",
+                    "Map source fields first, then derive. Quote JSON pointers.\nmsgpack;ax:x;ay:y;x>scaled:0.5:1\ntlv-le;1/i16:x;2/f32:y\ntlv-be;1/i16:x;2/f32:y\njson;\"/x\":x;\"/y\":y;x>avg:1:0:mean:8;x>mv:unit:V:mV\nLine-mode preview still accepts HEX, including 0A.",
                 )
             };
             controls = controls.child(
@@ -348,6 +348,20 @@ mod tests {
         let slip = preview_line(id, "slip", "tlv-le;1/i16:temp", "01 02 F6 FF C0").unwrap();
         assert_eq!(slip.errors, 0);
         assert_eq!(slip.records[0].fields, vec![("temp".into(), -10.)]);
+        // JSON line preview is still HEX: use actual UTF-8 bytes plus LF.
+        let json = preview_line(
+            id,
+            "line",
+            r#"json;"/x":x;"/y":y;x>mv:unit:V:mV;x>avg:1:0:mean:3"#,
+            "7B 22 78 22 3A 31 2C 22 79 22 3A 32 7D 0A",
+        )
+        .unwrap();
+        assert_eq!(json.errors, 0);
+        assert_eq!(json.records.len(), 1);
+        assert_eq!(
+            json.records[0].fields,
+            vec![("x".into(), 1.), ("y".into(), 2.), ("mv".into(), 1000.)]
+        );
         assert_eq!(
             preview_line(id, &p, &m, "GG").unwrap_err(),
             Notice::HexBytes

@@ -1229,6 +1229,7 @@ pub(super) struct Chart {
     pub channel_draft: Option<Vec<usize>>,
     pub replacement: Option<(usize, usize)>,
     pub history: Vec<(i64, i64)>,
+    pub redo: Vec<(i64, i64)>,
     pub error: Option<String>,
     pub selection: Option<(i64, i64)>,
     pub cursor: Option<i64>,
@@ -1279,6 +1280,7 @@ impl Chart {
             channel_draft: None,
             replacement: None,
             history: vec![],
+            redo: vec![],
             error: None,
             selection: None,
             cursor: None,
@@ -1440,6 +1442,7 @@ impl Chart {
             self.history.remove(0);
         }
         self.history.push(self.range);
+        self.redo.clear();
         self.range = new;
         self.selection = None;
     }
@@ -1724,6 +1727,7 @@ impl Document {
             && let Some(first) = self.charts.first()
         {
             chart.history.clone_from(&first.history);
+            chart.redo.clone_from(&first.redo);
         }
         chart.range = if (self.linked || self.source.is_some())
             && let Some(first) = self.charts.first()
@@ -1773,25 +1777,69 @@ impl Document {
             for chart in rest {
                 chart.range = lead.range;
                 chart.history.clone_from(&lead.history);
+                chart.redo.clone_from(&lead.redo);
                 chart.selection = None;
             }
             self.output = None;
         }
     }
     pub fn undo(&mut self, id: usize) {
-        let Some(previous) = self.charts[id].history.pop() else {
+        self.step_range_history(id, false);
+    }
+
+    pub fn redo(&mut self, id: usize) {
+        self.step_range_history(id, true);
+    }
+
+    fn step_range_history(&mut self, id: usize, forward: bool) {
+        if self.charts.get(id).is_none() {
             return;
-        };
+        }
+        // A live source can evict the old extent before the user presses a key.
+        // Prune obsolete entries rather than leaving a permanently unusable
+        // history button or restoring an interval outside the retained data.
+        let extent = self.extent();
+        let valid =
+            |range: &(i64, i64)| range.0 >= extent.0 && range.1 <= extent.1 && range.0 < range.1;
+        for (i, chart) in self.charts.iter_mut().enumerate() {
+            if i == id || self.linked {
+                let from = if forward {
+                    &mut chart.redo
+                } else {
+                    &mut chart.history
+                };
+                while from.last().is_some_and(|range| !valid(range)) {
+                    from.pop();
+                }
+            }
+        }
+        let chart = &self.charts[id];
+        let from = if forward { &chart.redo } else { &chart.history };
+        let Some(&next) = from.last() else { return };
         self.running = false;
+        self.follow = false;
         self.output = None;
         for (i, c) in self.charts.iter_mut().enumerate() {
-            if i == id || self.linked {
-                if i != id && c.history.last() == Some(&previous) {
-                    c.history.pop();
-                }
-                c.range = previous;
-                c.selection = None;
+            if i != id && !self.linked {
+                continue;
             }
+            let (from, to) = if forward {
+                (&mut c.redo, &mut c.history)
+            } else {
+                (&mut c.history, &mut c.redo)
+            };
+            if from.last() == Some(&next) {
+                from.pop();
+            }
+            if c.range != next {
+                if to.len() >= 32 {
+                    to.remove(0);
+                }
+                to.push(c.range);
+                c.range = next;
+            }
+            c.selection = None;
+            c.cursor = None;
         }
     }
     pub fn wheel(&mut self, id: usize, anchor: i64, up: bool, y: bool) {
@@ -1831,6 +1879,7 @@ impl Document {
             let extent = self.extent();
             for chart in &mut self.charts {
                 chart.range = extent;
+                chart.redo.clear();
                 chart.selection = None;
             }
         }
@@ -1865,6 +1914,7 @@ impl Document {
             .max(start);
         for chart in &mut self.charts {
             chart.range = (lo, hi);
+            chart.redo.clear();
             chart.selection = None;
         }
         // A preview is a frozen export, not part of the moving playback viewport.
@@ -1976,6 +2026,7 @@ impl Document {
                 _ => i64::from(self.seconds) * 10,
             };
             chart.range = (base.max(end.saturating_sub(span)), end);
+            chart.redo.clear();
         }
     }
     pub fn navigate(&mut self, index: usize, start: i64, end: i64) {
@@ -2835,6 +2886,55 @@ mod tests {
         doc.undo(0);
         assert_eq!(doc.charts[1].range, (200, 300));
         assert_eq!(doc.charts[0].range, (0, 600));
+    }
+    #[test]
+    fn linked_range_redo_preserves_axes_and_independent_navigation_invalidates_only_its_stack() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        let original = doc.data.values.clone();
+        doc.set_linked(true);
+        doc.charts[1].scale = 2.;
+        doc.navigate(0, 100, 500);
+        doc.navigate(1, 180, 420);
+        doc.undo(1);
+        doc.undo(0);
+        assert!(doc.charts.iter().all(|chart| chart.range == (0, 600)));
+        assert!(doc.charts.iter().all(|chart| chart.redo.len() == 2));
+        assert!(doc.begin_chart());
+        doc.draft.as_mut().unwrap().assign(0);
+        assert!(doc.commit_chart());
+        doc.redo(2);
+        assert!(doc.charts.iter().all(|chart| chart.range == (100, 500)));
+        doc.redo(0);
+        assert!(doc.charts.iter().all(|chart| chart.range == (180, 420)));
+        assert_eq!(doc.charts[1].scale, 2.);
+        doc.undo(0);
+        doc.set_linked(false);
+        doc.navigate(1, 220, 350);
+        doc.redo(1);
+        assert_eq!(doc.charts[1].range, (220, 350));
+        doc.redo(0);
+        assert_eq!(doc.charts[0].range, (180, 420));
+        assert_eq!(doc.charts[2].range, (100, 500));
+        assert_eq!(doc.data.values, original);
+        // Direct playback movement must also invalidate the future.
+        doc.undo(0);
+        assert_eq!(doc.charts[0].redo.len(), 1);
+        doc.seek(3.);
+        assert!(doc.charts.iter().all(|chart| chart.redo.is_empty()));
+    }
+    #[test]
+    fn stale_history_entries_are_skipped_without_reviving_an_expired_range() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.charts[0].range = (200, 400);
+        doc.charts[0].history = vec![(100, 500), (-20, 40)];
+        doc.undo(0);
+        assert_eq!(doc.charts[0].range, (100, 500));
+        assert!(doc.charts[0].history.is_empty());
+        assert_eq!(doc.charts[0].redo, [(200, 400)]);
+        doc.charts[0].redo.push((400, 900));
+        doc.redo(0);
+        assert_eq!(doc.charts[0].range, (200, 400));
+        assert!(doc.charts[0].redo.is_empty());
     }
     #[test]
     fn viewport_anchors_and_seek_do_not_rewrite_raw_samples() {

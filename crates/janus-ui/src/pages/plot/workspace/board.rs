@@ -14,8 +14,43 @@ const HISTORY_LIMIT: usize = 32;
 pub(crate) struct Signal {
     pub name: String,
     pub group: Option<u8>,
-    pub points: Vec<(Instant, Option<f64>, bool)>,
+    // Host time, finite numeric cell, real gap, exact source-local record seq.
+    pub points: Vec<(Instant, Option<f64>, bool, u64)>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum XAxis {
+    #[default]
+    HostTime,
+    RecordSequence,
+}
+
+impl XAxis {
+    fn quantum(self) -> i64 {
+        match self {
+            Self::HostTime => QUANTUM,
+            Self::RecordSequence => 1,
+        }
+    }
+
+    fn axis(self) -> Axis {
+        match self {
+            Self::HostTime => Axis::Time {
+                unix: false,
+                quantum: QUANTUM,
+            },
+            Self::RecordSequence => Axis::Index,
+        }
+    }
+}
+
+fn record_sequence_supported(signals: &[Signal], same_source: bool) -> bool {
+    same_source
+        && signals.iter().all(|signal| {
+            signal.points.iter().all(|p| p.3 < i64::MAX as u64)
+                && signal.points.windows(2).all(|p| p[0].3 < p[1].3)
+        })
+}
+
 struct Input {
     data: Dataset,
     breaks: Vec<usize>,
@@ -23,19 +58,31 @@ struct Input {
 }
 
 fn data(origin: Instant, s: Signal) -> Option<Input> {
+    data_on_axis(origin, s, XAxis::HostTime)
+}
+
+fn data_on_axis(origin: Instant, s: Signal, axis: XAxis) -> Option<Input> {
     let mut x = Vec::with_capacity(s.points.len());
     let mut values = Vec::with_capacity(s.points.len());
     let mut breaks = Vec::new();
-    for (time, v, gap) in s.points {
-        let ns = if time >= origin {
-            i128::try_from(time.duration_since(origin).as_nanos()).ok()?
-        } else {
-            -i128::try_from(origin.duration_since(time).as_nanos()).ok()?
+    for (time, v, gap, sequence) in s.points {
+        let t = match axis {
+            XAxis::HostTime => {
+                let ns = if time >= origin {
+                    i128::try_from(time.duration_since(origin).as_nanos()).ok()?
+                } else {
+                    -i128::try_from(origin.duration_since(time).as_nanos()).ok()?
+                };
+                i64::try_from(ns).ok()?
+            }
+            XAxis::RecordSequence => i64::try_from(sequence).ok()?,
         };
-        let t = i64::try_from(ns).ok()?;
-        t.checked_add(QUANTUM)?;
-        // Never silently discard a regressive sample. Identical timestamps are legal.
-        if x.last().is_some_and(|prev| *prev > t) {
+        t.checked_add(axis.quantum())?;
+        // Never discard a regressive sample. Duplicate host timestamps are
+        // legal; a source-local record sequence must be strictly increasing.
+        if x.last()
+            .is_some_and(|prev| *prev > t || (axis == XAxis::RecordSequence && *prev == t))
+        {
             return None;
         }
         if gap {
@@ -48,10 +95,7 @@ fn data(origin: Instant, s: Signal) -> Option<Input> {
         group: s.group,
         breaks,
         data: Dataset {
-            axis: Axis::Time {
-                unix: false,
-                quantum: QUANTUM,
-            },
+            axis: axis.axis(),
             source_x: None,
             blank_cells: values.iter().filter(|v| v.is_none()).count(),
             na_cells: 0,
@@ -84,6 +128,12 @@ pub(super) fn sample(
     }
     let target = x.checked_sub(delta)?;
     let next = data.x.partition_point(|&v| v < target);
+    // A record-sequence axis is an exact record identity, not an estimate
+    // based on its neighbours. Filtered/skipped records are not replaced
+    // by a prior or subsequent sample at a different ordinal.
+    if matches!(data.axis, Axis::Index) && data.x.get(next) != Some(&target) {
+        return None;
+    }
     if next > 0
         && next < data.x.len()
         && data.x[next] != target
@@ -214,9 +264,11 @@ struct Drag {
     mode: zoom::Mode,
     start: i64,
     start_x: Pixels,
+    bounds: Bounds<Pixels>,
     view: Range,
     domain: Range,
     extent: Range,
+    quantum: i64,
     preview: Option<Range>,
 }
 #[derive(Default)]
@@ -229,8 +281,32 @@ struct View {
     wheel: Option<Instant>,
     hidden: [bool; MAX_TRACES],
     box_zoom: bool,
+    axis: XAxis,
+    axis_revision: u64,
 }
 impl View {
+    fn toggle_axis(&mut self, supported: bool) {
+        let axis = match self.axis {
+            XAxis::HostTime if supported => XAxis::RecordSequence,
+            XAxis::HostTime => return,
+            XAxis::RecordSequence => XAxis::HostTime,
+        };
+        let Some(revision) = self.axis_revision.checked_add(1) else {
+            return;
+        };
+        self.axis_revision = revision;
+        self.axis = axis;
+        // No conversion of old range/brush/history between seconds and row
+        // sequence. Y zoom/visible-series choices are independent of X.
+        self.camera.range = None;
+        self.camera.brush = None;
+        self.history.clear();
+        self.redo.clear();
+        self.down = None;
+        self.cursor = None;
+        self.wheel = None;
+    }
+
     fn commit(&mut self, next: Camera, wheel: Option<Instant>) {
         self.down = None;
         if next == self.camera {
@@ -300,11 +376,11 @@ impl View {
     }
 }
 impl Drag {
-    fn position(self, bounds: Bounds<Pixels>, x: Pixels) -> Option<i64> {
+    fn position(self, x: Pixels) -> Option<i64> {
         if f32::from(x - self.start_x).abs() < space::XS {
             Some(self.start)
         } else {
-            chart_x(bounds, x, self.domain)
+            chart_x(self.bounds, x, self.domain)
         }
     }
     fn target(self, x: i64) -> Option<Range> {
@@ -315,7 +391,7 @@ impl Drag {
             x,
             x != self.start,
             self.extent,
-            QUANTUM,
+            self.quantum,
         )
     }
     fn overview(self) -> bool {
@@ -389,11 +465,18 @@ impl Views {
 struct Owner {
     generation: Rc<()>,
     id: u32,
+    axis_revision: u64,
 }
 impl Owner {
     fn valid(&self, a: &JanusApp) -> bool {
         a.route == crate::Route::Dashboard
             && Rc::ptr_eq(&a.dashboard.charts.generation, &self.generation)
+            && a.dashboard
+                .charts
+                .items
+                .get(&self.id)
+                .map_or(0, |v| v.axis_revision)
+                == self.axis_revision
     }
     fn view<'a>(&self, a: &'a mut JanusApp) -> Option<&'a mut View> {
         self.valid(a)
@@ -483,18 +566,109 @@ fn open(app: &mut JanusApp, inputs: &[Input], chart: &Chart) {
     }
 }
 
+// Native hidden-window smoke uses the same immutable snapshot construction as
+// the Dashboard toolbar, rather than an imported or re-parsed example CSV.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SmokeSnapshot {
+    x: Vec<i64>,
+    names: Vec<String>,
+    values: Vec<Vec<Option<f64>>>,
+    breaks: Vec<Vec<usize>>,
+    extent: Range,
+    lines: Vec<(usize, usize, bool, Option<usize>)>,
+    scale: f64,
+}
+
+impl JanusApp {
+    pub(crate) fn smoke_make_dashboard_snapshot(&mut self) -> usize {
+        let origin = Instant::now();
+        let inputs = (0..4)
+            .map(|channel| {
+                data(
+                    origin,
+                    Signal {
+                        name: format!("Snapshot CH{channel}"),
+                        group: Some((channel / 2) as u8),
+                        points: (0..120)
+                            .map(|i| {
+                                (
+                                    origin + Duration::from_millis(i * 20),
+                                    (i != 70).then_some(i as f64 * (channel + 1) as f64),
+                                    i == 60 + channel,
+                                    i + 1,
+                                )
+                            })
+                            .collect(),
+                    },
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut chart = Chart::new(&inputs[0].data, 0..4);
+        chart.lines[1].visible = false;
+        for (line, input) in chart.lines.iter_mut().zip(&inputs) {
+            line.y_group = input.group.map(usize::from);
+        }
+        chart.scale = 1.5;
+        chart.selection = Some((200 * QUANTUM, 400 * QUANTUM));
+        open(self, &inputs, &chart);
+        let tab = self.plot_workspace.active_tab();
+        assert!(self.smoke_dashboard_snapshot(tab).is_some());
+        tab
+    }
+
+    pub(crate) fn smoke_dashboard_snapshot(&self, tab: usize) -> Option<SmokeSnapshot> {
+        let doc = self.plot_workspace.document(tab)?;
+        let snapshot = doc.dashboard_snapshot.as_ref()?;
+        assert!(doc.source.is_none() && doc.original_file.is_none() && !doc.uart);
+        let chart = &doc.charts[0];
+        Some(SmokeSnapshot {
+            x: doc.data.x.clone(),
+            names: doc.data.names.clone(),
+            values: doc.data.values.clone(),
+            breaks: snapshot.breaks.clone(),
+            extent: snapshot.extent,
+            lines: chart
+                .lines
+                .iter()
+                .map(|line| (line.col, line.color, line.visible, line.y_group))
+                .collect(),
+            scale: chart.scale,
+        })
+    }
+
+    pub(crate) fn smoke_dashboard_snapshot_view(
+        &self,
+        tab: usize,
+    ) -> (Range, Option<Range>, f64, usize) {
+        let doc = self
+            .plot_workspace
+            .document(tab)
+            .expect("dashboard snapshot");
+        assert!(doc.dashboard_snapshot.is_some());
+        let chart = &doc.charts[0];
+        (
+            chart.range,
+            chart.selection,
+            chart.scale,
+            chart.history.len(),
+        )
+    }
+}
+
 fn interaction(
     owner: Owner,
     range: Range,
     extent: Range,
     overview: bool,
+    quantum: i64,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: &gpui_kit::FocusHandle,
+    t: Tokens,
     cx: &Context<JanusApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let down = bounds.clone();
     let track = bounds.clone();
-    let up = bounds.clone();
     let id = owner.id;
     let key = owner.clone();
     let press = owner.clone();
@@ -503,6 +677,7 @@ fn interaction(
     let leave = owner.clone();
     let outside = owner.clone();
     let handle = focus.clone();
+    let wheel_handle = focus.clone();
     let domain = if overview { extent } else { range };
     let plot = div()
         .id((
@@ -520,6 +695,7 @@ fn interaction(
         plot
     } else {
         plot.track_focus(focus)
+            .focus(move |s| s.border_1().border_color(rgb(t.accent)))
             .on_key_down(cx.listener(move |a, e: &KeyDownEvent, _, cx| {
                 let Some(v) = key.view(a) else { return };
                 let mods = e.keystroke.modifiers;
@@ -536,9 +712,12 @@ fn interaction(
                     }
                     "left" | "right" => {
                         let direction = if e.keystroke.key == "left" { -1 } else { 1 };
+                        // Several key events may arrive before the next draw.
+                        // Use the focused view's committed range, not a stale frame.
+                        let current = v.camera.range.unwrap_or(extent);
                         if let Some(next) =
-                            nudge_range(range, extent, direction, mods.shift, mods.alt, QUANTUM)
-                            && next != range
+                            nudge_range(current, extent, direction, mods.shift, mods.alt, quantum)
+                            && next != current
                         {
                             v.commit(
                                 Camera {
@@ -574,8 +753,17 @@ fn interaction(
             window.focus(&handle, cx);
             v.cursor = None;
             v.wheel = None;
-            if e.click_count >= 2 {
-                v.commit(Camera::default(), None)
+            if e.click_count >= 2 && !overview {
+                // Double-click expands X only, just like Plot. Home/the reset
+                // button remain explicit full zoom resets.
+                v.commit(
+                    Camera {
+                        range: None,
+                        brush: None,
+                        ..v.camera
+                    },
+                    None,
+                )
             } else {
                 let mode = if overview {
                     let width = f32::from(b.size.width);
@@ -588,20 +776,18 @@ fn interaction(
                         project(range.1),
                         space::SM,
                     )
-                } else if e.modifiers.shift {
-                    zoom::Mode::SelectPlot
-                } else if v.box_zoom && !e.modifiers.alt {
-                    zoom::Mode::ZoomPlot
                 } else {
-                    zoom::Mode::PanPlot
+                    zoom::plot_mode(v.box_zoom, e.modifiers.shift, e.modifiers.alt)
                 };
                 v.down = Some(Drag {
                     mode,
                     start,
                     start_x: e.position.x,
+                    bounds: b,
                     view: range,
                     domain,
                     extent,
+                    quantum,
                     preview: None,
                 });
             }
@@ -619,7 +805,7 @@ fn interaction(
             if d.overview() != overview {
                 return;
             }
-            let Some(x) = d.position(b, e.position.x) else {
+            let Some(x) = d.position(e.position.x) else {
                 return;
             };
             let next = d.target(x);
@@ -651,7 +837,7 @@ fn interaction(
             let Some(d) = v.down.filter(|d| d.overview() == overview) else {
                 return;
             };
-            if let Some(x) = up.get().and_then(|b| d.position(b, e.position.x)) {
+            if let Some(x) = d.position(e.position.x) {
                 v.finish(x)
             } else {
                 v.down = None
@@ -682,36 +868,40 @@ fn interaction(
             cx.notify()
         }
     }))
-    .on_scroll(cx.listener(move |a, e: &gpui_kit::ScrollEvent, _, cx| {
-        if overview || !(e.modifiers.control || e.modifiers.platform) {
-            return;
-        }
-        let Some(x) = bounds.get().and_then(|b| chart_x(b, e.position.x, range)) else {
-            return;
-        };
-        let delta = f32::from(e.delta.pixel_delta(px(space::MD)).y);
-        if delta == 0. {
-            return;
-        }
-        let Some(v) = owner.view(a) else { return };
-        if v.down.is_some() {
-            return;
-        }
-        let mut next = v.camera;
-        if e.modifiers.shift {
-            next.scale = (next.scale * if delta > 0. { 1.25 } else { 0.8 }).clamp(0.125, 32.);
-            v.commit(next, None)
-        } else {
-            let updated = wheel_range(range, extent, x, delta > 0.);
-            if updated != range {
-                next.range = Some(updated);
-                next.brush = None;
-                v.commit(next, Some(Instant::now()))
+    .on_scroll(
+        cx.listener(move |a, e: &gpui_kit::ScrollEvent, window, cx| {
+            if overview || !(e.modifiers.control || e.modifiers.platform) {
+                return;
             }
-        }
-        cx.stop_propagation();
-        cx.notify()
-    }))
+            let delta = f32::from(e.delta.pixel_delta(px(space::MD)).y);
+            if delta == 0. {
+                return;
+            }
+            let Some(v) = owner.view(a) else { return };
+            if v.down.is_some() {
+                return;
+            }
+            let current = v.camera.range.unwrap_or(extent);
+            let Some(x) = bounds.get().and_then(|b| chart_x(b, e.position.x, current)) else {
+                return;
+            };
+            let mut next = v.camera;
+            if e.modifiers.shift {
+                next.scale = (next.scale * if delta > 0. { 1.25 } else { 0.8 }).clamp(0.125, 32.);
+                v.commit(next, None)
+            } else {
+                let updated = wheel_range(current, extent, x, delta > 0.);
+                if updated != current {
+                    next.range = Some(updated);
+                    next.brush = None;
+                    v.commit(next, Some(Instant::now()))
+                }
+            }
+            window.focus(&wheel_handle, cx);
+            cx.stop_propagation();
+            cx.notify()
+        }),
+    )
 }
 
 // Keep original bounds and statistics. Only the draw list is decimated.
@@ -897,6 +1087,7 @@ pub(crate) fn render(
     app: &JanusApp,
     id: u32,
     signals: Vec<Signal>,
+    same_source: bool,
     content_width: f32,
     height: f32,
     transparent: bool,
@@ -907,24 +1098,55 @@ pub(crate) fn render(
     if !(1..=MAX_TRACES).contains(&signals.len()) {
         return div().child("—");
     }
-    let Some(inputs) = signals
-        .into_iter()
-        .map(|s| data(views.origin, s))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return div().child("—");
-    };
-    let Some(extent) = available(&inputs) else {
-        return div().child("—");
-    };
+    let default = View::default();
+    let v = views.items.get(&id).unwrap_or(&default);
     let owner = Owner {
         generation: views.generation.clone(),
         id,
+        axis_revision: v.axis_revision,
     };
-    let default = View::default();
-    let v = views.items.get(&id).unwrap_or(&default);
-    let (range, brush) = v.preview(extent);
     let en = app.language == janus_services::Language::English;
+    let sequence_supported = record_sequence_supported(&signals, same_source);
+    let sequence = v.axis == XAxis::RecordSequence;
+    let label = match (sequence, sequence_supported, en) {
+        (true, _, true) => "X: Record sequence; switch to host time",
+        (false, true, true) => "X: Host time; switch to record sequence",
+        (false, false, true) => "Record sequence requires one exact source and group",
+        (true, _, false) => "X：记录序号，切换主机时间",
+        (false, true, false) => "X：主机时间，切换记录序号",
+        (false, false, false) => "记录序号需要同一精确来源与分组",
+    };
+    let switch_owner = owner.clone();
+    let axis_button = tinted_plot_icon_button(
+        &format!("board-x-axis-{id}"),
+        if sequence { IconId::Hash } else { IconId::Time },
+        label,
+        sequence.then_some(t.accent),
+    )
+    .selected(sequence)
+    .disabled(!sequence && !sequence_supported)
+    .on_click(cx.listener(move |a, _, _, cx| {
+        if let Some(view) = switch_owner.view(a) {
+            view.toggle_axis(sequence_supported);
+            cx.notify();
+        }
+    }));
+    // If exact-sequence input becomes unavailable while selected, keep the
+    // toggle accessible so no range is silently reinterpreted as host time.
+    if sequence && !sequence_supported {
+        return div().flex().items_center().child("—").child(axis_button);
+    }
+    let Some(inputs) = signals
+        .into_iter()
+        .map(|s| data_on_axis(views.origin, s, v.axis))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return div().flex().items_center().child("—").child(axis_button);
+    };
+    let Some(extent) = available(&inputs) else {
+        return div().flex().items_center().child("—").child(axis_button);
+    };
+    let (range, brush) = v.preview(extent);
     let reset_owner = owner.clone();
     let reset = plot_icon_button(
         &format!("board-reset-{id}"),
@@ -946,7 +1168,8 @@ pub(crate) fn render(
             } else {
                 "历史范围已失效"
             })
-            .child(reset);
+            .child(reset)
+            .child(axis_button);
     }
     let (focus, width) = views
         .handles
@@ -1096,21 +1319,31 @@ pub(crate) fn render(
                 ),
         )
     }
-    let plot = interaction(owner.clone(), range, extent, false, bounds, &focus, cx)
-        .debug_selector(move || format!("board-plot-{id}"))
-        .h(px(c.height))
-        .bg(crate::theme::glass::fill(
-            t,
-            t.surface,
-            crate::theme::glass::Layer::Chart,
-        ))
-        .child(art)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(zoom_overlay(false, range, range, brush, v.cursor, t)),
-        );
+    let plot = interaction(
+        owner.clone(),
+        range,
+        extent,
+        false,
+        v.axis.quantum(),
+        bounds,
+        &focus,
+        t,
+        cx,
+    )
+    .debug_selector(move || format!("board-plot-{id}"))
+    .h(px(c.height))
+    .bg(crate::theme::glass::fill(
+        t,
+        t.surface,
+        crate::theme::glass::Layer::Chart,
+    ))
+    .child(art)
+    .child(
+        div()
+            .absolute()
+            .inset_0()
+            .child(zoom_overlay(false, range, range, brush, v.cursor, t)),
+    );
     let mut center = div()
         .relative()
         .flex_1()
@@ -1134,16 +1367,26 @@ pub(crate) fn render(
             move |b, _, _| paint.set(Some(b)),
         );
         center = center.child(
-            interaction(owner.clone(), range, extent, true, bounds, &focus, cx)
-                .mt(px(space::XS))
-                .h(px(OVERVIEW_HEIGHT))
-                .child(art)
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(zoom_overlay(true, extent, range, None, None, t)),
-                ),
+            interaction(
+                owner.clone(),
+                range,
+                extent,
+                true,
+                v.axis.quantum(),
+                bounds,
+                &focus,
+                t,
+                cx,
+            )
+            .mt(px(space::XS))
+            .h(px(OVERVIEW_HEIGHT))
+            .child(art)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(zoom_overlay(true, extent, range, None, None, t)),
+            ),
         );
     }
     let switch = owner.clone();
@@ -1171,6 +1414,7 @@ pub(crate) fn render(
         && app.plot_workspace.csv.snapshot_capacity(n, bytes)
         && !app.plot_workspace.pane.pending
         && !app.plot_workspace.pane.confirming_csv;
+    let brush_caption = brush.map(|r| selection_caption(&first.axis, r, en));
     let button = plot_icon_button(&format!("board-open-plot-{id}"), IconId::Plot, title)
         .disabled(!can_open)
         .on_click(cx.listener(move |a, _, _, cx| {
@@ -1187,28 +1431,22 @@ pub(crate) fn render(
         .flex()
         .items_center()
         .justify_end();
-    if let Some(r) = brush {
+    if let Some(caption) = brush_caption {
         controls = controls.child(
             div()
                 .min_w_0()
                 .truncate()
                 .text_size(px(METRIC_TEXT_SIZE))
-                .child(selection_caption(
-                    &Axis::Time {
-                        unix: false,
-                        quantum: QUANTUM,
-                    },
-                    r,
-                    en,
-                )),
+                .child(caption),
         )
     }
-    let toolbar = div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .h(px(header))
-        .child(controls.child(zoom).child(reset).child(button));
+    let toolbar = div().absolute().left_0().right_0().h(px(header)).child(
+        controls
+            .child(axis_button)
+            .child(zoom)
+            .child(reset)
+            .child(button),
+    );
     div().size_full().flex().flex_col().child(legend).child(
         div()
             .relative()
@@ -1260,7 +1498,14 @@ mod tests {
                 points: ns
                     .iter()
                     .enumerate()
-                    .map(|(i, n)| (t + Duration::from_nanos(*n), Some(i as f64), i == gap))
+                    .map(|(i, n)| {
+                        (
+                            t + Duration::from_nanos(*n),
+                            Some(i as f64),
+                            i == gap,
+                            i as u64 + 1,
+                        )
+                    })
                     .collect(),
             },
         )
@@ -1458,9 +1703,11 @@ mod tests {
             mode: zoom::Mode::SelectPlot,
             start: QUANTUM,
             start_x: px(0.),
+            bounds: Bounds::new(point(px(0.), px(0.)), gpui_kit::size(px(100.), px(20.))),
             view: all,
             domain: all,
             extent: all,
+            quantum: QUANTUM,
             preview: Some((QUANTUM, 5 * QUANTUM)),
         });
         assert_eq!(v.preview(all).1, Some((QUANTUM, 5 * QUANTUM)));
@@ -1485,7 +1732,8 @@ mod tests {
                     group: None,
                     points: times
                         .into_iter()
-                        .map(|instant| (instant, Some(f64::NAN), false))
+                        .enumerate()
+                        .map(|(i, instant)| (instant, Some(f64::NAN), false, i as u64 + 1))
                         .collect(),
                 },
             )
@@ -1497,6 +1745,396 @@ mod tests {
         assert_eq!(a.data.blank_cells, 2);
         assert_eq!(snapshot_cost(&[a], (1, QUANTUM)), (0, 0));
     }
+    #[test]
+    fn record_sequence_axis_keeps_absolute_ordinals_skips_and_validity() {
+        let now = Instant::now();
+        let make = |seq: &[u64]| Signal {
+            name: "Exact sample".into(),
+            group: None,
+            points: seq
+                .iter()
+                .enumerate()
+                .map(|(i, record)| {
+                    (
+                        now + Duration::from_millis((i / 2) as u64),
+                        (i != 1).then_some(i as f64),
+                        i == 2,
+                        *record,
+                    )
+                })
+                .collect(),
+        };
+        let seq = [100, 102, 107, 111];
+        assert!(record_sequence_supported(&[make(&seq)], true));
+        assert!(!record_sequence_supported(&[make(&seq)], false));
+        for invalid in [&[100, 100][..], &[101, 100][..], &[i64::MAX as u64][..]] {
+            assert!(!record_sequence_supported(&[make(invalid)], true));
+            assert!(data_on_axis(now, make(invalid), XAxis::RecordSequence).is_none());
+            // Host time remains independent of source record-sequence validity.
+            assert!(data(now, make(invalid)).is_some());
+        }
+        let input = data_on_axis(now, make(&seq), XAxis::RecordSequence).unwrap();
+        assert_eq!(input.data.axis, Axis::Index);
+        assert_eq!(input.data.x, [100, 102, 107, 111]);
+        assert_eq!(input.data.extent(), (100, 112));
+        assert_eq!(input.breaks, [2]);
+        assert_eq!(
+            sample(&input.data, &input.breaks, 0, 100, 0),
+            Some((100, Some(0.)))
+        );
+        assert_eq!(sample(&input.data, &input.breaks, 0, 101, 0), None);
+        assert_eq!(
+            sample(&input.data, &input.breaks, 0, 102, 0),
+            Some((102, None))
+        );
+        assert_eq!(sample(&input.data, &input.breaks, 0, 106, 0), None);
+        assert_eq!(
+            sample(&input.data, &input.breaks, 0, 107, 0),
+            Some((107, Some(2.)))
+        );
+        let c = Chart::new(&input.data, 0..1);
+        let docs = documents(&[input], &c);
+        assert_eq!(docs[0].data.axis, Axis::Index);
+        assert_eq!(docs[0].data.x, seq.map(|x| x as i64));
+        assert_eq!(
+            docs[0].dashboard_snapshot.as_ref().unwrap().breaks,
+            [vec![2]]
+        );
+        // A later retained window starts at the actual sequence, not 0,
+        // even when earlier samples have been evicted.
+        let later = data_on_axis(now, make(&[107, 111]), XAxis::RecordSequence).unwrap();
+        assert_eq!(later.data.extent(), (107, 112));
+    }
+
+    #[test]
+    fn axis_toggle_has_its_own_generation_and_cannot_reuse_old_history() {
+        let mut v = View::default();
+        v.hidden[1] = true;
+        v.box_zoom = true;
+        v.commit(
+            Camera {
+                range: Some((20, 80)),
+                brush: Some((30, 40)),
+                scale: 1.5,
+            },
+            None,
+        );
+        let old = v.camera;
+        v.toggle_axis(false);
+        assert_eq!(v.axis, XAxis::HostTime);
+        assert_eq!(v.camera, old);
+        v.toggle_axis(true);
+        assert_eq!(v.axis, XAxis::RecordSequence);
+        assert_eq!(v.axis_revision, 1);
+        assert_eq!(
+            v.camera,
+            Camera {
+                range: None,
+                brush: None,
+                scale: 1.5
+            }
+        );
+        assert!(v.history.is_empty() && v.redo.is_empty());
+        assert!(v.hidden[1] && v.box_zoom);
+        v.commit(
+            Camera {
+                range: Some((101, 112)),
+                ..v.camera
+            },
+            None,
+        );
+        v.toggle_axis(false);
+        assert_eq!(v.axis, XAxis::HostTime);
+        assert_eq!(v.axis_revision, 2);
+        v.undo();
+        assert!(v.camera.range.is_none());
+        assert_eq!(v.camera.scale, 1.5);
+    }
+
+    #[test]
+    fn four_signal_snapshot_has_identical_visible_points_breaks_and_exact_cursor_values() {
+        let ns = [0, 10, 20, 30, 40, 50, 60];
+        let mut inputs = [
+            signal(&ns, 2, "CH1"),
+            signal(&ns, 3, "CH2"),
+            signal(&ns, 4, "CH3"),
+            signal(&ns, 5, "CH4"),
+        ];
+        for (col, input) in inputs.iter_mut().enumerate() {
+            input.data.values[0] = ns
+                .iter()
+                .map(|&x| Some(x as f64 * (col + 1) as f64))
+                .collect();
+        }
+        // Same-time missing cell and a gap are distinct.
+        inputs[0].data.values[0][4] = None;
+        inputs[1].data.values[0][1] = None;
+        let mut chart = Chart::new(&inputs[0].data, 0..4);
+        chart.range = (0, 61);
+        chart.selection = Some((10, 50));
+        chart.scale = 1.25;
+        let docs = documents(&inputs, &chart);
+        assert_eq!(docs.len(), 1);
+        let doc = &docs[0];
+        let snapshot = doc.dashboard_snapshot.as_ref().unwrap();
+        assert_eq!(doc.charts[0].selection, chart.selection);
+        assert_eq!(doc.charts[0].scale, chart.scale);
+        for cursor in 0..60 {
+            for (col, input) in inputs.iter().enumerate() {
+                assert_eq!(
+                    sample(&input.data, &input.breaks, 0, cursor, 0),
+                    sample(&doc.data, &snapshot.breaks[col], col, cursor, 0)
+                );
+            }
+        }
+        for theme in [Tokens::LIGHT, Tokens::DARK] {
+            for overview in [false, true] {
+                let board = project_inputs(&inputs, &chart, theme, chart.range, overview, 256).0;
+                let plot = project_snapshot(&doc.data, snapshot, &doc.charts[0], theme, overview);
+                assert_eq!(board.len(), 4);
+                assert_eq!(plot.len(), 4);
+                for (a, b) in board.iter().zip(&plot) {
+                    assert_eq!(a.points, b.points);
+                }
+            }
+        }
+    }
+
+    // Exercise the actual GPUI interaction handlers and focus handles for 12
+    // cards, rather than mutating Views directly. All inputs are deterministic
+    // software fixtures; this test is not an operating-system screenshot.
+    #[cfg(all(feature = "fixture-driver", debug_assertions))]
+    #[gpui_kit::test]
+    fn twelve_chart_focus_wheel_and_keyboard_are_owned_by_exact_card(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{
+            AppContext, Entity, Modifiers, PlatformInput, Render, ScrollDelta, ScrollEvent,
+            ScrollSource, TouchPhase, VisualTestContext, size,
+        };
+        use janus_services::{AppService, ServiceMode};
+
+        const TEST_CARD_WIDTH: f32 = 440.;
+        const TEST_CARD_HEIGHT: f32 = 320.;
+        struct Probe(Entity<JanusApp>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |app, cx| {
+                    let origin = app.dashboard.charts.origin;
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .children((0..3).map(|row| {
+                            div().flex().flex_row().children((0..4).map(|col| {
+                                let id = 1 + row * 4 + col;
+                                let signals = (0..4)
+                                    .map(|line| Signal {
+                                        name: format!("CH{line}"),
+                                        group: None,
+                                        points: (0..100)
+                                            .map(|sample| {
+                                                (
+                                                    origin + Duration::from_millis(sample * 20),
+                                                    Some((sample as f64) * (1. + line as f64)),
+                                                    sample == 50,
+                                                    sample + 1,
+                                                )
+                                            })
+                                            .collect(),
+                                    })
+                                    .collect();
+                                div()
+                                    .w(px(TEST_CARD_WIDTH))
+                                    .h(px(TEST_CARD_HEIGHT))
+                                    .child(render(
+                                        app,
+                                        id,
+                                        signals,
+                                        true,
+                                        TEST_CARD_WIDTH,
+                                        TEST_CARD_HEIGHT,
+                                        false,
+                                        Tokens::LIGHT,
+                                        cx,
+                                    ))
+                            }))
+                        }))
+                })
+            }
+        }
+        cx.update(|cx| gpui_kit::init(cx));
+        let (probe, v) = cx.add_window_view(|win, cx| {
+            Probe(cx.new(|cx| {
+                let mut app = JanusApp::new(
+                    win,
+                    cx,
+                    AppService::with_mode(ServiceMode::Mock),
+                    crate::pages::settings::Preferences::fixture(),
+                );
+                app.goto(crate::Route::Dashboard);
+                app
+            }))
+        });
+        v.simulate_resize(size(px(1780.), px(980.)));
+        let owner = v.update(|_, cx| probe.read(cx).0.clone());
+        let draw = |v: &mut VisualTestContext| {
+            v.update(|w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+            });
+        };
+        draw(v);
+        draw(v);
+        let key = |v: &mut VisualTestContext, key: &'static str| {
+            v.update(|window, cx| {
+                window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx)
+            });
+        };
+        let cameras = |v: &mut VisualTestContext| {
+            v.update(|_, cx| {
+                let views = &owner.read(cx).dashboard.charts;
+                (1..=12)
+                    .map(|id| {
+                        views
+                            .items
+                            .get(&id)
+                            .map_or(Camera::default(), |view| view.camera)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let selectors = [
+            "board-plot-1",
+            "board-plot-2",
+            "board-plot-3",
+            "board-plot-4",
+            "board-plot-5",
+            "board-plot-6",
+            "board-plot-7",
+            "board-plot-8",
+            "board-plot-9",
+            "board-plot-10",
+            "board-plot-11",
+            "board-plot-12",
+        ];
+        for (index, selector) in selectors.into_iter().enumerate() {
+            let id = index + 1;
+            draw(v);
+            let position = v.debug_bounds(selector).unwrap().center();
+            v.simulate_mouse_move(position, None, Modifiers::default());
+            let before = cameras(v);
+            // Ctrl-wheel must focus this card, even if a different card had
+            // focus. A normal wheel must not change any camera first.
+            for control in [false, true] {
+                v.update(|window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta: ScrollDelta::Lines(point(0., 1.)),
+                            modifiers: Modifiers {
+                                control,
+                                ..Modifiers::default()
+                            },
+                            touch_phase: TouchPhase::Moved,
+                            source: ScrollSource::Pointer,
+                        }),
+                        cx,
+                    )
+                });
+                if !control {
+                    assert_eq!(cameras(v), before);
+                }
+            }
+            let zoomed = cameras(v);
+            assert!(
+                zoomed[id - 1].range.is_some(),
+                "wheel did not reach card {id}"
+            );
+            for other in 0..12 {
+                if other != id - 1 {
+                    assert_eq!(zoomed[other], before[other]);
+                }
+            }
+            // Focus was set by the wheel; keyboard zoom must stay on this
+            // card, without changing the page layout or sibling cameras.
+            key(v, "up");
+            let adjusted = cameras(v);
+            assert_eq!(adjusted[id - 1].scale, 1.25);
+            assert_eq!(adjusted[id - 1].range, zoomed[id - 1].range);
+            for other in 0..12 {
+                if other != id - 1 {
+                    assert_eq!(adjusted[other], zoomed[other]);
+                }
+            }
+            key(v, "ctrl-z");
+            assert_eq!(cameras(v), zoomed);
+            key(v, "ctrl-shift-z");
+            assert_eq!(cameras(v), adjusted);
+            key(v, "home");
+            assert_eq!(cameras(v)[id - 1], Camera::default());
+        }
+        // Actual brush preview, mouse-up and Escape all remain local. Escape
+        // cancels an in-flight brush and the later release must not commit it.
+        draw(v);
+        let bounds = v.debug_bounds("board-plot-12").unwrap();
+        let start = point(
+            bounds.origin.x + bounds.size.width * 0.25,
+            bounds.center().y,
+        );
+        let end = point(
+            bounds.origin.x + bounds.size.width * 0.75,
+            bounds.center().y,
+        );
+        let mods = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let before = cameras(v);
+        v.simulate_mouse_move(start, None, mods);
+        v.simulate_mouse_down(start, MouseButton::Left, mods);
+        v.simulate_mouse_move(end, MouseButton::Left, mods);
+        draw(v);
+        assert_eq!(cameras(v), before);
+        key(v, "escape");
+        v.simulate_mouse_up(end, MouseButton::Left, mods);
+        assert_eq!(cameras(v), before);
+        v.simulate_mouse_move(start, None, mods);
+        v.simulate_mouse_down(start, MouseButton::Left, mods);
+        v.simulate_mouse_move(end, MouseButton::Left, mods);
+        v.simulate_mouse_up(end, MouseButton::Left, mods);
+        let brushed = cameras(v);
+        assert!(brushed[11].brush.is_some());
+        assert_eq!(&brushed[..11], &before[..11]);
+        // An old time-axis callback cannot mutate a sample view (or a
+        // subsequent time view after switching back: ABA).
+        v.update(|_, cx| {
+            owner.update(cx, |app, cx| {
+                let prior = Owner {
+                    generation: app.dashboard.charts.generation.clone(),
+                    id: 12,
+                    axis_revision: app.dashboard.charts.items[&12].axis_revision,
+                };
+                assert!(prior.valid(app));
+                app.dashboard
+                    .charts
+                    .items
+                    .get_mut(&12)
+                    .unwrap()
+                    .toggle_axis(true);
+                assert!(prior.view(app).is_none());
+                app.dashboard
+                    .charts
+                    .items
+                    .get_mut(&12)
+                    .unwrap()
+                    .toggle_axis(false);
+                assert!(prior.view(app).is_none());
+                cx.notify();
+            });
+        });
+    }
+
     #[test]
     fn keyboard_moves_the_correct_edge_and_preserves_the_opposite_edge() {
         let range = (20, 60);

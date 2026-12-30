@@ -31,7 +31,13 @@ fn dashboard_material_language_and_panel_geometry(cx: &mut gpui_kit::TestAppCont
             crate::pages::settings::Preferences::fixture(),
         )
     });
-    for (width, height) in [(1540., 950.), (760., 720.)] {
+    for (width, height) in [
+        (1920., 1080.),
+        (1540., 950.),
+        (1024., 721.),
+        (880., 560.),
+        (760., 720.),
+    ] {
         v.simulate_resize(gpui_kit::size(px(width), px(height)));
         v.update(|win, cx| check(&app, win, cx, width, height));
     }
@@ -152,6 +158,26 @@ fn check(app: &Entity<JanusApp>, win: &mut Window, cx: &mut App, width: f32, hei
                     assert!(lines > 0);
                 }
             }
+        }
+        // High contrast deliberately resolves unsupported translucency to Solid.
+        // This verifies the dashboard shell stays usable after that fallback,
+        // not that a particular OS compositor provides native transparency.
+        app.update(cx, |a, _| {
+            assert!(a.preferences.stage_material(material, true, false))
+        });
+        for (lang, mode) in [
+            (Language::SimplifiedChinese, ThemeMode::Light),
+            (Language::English, ThemeMode::Dark),
+        ] {
+            app.update(cx, |a, cx| {
+                a.set_language_choice(lang, cx);
+                a.set_theme_mode(mode, cx);
+                a.dashboard.finish_edit();
+                cx.notify();
+            });
+            assert_eq!(draw(win, cx).0, 1);
+            assert_eq!(app.read(cx).language, lang);
+            assert_eq!(app.read(cx).dashboard.doc, original);
         }
     }
 }

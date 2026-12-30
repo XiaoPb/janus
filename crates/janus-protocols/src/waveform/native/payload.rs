@@ -13,12 +13,13 @@ pub(super) enum Value<'a> {
     Bytes(&'a [u8]),
 }
 
-type Values<'a> = [Value<'a>; LIMIT];
+pub(super) type Values<'a> = [Value<'a>; LIMIT];
 
 pub(super) fn decode<'a>(schema: &Schema, mut input: &'a [u8]) -> Option<Values<'a>> {
     let mut values = [Value::Missing; LIMIT];
     let mut seen = [false; LIMIT];
     match schema.payload {
+        Payload::Json => return None,
         Payload::MessagePack => {
             let marker = input.split_off_first()?;
             let (array, count) = match marker {

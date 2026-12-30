@@ -81,17 +81,17 @@ use std::{
     time::{Duration, Instant},
 };
 type Watermark = (u64, u64, u64);
-type Answer = Arc<Result<Spectrum, Error>>;
+type Answer = Arc<[Result<Spectrum, Error>]>;
 pub(super) const CADENCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
     owner: uuid::Uuid,
     revision: u64,
-    target: sources::Target,
+    origin: janus_services::dashboard::FeedOrigin,
     group: janus_services::dashboard::Group,
     error_epoch: (u64, u64),
-    line: Line,
+    lines: Vec<Line>,
     settings: Settings,
     waterfall: bool,
 }
@@ -155,11 +155,22 @@ impl Cache {
         Some((
             r.seq?,
             r.result
-                .as_ref()
+                .first()?
                 .as_ref()
                 .ok()?
                 .peak
                 .map(|p| (p.hz, p.value)),
+        ))
+    }
+    #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+    pub fn test_multi_snapshot(&self, id: u32) -> Option<(u64, Vec<Option<(f64, f64)>>)> {
+        let r = self.entries.get(&id)?.result.as_ref()?;
+        Some((
+            r.seq?,
+            r.result
+                .iter()
+                .map(|result| result.as_ref().ok()?.peak.map(|p| (p.hz, p.value)))
+                .collect(),
         ))
     }
     pub fn clear(&mut self) {
@@ -176,8 +187,14 @@ impl Cache {
         mark: Watermark,
         seq: Option<u64>,
         time_ms: Option<u64>,
-        result: Result<Spectrum, Error>,
+        result: Vec<Result<Spectrum, Error>>,
     ) -> bool {
+        if result.len() != identity.lines.len()
+            || result.is_empty()
+            || identity.waterfall && result.len() != 1
+        {
+            return false;
+        }
         let Some(e) = self
             .entries
             .get_mut(&id)
@@ -187,12 +204,12 @@ impl Cache {
         };
         e.pending = None;
         if identity.waterfall {
-            e.waterfall.push(seq, time_ms, &result);
+            e.waterfall.push(seq, time_ms, &result[0]);
         }
         e.result = Some(Completed {
             mark,
             seq,
-            result: Arc::new(result),
+            result: Arc::from(result),
         });
         true
     }
@@ -221,7 +238,14 @@ impl Cache {
                 height,
             );
         };
-        let Some(live) = w.hub.slots.get(&line.slot) else {
+        // Recording origins intentionally have no live target/session.
+        // A real live feed still requires its concrete logical slot; the
+        // caller's exact query selected from that slot or a typed recording.
+        let disconnected = if feed.is_recording() {
+            false
+        } else if let Some(live) = w.hub.slots.get(&line.slot) {
+            live.disconnected
+        } else {
             self.forget(id);
             return empty(t, en);
         };
@@ -233,10 +257,10 @@ impl Cache {
         let identity = Identity {
             owner: w.doc.board_id,
             revision: w.revision,
-            target: live.target.clone(),
+            origin: feed.origin().clone(),
             group: card.group,
             error_epoch: (mark.1, mark.2),
-            line: line.clone(),
+            lines: widget.series.clone(),
             settings: settings.clone(),
             waterfall: widget.kind == Kind::Waterfall,
         };
@@ -251,7 +275,7 @@ impl Cache {
             result: None,
             waterfall: Default::default(),
         });
-        let retained = e.retain_disconnected(&identity, live.disconnected);
+        let retained = e.retain_disconnected(&identity, disconnected);
         if !retained && e.identity != identity {
             *e = Entry {
                 identity: identity.clone(),
@@ -265,16 +289,18 @@ impl Cache {
         if !retained && e.pending.is_none() && !e.result.as_ref().is_some_and(|r| r.mark == mark) {
             if now >= e.next {
                 let n = usize::from(settings.samples);
-                let rows = feed.recent_samples(card.group, &[card.source.key()], n);
+                // One exact same-record read for all series; independently
+                // evaluate each numeric window without pairing or zero filling
+                // absent channels. The existing 128×4 bound limits worker work.
+                let keys = widget
+                    .series
+                    .iter()
+                    .map(|l| l.field.key())
+                    .collect::<Vec<_>>();
+                let rows = feed.recent_samples(card.group, &keys, n);
                 let seq = rows.last().map(|r| r.seq);
                 let time_ms = rows.last().map(|r| r.time_ms);
-                let samples = rows
-                    .iter()
-                    .map(|r| math::Sample {
-                        value: fields::numeric(r.values[0]),
-                        gap_before: r.gap_before,
-                    })
-                    .collect::<Vec<_>>();
+                let samples = channel_windows(&rows, keys.len());
                 let mode = settings.mode();
                 let window = settings.window();
                 e.next = now + CADENCE;
@@ -282,9 +308,9 @@ impl Cache {
                 let key = identity.clone();
                 cx.spawn(async move |this, cx| {
                     let result = cx
-                        .background_spawn(
-                            async move { math::compute(&samples, n, rate, window, mode) },
-                        )
+                        .background_spawn(async move {
+                            compute_channels(&samples, n, rate, window, mode)
+                        })
                         .await;
                     let _ = this.update(cx, |app, _| {
                         let cache = app.dashboard.spectra.get_mut();
@@ -335,14 +361,14 @@ impl Cache {
                 "{label} · {}",
                 word(en, "已断开 · 保留", "Disconnected · retained")
             )
-        } else if identity.waterfall && live.disconnected {
+        } else if disconnected {
             format!("{label} · {}", word(en, "已断开", "Disconnected"))
         } else if last.mark != mark {
             format!("{label} · {}", word(en, "更新中", "Updating"))
         } else {
             label
         };
-        let result = last.result.as_ref().as_ref().map_err(|e| *e);
+        let plot_height = (height - LABEL_H - space::XS).max(0.);
         stack()
             .w_full()
             .gap(px(space::XS))
@@ -360,20 +386,61 @@ impl Cache {
                     &line.unit,
                     t,
                     en,
-                    (height - LABEL_H - space::XS).max(0.),
+                    plot_height,
                 )
-            } else {
+            } else if widget.series.len() == 1 {
                 render(
-                    result,
+                    last.result[0].as_ref().map_err(|e| *e),
                     settings.mode(),
                     &line.unit,
                     t,
                     en,
-                    (height - LABEL_H - space::XS).max(0.),
+                    plot_height,
+                )
+            } else {
+                render_channels(
+                    &last.result,
+                    &widget.series,
+                    settings.mode(),
+                    t,
+                    en,
+                    plot_height,
                 )
             })
     }
 }
+// All channels share the actual record times but keep their own amplitude
+// units and missing-window outcome. Never shift later values into a missing
+// field's position or fill missing samples with zero.
+fn channel_windows(
+    rows: &[janus_services::dashboard::SampleRow<'_>],
+    count: usize,
+) -> Vec<Vec<math::Sample>> {
+    (0..count)
+        .map(|i| {
+            rows.iter()
+                .map(|r| math::Sample {
+                    value: fields::numeric(r.values.get(i).copied().flatten()),
+                    gap_before: r.gap_before,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn compute_channels(
+    samples: &[Vec<math::Sample>],
+    n: usize,
+    rate: f64,
+    window: math::Window,
+    mode: Mode,
+) -> Vec<Result<Spectrum, Error>> {
+    samples
+        .iter()
+        .map(|channel| math::compute(channel, n, rate, window, mode))
+        .collect()
+}
+
 // The snapshot, scale, X labels and peak must all use the same line budget.
 const LABEL_H: f32 = 20.;
 const MIN_PLOT_H: f32 = 64.;
@@ -419,12 +486,76 @@ fn spectrum_card_reserves_axis_and_status_rows() {
 }
 
 #[test]
+fn same_record_multi_channel_fft_retains_independent_units_peaks_and_missing() {
+    use janus_services::dashboard::{SampleRow, Value};
+    let rows = (0..16)
+        .map(|i| SampleRow {
+            seq: i,
+            time_ms: i * 31,
+            gap_before: false,
+            values: vec![
+                Some(Value::Number(
+                    3. * (std::f64::consts::TAU * 2. * i as f64 / 16.).sin(),
+                )),
+                Some(Value::Number(
+                    7. * (std::f64::consts::TAU * 4. * i as f64 / 16.).sin(),
+                )),
+                (i != 6).then_some(Value::Number(2.)),
+                Some(Value::Number(f64::NAN)),
+            ],
+        })
+        .collect::<Vec<_>>();
+    let windows = channel_windows(&rows, 4);
+    let fft = compute_channels(
+        &windows,
+        16,
+        32.,
+        math::Window::Rectangular,
+        Mode::Amplitude,
+    );
+    assert_eq!(fft.len(), 4);
+    for (i, (hz, amp)) in [(4., 3.), (8., 7.)].into_iter().enumerate() {
+        let actual = fft[i].as_ref().unwrap().peak.unwrap();
+        assert!((actual.hz - hz).abs() < 1e-9);
+        assert!((actual.value - amp).abs() < 1e-9);
+    }
+    assert_eq!(fft[2].as_ref().unwrap_err(), &Error::Missing);
+    assert_eq!(fft[3].as_ref().unwrap_err(), &Error::Missing);
+    let mut interrupted = windows;
+    interrupted[0][8].gap_before = true;
+    interrupted[1][8].gap_before = true;
+    let fft = compute_channels(
+        &interrupted,
+        16,
+        32.,
+        math::Window::Rectangular,
+        Mode::Amplitude,
+    );
+    assert_eq!(fft[0].as_ref().unwrap_err(), &Error::Gap);
+    assert_eq!(fft[1].as_ref().unwrap_err(), &Error::Gap);
+    for count in 2..=4 {
+        // The layout's 1 + 5*N rows leave room for separate caption,
+        // scale, peak, graph, frequency axis and one shared snapshot row.
+        let rows = 1 + 5 * count;
+        let (_, body) = content_size(
+            440.,
+            rows as f32 * crate::pages::dashboard::layout::STEP - space::SM,
+        );
+        let line = LABEL_H + space::XS;
+        let pane = channel_pane_height(body - line, count);
+        let graph = plot_height(pane - line);
+        assert!(graph >= MIN_PLOT_H && graph + 4. * line <= pane);
+        assert!(pane * count as f32 + space::SM * (count - 1) as f32 + line <= body + 0.001);
+    }
+}
+
+#[test]
 fn disconnected_waterfall_retains_observed_history_and_retires_pending_job() {
     use janus_services::{ProtocolDescriptor, SessionKey, StreamBinding, TransportType};
     let identity = Identity {
         owner: uuid::Uuid::nil(),
         revision: 1,
-        target: sources::Target {
+        origin: janus_services::dashboard::FeedOrigin::Live {
             binding: StreamBinding {
                 device_id: 1,
                 transport: TransportType::Tcp,
@@ -444,13 +575,13 @@ fn disconnected_waterfall_retains_observed_history_and_retires_pending_job() {
         },
         group: janus_services::dashboard::Group::Generic,
         error_epoch: (0, 0),
-        line: Line {
+        lines: vec![Line {
             slot: 1,
             group: Channel::Generic,
             field: fields::Source::Signal("CH1".into()),
             axis: None,
             unit: "V".into(),
-        },
+        }],
         settings: Settings {
             rate_hz: "25".into(),
             samples: 16,
@@ -486,7 +617,7 @@ fn disconnected_waterfall_retains_observed_history_and_retires_pending_job() {
     for seq in 1..=64 {
         let mark = (seq, 0, 0);
         cache.entries.get_mut(&1).unwrap().pending = Some(mark);
-        assert!(cache.complete(1, &identity, mark, Some(seq), Some(seq * 250), fft()));
+        assert!(cache.complete(1, &identity, mark, Some(seq), Some(seq * 250), vec![fft()]));
     }
     let pending = (1000, 0, 0);
     let e = cache.entries.get_mut(&1).unwrap();
@@ -499,21 +630,198 @@ fn disconnected_waterfall_retains_observed_history_and_retires_pending_job() {
     assert!(e.pending.is_none() && !e.wake);
     assert_eq!(e.waterfall.test_cursor(), Some((64, 64)));
     assert_eq!(e.result.as_ref().unwrap().seq, Some(64));
-    assert!(!cache.complete(1, &identity, pending, Some(1000), Some(120_000), fft()));
+    assert!(!cache.complete(
+        1,
+        &identity,
+        pending,
+        Some(1000),
+        Some(120_000),
+        vec![fft()]
+    ));
     let e = cache.entries.get_mut(&1).unwrap();
     assert_eq!(e.waterfall.test_cursor(), Some((64, 64)));
     let mut changed = disconnected.clone();
     changed.settings.rate_hz = "50".into();
     assert!(!e.retain_disconnected(&changed, true));
     let mut rebound = disconnected;
-    rebound.target.session.epoch += 1;
+    if let janus_services::dashboard::FeedOrigin::Live { session, .. } = &mut rebound.origin {
+        session.epoch += 1;
+    } else {
+        unreachable!("fixture has a live source");
+    }
     assert!(!e.retain_disconnected(&rebound, true));
+
+    // A new multi-channel configuration can reuse card id and watermark,
+    // but neither an old waterfall completion nor a stale source revision
+    // may publish into it. A partial answer cannot retire the current job.
+    let mut multi = identity.clone();
+    multi.waterfall = false;
+    multi.revision += 1;
+    if let janus_services::dashboard::FeedOrigin::Live { session, .. } = &mut multi.origin {
+        session.epoch += 1;
+    } else {
+        unreachable!("fixture has a live source");
+    }
+    let mut second = multi.lines[0].clone();
+    second.field = fields::Source::Signal("CH2".into());
+    multi.lines.push(second);
+    let mark = (1001, 0, 0);
+    *cache.entries.get_mut(&1).unwrap() = Entry {
+        identity: multi.clone(),
+        next: Instant::now(),
+        pending: Some(mark),
+        wake: false,
+        result: None,
+        waterfall: Default::default(),
+    };
+    assert!(!cache.complete(1, &identity, mark, Some(1001), Some(121_000), vec![fft()]));
+    assert!(!cache.complete(1, &multi, mark, Some(1001), Some(121_000), vec![fft()]));
+    let mut stale = multi.clone();
+    stale.lines.swap(0, 1);
+    assert!(!cache.complete(
+        1,
+        &stale,
+        mark,
+        Some(1001),
+        Some(121_000),
+        vec![fft(), fft()]
+    ));
+    assert!(cache.complete(
+        1,
+        &multi,
+        mark,
+        Some(1001),
+        Some(121_000),
+        vec![fft(), Err(Error::Missing)]
+    ));
+    let e = &cache.entries[&1];
+    let completed = e.result.as_ref().unwrap();
+    assert_eq!(completed.seq, Some(1001));
+    assert!(completed.result[0].is_ok());
+    assert_eq!(completed.result[1].as_ref().unwrap_err(), &Error::Missing);
+    assert!(e.pending.is_none());
+    assert!(!e.waterfall.has_valid_snapshot());
+
+    // Reopening the exact same bytes and seeking to the same cursor each
+    // produce a new recording generation. Names, slot, board revision and
+    // sequence alone are not sufficient to accept an asynchronous completion.
+    use janus_services::dashboard::replay::{Clock, Format, Recording};
+    use std::{io::Cursor, sync::atomic::AtomicBool};
+    let cancel = AtomicBool::new(false);
+    let open = || {
+        Recording::new(
+            Cursor::new(b"TimeMs,CH1,CH2\n0,1,2\n".as_slice()),
+            Format::Wide {
+                skip: 0,
+                clock: Clock::Milliseconds("TimeMs".into()),
+                fields: vec![],
+            },
+            &cancel,
+        )
+        .unwrap()
+    };
+    let first_recording = open();
+    let mut reopened = open();
+    let mut old = multi.clone();
+    old.origin = first_recording.feed().origin().clone();
+    let mut new = multi;
+    new.origin = reopened.feed().origin().clone();
+    let mark = first_recording.feed().watermark();
+    assert_eq!(mark, reopened.feed().watermark());
+    assert_ne!(old.origin, new.origin);
+    let pending = |identity: Identity| Entry {
+        identity,
+        next: Instant::now(),
+        pending: Some(mark),
+        wake: false,
+        result: None,
+        waterfall: Default::default(),
+    };
+    cache.entries.insert(1, pending(new.clone()));
+    let no_samples = || vec![Err(Error::Insufficient), Err(Error::Insufficient)];
+    assert!(!cache.complete(1, &old, mark, None, None, no_samples()));
+    let before_seek = new.clone();
+    reopened.seek(0, &cancel).unwrap();
+    new.origin = reopened.feed().origin().clone();
+    assert_eq!(mark, reopened.feed().watermark());
+    assert_ne!(before_seek.origin, new.origin);
+    cache.entries.insert(1, pending(new.clone()));
+    assert!(!cache.complete(1, &before_seek, mark, None, None, no_samples()));
+    cache.forget(1);
+    assert!(!cache.complete(1, &new, mark, None, None, no_samples()));
 }
 
 pub(super) fn render(
     result: Result<&Spectrum, Error>,
     mode: Mode,
     unit: &str,
+    t: Tokens,
+    en: bool,
+    height: f32,
+) -> Div {
+    render_series(result, mode, unit, t.accent, 0, t, en, height)
+}
+
+fn channel_pane_height(height: f32, count: usize) -> f32 {
+    (height - space::SM * count.saturating_sub(1) as f32).max(0.) / count.max(1) as f32
+}
+
+fn render_channels(
+    results: &[Result<Spectrum, Error>],
+    lines: &[Line],
+    mode: Mode,
+    t: Tokens,
+    en: bool,
+    height: f32,
+) -> Div {
+    // Small multiples share the same explicit frequency rate/window but
+    // never compare mismatched amplitude units on one unlabeled scale.
+    let pane_height = channel_pane_height(height, lines.len());
+    // Use the same separated channel order as the four-trace palette
+    // convention (blue, amber, green, rose), from the current theme tokens.
+    let colors = [0, 2, 1, 4];
+    let mut panes = stack().w_full().gap(px(space::SM));
+    for (i, (line, result)) in lines.iter().zip(results).enumerate() {
+        let color = crate::pages::plot::channel_color(&t, colors[i]);
+        panes = panes.child(
+            stack()
+                .w_full()
+                .h(px(pane_height))
+                .flex_none()
+                .gap(px(space::XS))
+                .child(
+                    hint(line.caption(), t)
+                        .h(px(LABEL_H))
+                        .line_height(px(LABEL_H))
+                        .flex_none()
+                        .text_color(rgb(color))
+                        .truncate(),
+                )
+                .child(
+                    render_series(
+                        result.as_ref().map_err(|e| *e),
+                        mode,
+                        &line.unit,
+                        color,
+                        i,
+                        t,
+                        en,
+                        (pane_height - LABEL_H - space::XS).max(0.),
+                    )
+                    .flex_1(),
+                ),
+        );
+    }
+    panes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_series(
+    result: Result<&Spectrum, Error>,
+    mode: Mode,
+    unit: &str,
+    color: u32,
+    index: usize,
     t: Tokens,
     en: bool,
     height: f32,
@@ -589,7 +897,7 @@ pub(super) fn render(
                         origin: point(b.origin.x + dx * i as f32, b.origin.y + b.size.height - h),
                         size: size((dx - px(0.5)).max(px(0.1)).min(dx), h),
                     },
-                    rgb(t.accent),
+                    rgb(color),
                 ));
             }
         },
@@ -662,7 +970,7 @@ pub(super) fn render(
         )
         .child(
             div()
-                .id("dashboard-spectrum-plot")
+                .id(("dashboard-spectrum-plot", index))
                 .w_full()
                 .child(graph)
                 .tooltip(tooltip),

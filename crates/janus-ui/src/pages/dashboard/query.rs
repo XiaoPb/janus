@@ -20,7 +20,7 @@ pub(super) fn section_feed(
             })
     })
 }
-type Sample = (Instant, Option<f64>, bool);
+type Sample = (Instant, Option<f64>, bool, u64);
 pub(super) struct Query<'a> {
     workspace: &'a Workspace,
     mask: Option<(&'a Rule, Option<Feed>)>,
@@ -32,10 +32,7 @@ impl<'a> Query<'a> {
         let mask = s.rule.as_ref().map(|rule| {
             let line = &rule.key;
             let filtered = w
-                .hub
-                .slots
-                .get(&line.slot)
-                .and_then(|l| l.query(line, Kind::Latest))
+                .display_source(line, Kind::Latest)
                 .map(|(feed, c)| section_feed(feed, c.group, rule));
             (rule, filtered)
         });
@@ -50,12 +47,7 @@ impl<'a> Query<'a> {
         self.active = (!w.invalid.is_empty()).then_some(w);
     }
     pub fn field(&self, line: &Line, kind: Kind) -> Option<(&Feed, Card)> {
-        let (feed, c) = self
-            .workspace
-            .hub
-            .slots
-            .get(&line.slot)?
-            .query(line, kind)?;
+        let (feed, c) = self.workspace.display_source(line, kind)?;
         if let Some(w) = self.active
             && w.kind != Kind::NumberRows
         {
@@ -90,6 +82,7 @@ impl<'a> Query<'a> {
                             feed.host_time(p.time_ms)?,
                             fields::numeric(p.value),
                             p.gap_before,
+                            p.seq,
                         ))
                     })
                     .collect::<Vec<_>>()
@@ -110,7 +103,10 @@ impl<'a> Query<'a> {
     ) -> Div {
         let en = language == Language::English;
         let line = &c.series[0];
-        let Some((feed, card)) = self.field(line, c.kind) else {
+        // A newly restored template may describe a missing first channel.
+        // Available channels in the same exact group can still be evaluated;
+        // the absent channel remains missing in its own FFT window.
+        let Some((feed, card)) = c.series.iter().find_map(|l| self.field(l, c.kind)) else {
             self.workspace.spectra.borrow_mut().forget(c.id);
             return widgets::empty(t, en);
         };
@@ -162,6 +158,14 @@ impl<'a> Query<'a> {
         )
     }
 
+    pub fn table_source(&self, c: &Widget) -> Option<(&Feed, Card)> {
+        if c.kind != Kind::Table {
+            return None;
+        }
+        // Preserve the stable schema when the first selected field has not
+        // appeared yet. Every column still comes from one exact group.
+        c.series.iter().find_map(|line| self.field(line, c.kind))
+    }
     pub fn terminal(&self, c: &Widget, t: Tokens, language: Language) -> Div {
         let en = language == Language::English;
         let settings = c.terminal.clone().unwrap_or_default();
@@ -240,12 +244,8 @@ impl<'a> Query<'a> {
             };
             return widgets::xy(feed, &card, c, t, en, height);
         }
-        if c.kind == Kind::Table && c.series.len() > 1 {
-            // A template can contain a column that has not appeared in the
-            // current feed yet. Anchor on any known field of this exact group;
-            // the absent column still occupies a stable position in the grid.
-            let Some((feed, card)) = c.series.iter().find_map(|line| self.field(line, c.kind))
-            else {
+        if c.kind == Kind::Table {
+            let Some((feed, card)) = self.table_source(c) else {
                 return widgets::empty(t, en);
             };
             return widgets::grid(feed, &card, c, t, en, width);
@@ -311,6 +311,7 @@ impl JanusApp {
                 spectrum: None,
                 number_labels: Vec::new(),
                 invalid: Default::default(),
+                display_limits: None,
                 motion_rate_hz: String::new(),
                 orientation3_mode: None,
                 fixed_gauge: None,

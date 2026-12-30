@@ -10,6 +10,7 @@ mod invalid;
 mod invalid_rules;
 use invalid_rules::{InvalidFilters, RuleSet};
 mod query;
+mod replay;
 mod state;
 mod storage;
 mod widgets;
@@ -55,6 +56,8 @@ pub(crate) struct Workspace {
     busy: bool,
     failed: bool,
     hub: sources::Hub,
+    recording: Option<replay::Runtime>,
+    recording_setup: Option<replay::Setup>,
     parked: HashMap<Uuid, HashMap<u32, sources::Parked>>,
     pending_add: Option<sources::Pending>,
     enlarged: Option<u32>,
@@ -106,6 +109,8 @@ enum Problem {
     Invalid,
     Unavailable,
     Conflict,
+    Recording,
+    RecordingChanged,
 }
 
 impl Workspace {
@@ -188,6 +193,16 @@ impl Workspace {
                 Problem::Invalid => word(en, "布局无效", "Invalid layout"),
                 Problem::Unavailable => word(en, "来源失效", "Source unavailable"),
                 Problem::Conflict => word(en, "保存冲突", "Save conflict"),
+                Problem::Recording => word(
+                    en,
+                    "无法打开录制文件或字段不匹配",
+                    "Recording could not be opened or fields do not match",
+                ),
+                Problem::RecordingChanged => word(
+                    en,
+                    "录制文件已变化，请重新打开",
+                    "Recording changed; reopen the file",
+                ),
             }
             .into();
         }
@@ -198,6 +213,9 @@ impl Workspace {
                 "Layout could not be saved or was edited in another tab",
             )
             .into();
+        }
+        if let Some(recording) = &self.recording {
+            return recording.status(en).into();
         }
         let mut unavailable = 0;
         let mut disconnected = 0;
@@ -375,6 +393,7 @@ pub(crate) fn render(
         .p(px(space::MD))
         .text_color(rgb(t.ink))
         .child(bar)
+        .children(replay::toolbar(app, cx))
         .child(main)
         .into_any_element()
 }

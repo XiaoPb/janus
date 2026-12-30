@@ -39,6 +39,223 @@ pub(crate) enum Status {
     Missing,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Jump {
+    board: Uuid,
+    revision: u64,
+    widget: u32,
+    slot: u32,
+    target: sources::Target,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Destination {
+    route: crate::Route,
+    tab: u64,
+    peer: bool,
+}
+
+fn route_for_transport(transport: janus_services::TransportType) -> Option<crate::Route> {
+    use janus_services::TransportType::*;
+    Some(match transport {
+        Serial => crate::Route::Uart,
+        BleNative | BleAt => crate::Route::Ble,
+        Tcp | Udp => crate::Route::Tcp,
+        Rtt => crate::Route::Rtt,
+        Mqtt => crate::Route::Mqtt,
+        CsvReplay => return None,
+    })
+}
+
+impl Jump {
+    fn capture(app: &JanusApp, widget: &Widget) -> Option<Self> {
+        let w = &app.dashboard;
+        let slot = widget.terminal_slot?;
+        let live = w.hub.slots.get(&slot)?;
+        let jump = Self {
+            board: w.doc.board_id,
+            revision: w.revision,
+            widget: widget.id,
+            slot,
+            target: live.target.clone(),
+        };
+        jump.matches(app).then_some(jump)
+    }
+
+    fn matches(&self, app: &JanusApp) -> bool {
+        let w = &app.dashboard;
+        if app.route != crate::Route::Dashboard
+            || w.editing
+            || w.busy
+            || w.doc.board_id != self.board
+            || w.revision != self.revision
+            || w.enlarged.is_some_and(|id| id != self.widget)
+        {
+            return false;
+        }
+        let Some(c) = w
+            .doc
+            .get(self.widget)
+            .filter(|c| c.kind == Kind::Terminal && c.terminal_slot == Some(self.slot))
+        else {
+            return false;
+        };
+        if !w
+            .doc
+            .sections
+            .iter()
+            .any(|s| s.id == c.section && !s.collapsed && s.filter.is_none_or(|slot| c.uses(slot)))
+        {
+            return false;
+        }
+        let Some(live) = w.hub.slots.get(&self.slot) else {
+            return false;
+        };
+        !live.invalid
+            && !live.disconnected
+            && live.target == self.target
+            && matches!(
+                live.terminal_status(w.paused),
+                Status::Live | Status::Paused
+            )
+            && live.terminal_feed().is_some_and(|feed| {
+                !feed.is_recording()
+                    && feed.raw_supported()
+                    && feed.binding() == Some(self.target.binding)
+                    && feed.session() == Some(self.target.session)
+                    && feed.route() == Some(self.target.route.as_str())
+            })
+            && sources::Target::read(&app.service, self.target.binding).as_ref()
+                == Some(&self.target)
+    }
+
+    fn resolve(&self, app: &JanusApp) -> Option<Destination> {
+        if !self.matches(app) {
+            return None;
+        }
+        let route = route_for_transport(self.target.binding.transport)?;
+        let id = self.target.session.session_id;
+        let peer = route == crate::Route::Tcp && app.devices_ui.accepted_tcp_peer(id);
+        let tab = if peer {
+            app.dashboard_tcp_peer_tab(self.target.session)?
+        } else {
+            id
+        };
+        if app.devices_ui.is_modal(route.key())
+            || !app
+                .tabs_for_route(route, app.language)
+                .items
+                .iter()
+                .any(|(key, _)| *key == tab)
+        {
+            return None;
+        }
+        Some(Destination { route, tab, peer })
+    }
+
+    fn open(self, app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+        let Some(destination) = self.resolve(app) else {
+            unavailable(app, cx);
+            return;
+        };
+        let handle = app.session_action_window(destination.route, destination.tab);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            // A tab can move between windows, a device can close, or the
+            // protocol generation can change between click and dispatch.
+            // Do not fall back to a new tab, active peer, or new connection.
+            let still_current = weak
+                .update(cx, |app, _| {
+                    self.resolve(app) == Some(destination)
+                        && app.session_action_window(destination.route, destination.tab) == handle
+                })
+                .unwrap_or(false);
+            if !still_current {
+                let _ = weak.update(cx, unavailable);
+                return;
+            }
+            let applied = handle.update(cx, |_, window, cx| {
+                weak.update(cx, |app, cx| {
+                    if self.resolve(app) != Some(destination)
+                        || app.session_action_window(destination.route, destination.tab) != handle
+                    {
+                        unavailable(app, cx);
+                        return;
+                    }
+                    if destination.peer
+                        && !app.select_dashboard_tcp_peer(self.target.session, destination.tab)
+                    {
+                        unavailable(app, cx);
+                        return;
+                    }
+                    if handle == app.primary_notice_window() {
+                        app.goto(destination.route);
+                        app.focus_tab(Some(destination.tab), window, cx);
+                    }
+                    if app.layout_probe.is_none() {
+                        window.activate_window();
+                    }
+                    cx.notify();
+                })
+            });
+            if applied.is_err() {
+                let _ = weak.update(cx, unavailable);
+            }
+        });
+    }
+}
+
+fn unavailable(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    use crate::operation_notice::{Notice, NoticeKind};
+    let en = app.language == Language::English;
+    app.enqueue_notice(Notice::new(
+        NoticeKind::Warn,
+        word(en, "打开连接", "Open connection"),
+        word(
+            en,
+            "原连接已不可用，请重新绑定来源",
+            "Original connection unavailable. Rebind the source.",
+        ),
+    ));
+    cx.notify();
+}
+
+pub(in crate::pages::dashboard) fn jump_control(
+    app: &JanusApp,
+    widget: &Widget,
+    cx: &Context<JanusApp>,
+) -> Div {
+    use crate::components::app_icon::{Icon, IconId};
+    use gpui_kit::component::button::ButtonVariants as _;
+    let jump = Jump::capture(app, widget);
+    let enabled = jump.as_ref().is_some_and(|j| j.resolve(app).is_some());
+    let id = widget.id;
+    let en = app.language == Language::English;
+    let label = if enabled {
+        word(en, "打开原连接", "Open source connection")
+    } else {
+        word(en, "原连接不可用", "Source connection unavailable")
+    };
+    div()
+        .flex_none()
+        .debug_selector(move || format!("board-terminal-jump-{id}"))
+        .child(
+            Button::new(("board-terminal-jump", u64::from(id)))
+                .ghost()
+                .size(px(control::ICON_COMPACT))
+                .p_0()
+                .disabled(!enabled)
+                .tooltip(label)
+                .accessibility_label(label)
+                .child(Icon::new(IconId::Tcp).size(px(control::INLINE_ICON)))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(jump) = jump.clone() {
+                        jump.open(app, cx);
+                    }
+                    cx.stop_propagation();
+                })),
+        )
+}
 // Log text is a chunk preview, not a line decoder. Explicit escapes ensure
 // newline, NUL, ESC and direction-control characters do not change UI layout.
 fn printable(bytes: &[u8]) -> String {
@@ -247,5 +464,79 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
         assert!(serde_json::from_str::<Settings>(r#"{"send":true}"#).is_err());
+    }
+    #[test]
+    fn jump_routes_only_to_the_transport_workspace_not_a_plot_or_new_connection() {
+        use janus_services::TransportType::*;
+        assert_eq!(route_for_transport(Serial), Some(crate::Route::Uart));
+        assert_eq!(route_for_transport(BleNative), Some(crate::Route::Ble));
+        assert_eq!(route_for_transport(Tcp), Some(crate::Route::Tcp));
+        assert_eq!(route_for_transport(Udp), Some(crate::Route::Tcp));
+        assert_eq!(route_for_transport(Rtt), Some(crate::Route::Rtt));
+        assert_eq!(route_for_transport(CsvReplay), None);
+    }
+
+    #[cfg(all(feature = "fixture-driver", debug_assertions))]
+    #[gpui_kit::test]
+    fn terminal_jump_rejects_closed_rebound_or_missing_existing_ui_target(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::net::TcpListener;
+        cx.update(|cx| gpui_kit::init(cx));
+        let (app, view) = cx.add_window_view(|win, cx| {
+            JanusApp::new(
+                win,
+                cx,
+                janus_services::AppService::new(),
+                crate::pages::settings::Preferences::fixture(),
+            )
+        });
+        view.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.goto(crate::Route::Dashboard);
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let id = app
+                    .service
+                    .connect_tcp(listener.local_addr().unwrap())
+                    .unwrap();
+                let (_peer, _) = listener.accept().unwrap();
+                let binding = app
+                    .service
+                    .unbind_protocol(app.service.stream_binding(id).unwrap())
+                    .unwrap();
+                let target = sources::Target::read(&app.service, binding).unwrap();
+                app.dashboard.editing = true;
+                app.dashboard.attach(&app.service, target.clone(), None);
+                let widget = app.dashboard.doc.append_terminal(1, 1);
+                app.dashboard.finish_edit();
+                let jump = Jump::capture(app, app.dashboard.doc.get(widget).unwrap()).unwrap();
+                assert!(jump.matches(app));
+                assert!(
+                    jump.resolve(app).is_none(),
+                    "service-only session must not mint a UI tab"
+                );
+                assert_eq!(app.service.session_key(id), Some(target.session));
+                assert_eq!(
+                    app.service.live_session(target.session).unwrap().tx_bytes,
+                    0
+                );
+                app.dashboard.revision += 1;
+                assert!(!jump.matches(app));
+                app.dashboard.revision -= 1;
+                assert!(jump.matches(app));
+                let rebound = app
+                    .service
+                    .bind_protocol(binding, "justfloat", 1, None)
+                    .unwrap();
+                assert_ne!(binding, rebound);
+                // Even before the dashboard scheduler refreshes Live, the exact
+                // protocol generation has changed. Never navigate through old RX.
+                assert!(!jump.matches(app));
+                assert!(jump.resolve(app).is_none());
+                app.service.disconnect(id).unwrap();
+                assert!(!jump.matches(app));
+                assert!(jump.resolve(app).is_none());
+            })
+        });
     }
 }

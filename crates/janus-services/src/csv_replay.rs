@@ -48,14 +48,14 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 // A physical line may span several buffer fills; never read past the budget.
-fn line(r: &mut impl BufRead, b: &mut Vec<u8>) -> io::Result<bool> {
+pub(crate) fn line(r: &mut impl BufRead, b: &mut Vec<u8>) -> io::Result<bool> {
     let n = r.take((RECORD + 1 - b.len()) as u64).read_until(b'\n', b)?;
     if b.len() > RECORD {
         return Err(bad("CSV record exceeds 1 MiB"));
     }
     Ok(n != 0)
 }
-fn record(r: &mut impl BufRead) -> io::Result<Option<Vec<String>>> {
+pub(crate) fn record(r: &mut impl BufRead) -> io::Result<Option<Vec<String>>> {
     let mut b = Vec::new();
     let mut fields = Vec::new();
     let mut field = Vec::new();
