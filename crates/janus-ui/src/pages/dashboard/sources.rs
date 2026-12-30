@@ -812,6 +812,12 @@ mod tests {
             .status(w.doc.get(filtered).unwrap(), 0, true)
             .unwrap();
         assert!(held.contains("Held") && held.contains("#1"));
+        assert_eq!(
+            w.hub
+                .filtered
+                .status_short(w.doc.get(filtered).unwrap(), 0, true),
+            Some("Held")
+        );
         let rejected = point(&w, plain);
         assert_eq!((rejected.0, rejected.2), (2, Some(0.)));
 
@@ -826,6 +832,12 @@ mod tests {
             None
         );
         assert_eq!((point(&w, plain).0, point(&w, plain).2), (3, Some(42.)));
+        assert_eq!(
+            w.hub
+                .filtered
+                .status_short(w.doc.get(filtered).unwrap(), 0, true),
+            None
+        );
 
         // Display-only projection must not alter either the source or CSV.
         let raw = w.hub.slots[&1].feed.recent_samples(

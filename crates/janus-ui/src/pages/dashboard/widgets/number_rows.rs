@@ -96,6 +96,14 @@ fn geometry(width: f32, height: f32, labels: &[String], units: &[&str]) -> Geome
     }
 }
 
+fn marker_slot(width: f32, filtered: bool) -> f32 {
+    if filtered {
+        width.max(0.).min(space::MD)
+    } else {
+        0.
+    }
+}
+
 pub(super) fn render(
     sample: Option<&SampleRow<'_>>,
     filtered: Option<&[(Option<Value<'_>>, Option<String>)]>,
@@ -123,20 +131,11 @@ pub(super) fn render(
         .take(count)
         .map(|line| line.unit.as_str())
         .collect::<Vec<_>>();
-    // Reserve status space even when all rows are fresh. A held value must
-    // never shift the label, digit column or unit as new packets arrive.
-    let status_h = if filtered.is_some() {
-        control::ICON_COMPACT
-    } else {
-        0.
-    };
-    let g = geometry(
-        width,
-        (height - status_h * count as f32).max(0.),
-        &captions,
-        &units,
-    );
-    let content_h = (g.row_h + status_h) * count as f32 + space::XS * (count - 1) as f32;
+    // Reserve a fixed inline marker slot for filtering. No row is added below
+    // the value and changes between fresh/held never reflow the readout.
+    let marker_slot = marker_slot(width, filtered.is_some());
+    let g = geometry((width - marker_slot).max(0.), height, &captions, &units);
+    let content_h = g.row_h * count as f32 + space::XS * (count - 1) as f32;
     let mut body = stack()
         .w_full()
         .min_h(px(height.max(content_h)))
@@ -202,17 +201,35 @@ pub(super) fn render(
             }
         }
         if let Some(v) = filtered {
-            let status = v[i].1.clone().unwrap_or_default();
+            // Inactive slots are invisible but retain their width. A warning
+            // dot indicates that this row is held or has no accepted value.
+            // The tooltip and header retain the exact diagnostic and age.
+            let mut marker = row()
+                .w(px(marker_slot))
+                .h(px(g.row_h))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .id(format!("number-row-age-{}-{i}", widget.id));
+            if let Some(status) = v[i].1.clone() {
+                marker = marker
+                    .child(
+                        div()
+                            .size(px(marker_slot.min(space::SM)))
+                            .rounded(ui::design::corner::FULL)
+                            .bg(rgb(t.warn)),
+                    )
+                    .tooltip(move |win, cx| Tooltip::new(status.clone()).build(win, cx));
+            }
             body = body.child(
-                stack().flex_none().items_center().child(item).child(
-                    hint(status.clone(), t)
-                        .id(format!("number-row-age-{}-{i}", widget.id))
-                        .w(px(width.max(0.)))
-                        .h(px(status_h))
-                        .text_center()
-                        .truncate()
-                        .tooltip(move |win, cx| Tooltip::new(status.clone()).build(win, cx)),
-                ),
+                row()
+                    .w(px(g.width() + marker_slot))
+                    .h(px(g.row_h))
+                    .flex_none()
+                    .items_center()
+                    .gap(px(0.))
+                    .child(item)
+                    .child(marker),
             );
         } else {
             body = body.child(item);
@@ -226,6 +243,21 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtered_marker_uses_only_a_fixed_horizontal_slot() {
+        let labels = ["CH1".to_owned(), "CH2".to_owned()];
+        let units = ["mV", "V"];
+        for width in [0., 5., 134., 214., 600.] {
+            let slot = marker_slot(width, true);
+            assert_eq!(marker_slot(width, false), 0.);
+            assert!(slot >= 0. && slot <= space::MD && slot <= width);
+            let g = geometry(width - slot, 120., &labels, &units);
+            assert!(g.width() + slot <= width + 0.01);
+            // All states use the same geometry, with no diagnostic row.
+            assert_eq!(geometry(width - slot, 120., &labels, &units), g);
+        }
+    }
 
     #[test]
     fn rows_keep_exact_integers_and_missing_numeric_cells() {

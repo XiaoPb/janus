@@ -250,22 +250,44 @@ fn tile<'a>(
             .find_map(|l| w.hub.slots.get(&l.slot).and_then(|s| s.warning(en)))
             .unwrap_or("")
     };
-    let held = if c.kind == Kind::NumberRows || c.invalid.is_empty() {
-        None
+    // Keep the header readable: a compact exceptional state is visible,
+    // while per-channel diagnostics and sample metadata belong in the tooltip.
+    let held = if c.invalid.is_empty() {
+        Vec::new()
     } else {
-        c.series.iter().enumerate().find_map(|(i, line)| {
-            let status = w.hub.filtered.status(c, i, en)?;
-            Some(if c.kind == Kind::Trend && c.series.len() > 1 {
-                format!("{} · {status}", line.field.label())
-            } else {
-                status
+        c.series
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let short = w.hub.filtered.status_short(c, i, en)?;
+                let detail = w.hub.filtered.status(c, i, en)?;
+                Some((short, format!("{} · {detail}", line.caption())))
             })
-        })
+            .collect::<Vec<_>>()
     };
-    let status = match &held {
-        Some(s) if state.is_empty() => s.clone(),
-        Some(s) => format!("{state} · {s}"),
-        None => if state.is_empty() { kind } else { state }.to_owned(),
+    let short = held.first().map(|(first, _)| {
+        if held.iter().all(|(state, _)| state == first) {
+            *first
+        } else {
+            word(en, "过滤", "Filtered")
+        }
+    });
+    let status = match (state.is_empty(), short) {
+        (true, Some(s)) => s.to_owned(),
+        (false, Some(s)) => format!("{state} · {s}"),
+        (false, None) => state.to_owned(),
+        (true, None) if w.editing => kind.to_owned(),
+        (true, None) => String::new(),
+    };
+    let status_detail = std::iter::once(state.to_owned())
+        .filter(|s| !s.is_empty())
+        .chain(held.into_iter().map(|(_, detail)| detail))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let status_detail = if status_detail.is_empty() {
+        status.clone()
+    } else {
+        status_detail
     };
     let title = div()
         .debug_selector(move || format!("board-move-{id}"))
@@ -287,19 +309,21 @@ fn tile<'a>(
             ),
         )
         .when(
-            c.panel.is_none() && (content_width >= 160. || held.is_some()),
+            c.panel.is_none()
+                && !status.is_empty()
+                && (content_width >= 160. || !state.is_empty() || short.is_some()),
             |d| {
                 d.child(
                     div()
                         .flex_none()
                         .text_size(px(crate::theme::typography::FONT_SIZE_XS))
                         .text_color(rgb(t.ink_muted))
-                        .max_w(px((content_width * 0.7).max(0.)))
+                        .max_w(px((content_width * 0.55).max(0.)))
                         .truncate()
                         .id(("board-status", id as u64))
                         .child(status.clone())
                         .tooltip(move |win, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(status.clone())
+                            gpui_kit::component::tooltip::Tooltip::new(status_detail.clone())
                                 .build(win, cx)
                         }),
                 )

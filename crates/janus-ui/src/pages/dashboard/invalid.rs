@@ -182,6 +182,19 @@ impl Views {
             && row.map_or(entry.row.is_empty(), |r| r == &entry.row))
         .then_some(&entry.feed)
     }
+    /// Compact header state, with original sequence and timestamp retained by
+    /// status() for the tooltip. No additional line in the card body.
+    pub fn status_short(&self, w: &Widget, i: usize, en: bool) -> Option<&'static str> {
+        let e = self.shown().get(&(w.id, i))?;
+        e.held.then(|| {
+            if e.feed.rows().next_back().is_some() {
+                word(en, "保持", "Held")
+            } else {
+                word(en, "暂无有效值", "No valid value")
+            }
+        })
+    }
+
     pub fn status(&self, w: &Widget, i: usize, en: bool) -> Option<String> {
         let e = self.shown().get(&(w.id, i))?;
         if !e.held {
