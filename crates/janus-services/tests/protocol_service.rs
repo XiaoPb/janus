@@ -335,3 +335,79 @@ fn named_vectors_live_tcp_preserve_holes_and_csv_records_only_values() {
     app.disconnect(id).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn one_tcp_connection_switches_three_protocols_without_stale_history() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut app = AppService::new();
+    let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let key = app.session_key(id).unwrap();
+    let receive = |app: &mut AppService, bytes: &[u8], peer: &mut std::net::TcpStream| {
+        let expected = app.devices_stats(id).unwrap().0 + bytes.len() as u64;
+        peer.write_all(bytes).unwrap();
+        let start = Instant::now();
+        while app.devices_stats(id).unwrap().0 < expected {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            app.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let wait_record = |app: &mut AppService, binding| {
+        let start = Instant::now();
+        while app.protocol_summary(binding).unwrap().records == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "{} {:?}",
+                binding.protocol.id,
+                app.protocol_summary(binding).unwrap()
+            );
+            app.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let mut binding = app.stream_binding(id).unwrap();
+    for cycle in 0..8 {
+        let old = binding;
+        binding = app.bind_protocol_config(old, comma()).unwrap();
+        assert!(app.protocol_snapshot(old, 0).is_err());
+        assert_eq!(app.protocol_bindings(), [binding]);
+        receive(&mut app, b"12,,34,name\n", &mut peer);
+        wait_record(&mut app, binding);
+        assert_eq!(
+            app.protocol_snapshot(binding, 0).unwrap().records[0].fields,
+            [("x".into(), 12.), ("y".into(), 34.)]
+        );
+        receive(&mut app, b"999,,", &mut peer); // incomplete old frame
+        let old = binding;
+        binding = app.bind_protocol(old, "justfloat", 1, None).unwrap();
+        assert!(app.protocol_snapshot(old, 0).is_err());
+        assert_eq!(app.protocol_bindings(), [binding]);
+        let mut binary = vec![0, 0, 128, 127]; // synchronization tail
+        binary.extend_from_slice(&(42.0_f32 + cycle as f32).to_le_bytes());
+        binary.extend_from_slice(&[0, 0, 128, 127]);
+        receive(&mut app, &binary, &mut peer);
+        wait_record(&mut app, binding);
+        let snapshot = app.protocol_snapshot(binding, 0).unwrap();
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(
+            snapshot.records[0].fields,
+            [("CH1".into(), 42. + cycle as f64)]
+        );
+        receive(&mut app, &[1, 2], &mut peer); // incomplete binary frame
+        let old = binding;
+        binding = app.bind_protocol(old, "wave-text", 1, None).unwrap();
+        assert!(app.protocol_snapshot(old, 0).is_err());
+        assert_eq!(app.protocol_bindings(), [binding]);
+        receive(&mut app, b"speed:7,temp:8\n", &mut peer);
+        wait_record(&mut app, binding);
+        let snapshot = app.protocol_snapshot(binding, 0).unwrap();
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(
+            snapshot.records[0].fields,
+            [("speed".into(), 7.), ("temp".into(), 8.)]
+        );
+        assert_eq!(app.session_key(id), Some(key));
+    }
+    app.disconnect(id).unwrap();
+}
