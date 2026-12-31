@@ -169,3 +169,17 @@ Implementation `cb63a3a` completes the P0/P1 code scope: bounded exact table cop
 原始目录为 `target/factory-checks/dashboard-release-expanded-30min-20261231-121630-318/`，入口和复算记录为 `target/dashboard-p1-check/review-063/after/` 下的 `base.txt`、`inputs.txt`、`workspace-smoke.log`、`final-soak-C.log`、`compare-expanded.txt`、`status.txt`。其中 C 是比较脚本的输入槽位，实际测试为 `dual_expanded_soak`。
 
 组件与趋势图调试集 110 通过，新增点击用例单独通过。全特性 Release UI 库 1251 通过、0 失败、20 忽略。普通 Release 与 Worker 均构建成功，UI SHA-256 为 `79BAB434F740351518519A032C269D6AE147C70DA185E963B6004AA14E0E5753`，Worker 同上。对应日志在 `review-063/` 的 `grid-debug.log`、`grid-hit.log`、`perf-*-release.log` 和 `perf-release-sha.txt`。格式和差异检查通过，令牌脚本仍报原有 22 条，按路径和表达式无新增。上节 29 张原始截图哈希复核通过，版本仍为 `44bbcc1`，未将其计作这次绘制优化后的实窗验收。
+
+
+### 趋势图追加性能诊断（2026-12-31 13:37，北京时间）
+
+**18 卡 30 分钟 CPU 门槛仍未通过。** 以下均为同机 `dual_expanded_soak` 的 8 秒诊断或候选短测，不能替代正式长测，不改变上一节的 0.2630 核增量与超预算 0.0130 核结论。只对真实绘制调用分段计时，不改变数据、刷新频率、卡片、曲线精度或验收阈值；未修改正式夹具与脚本。
+
+1. 在 `7e3aabc`（代码 `560b675`）之后先细分趋势图绘制：主图/概览画布累计每次曲线路径构建及绘制约 0.185 ms（最后 256 次约 0.215 ms），网格约 0.012 ms、孤立标记和选区约 0.002 ms；主图投影约 0.014 ms，坐标轴与图例布局创建约 0.037 ms/卡。这些是分段墙钟时间，不等于进程 CPU。两路各 800 帧、25,600 字段零错误，P95 21.712/21.670 ms。证据 `review-063/trend-phase-smoke.log`，原目录 `target/factory-checks/dashboard-release-expanded-smoke-20261231-130717-630/` 的 `build.log` 和 `resources.csv`。
+2. 在产测修复提交 `ec57059` 后验证完全相同形状的路径缓存候选。仅 Dashboard 专用主图/概览、最多 4 条且每条最多 256 点，绝对边界、线宽及逐点坐标位模式、gap 完全一致才复用逻辑描边；颜色按原顺序分别绘制，绝不去重颜色或丢弃点。3 项定向、207 项 Plot（1 忽略）、185 项 Dashboard 回归通过。三轮同夹具短测每路 800 帧零错，P95 21.3–21.6 ms。去首资源样本 CPU 核分别为 0.329/0.393/0.380，3 秒预热后 0.364/0.387/0.371；原分段计时短测对应 0.359/0.365 核。候选直接复用已编译测试程序执行原 fixture，采样逻辑不变；由于原诊断带分段计时且候选三轮未显示稳定收益，不据此宣称改善。证据 `review-063/trend-cache-tests.log`、`trend-cache-pages-{plot,dashboard}.log`、`trend-cache-smoke{,-1,-2}.log`，原目录 `dashboard-direct-release-expanded-smoke-20261231-{132453-206,132513-672,132522-456}`。候选已撤回。
+3. 验证无状态主图/概览精确投影共享候选：仅范围完全一致、自动纵轴且比例为 1、可见输入在两个桶预算内均无需压缩时共享投影。两项 oracle 回归逐点比对坐标、gap 和颜色，覆盖分组、隐藏、缺测及范围/固定轴/缩放/窄窗触发的非命中路径。以同一个 Release 测试二进制（仅临时 `cfg(test)` 开关，普通程序不含开关），按 A/B/B/A/A/B 交替测试，A 独立投影、B 共享投影；每轮两路各 800 帧零错，实际合格计数均为 768/768。去首资源样本 CPU 核 A 0.3550/0.3291/0.3293、B 0.3268/0.3574/0.3268；预热 3 秒后 A 0.3561/0.3330/0.3255、B 0.3255/0.3408/0.3294。预热后中位差约 -0.0036 核，均值差约 -0.0063 核；收益有限且短测噪声较大，不能作为 0.013 核缺口的证明。`review-063/projection-oracle-diagnostic.log`、`projection-ab-{1-A,2-B,3-B,4-A,5-A,6-B}.log`、`projection-ab-sha.txt` 保留原始结果及输入/二进制哈希。临时开关和候选均已撤回。
+4. 最后分开逐条曲线路径构造（含 `PathBuilder::build`）和 `paint_path`。累计 7,936 条曲线平均分别 15.807 和 30.709 µs；最后 256 条差分约 18.057 与 35.569 µs，约 66% 在 `paint_path` 阶段。两路各 800 帧/25,600 字段零错误，P95 21.175/21.073 ms。证据 `review-063/stroke-build-paint-smoke.log`，原目录 `target/factory-checks/dashboard-release-expanded-smoke-20261231-133228-487/` 的 `build.log`；现场分段代码字节保存于 `review-063/stroke-build-paint-diagnostic-workspace.rs`，工作树已完整复原。
+
+GPUI 0.3.0 的 `PathBuilder::build` 生成 tiny-skia 描边闭合轮廓，`Path` 仅保存逻辑曲线；公开 `Window::paint_path` 每次经 `PaintedPath::new` 调用内部 `Path::bin(scale_factor)` 并对内容掩码裁剪，应用层没有可安全复用分箱 tiles 的公开接口。持续 100 Hz 动态曲线大多不是前一帧的精确形状，不建议复制/修改 GPUI、降低数据精度、减少曲线或省略颜色绘制。两项候选均不入库；原始与候选、临时计时代码只保留在 `review-063/`，正式 Plot/Dashboard 源码逐字节复原，未重跑 30 分钟长测。
+
+下一步候选须先证明单项收益：每个 Y 轴的 5 个刻度目前分别由槽容器、文本、标记三个元素构成，可为 Dashboard 单独评估省去槽容器而保持绝对几何、文本裁剪、浅深主题与普通 Plot 行为完全等价。四线双卡约 40 个中间容器，收益未证实，需真实截图核对刻度及标签位置并独立 A/B 测量；另一方向是等待 GPUI 提供可正确复用路径分箱的公开接口。当前 Dashboard 已按滚动边界与一行 overscan 仅构建可见 `tile`，18 卡测试全部可见，不通过改变可见性规避负载。
