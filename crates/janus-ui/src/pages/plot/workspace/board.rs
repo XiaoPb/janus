@@ -412,15 +412,35 @@ pub(crate) struct Views {
 }
 impl Default for Views {
     fn default() -> Self {
+        Self::with_origin(Instant::now())
+    }
+}
+impl Views {
+    pub(crate) fn with_origin(origin: Instant) -> Self {
         Self {
-            origin: Instant::now(),
+            origin,
             items: Default::default(),
             generation: Rc::new(()),
             handles: Default::default(),
         }
     }
-}
-impl Views {
+
+    #[cfg(test)]
+    pub(crate) fn dashboard_time_x_for_test(
+        &self,
+        points: Vec<(Instant, Option<f64>, bool, u64)>,
+    ) -> Vec<i64> {
+        let signal = Signal {
+            name: "CH1".into(),
+            group: None,
+            points,
+        };
+        data_on_axis(self.origin, signal, XAxis::HostTime)
+            .unwrap()
+            .data
+            .x
+    }
+
     #[cfg(test)]
     pub(crate) fn seed_dashboard_view_for_test(&mut self, id: u32) {
         let view = self.items.entry(id).or_default();

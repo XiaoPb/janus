@@ -104,6 +104,23 @@ impl Drop for Runtime {
     }
 }
 impl Runtime {
+    #[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+    pub(super) fn gesture_fixture(feed: Feed) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            slot: 1,
+            mode: Mode::Milliseconds,
+            cancel: Default::default(),
+            commands: flume::bounded(1).0,
+            feed: Some(feed),
+            state: PlaybackState::Completed,
+            speed: 1.,
+            pending: false,
+            opening: false,
+            error: false,
+        }
+    }
+
     fn start(
         path: PathBuf,
         slot: u32,
@@ -417,14 +434,24 @@ fn worker(
     }
 }
 impl Workspace {
+    fn reset_recording_views(&mut self) {
+        self.hub.filtered = Default::default();
+        self.spectra.get_mut().clear();
+        self.motion.get_mut().clear();
+        // Trace points use the feed's clock. Creating a fresh UI clock at
+        // delivery would shift every X coordinate by the worker queue delay.
+        self.charts = self
+            .recording
+            .as_ref()
+            .and_then(|r| r.feed.as_ref()?.host_time(0))
+            .map(super::super::plot::board::Views::with_origin)
+            .unwrap_or_default();
+        self.trajectory_views.clear();
+    }
     pub(super) fn stop_recording(&mut self) {
         self.recording_setup = None;
         if self.recording.take().is_some() {
-            self.hub.filtered = Default::default();
-            self.spectra.get_mut().clear();
-            self.motion.get_mut().clear();
-            self.charts = Default::default();
-            self.trajectory_views.clear();
+            self.reset_recording_views();
             self.terminal_views.get_mut().clear();
             self.projections.clear();
             self.error = None;
@@ -577,11 +604,7 @@ fn choose(app: &mut JanusApp, setup_id: Uuid, format: Format, cx: &mut Context<J
                 let ready = runtime.feed.is_some();
                 let failed_without_source = runtime.error && runtime.feed.is_none();
                 if generation_changed {
-                    w.hub.filtered = Default::default();
-                    w.spectra.get_mut().clear();
-                    w.motion.get_mut().clear();
-                    w.charts = Default::default();
-                    w.trajectory_views.clear();
+                    w.reset_recording_views();
                 }
                 if first && ready {
                     w.finish_edit();
@@ -912,6 +935,69 @@ pub(super) fn toolbar(app: &JanusApp, cx: &mut Context<JanusApp>) -> Option<Div>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_recording_chart_uses_file_zero_across_delayed_open_and_seek() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut player = Recording::new(
+            std::io::Cursor::new("TimeMs,CH1\n1000,7\n1040,9"),
+            Format::Wide {
+                skip: 0,
+                clock: Clock::Milliseconds("TimeMs".into()),
+                fields: vec![],
+            },
+            &cancel,
+        )
+        .unwrap();
+        let mut w = Workspace::default();
+        let (commands, _) = flume::bounded(1);
+        w.recording = Some(Runtime {
+            id: Uuid::new_v4(),
+            slot: 1,
+            mode: Mode::Milliseconds,
+            cancel: cancel.clone(),
+            commands,
+            feed: None,
+            state: PlaybackState::Paused,
+            speed: 1.,
+            pending: true,
+            opening: true,
+            error: false,
+        });
+        let line = Line::new(
+            1,
+            &Card {
+                group: Group::Generic,
+                source: fields::Source::Signal("CH1".into()),
+                kind: Kind::Trend,
+                span: 12,
+            },
+        );
+        for skip in 0..=1 {
+            if skip == 1 {
+                player.seek(1, &cancel).unwrap();
+            }
+            let publish = |w: &mut Workspace, feed: &Feed, state| {
+                w.recording.as_mut().unwrap().publish(Snapshot {
+                    feed: Some(feed.clone()),
+                    state,
+                    speed: 1.,
+                    error: false,
+                    ack: true,
+                })
+            };
+            // Model a delayed handoff. The exact X values must be independent
+            // of how long the empty, paused snapshot spends in the queue.
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(publish(&mut w, player.feed(), player.state()));
+            w.reset_recording_views();
+            player.play();
+            player.poll(Duration::from_millis(40), &cancel);
+            assert!(!publish(&mut w, player.feed(), player.state()));
+            let mut q = query::Query::new(&w, &w.doc.sections[0]);
+            let x = w.charts.dashboard_time_x_for_test(q.trace(&line));
+            assert_eq!(x, &[0, 40_000_000][skip..]);
+        }
+    }
     #[test]
     fn real_csv_worker_pause_seek_and_stop_are_read_only() {
         use janus_services::dashboard::{Field, Value};

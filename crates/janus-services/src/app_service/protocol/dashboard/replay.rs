@@ -299,6 +299,10 @@ impl<R: BufRead + Seek> Recording<R> {
     /// Worker-only reset. Every successful seek creates a new generation and
     /// clears all retained rows, even when reloading the same local file.
     pub fn seek(&mut self, row: u64, cancel: &AtomicBool) -> io::Result<()> {
+        self.pending = None;
+        self.credit = Duration::ZERO;
+        self.feed = empty_feed();
+        self.used = 0;
         let result = (|| {
             check(cancel)?;
             self.reader.seek(SeekFrom::Start(self.data_start))?;
@@ -306,23 +310,26 @@ impl<R: BufRead + Seek> Recording<R> {
             self.base = None;
             self.last_parsed = None;
             self.last_seconds = None;
-            for _ in 0..row {
+            // Validate the requested record as well as its prefix. Hold it
+            // for Play so the paused window remains empty and the first
+            // admitted row pays no delay from the skipped prefix.
+            for i in 0..=row {
                 check(cancel)?;
-                if self.read_next()?.is_none() {
-                    return Err(bad("recording seek beyond end"));
+                let next = self
+                    .read_next()?
+                    .ok_or_else(|| bad("recording seek beyond end"))?;
+                if i == row {
+                    check(cancel)?;
+                    self.pending = Some(next);
                 }
             }
             Ok(())
         })();
-        self.pending = None;
-        self.credit = Duration::ZERO;
-        self.feed = empty_feed();
         // Cursor identifies the count of preceding records at the selected
         // position; the display stays empty until playback admits a real row.
         if result.is_ok() {
             self.feed.window.cursor = row;
         }
-        self.used = 0;
         self.state = match &result {
             Ok(()) => PlaybackState::Paused,
             Err(_) if cancel.load(Ordering::Relaxed) => PlaybackState::Cancelled,
@@ -651,6 +658,54 @@ mod tests {
             vec![None, None, None, Some(Value::Text("A,B"))]
         );
         assert_eq!(rows[3].values[0], Some(Value::Number(0.)));
+    }
+    #[test]
+    fn review_recording_seek_requires_an_actual_target_record() {
+        let clock = Clock::Milliseconds("TimeMs".into());
+        let mut r = wide("TimeMs,x\n100,7\n140,9", clock.clone());
+        let old = r.feed().clone();
+        r.seek(1, &cancel()).unwrap();
+        assert_eq!(r.state(), PlaybackState::Paused);
+        assert!(!r.feed().same_origin(&old));
+        assert_eq!(r.feed().watermark().0, 1);
+        assert_eq!(r.feed().rows().count(), 0);
+        r.play();
+        assert_eq!(
+            r.poll(Duration::ZERO, &cancel()).state,
+            PlaybackState::Completed
+        );
+        let row = r.feed().rows().next().unwrap();
+        assert_eq!((row.seq, row.time_ms, row.fields[0].1), (2, 40, 9.));
+        assert_eq!(r.feed().rows().count(), 1);
+
+        // Seek again with the second row already buffered. Its timestamp
+        // must be measured from the newly admitted first record.
+        for _ in 0..2 {
+            r.seek(0, &cancel()).unwrap();
+            r.play();
+            r.poll(Duration::from_millis(39), &cancel());
+            assert_eq!(r.feed().watermark().0, 1);
+            assert_eq!(r.feed().rows().count(), 1);
+        }
+        r.poll(Duration::from_millis(1), &cancel());
+        assert_eq!(r.feed().watermark().0, 2);
+        assert_eq!(r.feed().rows().count(), 2);
+
+        // The UI seeks to the third data row by skipping two records.
+        assert!(
+            r.seek(2, &cancel()).is_err(),
+            "accepted a seek one past EOF"
+        );
+        assert_eq!(r.state(), PlaybackState::Failed);
+        assert_eq!(r.feed().rows().count(), 0);
+        assert!(
+            wide("TimeMs,x\n", clock.clone())
+                .seek(0, &cancel())
+                .is_err()
+        );
+        let mut broken = wide("TimeMs,x\n100,7\ninvalid,9", clock);
+        assert!(broken.seek(1, &cancel()).is_err());
+        assert_eq!(broken.state(), PlaybackState::Failed);
     }
     #[test]
     fn selection_and_seek_generation_and_projection_are_independent() {
