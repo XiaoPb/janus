@@ -282,3 +282,7 @@
 - Dashboard table virtual scrolling: service `recent_samples(group, fields, range.end)` returns the newest bounded rows in chronological order. Reverse and skip `range.start` before taking visible rows; regress first, middle, last and out-of-range windows with paired two-field values. New JustFloat bindings discard bytes before the first synchronization tail; send a separate sync tail before the counted TCP test frames, rather than weakening the expected record count.
 
 - Dashboard asynchronous requests must carry exact board revision/card identity and, for data/table actions, typed FeedOrigin and source generation. A same-generation snapshot may use its current watermark; a stale recording seek, retired source, or reused card ID cannot be accepted. Wide CSV trailing absent numeric fields remain missing, and extra trailing empty cells are tolerated; reject missing timestamps or nonempty surplus instead of shifting columns. Test original CSV bytes and exact rows. Benchmark fixtures must assert every intended card is visible both before and after a run; a full-duration run without the final result or with a virtualized required card cannot pass.
+
+- 仪表盘对照长测按实际测试名、卡片组合和视口核对。原计划 C 使用 dual_workspace_soak（12 卡、1920×1600），dual_expanded_soak（18 卡、1920×3000）另报。日志文件名的 A/B/C 不证明工作负载，测试退出和资源比较均须核对。
+- 原生 JSON 协议的小数和指数须同时跑默认依赖、serde_json/arbitrary_precision 和 UI 试解。后者会把数字传给 map visitor，真实对象也能有相同拼写或转义的键。既要验证小数解码，也要验证同名对象不会伪装成数字、重复键仍被拒绝。
+- CSV 回放每次打开和定位都用录制 Feed 的零点构建时间轴，不能用异步发布时刻。定位须验证目标记录存在，暂停时保留待播首行，末行后一行不能当作成功。录制期间空区入口也受只读保护。放大视图中旋转时首个 Esc 只取消手势，用完整外壳验证按键传播。

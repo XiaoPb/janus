@@ -104,3 +104,42 @@ Implementation `cb63a3a` completes the P0/P1 code scope: bounded exact table cop
 - Debug protocol 139 passed, service 426 passed (3 ignored), dashboard final 206 passed (6 ignored), Plot 204 passed (1 ignored); final replay 7/7. Full optimized UI `1246 passed; 0 failed; 20 ignored` from `target/dashboard-p1-check/post070-0256/ui-full-release-review-final.log`. Scoped formatting and diff checks pass. Existing global UI token checker has 22 historical hits, no new hits. The normal default-feature Release build and Lua Worker succeeded; `janus-ui.exe` 100724736 bytes, SHA256 `F3960F0895A662CD24F27C399DD75DED86146FAA13D393F74C4AF12F0C574608`. A separate explicit hidden native test fixture passed Plot/dashboard snapshot detach, search, restore and stale callback fencing; it is not the ordinary Release acceptance.
 - Ordinary Windows Release, unmodified backend setting, isolated local profile, external localhost simulators 41520 (JustFloat 25 Hz x8) and 41521 (GH µProtocol F1/F2). Actual FFT peaks 1.5625 / 3.125 / 4.6875 / 6.25 Hz at 1.25 / 2.5 / 3.75 / 5 V. Display bounds 0, 42, 100; unclipped table/curves -25, 42, 125. Actual record-sequence axis, pause, terminal jump to existing 41520 (TX 0 B), and distinct group exports observed. Three native table exports each match 128 newest-first exact rows and source/group/ordinal oracle. Independent replay layout loaded a 512-row wide CSV with `TimeMs`, completed at 4x, exported rows 512..385 with exact values, and did not expose a raw terminal. Seek to row 200 restarted the recording generation; original live board restored independently. Source file SHA256 unchanged (`4F20F6A25163794FF192A7D3040A564219272A4546566302A81EF0175B5752FD`). Native 1/2/3/4-column presets and single undo verified. Test instance and external simulator stopped. Oracle files and logs in `target/dashboard-p1-check/post070-0256/visual-fixtures/`. Windows screenshots were visually inspected during the interaction, not saved as new PNGs; the six-material/high-contrast/narrow-window geometry regression is not a compositor screenshot acceptance.
 - Optimized Workspace, Mixed and Expanded smoke tests all passed with 800 frames / 25600 fields per lane, zero errors, all respective fixture cards visibly checked. P95 Workspace 19.529/19.486 ms, Mixed 21.795/21.632 ms, Expanded 23.292/23.221 ms (GPUI harness, not GPU FPS). Prior 30-minute Workspace fixture failed because the last card was outside the visible test viewport; the fixture is fixed to preserve workload/card heights and assert all required cards visible before/after the run. That earlier run is not accepted. Same-code A/B/C 30-minute runs and resource thresholds remain pending; no push or release.
+
+## 2026-12-31 独立复审与同提交性能对照
+
+### 原计划 §11.1 的 30 分钟对照
+
+基线 `f4c8468`。Windows 同机、同一优化测试程序配置、显式本机 TCP、两路各 100 Hz × 32 字段。A、B、C 均为 1920×1600，扩展组为 1920×3000。每组每路 180000 帧、5760000 字段，记录与字段计数一致，解析错误和附着后游标丢失均为 0。每路历史淘汰 179744 条。延迟为计划发送到覆盖该序号的 GPUI 测试绘制返回，含调度和发送抖动，不能据此推算原生帧率。CPU 为进程 CPU 时间与采样墙钟时间之比，包含夹具开销。内存增量为 25–30 分钟与 5–10 分钟中位数之差。
+
+| 实际工作负载 | P95 双路 ms | P99 双路 ms | 最大 ms | 核数 | 私有增量 MiB | 工作集增量 MiB |
+|---|---|---|---:|---:|---:|---:|
+| A 无板 | 16.143 / 16.108 | 16.839 / 16.822 | 81.178 | 0.0286 | +0.070 | +3.928 |
+| B 原协议双板 | 16.943 / 16.923 | 17.735 / 17.716 | 22.417 | 0.0735 | −0.049 | +3.770 |
+| C Workspace 12 卡 | 19.615 / 19.580 | 21.534 / 21.494 | 37.102 | 0.2207 | −0.012 | +3.670 |
+| Expanded 18 卡 | 23.909 / 23.843 | 28.478 / 28.436 | 465.794 | 0.4788 | −0.020 | +3.656 |
+
+- C 使用 `dual_workspace_soak`，每源按 CH1/2/8/16/24/32 显示最新值、趋势、统计、表格、仪表、趋势。C/B 的 P95 为 1.158 / 1.157 倍，C−A 为 +0.1921 核，C−B 为 +0.1472 核。C 的 P95 ≤50 ms、P99 ≤100 ms、相对 B ≤2 倍、额外 CPU ≤0.25 核、私有和工作集增长分别 ≤8/16 MiB，全数满足。共绘制 110261 次，两路各合并 69970 / 69969 帧。私有中位 64.855→64.844 MiB，峰值 65.707 MiB；工作集中位 79.555→83.225 MiB，峰值 83.852 MiB。
+- 原后台脚本把 `-Expanded` 写入 C 日志。该组替换六种基础卡，加入运动、频谱、多线趋势等，再为每路加入地图、三维轨迹和瀑布，使用不同视口和异步计算。测试本身通过，资源比较因较 B 多用 0.4053 核失败，最大延迟尖峰成因未测。按原计划单列，保留超预算事实，尚未测出各组件的独立 CPU 贡献。未放宽门槛。
+- 只补跑缺失的 Workspace，沿用已通过的 A/B。先前未产出结果的 Workspace 及中断 B 均排除。原始目录在 `target/factory-checks/`，后缀依次为 `042323-949`、`052014-992`、`082835-110`、`055015-896`。对照文件为 `target/dashboard-p1-check/review-063/compare-workspace.txt`，原脚本失败留在 `post070-0256/compare-soak-final-verified.txt` 与 `soak-runner-status.txt`。以上长测先于下列修复。
+
+### 修复前后同用例核验
+
+以下日志均在 `target/dashboard-p1-check/review-063/`。修复前 `red-protocol.log` 三项失败、`red-recording.log` 一项失败、`red-ui.log` 四项失败。所列用例现均通过。
+
+| 本地提交 | 复现与原因 | 复核 |
+|---|---|---|
+| `b22226b` | UI 依赖启用 serde_json 任意精度，1.25 和 275e-2 两帧被当作对象。正负 2⁵³ 之间的 1 在普通求和中丢失。 | 使用真实对象键和内部数字标记不同的访问路径，保留重复键拒绝。检查转义同名键、有限小数和试解均值 2。归一后补偿求和，三种排列均得 1/3。 |
+| `58df852` | 异步快照在界面另取时钟，实测 X 为 −2.4205 / 37.5795 ms。两行文件允许定位第 3 行。 | 从本代 Feed 锚定原点，打开和定位分别为 0/40 ms 与 40 ms。预读目标后暂存至播放，校验末行、越界、重复定位和等待间隔。长 CSV 的防公式前缀按文件中的实际字段名匹配，旧格式歧义见双语帮助。 |
+| `44bbcc1` | 回放空分区可误入编辑，旋转放大轨迹时一次 Esc 同时退出放大。 | 入口和回调均保护回放，停止后仍可编辑。完整外壳验证首次 Esc 取消旋转、第二次退出放大。 |
+
+协议库默认与任意精度分别 142/142。服务首次受沙箱 Windows 错误 5 影响，授权本机重跑 429 通过、3 忽略。Debug UI 四项复现转绿，含仪表盘、绘图工作区与帮助目录的定向集 232 通过、6 忽略。格式和差异检查通过。UI 令牌脚本仍返回失败，按路径及表达式对照此前 22 条命中无新增。对上一轮普通实窗保存的四份表格再次独立核值，各 128 条，实时、两个 GH 组和回放均符合各自顺序和原始值，输入文件哈希未变。
+
+### Windows 普通 Release 实窗
+
+本地代码 `44bbcc1`，优化全特性 UI 库 1248 通过、0 失败、20 忽略。普通 Windows Release 的 SHA-256 为 `654E0681A9E7D48B81BA331DC7CA3607A2D4867FF176A31321352552F924ED4C`，Lua Worker 为 `04D16D00F1C03AB9146F958DE630897361029006AAB2001748AFD6C45EE7A7ED`。实窗 PID 77928，使用独立本地偏好和原布局副本，通过实际文件选择器打开 512 行外部软件宽表，TimeMs 毫秒、跳过 0 行、1×。没有连接真实设备。窗口已正常退出，退出码 0。
+
+- 29 份原始 JPEG 及 `sha256.txt` 在 `target/dashboard-p1-check/review-063/screenshots/`。00 是加载配置，01–06 按顺序为纯色、Mica、Acrylic、Mica Alt、玻璃、透明，分别保留设置和仪表盘画面。01–03 有浅色中文，03 还有浅深英文，04 为深色英文，05 为深色中英，06 为深浅英文。透明组在独立空白背景上取证。截图只记录本机当前选择与可见合成效果，不证明所有驱动均采用同一原生提供程序。
+- `01-solid-zh-2560.jpeg` 为 2560×1440 播放中，四路峰值依次为 1.5625、3.125、4.6875、6.25 Hz，幅值依次为 1.25、2.5、3.75、5 V。限幅读数为 0、42、100，表格同帧保留 −25、42、125。切换到设置再返回后回放持续推进，末帧序号 512。
+- 07 是高对比深色中英与开关。08 使用 Windows 窗口大小菜单缩至最小值，含边框实抓 883×721、883×561。长英文标题省略，播放和定位工具仍可见，语言切换后用户命名未变。布局前后 SHA-256 均为 `25521BE30CC0CEF8B239E2E018664F9469B57806D27841E59B9C8A9ACEB96457`。
+- 09 验证定位 512 后暂停于 511，旧显示已清空。播放后仅末行，频谱等待样本。定位 513 实际显示 Replay failed，停止后恢复未绑定和编辑入口。源文件仍为 `4F20F6A25163794FF192A7D3040A564219272A4546566302A81EF0175B5752FD`。
+- 上述为抽样组合。没有改变系统 DPI、遍历每种材质和主题的笛卡尔积或采集 GPU 呈现计时。未新增 macOS、Linux 实窗或硬件验收。原计划的 Kit 事件对拍、全尺寸字体矩阵、整机掉电和各池分项开销没有据此补记通过。现行布局仍自动压紧，v1 空板仍拒绝，表格上限为 128 行。
