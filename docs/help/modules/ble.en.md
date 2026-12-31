@@ -22,6 +22,21 @@
 
 Example with test firmware: Service A provides a writable command characteristic and a notifying response characteristic; Service B provides a notifying sample characteristic. Choose the command characteristic as TX, and use both notifications as session RX while identifying each source. Then bind the parser to the actual route required by the protocol. If a protocol frame spans notifications, let the parser assemble it within that source instead of treating each notification as a whole message.
 
+## Standard GATT (read-only)
+
+For peripherals such as heart-rate straps, pulse oximeters and environmental sensors, select **Standard GATT (read-only)** in the connection setup and discover the available standard GATT channels. Select supported notification and/or read characteristics. After connecting, use the explicit read action for selected readable characteristics. A write characteristic is unnecessary; Janus does not automatically read or write values.
+
+| Standard service | Decoded examples |
+| --- | --- |
+| Battery / Heart Rate | Battery level, heart rate and RR intervals |
+| Device Information / Health Thermometer | Device information and temperature |
+| Pulse Oximeter / Blood Pressure | SpO2, pulse rate, blood pressure, status and time |
+| Environmental Sensing | Standardized temperature, humidity and pressure |
+| Weight Scale / Running Speed and Cadence / Cycling Speed and Cadence | Weight, cadence, speed and wheel data |
+| Current Time / Glucose | Current time and actually received glucose measurement/context/feature values |
+
+Each exact service and characteristic UUID pair is decoded separately; no cross-characteristic stitching occurs. Plots and dashboards select fields grouped by characteristic. Explicit CSV recording retains namespaced fields and text. Malformed values are reported rather than fabricated. Unknown and vendor-specific protocols remain available in the original raw BLE mode. Read-only mode exposes no writes, command sequences, Lua writes or OTA. It does not actively retrieve glucose history or present independent characteristics as a single synchronized frame.
+
 ## Things to know
 
 - **No scan results:** Check that the adapter is enabled, the OS permits scanning, and the device is advertising. Scan filtering or a device already used by another client can also explain a missing entry.

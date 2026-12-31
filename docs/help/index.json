@@ -168,6 +168,13 @@
               }
             },
             {
+              "id": "standard-gatt-read-only",
+              "headings": {
+                "zh-CN": "标准 GATT（只读）",
+                "en": "Standard GATT (read-only)"
+              }
+            },
+            {
               "id": "limits",
               "headings": {
                 "zh-CN": "注意事项",
@@ -599,6 +606,13 @@
               "headings": {
                 "zh-CN": "注意事项",
                 "en": "Things to know"
+              }
+            },
+            {
+              "id": "csv-column-compatibility",
+              "headings": {
+                "zh-CN": "CSV 列数兼容",
+                "en": "CSV column compatibility"
               }
             },
             {
