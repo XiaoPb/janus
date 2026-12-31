@@ -640,6 +640,68 @@ tests:
     }
 
     #[test]
+    fn unknown_factory_recovery_blocks_csv_after_history_eviction() {
+        let mut app = AppService::new();
+        let (binding, mut peer) = connect(&mut app);
+        let owner = app.start_factory_mcu(binding, PLAN).unwrap();
+        app.pump();
+        let mut enter = [0; 6];
+        peer.read_exact(&mut enter).unwrap();
+        assert_eq!(enter, [170, 17, 16, 1, 7, 196]);
+        // No response: physical mode is unknown. Keep the transport open.
+        wait(&mut app, &owner);
+        assert_eq!(
+            app.factory_run(&owner).unwrap().recovery(),
+            Recovery::Unknown
+        );
+        assert!(app.factory_jobs.owns(owner.session));
+        assert!(
+            app.checked_stream(binding)
+                .unwrap()
+                .history
+                .transactions
+                .factory_reserved
+        );
+        let (other, _other_peer) = connect(&mut app);
+        // Evict the unknown report using the normal history retention path.
+        for _ in 0..32 {
+            let next = app.start_factory_mcu(other, PLAN).unwrap();
+            assert!(app.cancel_factory(&next));
+            app.pump();
+        }
+        assert_eq!(app.factory_history().len(), 32);
+        assert!(app.factory_history_report(owner.run_id).is_none());
+        assert!(!app.factory_jobs.owns(owner.session));
+        assert!(
+            app.checked_stream(binding)
+                .unwrap()
+                .history
+                .transactions
+                .factory_reserved
+        );
+        assert!(app.send(binding.device_id, b"outside").is_err());
+        assert!(app.bind_protocol(binding, "gh-rpc", 1, None).is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "janus-factory-reserved-{}-{}",
+            std::process::id(),
+            janus_core::time::unix_now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let attempt = app.start_protocol_csv(binding, &dir, &[0]);
+        if attempt.is_ok() {
+            app.stop_protocol_csv(binding).unwrap();
+        }
+        app.start_protocol_csv(other, &dir, &[0]).unwrap();
+        app.stop_protocol_csv(other).unwrap();
+        app.disconnect(binding.device_id).unwrap();
+        app.disconnect(other.device_id).unwrap();
+        assert!(
+            attempt.is_err(),
+            "evicting a report must not release a live reservation"
+        );
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
     fn simultaneous_sessions_exclude_external_writes_and_stale_owners() {
         let mut app = AppService::new();
         let (a, mut left) = connect(&mut app);

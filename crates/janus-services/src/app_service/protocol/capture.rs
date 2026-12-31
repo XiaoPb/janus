@@ -69,7 +69,14 @@ impl AppService {
     ) -> Result<(), Error> {
         if let Some(key) = self.session_key(binding.device_id) {
             self.reject_lua_typed(key)?;
-            if self.factory_jobs.owns(key) {
+            // The live transaction reservation outlives the bounded report history.
+            // Unknown recovery must remain quarantined even after report eviction.
+            if self.factory_jobs.owns(key)
+                || self
+                    .protocol_history(binding)?
+                    .transactions
+                    .factory_reserved
+            {
                 return Err(Error::Operation("factory session reserved".into()));
             }
             if self.rtt_reset_admitted_for(key) {
