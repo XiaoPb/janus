@@ -32,7 +32,7 @@ cargo run -p janus-ui --locked
 
 打开串口、BLE、TCP、RTT 或 MQTT 页面建立连接。只想看波形时，在绘图页打开数据源并选择本地 CSV 文件，不会连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
 
-[查看发布页](https://github.com/XiaoPb/janus/releases) · [v0.7.2 变更说明](docs/releases/v0.7.2.md) · [构建与打包说明](scripts/packaging/README.md)
+[查看发布页](https://github.com/XiaoPb/janus/releases) · [v0.7.3 变更说明](docs/releases/v0.7.3.md) · [构建与打包说明](scripts/packaging/README.md)
 
 Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 24.04 x64：tar.gz / DEB / AppImage（从 v0.2.0 起）。
 
@@ -45,7 +45,7 @@ Windows Setup 和 MSI 首次安装时可以选择安装目录，后续同类型�
 | 模块 | 核心功能 | 支持范围 |
 | --- | --- | --- |
 | [串口 UART / VT100](docs/screens/uart/README.md) | 文本与 HEX 收发、日志检索、交互式终端 | 波特率自定义、XON/XOFF、RTS/CTS、DTR/RTS、Break 及线路状态 |
-| [BLE](docs/help/modules/ble.md) | 设备扫描、GATT 服务与特征值发现、数据收发 | 指定写入特征值、多特征值通知、按来源筛选 |
+| [BLE](docs/help/modules/ble.md) | 设备扫描、GATT 服务与特征值发现、数据收发 | 指定写入特征值、多特征值通知、按来源筛选；标准 GATT 12 服务/34 特征只读解析、仪表盘 |
 | [TCP](docs/help/modules/tcp.md) | 客户端连接、服务端监听、多客户端管理 | 每个会话独立收发与记录 |
 | [UDP](docs/help/modules/tcp.md) | 单播固定对端、多源监听 | IPv4 / IPv6、报文边界、来源地址、空报文；监听发送需显式配置固定目的端 |
 | [RFC 2217](docs/help/modules/rfc2217.md) | 远程串口客户端、串口转发服务端 | 远程串口参数、流控协商、线路状态 |

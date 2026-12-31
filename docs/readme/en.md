@@ -32,7 +32,7 @@ cargo run -p janus-ui --locked
 
 Open the UART, BLE, TCP, RTT, or MQTT page to connect. To view waveforms without a device, open the data source page in the Plot workspace, then open a local CSV file. The native picker defaults to CSV and offers TXT and All files filters.
 
-[Releases](https://github.com/XiaoPb/janus/releases) · [v0.7.2 highlights](../releases/v0.7.2.md) · [Build and packaging guide](../../scripts/packaging/README.md)
+[Releases](https://github.com/XiaoPb/janus/releases) · [v0.7.3 highlights](../releases/v0.7.3.md) · [Build and packaging guide](../../scripts/packaging/README.md)
 
 Windows x64: ZIP / EXE / MSI. macOS Apple Silicon: ZIP / PKG / DMG. Ubuntu 24.04 x64: tar.gz / DEB / AppImage (starting with v0.2.0).
 
@@ -45,7 +45,7 @@ Windows Setup and MSI let you choose an installation folder on first install; up
 | Module | Core capabilities | Supported scope |
 | --- | --- | --- |
 | [Serial UART / VT100](../screens/uart/README.md) | Text and HEX I/O, traffic search, interactive terminal | Custom baud rates, XON/XOFF, RTS/CTS, DTR/RTS, Break and line status |
-| [BLE](../help/modules/ble.en.md) | Device scanning, GATT service and characteristic discovery, data exchange | Selected write characteristic, multiple notify characteristics, source filtering |
+| [BLE](../help/modules/ble.en.md) | Device scanning, GATT service and characteristic discovery, data exchange | Selected write characteristic, multiple notify characteristics, source filtering; 12 standard GATT services / 34 characteristics and read-only dashboard |
 | [TCP](../help/modules/tcp.en.md) | Client connections, server listening, multiple peers | Independent traffic and recording per session |
 | [UDP](../help/modules/tcp.en.md) | Fixed-peer unicast, multi-source listener | IPv4 / IPv6, datagram boundaries, source addresses, empty datagrams; listener TX requires an explicit fixed destination |
 | [RFC 2217](../help/modules/rfc2217.en.md) | Remote serial client and serial forwarding server | Remote serial parameters, flow-control negotiation and line status |
