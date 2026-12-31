@@ -676,39 +676,42 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .tab_stop(!locked && selected)
             .cursor_pointer()
             .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
-            .when_some(id.filter(|_| !locked), |label, id| {
-                label
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |app, e: &gpui_kit::MouseDownEvent, _, _| {
-                            if route == Route::Plot {
-                                app.begin_plot_tab_drag(id as usize, e.position);
-                            } else {
-                                app.begin_session_tab_drag(route, id, e.position);
-                            }
-                        }),
-                    )
-                    .on_mouse_up(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |app, e: &gpui_kit::MouseUpEvent, window, cx| {
-                            if route == Route::Plot {
-                                app.drop_plot_tab(id as usize, e.position, false, window, cx);
-                            } else {
-                                app.drop_session_tab(route, id, e.position, false, window, cx);
-                            }
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |app, e: &gpui_kit::MouseUpEvent, window, cx| {
-                            if route == Route::Plot {
-                                app.drop_plot_tab(id as usize, e.position, true, window, cx);
-                            } else {
-                                app.drop_session_tab(route, id, e.position, true, window, cx);
-                            }
-                        }),
-                    )
-            })
+            .when_some(
+                id.filter(|_| !locked && route != Route::Dashboard),
+                |label, id| {
+                    label
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |app, e: &gpui_kit::MouseDownEvent, _, _| {
+                                if route == Route::Plot {
+                                    app.begin_plot_tab_drag(id as usize, e.position);
+                                } else {
+                                    app.begin_session_tab_drag(route, id, e.position);
+                                }
+                            }),
+                        )
+                        .on_mouse_up(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |app, e: &gpui_kit::MouseUpEvent, window, cx| {
+                                if route == Route::Plot {
+                                    app.drop_plot_tab(id as usize, e.position, false, window, cx);
+                                } else {
+                                    app.drop_session_tab(route, id, e.position, false, window, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |app, e: &gpui_kit::MouseUpEvent, window, cx| {
+                                if route == Route::Plot {
+                                    app.drop_plot_tab(id as usize, e.position, true, window, cx);
+                                } else {
+                                    app.drop_session_tab(route, id, e.position, true, window, cx);
+                                }
+                            }),
+                        )
+                },
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus_tab(id, window, cx);
                 cx.notify()
@@ -761,7 +764,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         .hover(move |s| s.bg(t.shell_item_hover()).text_color(rgb(t.ink)))
                         .focus_visible(move |s| s.opacity(1.).border_color(rgb(t.focus_ring())))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_tab(id);
+                            this.request_tab_close(id, window, cx);
                             this.input.tab.focus(window, cx);
                             cx.notify()
                         }))

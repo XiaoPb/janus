@@ -15,13 +15,6 @@ const MAX_ROW_H: f32 = control::FORM * 2.;
 // two signs (e.g. -1.23456e-12). Wider values keep the exact tooltip/copy.
 const VALUE_EM: f32 = 9. * 0.62 + 0.32 + 2. * 0.42;
 
-fn display_label(line: &Line, label: Option<&str>) -> String {
-    label
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| line.field.label())
-}
-
 fn numeric_cell<'a>(sample: Option<&SampleRow<'a>>, i: usize) -> Option<Value<'a>> {
     let value = sample?.values.get(i).copied().flatten()?;
     match value {
@@ -56,7 +49,10 @@ struct Geometry {
 
 impl Geometry {
     fn width(&self) -> f32 {
-        self.label + self.value + self.unit + self.gap * if self.unit > 0. { 2. } else { 1. }
+        self.label
+            + self.value
+            + self.unit
+            + self.gap * (u8::from(self.label > 0.) + u8::from(self.unit > 0.)) as f32
     }
 }
 
@@ -64,8 +60,13 @@ fn geometry(width: f32, height: f32, labels: &[String], units: &[&str]) -> Geome
     let width = width.max(0.);
     let count = labels.len().clamp(1, ROW_LIMIT);
     let has_unit = units.iter().any(|u| !u.is_empty());
-    let gaps = if has_unit { 2. } else { 1. };
-    let gap = (if width < 240. { space::XS } else { space::SM }).min(width / gaps);
+    let has_label = labels.iter().any(|l| !l.is_empty());
+    let gaps = (u8::from(has_unit) + u8::from(has_label)) as f32;
+    let gap = if gaps > 0. {
+        (if width < 240. { space::XS } else { space::SM }).min(width / gaps)
+    } else {
+        0.
+    };
     let available = (width - gaps * gap).max(0.);
     let label_em = labels.iter().map(|s| caption_em(s)).fold(0., f32::max);
     let unit_em = units.iter().map(|s| caption_em(s)).fold(0., f32::max);
@@ -79,7 +80,7 @@ fn geometry(width: f32, height: f32, labels: &[String], units: &[&str]) -> Geome
         .clamp(FONT_SIZE_LG, FONT_SIZE_3XL);
     let row_h = (font * 1.35).ceil().clamp(MIN_ROW_H, max_row_h);
     let desired = |em: f32| (em * font).ceil() + space::XS;
-    let label = desired(label_em);
+    let label = if has_label { desired(label_em) } else { 0. };
     let unit = if has_unit { desired(unit_em) } else { 0. };
     // Reserve a readable share for each column under pressure. Spare space
     // goes around the whole group, never between a label and its reading.
@@ -110,7 +111,7 @@ pub(super) fn render(
     sample: Option<&SampleRow<'_>>,
     filtered: Option<&[(Option<Value<'_>>, Option<String>)]>,
     widget: &Widget,
-    labels: &[String],
+    _labels: &[String],
     t: Tokens,
     en: bool,
     width: f32,
@@ -124,12 +125,61 @@ pub(super) fn render(
     if count == 0 {
         return empty(t, en);
     }
+    if count == 1 {
+        // The same large readout is used for a single bound field regardless
+        // of whether a filter is enabled. Reserve the warning slot even
+        // when the newest reading is accepted, so the value never jumps.
+        let slot = marker_slot(width, filtered.is_some());
+        let value =
+            filtered.map_or_else(|| numeric_cell(sample, 0), |v| v.first().and_then(|v| v.0));
+        let readout = single(
+            value,
+            widget.display_limits.as_ref(),
+            &widget.number_label(0),
+            &widget.series[0].unit,
+            t,
+            en,
+            (width - slot).max(0.),
+            height,
+        );
+        if let Some(values) = filtered {
+            let mut marker = row()
+                .w(px(slot))
+                .h_full()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .id(format!("number-row-age-{}-0", widget.id));
+            if let Some(status) = values.first().and_then(|v| v.1.clone()) {
+                marker = marker
+                    .child(
+                        div()
+                            .size(px(slot.min(space::SM)))
+                            .rounded(ui::design::corner::FULL)
+                            .bg(rgb(t.warn)),
+                    )
+                    .tooltip(move |win, cx| Tooltip::new(status.clone()).build(win, cx));
+            }
+            return row()
+                .size_full()
+                .items_center()
+                .child(
+                    div()
+                        .w(px((width - slot).max(0.)))
+                        .h_full()
+                        .flex_none()
+                        .child(readout),
+                )
+                .child(marker);
+        }
+        return readout;
+    }
     let captions = widget
         .series
         .iter()
         .take(count)
         .enumerate()
-        .map(|(i, line)| display_label(line, labels.get(i).map(String::as_str)))
+        .map(|(i, _)| widget.number_label(i))
         .collect::<Vec<_>>();
     let units = widget
         .series
@@ -165,18 +215,20 @@ pub(super) fn render(
             .line_height(px(g.row_h))
             .flex_none()
             .gap(px(g.gap))
-            .child(
-                div()
-                    .id(format!("number-row-label-{}-{i}", widget.id))
-                    .w(px(g.label))
-                    .text_size(px(g.font))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(t.ink))
-                    .flex_none()
-                    .truncate()
-                    .child(caption)
-                    .tooltip(move |win, cx| Tooltip::new(full_label.clone()).build(win, cx)),
-            )
+            .when(g.label > 0., |d| {
+                d.child(
+                    div()
+                        .id(format!("number-row-label-{}-{i}", widget.id))
+                        .w(px(g.label))
+                        .text_size(px(g.font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.ink))
+                        .flex_none()
+                        .truncate()
+                        .child(caption)
+                        .tooltip(move |win, cx| Tooltip::new(full_label.clone()).build(win, cx)),
+                )
+            })
             .child(
                 div()
                     .w(px(g.value))
@@ -250,6 +302,17 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_labels_and_units_consume_no_column_width() {
+        for width in [0., 80., 160., 240., 600.] {
+            let g = geometry(width, 140., &[String::new(), String::new()], &["", ""]);
+            assert_eq!(g.label, 0.);
+            assert_eq!(g.unit, 0.);
+            assert_eq!(g.gap, 0.);
+            assert!(g.width() <= width);
+        }
+    }
 
     #[test]
     fn filtered_marker_uses_only_a_fixed_horizontal_slot() {
@@ -382,19 +445,177 @@ mod tests {
         assert_eq!(g.row_h, MIN_ROW_H);
         assert!(g.width() <= 160.01);
     }
+}
 
-    #[test]
-    fn custom_label_does_not_replace_field_identity() {
-        let line = Line {
-            slot: 1,
-            group: Channel::Generic,
-            field: fields::Source::Signal("CH1".into()),
-            axis: None,
-            unit: "mA".into(),
-        };
-        assert_eq!(display_label(&line, None), "CH1");
-        assert_eq!(display_label(&line, Some("  ")), "CH1");
-        assert_eq!(display_label(&line, Some("Current")), "Current");
-        assert_eq!(line.field.label(), "CH1");
+// Numeric readouts keep a stable unit anchor as values gain/lose digits.
+// Reserve enough width for six significant digits in scientific notation.
+fn inline_geometry(width: f32, height: f32, unit: &str) -> (f32, f32, f32, f32) {
+    let gap = space::XS.min(width.max(0.));
+    let unit_em = unit
+        .chars()
+        .map(|c| if c.is_ascii() { 0.65 } else { 1.0 })
+        .sum::<f32>();
+    let room = (width - gap).max(0.);
+    let font = (room / (7.5 + unit_em.min(6.) * 0.75))
+        .min(height)
+        .clamp(18., 36.);
+    let unit_font = font * 0.75;
+    let unit_width = if unit.is_empty() {
+        0.
+    } else {
+        (unit_em * unit_font + space::XS).min(room * 0.35)
+    };
+    let value_width = (font * 7.5).min((room - unit_width).max(0.));
+    (font, value_width, unit_width, gap)
+}
+
+pub(super) fn single(
+    v: Option<Value<'_>>,
+    limits: Option<&DisplayLimits>,
+    label: &str,
+    unit: &str,
+    t: Tokens,
+    en: bool,
+    width: f32,
+    height: f32,
+) -> Div {
+    let compiled = limits.and_then(DisplayLimits::compile);
+    let text = matches!(v, Some(Value::Text(_) | Value::Words(..)));
+    let len = format::visible_limited(v, compiled.as_ref())
+        .0
+        .chars()
+        .count()
+        .max(1) as f32;
+    let size = if text {
+        ((width - space::SM).max(0.) / (len * 0.57)).clamp(18., 22.)
+    } else {
+        // Keep a stable type scale as the numeric string changes length.
+        ((width - space::SM).max(0.) / VALUE_EM).clamp(18., 36.)
+    };
+    let status = match v {
+        None => word(en, "当前缺测", "Current missing"),
+        Some(Value::Number(n)) if !n.is_finite() => word(en, "非有限值", "Non-finite"),
+        _ => "",
+    };
+    let size = size.min(if !status.is_empty() {
+        (height - 24.).clamp(18., 36.)
+    } else {
+        height.clamp(18., 36.)
+    });
+    let status_row = |d: Div| {
+        d.when(!status.is_empty(), |d| {
+            d.child(
+                row()
+                    .w_full()
+                    .justify_center()
+                    .child(hint(status, t).truncate()),
+            )
+        })
+    };
+    let body = stack().size_full().justify_center().gap(px(space::XS));
+    if label.is_empty() && unit.is_empty() {
+        return status_row(
+            body.child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .child(format::value_with_limits(
+                        v,
+                        compiled.as_ref(),
+                        "latest-value",
+                        t,
+                        en,
+                        size,
+                    )),
+            ),
+        );
+    }
+    let label_width = if label.is_empty() {
+        0.
+    } else {
+        (caption_em(label) * 36. + space::XS).min(width * 0.35)
+    };
+    let (font, value_width, unit_width, gap) = inline_geometry(
+        (width - label_width - if label_width > 0. { space::XS } else { 0. }).max(0.),
+        if status.is_empty() {
+            height
+        } else {
+            (height - 24.).max(0.)
+        },
+        unit,
+    );
+    let font = if matches!(v, Some(Value::Text(_) | Value::Words(..))) {
+        font.min(22.)
+    } else {
+        font
+    };
+    let unit_label = unit.to_owned();
+    let exact_unit = unit_label.clone();
+    let label_text = label.to_owned();
+    let exact_label = label_text.clone();
+    status_row(
+        body.child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap(px(gap))
+                .when(label_width > 0., |d| {
+                    d.child(
+                        div()
+                            .w(px(label_width))
+                            .flex_none()
+                            .truncate()
+                            .text_size(px(font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.ink))
+                            .id("latest-caption")
+                            .child(label_text)
+                            .tooltip(move |win, cx| {
+                                Tooltip::new(exact_label.clone()).build(win, cx)
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .w(px(value_width))
+                        .flex_none()
+                        .min_w_0()
+                        .text_right()
+                        .child(format::value_with_limits(
+                            v,
+                            compiled.as_ref(),
+                            "latest-value",
+                            t,
+                            en,
+                            font,
+                        )),
+                )
+                .when(!unit.is_empty(), |d| {
+                    d.child(
+                        hint(unit_label, t)
+                            .id("latest-unit")
+                            .w(px(unit_width))
+                            .flex_none()
+                            .text_size(px(font * 0.75))
+                            .truncate()
+                            .tooltip(move |win, cx| {
+                                Tooltip::new(exact_unit.clone()).build(win, cx)
+                            }),
+                    )
+                }),
+        ),
+    )
+}
+
+#[test]
+fn inline_unit_geometry_is_bounded_and_does_not_depend_on_value_digits() {
+    for width in [80., 120., 240., 600.] {
+        for unit in ["°C", "m/s²", "very long display unit"] {
+            let (size, value, unit, gap) = inline_geometry(width, 120., unit);
+            assert!((18. ..=36.).contains(&size));
+            assert!(value + unit + gap <= width + 0.01);
+            assert!(value > unit);
+        }
     }
 }

@@ -126,6 +126,11 @@ pub struct Widget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_limits: Option<DisplayLimits>,
     pub transparent: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "super::appearance::CardAppearance::is_default"
+    )]
+    pub appearance: super::appearance::CardAppearance,
     pub panel: Option<Panel>,
     pub indicator: Option<Indicator>,
     // The single-lamp mode's inactive selection is independent of panel
@@ -136,10 +141,19 @@ pub struct Widget {
     pub spectrum: Option<super::widgets::SpectrumSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub number_labels: Vec<String>,
+    // Legacy row captions fell back to field names when missing/empty. Once a
+    // user edits labels, an explicitly empty caption means no visible label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub number_labels_explicit: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub motion_rate_hz: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation3_mode: Option<Orientation3Mode>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::orientation_model::Model::is_default"
+    )]
+    pub orientation_model: super::orientation_model::Model,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_gauge: Option<super::widgets::FixedGaugeSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,12 +186,24 @@ pub struct Panel {
     pub task: bool,
 }
 impl Widget {
+    // A freshly created orientation card starts with the built-in watch.
+    // The serialized default deliberately stays Cube so old boards missing
+    // the model field (and explicitly selected cubes) retain their design.
+    fn new_orientation_model(kind: Kind) -> super::orientation_model::Model {
+        use super::orientation_model::Model;
+        if matches!(kind, Kind::Orientation3 | Kind::Motion6) {
+            Model::Watch
+        } else {
+            Model::Cube
+        }
+    }
     pub fn uses(&self, slot: Id) -> bool {
         self.terminal_slot == Some(slot)
             || self.panel.is_some_and(|p| p.slot == slot)
             || self.series.iter().any(|l| l.slot == slot)
     }
     pub fn reset_kind(&mut self, kind: Kind) {
+        let was_orientation = matches!(self.kind, Kind::Orientation3 | Kind::Motion6);
         self.kind = kind;
         self.invalid.rows.clear();
         if !DisplayLimits::supported(self) {
@@ -190,8 +216,12 @@ impl Widget {
         self.lamp_memory = None;
         self.spectrum = matches!(kind, Kind::Spectrum | Kind::Waterfall).then(Default::default);
         self.number_labels.clear();
+        self.number_labels_explicit = false;
         self.motion_rate_hz.clear();
         self.orientation3_mode = None;
+        if !was_orientation || !matches!(kind, Kind::Orientation3 | Kind::Motion6) {
+            self.orientation_model = Self::new_orientation_model(kind);
+        }
         self.fixed_gauge = (kind == Kind::FixedGauge).then(Default::default);
         self.led_panel = (kind == Kind::LedPanel).then(Default::default);
         self.histogram = (kind == Kind::Histogram).then(Default::default);
@@ -202,6 +232,34 @@ impl Widget {
         if kind != Kind::Terminal {
             self.terminal_slot = None;
         }
+    }
+    pub fn number_label(&self, index: usize) -> String {
+        if let Some(label) = self.number_labels.get(index)
+            && (!label.trim().is_empty() || self.number_labels_explicit)
+        {
+            return label.clone();
+        }
+        if !self.number_labels_explicit && self.kind == Kind::NumberRows {
+            return self
+                .series
+                .get(index)
+                .map(|line| line.field.label())
+                .unwrap_or_default();
+        }
+        String::new()
+    }
+    pub fn set_number_label(&mut self, index: usize, label: String) {
+        if index >= self.series.len() {
+            return;
+        }
+        if !self.number_labels_explicit {
+            self.number_labels = (0..self.series.len())
+                .map(|i| self.number_label(i))
+                .collect();
+            self.number_labels_explicit = true;
+        }
+        self.number_labels.resize(self.series.len(), String::new());
+        self.number_labels[index] = label;
     }
     pub fn push_line(&mut self, line: Line) {
         self.series.push(line);
@@ -495,6 +553,16 @@ impl Board {
         {
             return false;
         }
+        let (mesh_bytes, mesh_faces) = self
+            .widgets
+            .iter()
+            .map(|w| w.orientation_model.custom_budget())
+            .fold((0, 0), |(ab, af), (b, f)| (ab + b, af + f));
+        if mesh_bytes > super::orientation_model::BOARD_MESH_BYTES
+            || mesh_faces > super::orientation_model::BOARD_MESH_FACES
+        {
+            return false;
+        }
         let slot = |id| self.slots.iter().any(|s| s.id == id);
         unique(self.slots.iter().map(|s| s.id))
             && unique(self.sections.iter().map(|s| s.id))
@@ -518,6 +586,7 @@ impl Board {
             })
             && self.widgets.iter().all(|w| {
                 safe(&w.title)
+                    && w.appearance.valid()
                     && w.invalid.valid_for(w)
                     && w.display_limits
                         .as_ref()
@@ -548,7 +617,8 @@ impl Board {
                     && w.fixed_gauge
                         .as_ref()
                         .map_or(w.kind != Kind::FixedGauge, |s| {
-                            super::families::family(w.kind) == Kind::Gauge && s.valid()
+                            super::families::family(w.kind) == Kind::Gauge
+                                && s.valid_for(w.kind == Kind::FixedGauge)
                         })
                     && w.led_panel.as_ref().map_or(w.kind != Kind::LedPanel, |s| {
                         super::families::family(w.kind) == Kind::Bits
@@ -570,6 +640,9 @@ impl Board {
                             && super::widgets::motion_rate(&w.motion_rate_hz).is_some()))
                     && (w.orientation3_mode.is_none()
                         || super::families::family(w.kind) == Kind::Orientation3)
+                    && (w.orientation_model.is_default()
+                        || super::families::family(w.kind) == Kind::Orientation3)
+                    && (!w.number_labels_explicit || super::families::numeric(w.kind))
                     && (w.number_labels.is_empty()
                         || (super::families::numeric(w.kind)
                             && w.number_labels.len() <= w.series.len()
@@ -630,6 +703,7 @@ impl Board {
             title: String::new(),
             kind: c.kind,
             transparent: false,
+            appearance: Default::default(),
             rect: Rect {
                 x: 0,
                 y: 0,
@@ -643,8 +717,10 @@ impl Board {
             lamp_memory: None,
             spectrum: matches!(c.kind, Kind::Spectrum | Kind::Waterfall).then(Default::default),
             number_labels: Vec::new(),
+            number_labels_explicit: false,
             motion_rate_hz: String::new(),
             orientation3_mode: None,
+            orientation_model: Widget::new_orientation_model(c.kind),
             fixed_gauge: (c.kind == Kind::FixedGauge).then(Default::default),
             led_panel: (c.kind == Kind::LedPanel).then(Default::default),
             histogram: (c.kind == Kind::Histogram).then(Default::default),
@@ -670,13 +746,16 @@ impl Board {
             invalid: Default::default(),
             display_limits: None,
             transparent: false,
+            appearance: Default::default(),
             panel: None,
             indicator: None,
             lamp_memory: None,
             spectrum: None,
             number_labels: vec![],
+            number_labels_explicit: false,
             motion_rate_hz: String::new(),
             orientation3_mode: None,
+            orientation_model: Default::default(),
             fixed_gauge: None,
             led_panel: None,
             histogram: None,
@@ -992,6 +1071,11 @@ mod tests {
             board.widget(id).unwrap().series.push(line(i));
         }
         board.widget(id).unwrap().number_labels = vec!["电压".into(), "".into(), "电流".into()];
+        assert_eq!(board.get(id).unwrap().number_label(1), "CH2");
+        board.widget(id).unwrap().set_number_label(1, String::new());
+        assert_eq!(board.get(id).unwrap().number_label(1), "");
+        assert_eq!(board.get(id).unwrap().number_label(0), "电压");
+        assert_eq!(board.get(id).unwrap().series[1].field.label(), "CH2");
         assert!(board.valid());
         assert_eq!(
             serde_json::from_slice::<Board>(&serde_json::to_vec(&board).unwrap()).unwrap(),
@@ -1005,6 +1089,7 @@ mod tests {
         assert!(!board.valid());
         let w = board.widget(id).unwrap();
         w.number_labels.clear();
+        w.number_labels_explicit = false;
         w.kind = Kind::Motion6;
         w.series.push(line(5));
         w.series.push(line(6));

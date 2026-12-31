@@ -52,6 +52,7 @@ impl MotionCache {
         width: f32,
         height: f32,
     ) -> Div {
+        let expanded = w.enlarged == Some(widget.id) && !w.editing;
         let units = widget
             .series
             .iter()
@@ -64,17 +65,17 @@ impl MotionCache {
             .collect::<Vec<_>>();
         if !current(feed, card) || keys.len() != 6 {
             self.forget(widget.id);
-            return orientation::render_motion6(&[], &units, t, en, width, height);
+            return orientation::render_motion6(&[], &units, t, en, width, height, expanded);
         }
         let latest = feed.recent_samples(card.group, &keys, 1);
         let values = latest.last().map(|r| r.values.as_slice()).unwrap_or(&[]);
         let Some(rate) = motion_rate(&widget.motion_rate_hz) else {
             self.forget(widget.id);
-            return orientation::render_motion6(values, &units, t, en, width, height);
+            return orientation::render_motion6(values, &units, t, en, width, height, expanded);
         };
         let Some(factors) = factors(&units) else {
             self.forget(widget.id);
-            return orientation::render_motion6(values, &units, t, en, width, height);
+            return orientation::render_motion6(values, &units, t, en, width, height, expanded);
         };
         let mark = feed.watermark();
         let identity = Identity {
@@ -129,7 +130,17 @@ impl MotionCache {
             }
             e.mark = Some(mark);
         }
-        orientation::render_estimated(e.estimate, values, &units, t, en, width, height)
+        orientation::render_estimated(
+            e.estimate,
+            values,
+            &units,
+            &widget.orientation_model,
+            t,
+            en,
+            width,
+            height,
+            expanded,
+        )
     }
 }
 

@@ -10,8 +10,9 @@ pub(super) use motion_cache::{MotionCache, motion_rate};
 mod format;
 pub(crate) use format::compact as compact_number;
 mod gauge;
+mod meter;
+pub(super) use meter::{Style as GaugeStyle, Visual as GaugeVisual};
 mod heatmap;
-mod number;
 mod number_rows;
 pub(super) fn filtered_numbers(
     values: &[(Option<Value<'_>>, Option<String>)],
@@ -138,15 +139,34 @@ pub(super) fn view(
     let p = tail(feed.points(card.group, card.source.key()), limit);
     let latest = p.back().and_then(|p| p.value);
     match card.kind {
-        Kind::Latest => number::render(
+        Kind::Latest => number_rows::single(
             latest,
             widget.display_limits.as_ref(),
+            &widget.number_label(0),
             &line.unit,
             t,
             en,
             width,
             height,
         ),
+        Kind::Gauge | Kind::FixedGauge
+            if widget.fixed_gauge.as_ref().is_some_and(|s| {
+                s.visual
+                    .as_ref()
+                    .is_some_and(|v| v.style != GaugeStyle::LegacyAdaptive)
+            }) =>
+        {
+            meter::render(
+                &p,
+                &line.unit,
+                widget.fixed_gauge.as_ref().unwrap(),
+                card.kind == Kind::FixedGauge,
+                t,
+                en,
+                width,
+                height,
+            )
+        }
         Kind::Gauge => gauge::render(&p, &line.unit, t, en, height, width),
         Kind::Stats => stats::render(&p, &line.unit, t, en, width),
         Kind::Bits => bits::render(latest, widget.indicator, t, en, width),
@@ -220,6 +240,7 @@ pub(super) fn multiview(
     en: bool,
     width: f32,
     height: f32,
+    expanded: bool,
 ) -> Div {
     let keys = widget
         .series
@@ -292,12 +313,16 @@ pub(super) fn multiview(
             values,
             &units,
             widget.orientation3_mode,
+            &widget.orientation_model,
             t,
             en,
             width,
             height,
+            expanded,
         ),
-        Kind::Motion6 => orientation::render_motion6(values, &units, t, en, width, height),
+        Kind::Motion6 => {
+            orientation::render_motion6(values, &units, t, en, width, height, expanded)
+        }
         _ => empty(t, en),
     }
 }

@@ -197,6 +197,7 @@ impl<'a> Query<'a> {
         height: f32,
     ) -> Div {
         let en = language == Language::English;
+        let expanded = self.workspace.enlarged == Some(c.id) && !self.workspace.editing;
         if c.kind == Kind::Motion6 {
             if let Some((feed, card)) = c.series.iter().find_map(|line| self.field(line, c.kind)) {
                 return self.workspace.motion.borrow_mut().view(
@@ -211,7 +212,7 @@ impl<'a> Query<'a> {
                 );
             }
             self.workspace.motion.borrow_mut().forget(c.id);
-            return widgets::multiview(None, c, t, en, width, height);
+            return widgets::multiview(None, c, t, en, width, height, expanded);
         }
         if matches!(
             c.kind,
@@ -232,7 +233,7 @@ impl<'a> Query<'a> {
                 let values = self.workspace.hub.filtered.numbers(c, source, en);
                 return widgets::filtered_numbers(&values, c, t, en, width, height);
             }
-            return widgets::multiview(source, c, t, en, width, height);
+            return widgets::multiview(source, c, t, en, width, height, expanded);
         }
         if c.kind == Kind::Xy {
             if c.series.len() < 2 {
@@ -305,15 +306,18 @@ impl JanusApp {
                 kind: Kind::Latest,
                 series: Vec::new(),
                 transparent: false,
+                appearance: Default::default(),
                 panel: Some(p),
                 indicator: None,
                 lamp_memory: None,
                 spectrum: None,
                 number_labels: Vec::new(),
+                number_labels_explicit: false,
                 invalid: Default::default(),
                 display_limits: None,
                 motion_rate_hz: String::new(),
                 orientation3_mode: None,
+                orientation_model: Default::default(),
                 fixed_gauge: None,
                 led_panel: None,
                 histogram: None,

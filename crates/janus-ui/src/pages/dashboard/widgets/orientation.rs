@@ -3,18 +3,22 @@
 //! owned outside paint. A renderer never integrates by repaint cadence.
 use super::*;
 use gpui_kit::{
-    Bounds, ClipboardItem, PathBuilder, Pixels, Point as GpuiPoint, canvas,
+    Bounds, ClipboardItem, PathBuilder, Pixels, Point as GpuiPoint, RenderImage, canvas,
     component::tooltip::Tooltip, fill, point, rgba, size,
 };
 
 #[path = "orientation_math.rs"]
 pub(super) mod math;
+#[path = "orientation_raster.rs"]
+mod raster;
+use crate::pages::dashboard::orientation_model::Model;
 use math::{Estimate, Quaternion, Vec3};
 
 // Three label/value pairs plus gravity and drift status take eight lines.
 const ROW: f32 = 18.;
 const ESTIMATE_ROWS: usize = 8;
 const MAX_GRAPH: f32 = 256.;
+const MAX_EXPANDED_GRAPH: f32 = 560.;
 const MIN_GRAPH: f32 = 76.;
 // A stable, centered block: live data never controls the slot widths. Leave
 // room for longer labels than the cube itself without stretching out to the
@@ -25,11 +29,27 @@ fn readout_width(width: f32) -> f32 {
 fn status_hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
     hint(text, t).w_full().min_w_0().text_center().truncate()
 }
-fn graph_size(width: f32, height: f32, rows: usize) -> f32 {
+fn graph_size(width: f32, height: f32, rows: usize, expanded: bool) -> f32 {
     width
         .max(0.)
         .min((height - rows as f32 * (ROW + space::XS)).max(MIN_GRAPH))
-        .min(MAX_GRAPH)
+        .min(if expanded {
+            MAX_EXPANDED_GRAPH
+        } else {
+            MAX_GRAPH
+        })
+}
+fn pose_stack(height: f32, expanded: bool) -> Div {
+    stack()
+        .w_full()
+        .items_center()
+        .gap(px(space::XS))
+        // Center the combined model + readout block only in single-card
+        // mode. Its intrinsic height can still grow into the scroll area
+        // if the window is too small, so the indicators cannot be clipped.
+        .when(expanded, |panel| {
+            panel.min_h(px(height.max(0.))).justify_center()
+        })
 }
 fn screen(b: Bounds<Pixels>, v: Vec3, scale: f32) -> GpuiPoint<Pixels> {
     let (x, y, _) = math::project(v);
@@ -38,7 +58,18 @@ fn screen(b: Bounds<Pixels>, v: Vec3, scale: f32) -> GpuiPoint<Pixels> {
         b.origin.y + b.size.height * 0.5 - px(scale * y as f32),
     )
 }
-fn basis(b: Bounds<Pixels>, scale: f32, t: Tokens, win: &mut Window) {
+fn basis(b: Bounds<Pixels>, scale: f32, t: Tokens, win: &mut Window, mesh: bool) {
+    let screen = |b: Bounds<Pixels>, v: Vec3, scale: f32| {
+        let (x, y, _) = if mesh {
+            raster::mesh_project(v)
+        } else {
+            math::project(v)
+        };
+        point(
+            b.origin.x + b.size.width * 0.5 + px(scale * x as f32),
+            b.origin.y + b.size.height * 0.5 - px(scale * y as f32),
+        )
+    };
     let palette = t.channel_palette();
     for i in 0..3 {
         let mut axis = [0.; 3];
@@ -103,7 +134,7 @@ fn cube_view(q: Option<Quaternion>, d: f32, t: Tokens) -> Div {
                 }
                 // Fixed reference axes remain visible even with no valid body
                 // pose. The solid 3D object appears only for a valid rotation.
-                basis(b, scale, t, win);
+                basis(b, scale, t, win, false);
                 let Some(q) = q else {
                     return;
                 };
@@ -132,6 +163,140 @@ fn cube_view(q: Option<Quaternion>, d: f32, t: Tokens) -> Div {
                         win.paint_path(path, rgb(palette[axis].0));
                     }
                 }
+            },
+        )
+        .size(px(d))
+        .flex_none(),
+    )
+}
+
+fn pose_color(material: u8, diffuse: f64, accent: u32) -> u32 {
+    let base = match material {
+        // These are physical materials of the authored geometric asset,
+        // not UI surfaces. The authored watch has neutral actual materials.
+        1 => 0xbdbab2,  // natural titanium housing
+        2 => 0x101214,  // ceramic sensor back
+        3 => 0x626568,  // bezel and sensor trim
+        4 => 0x838589,  // metallic crown
+        5 => 0xd8dadd,  // pale-silver minute numerals
+        6 => 0x284139,  // muted sensor glass
+        7 => 0x36383a,  // graphite button and crown cap
+        8 => 0xc8f000,  // lime hour panel
+        9 => 0x5b75ef,  // indigo minute panel
+        10 => 0x050709, // black hour numerals
+        11 => 0x080b10, // polished black curved front glass
+        12 => 0x20252d, // inset rear optical cover
+        _ => accent,    // theme-colored user-imported mesh
+    };
+    // Narrower highlights and a deeper dark-side response on polished metal
+    // and curved glass than on the flat illustrative digital graphic.
+    if matches!(material, 1 | 3 | 4) {
+        let metal = if diffuse >= 0.5 {
+            ui::mix_rgb(base, 0xffffff, ((diffuse - 0.5) * 56.).round() as u32)
+        } else {
+            ui::mix_rgb(base, 0x000000, ((0.5 - diffuse) * 95.).round() as u32)
+        };
+        return ui::mix_rgb(metal, 0xffffff, (diffuse.powi(14) * 62.).round() as u32);
+    }
+    // High-gloss front glass and matte rear ceramic are distinct materials.
+    // The broad, continuous lobe on curved normals is a studio-light model,
+    // not a photograph or a painted strip baked into the geometry.
+    if material == 11 {
+        let reflection = (diffuse.powi(6) * 62. + diffuse.powi(20) * 26.).round() as u32;
+        return ui::mix_rgb(base, 0xe4e9f1, reflection);
+    }
+    if material == 12 {
+        return ui::mix_rgb(base, 0xa9b2c0, (diffuse.powi(8) * 34.).round() as u32);
+    }
+    if material == 2 {
+        return ui::mix_rgb(base, 0xa9b2c0, (diffuse.powi(8) * 24.).round() as u32);
+    }
+    if material >= 8 || material == 5 {
+        // Screen colors remain bright and readable even on a tilted display.
+        return if diffuse >= 0.5 {
+            ui::mix_rgb(base, 0xffffff, ((diffuse - 0.5) * 12.).round() as u32)
+        } else {
+            ui::mix_rgb(base, 0x000000, ((0.5 - diffuse) * 24.).round() as u32)
+        };
+    }
+    if diffuse >= 0.5 {
+        ui::mix_rgb(base, 0xffffff, ((diffuse - 0.5) * 40.).round() as u32)
+    } else {
+        ui::mix_rgb(base, 0x000000, ((0.5 - diffuse) * 55.).round() as u32)
+    }
+}
+
+// Display geometry shares exactly the same quaternion, fixed axes and
+// orthographic projection as the original cube. The mesh never invents pose.
+fn pose_view(q: Option<Quaternion>, d: f32, t: Tokens, model: &Model) -> Div {
+    let Some(mesh) = model.mesh() else {
+        return cube_view(q, d, t);
+    };
+    let q = q.filter(|q| q.valid());
+    let authored = matches!(model, Model::Watch);
+    div().size(px(d)).flex_none().child(
+        canvas(
+            |_, _, _| (),
+            move |b, _, win, _| {
+                let side = f32::from(b.size.width.min(b.size.height));
+                let scale = side * 0.24;
+                if scale < 6. {
+                    return;
+                }
+                basis(b, scale, t, win, true);
+                let Some(q) = q else {
+                    return;
+                };
+                let points = mesh
+                    .vertices()
+                    .map(|v| {
+                        let (x, y, z) = raster::mesh_project(q.rotate(v));
+                        [x, y, z]
+                    })
+                    .collect::<Vec<_>>();
+                let samples = ((side * 1.25).ceil() as usize).clamp(1, raster::MAX_SIDE);
+                let lighting = mesh.smooth().map(|smooth| raster::CornerLight {
+                    // Sculta exports per-corner normals with crease-aware
+                    // smoothing. A normal is a vector: project it directly
+                    // (do not repeat the geometric cross-product sign fix).
+                    values: smooth
+                        .directions()
+                        .map(|v| {
+                            let (x, y, z) = raster::mesh_project(q.rotate(v));
+                            (x * 0.28 + y * 0.43 + z * 0.86).clamp(0., 1.)
+                        })
+                        .collect(),
+                    indices: &smooth.corners,
+                });
+                let Some(r) = raster::rasterize_lit(
+                    &points,
+                    mesh.faces(),
+                    samples,
+                    authored,
+                    lighting.as_ref(),
+                    |material, diffuse| pose_color(material, diffuse, t.accent),
+                ) else {
+                    return;
+                };
+                let bounds = Bounds {
+                    origin: point(
+                        b.origin.x + (b.size.width - px(side)) * 0.5,
+                        b.origin.y + (b.size.height - px(side)) * 0.5,
+                    ),
+                    size: size(px(side), px(side)),
+                };
+                // One texture samples across the entire already-occluded
+                // color raster; independent path antialiasing on neighboring
+                // 1px color bands would otherwise leak the glass background.
+                let image =
+                    std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(r.bgra_image())]));
+                let _ = win.paint_image(bounds, bounds, px(0.).into(), image.clone(), 0, false);
+                // GPUI 0.3 tracks current and next-frame painted image IDs.
+                // A drop requested after paint marks the atlas tile for
+                // eviction only once neither frame uses it. Thus dynamic
+                // poses never accumulate a persistent CPU cache or stale
+                // GPU assets, including after navigating away.
+                let _ = win.drop_image(image);
             },
         )
         .size(px(d))
@@ -342,10 +507,12 @@ pub(super) fn render_euler(
     values: &[Option<Value<'_>>],
     units: &[&str],
     mode: Option<Orientation3Mode>,
+    model: &Model,
     t: Tokens,
     en: bool,
     width: f32,
     height: f32,
+    expanded: bool,
 ) -> Div {
     if use_acceleration(mode, units) {
         let q = tilt(values, units);
@@ -368,11 +535,13 @@ pub(super) fn render_euler(
         } else {
             word(en, "加速度偏离重力", "Acceleration outside gravity")
         };
-        return stack()
-            .w_full()
-            .gap(px(space::XS))
-            .items_center()
-            .child(cube_view(q, graph_size(width, height, 5), t))
+        return pose_stack(height, expanded)
+            .child(pose_view(
+                q,
+                graph_size(width, height, 5, expanded),
+                t,
+                model,
+            ))
             .child(value_row(
                 "tilt",
                 ["Roll", "Pitch", "Yaw"],
@@ -401,11 +570,13 @@ pub(super) fn render_euler(
     } else {
         word(en, "右手角 · Rz·Ry·Rx", "Right-hand · Rz·Ry·Rx")
     };
-    stack()
-        .w_full()
-        .gap(px(space::XS))
-        .items_center()
-        .child(cube_view(q, graph_size(width, height, 3), t))
+    pose_stack(height, expanded)
+        .child(pose_view(
+            q,
+            graph_size(width, height, 3, expanded),
+            t,
+            model,
+        ))
         .child(value_row(
             "euler",
             ["Roll", "Pitch", "Yaw"],
@@ -427,7 +598,7 @@ fn vector_view(value: Option<Vec3>, d: f32, color: u32, t: Tokens) -> Div {
                 if scale < 4. {
                     return;
                 }
-                basis(b, scale, t, win);
+                basis(b, scale, t, win, false);
                 let Some(dir) = direction else {
                     return;
                 };
@@ -490,6 +661,7 @@ pub(super) fn render_motion6(
     en: bool,
     width: f32,
     height: f32,
+    expanded: bool,
 ) -> Div {
     let acc = values
         .get(..3)
@@ -499,7 +671,7 @@ pub(super) fn render_motion6(
         .get(3..6)
         .zip(units.get(3..6))
         .and_then(|(v, u)| triad_values(v, u, math::radians_per_unit));
-    let d = graph_size((width - space::SM) * 0.5, height, 7);
+    let d = graph_size((width - space::SM) * 0.5, height, 7, expanded);
     let panel = |label: &'static str, value: Option<Vec3>, unit: &'static str, color: u32| {
         stack()
             .flex_1()
@@ -515,11 +687,8 @@ pub(super) fn render_motion6(
                 t,
             ))
     };
-    stack()
-        .w_full()
-        .items_center()
+    pose_stack(height, expanded)
         .line_height(px(ROW))
-        .gap(px(space::XS))
         .child(
             row()
                 .w_full()
@@ -540,13 +709,15 @@ pub(super) fn render_estimated(
     estimate: Option<Estimate>,
     values: &[Option<Value<'_>>],
     units: &[&str],
+    model: &Model,
     t: Tokens,
     en: bool,
     width: f32,
     height: f32,
+    expanded: bool,
 ) -> Div {
     let Some(estimate) = estimate.filter(|q| q.orientation.valid()) else {
-        return render_motion6(values, units, t, en, width, height);
+        return render_motion6(values, units, t, en, width, height, expanded);
     };
     let angles = estimate
         .orientation
@@ -565,15 +736,13 @@ pub(super) fn render_estimated(
             "Gyro integration · relative yaw",
         )
     };
-    stack()
-        .w_full()
-        .items_center()
+    pose_stack(height, expanded)
         .line_height(px(ROW))
-        .gap(px(space::XS))
-        .child(cube_view(
+        .child(pose_view(
             Some(estimate.orientation),
-            graph_size(width, height, ESTIMATE_ROWS),
+            graph_size(width, height, ESTIMATE_ROWS, expanded),
             t,
+            model,
         ))
         .child(value_row(
             "estimated",
@@ -590,6 +759,19 @@ pub(super) fn render_estimated(
             word(en, "相对航向可能漂移", "Relative yaw may drift"),
             t,
         ))
+}
+
+#[test]
+fn enlarged_pose_scales_to_viewport_without_overlapping_readouts() {
+    for rows in [3, 5, 7, ESTIMATE_ROWS] {
+        assert_eq!(graph_size(2200., 1150., rows, false), MAX_GRAPH);
+        let large = graph_size(2200., 1150., rows, true);
+        assert_eq!(large, MAX_EXPANDED_GRAPH);
+        let short = graph_size(720., 510., rows, true);
+        assert!(short + rows as f32 * (ROW + space::XS) <= 510.);
+        assert!(short <= MAX_EXPANDED_GRAPH);
+        assert_eq!(graph_size(180., 600., rows, true), 180.);
+    }
 }
 
 #[test]
@@ -610,7 +792,7 @@ fn estimated_pose_leaves_room_for_both_status_lines() {
             720.,
             rows as f32 * crate::pages::dashboard::layout::STEP - space::SM,
         );
-        let graph = graph_size(720., body, ESTIMATE_ROWS);
+        let graph = graph_size(720., body, ESTIMATE_ROWS, false);
         assert!(graph >= MIN_GRAPH && graph + 8. * (ROW + space::XS) <= body);
     }
 }
@@ -695,5 +877,5 @@ fn cube_has_only_camera_facing_surfaces_and_bounded_projection() {
             assert!(x.abs() <= 3f64.sqrt() + 1e-9 && y.abs() <= 3f64.sqrt() + 1e-9);
         }
     }
-    assert!(graph_size(320., 300., 3) <= MAX_GRAPH);
+    assert!(graph_size(320., 300., 3, false) <= MAX_GRAPH);
 }

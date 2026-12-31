@@ -196,6 +196,7 @@ impl Workspace {
             self.error = Some(Problem::Unavailable);
             return;
         }
+        self.register_active_tab();
         self.cancel_drag();
         self.editing = true;
         self.left = true;

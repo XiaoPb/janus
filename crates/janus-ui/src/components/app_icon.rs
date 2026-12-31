@@ -77,6 +77,8 @@ icon_map! {
     WindowMinimize => "outline/minus.svg",
     WindowMaximize => "outline/square.svg",
     WindowRestore => "outline/squares.svg",
+    WidgetExpand => "outline/arrows-maximize.svg",
+    WidgetCollapse => "outline/arrows-minimize.svg",
     Sun => "outline/sun.svg",
     Moon => "outline/moon.svg",
     Theme => "outline/sun-moon.svg",

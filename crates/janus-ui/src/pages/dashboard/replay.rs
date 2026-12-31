@@ -1144,7 +1144,11 @@ mod tests {
         );
         drop(q);
         assert_eq!(serde_json::to_vec(&w.doc).unwrap(), original);
-        w.open(Board::default());
+        assert!(!w.open(Board::default()));
+        assert!(!cancel.load(Ordering::Acquire));
+        assert!(w.recording.is_some());
+        w.stop_recording();
+        assert!(w.open(Board::default()));
         assert!(cancel.load(Ordering::Acquire));
         assert!(w.recording.is_none());
         assert_eq!(serde_json::to_vec(&w.others[0]).unwrap(), original);

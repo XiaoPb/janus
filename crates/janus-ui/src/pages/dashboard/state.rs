@@ -85,10 +85,16 @@ impl Workspace {
     /// Only the picker can resume process-local assignments. Library loads,
     /// imports and newly created boards always start with empty slots.
     pub(super) fn switch_open_board(&mut self, b: Board, service: &janus_services::AppService) {
-        self.replace_board(b, Some(service));
+        if self.replace_board(b, Some(service)) {
+            self.register_active_tab();
+        }
     }
-    pub(super) fn open(&mut self, b: Board) {
-        self.replace_board(b, None);
+    pub(super) fn open(&mut self, b: Board) -> bool {
+        if !self.replace_board(b, None) {
+            return false;
+        }
+        self.register_active_tab();
+        true
     }
     pub(super) fn detach_for_copy(&mut self, archived: Option<&Board>) {
         let id = self.doc.board_id;
@@ -100,7 +106,7 @@ impl Workspace {
         }
         self.release_views();
     }
-    fn release_views(&mut self) {
+    pub(super) fn release_views(&mut self) {
         self.stop_recording();
         self.cancel_drag();
         self.pending_add = None;
@@ -119,17 +125,23 @@ impl Workspace {
         self.error = None;
         self.projections.clear();
     }
-    fn replace_board(&mut self, mut b: Board, service: Option<&janus_services::AppService>) {
-        if self.busy || self.others.len() >= 64 {
+    pub(super) fn replace_board(
+        &mut self,
+        mut b: Board,
+        service: Option<&janus_services::AppService>,
+    ) -> bool {
+        if !self.can_switch_tabs() || self.others.len() >= 64 {
             self.failed = true;
-            return;
+            return false;
         }
         self.mark_pending();
+        self.park_tab_view();
         // Legacy sparse boards open compact in memory, with no automatic disk
         // rewrite solely for viewing. Explicit edits/saves persist the layout.
         b.compact_layout();
         let old = std::mem::replace(&mut self.doc, b);
-        if self.saved.contains_key(&old.board_id)
+        if self.tabs.id(old.board_id).is_some()
+            || self.saved.contains_key(&old.board_id)
             || self.dirty
             || !old.widgets.is_empty()
             || !old.slots.is_empty()
@@ -156,6 +168,8 @@ impl Workspace {
             .then(std::time::Instant::now);
         self.revision += 1;
         self.finish_edit();
+        self.restore_tab_view();
+        true
     }
     fn changed(&mut self, redo: bool) {
         self.recording_setup = None;
@@ -195,6 +209,7 @@ impl Workspace {
             .retain(|id, _| self.doc.get(*id).is_some_and(|c| c.panel.is_some()));
         self.revision += 1;
         self.dirty = !self.doc.is_blank() || self.saved.contains_key(&self.doc.board_id);
+        self.register_active_tab();
         self.failed = false;
         self.hub
             .slots

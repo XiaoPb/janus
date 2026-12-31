@@ -76,6 +76,38 @@ pub(crate) fn select<T: Clone + Eq + 'static>(
     )
 }
 
+/// A compact trigger with an independently sized menu for long option titles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_with_menu_width<T: Clone + Eq + 'static>(
+    menu_width: f32,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    placeholder: impl Into<SharedString>,
+    selected: Option<T>,
+    options: Vec<(T, String)>,
+    change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let search = options.len() > 12;
+    build_select(
+        id,
+        label,
+        placeholder,
+        selected,
+        (
+            options
+                .into_iter()
+                .map(|(key, title)| (key, title, false))
+                .collect(),
+            search,
+            FIELD_HEIGHT,
+            Some(menu_width),
+        ),
+        change,
+        cx,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_at_height<T: Clone + Eq + 'static>(
     height: f32,
@@ -97,7 +129,7 @@ pub(crate) fn select_at_height<T: Clone + Eq + 'static>(
         label,
         placeholder,
         selected,
-        (options, search, height),
+        (options, search, height, None),
         change,
         cx,
     )
@@ -122,6 +154,7 @@ pub(crate) fn searchable_select<T: Clone + Eq + 'static>(
             options.into_iter().map(|(k, v)| (k, v, false)).collect(),
             true,
             FIELD_HEIGHT,
+            None,
         ),
         change,
         cx,
@@ -133,7 +166,7 @@ fn build_select<T: Clone + Eq + 'static>(
     label: impl Into<SharedString>,
     placeholder: impl Into<SharedString>,
     selected: Option<T>,
-    (options, search, height): (Vec<(T, String, bool)>, bool, f32),
+    (options, search, height, menu_width): (Vec<(T, String, bool)>, bool, f32, Option<f32>),
     change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
     cx: &mut Context<JanusApp>,
 ) -> Div {
@@ -221,6 +254,11 @@ fn build_select<T: Clone + Eq + 'static>(
                 trigger
             };
             let trigger = crate::ui::select_surface(trigger, glass_fill);
+            let trigger = if let Some(width) = menu_width {
+                trigger.menu_width(px(width))
+            } else {
+                trigger
+            };
             trigger
                 .id(id)
                 .placeholder(placeholder)

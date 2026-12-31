@@ -647,7 +647,7 @@ mod tests {
         assert_eq!(w.hub.slots[&1].feed.rows().last().unwrap().fields[0].1, 9.);
         assert_eq!(app.protocol_bindings(), bindings);
         assert!(app.protocol_csv_status(left.binding).is_none());
-        assert!(!w.paused && !w.editing && w.undo.is_empty());
+        assert!(!w.paused && w.editing && !w.undo.is_empty());
         let next = w.others.remove(0);
         w.switch_open_board(next, &app);
         assert_eq!(w.doc, imported);
@@ -668,6 +668,39 @@ mod tests {
         assert!(w.hub.slots.is_empty());
         assert!(Target::read(&app, rebound).is_some());
         app.disconnect(rebound.device_id).unwrap();
+    }
+
+    #[test]
+    fn dashboard_shell_tabs_isolate_different_live_sources_and_same_source_layouts() {
+        let mut app = AppService::new();
+        let (left, _tx) = connect(&mut app);
+        let (right, _peer) = connect(&mut app);
+        let mut w = Workspace::default();
+        w.editing = true;
+        w.attach(&app, left.clone(), None);
+        let a = w.shell_tabs(true).selected.unwrap();
+        assert_eq!(w.hub.slots[&1].target, left);
+        assert!(w.open(Board::default()));
+        w.editing = true;
+        w.attach(&app, right.clone(), None);
+        let b = w.shell_tabs(true).selected.unwrap();
+        assert_eq!(w.hub.slots[&1].target, right);
+        assert_ne!(a, b);
+        w.select_shell_tab(Some(a), &app);
+        assert_eq!(w.hub.slots[&1].target, left);
+        assert!(w.open(Board::default()));
+        w.editing = true;
+        w.attach(&app, left.clone(), None);
+        let c = w.shell_tabs(true).selected.unwrap();
+        w.select_shell_tab(Some(b), &app);
+        assert_eq!(w.hub.slots[&1].target, right);
+        w.select_shell_tab(Some(c), &app);
+        assert_eq!(w.hub.slots[&1].target, left);
+        assert!(w.finish_tab_close(a, &app, true));
+        assert_eq!(w.hub.slots[&1].target, left);
+        assert_eq!(w.shell_tabs(true).items.len(), 2);
+        assert!(app.protocol_summary(left.binding).is_ok());
+        assert!(app.protocol_summary(right.binding).is_ok());
     }
 
     #[test]
@@ -694,7 +727,8 @@ mod tests {
         let id = w.doc.board_id;
         w.open(Board::default());
         std::thread::sleep(Duration::from_millis(3));
-        let next = w.others.remove(0);
+        let i = w.others.iter().position(|v| v.board_id == id).unwrap();
+        let next = w.others.remove(i);
         w.switch_open_board(next, &app);
         let live = &w.hub.slots[&1];
         assert!(live.feed.lost() > 0 && !live.lost);
@@ -703,7 +737,8 @@ mod tests {
         w.open(Board::default());
         let p = w.parked.get_mut(&id).unwrap().get_mut(&1).unwrap();
         p.target.route.push_str("-changed");
-        let next = w.others.remove(0);
+        let i = w.others.iter().position(|v| v.board_id == id).unwrap();
+        let next = w.others.remove(i);
         w.switch_open_board(next, &app);
         assert!(w.hub.slots.is_empty());
         assert!(!w.parked.contains_key(&id));

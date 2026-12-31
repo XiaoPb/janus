@@ -10,6 +10,8 @@ pub(crate) struct Settings {
     pub max: String,
     pub warning_low: String,
     pub warning_high: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<super::meter::Visual>,
 }
 
 impl Default for Settings {
@@ -19,6 +21,7 @@ impl Default for Settings {
             max: "100".into(),
             warning_low: String::new(),
             warning_high: String::new(),
+            visual: None,
         }
     }
 }
@@ -46,8 +49,21 @@ fn optional(s: &str) -> Option<Option<f64>> {
 }
 
 impl Settings {
+    pub fn valid_for(&self, fixed: bool) -> bool {
+        self.valid()
+            && (!fixed
+                || self.visual.as_ref().is_none_or(|v| {
+                    let Some((bounds, _)) = v.bands() else {
+                        return false;
+                    };
+                    let Some(r) = self.range() else {
+                        return false;
+                    };
+                    bounds.into_iter().all(|b| r.min < b && b < r.max)
+                }))
+    }
     pub fn valid(&self) -> bool {
-        self.range().is_some()
+        self.range().is_some() && self.visual.as_ref().is_none_or(|v| v.valid())
     }
 
     fn range(&self) -> Option<Range> {
@@ -219,7 +235,10 @@ fn semicircle(
             if r < 24. {
                 return;
             }
-            let center = point(b.origin.x + b.size.width * 0.5, b.origin.y + px(r + 6.));
+            let center = point(
+                b.origin.x + b.size.width * 0.5,
+                b.origin.y + b.size.height - px(4.),
+            );
             let polar = |f: f32, radius: f32| {
                 let a = std::f32::consts::PI * (1. - f);
                 point(
@@ -304,26 +323,22 @@ pub(super) fn render(
                 .truncate()
                 .child(status.label(en)),
         )
-        .child(
-            row()
-                .w_full()
-                .h(px(VALUE_H))
-                .line_height(px(VALUE_H))
-                .items_center()
-                .gap(px(space::XS))
-                .child(div().flex_1().min_w_0().text_center().child(format::value(
-                    value.filter(|v| fields::numeric(Some(*v)).is_some()),
-                    "fixed-gauge-value",
-                    t,
-                    en,
-                    22.,
-                )))
-                .when(!unit.is_empty(), |d| {
-                    d.child(hint(unit.to_owned(), t).max_w(px(width * 0.25)).truncate())
-                }),
-        );
-    if radial(height, width) {
-        let arc_h = (height - RESERVED_H).min(width * 0.45 + 12.);
+        .child(super::meter::inline_readout(
+            value.filter(|v| fields::numeric(Some(*v)).is_some()),
+            unit,
+            "fixed-gauge-value",
+            t,
+            en,
+            22.,
+            width,
+            VALUE_H,
+        ));
+
+    let drawable_height = (height - super::meter::readout_extra(width, unit, 22.)).max(0.);
+    let mut end_padding = space::XS;
+    if radial(drawable_height, width) {
+        let arc_h = (drawable_height - RESERVED_H).min(width * 0.45 + 12.);
+        end_padding = (width * 0.5 - (width * 0.4).min(arc_h - 12.)).max(space::XS);
         body = body.child(semicircle(position, low, high, color, t, arc_h));
     } else {
         body = body.child(horizontal(position, low, high, color, t));
@@ -333,6 +348,7 @@ pub(super) fn render(
             .w_full()
             .h(px(LABEL_H))
             .line_height(px(LABEL_H))
+            .px(px(end_padding))
             .justify_between()
             .child(
                 div()
@@ -372,6 +388,25 @@ mod tests {
         s.min = "-1e308".into();
         s.max = "1e308".into();
         assert!(!s.valid());
+    }
+    #[test]
+    fn legacy_schema_and_visual_range_validation() {
+        let json = r#"{"min":"0","max":"100","warning_low":"","warning_high":""}"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        assert!(s.visual.is_none());
+        assert_eq!(serde_json::to_string(&s).unwrap(), json);
+        s.visual = Some(super::super::meter::Visual {
+            zones: "10,120".into(),
+            ..Default::default()
+        });
+        assert!(s.valid_for(false));
+        assert!(!s.valid_for(true));
+        s.visual.as_mut().unwrap().zones = "10,80".into();
+        assert!(s.valid_for(true));
+        assert_eq!(
+            serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap(),
+            s
+        );
     }
     #[test]
     fn status_and_geometry_distinguish_absence_invalid_and_out_of_range() {

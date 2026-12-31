@@ -58,34 +58,28 @@ pub(super) fn render(
                 .child(hint(status, t).truncate())
                 .child(hint(format!("{}/{}", g.stats.valid, g.stats.records), t)),
         )
-        .child(
-            row()
-                .flex_none()
-                .h(px(VALUE_H))
-                .line_height(px(VALUE_H))
-                .justify_center()
-                .gap(px(space::XS))
-                .child(div().flex_1().min_w_0().text_center().child(format::value(
-                    current,
-                    "gauge-value",
-                    t,
-                    en,
-                    22.,
-                )))
-                .when(!unit.is_empty(), |d| {
-                    d.child(hint(unit.to_owned(), t).truncate())
-                }),
-        );
-    let radial = height >= 168. && width >= 180. && g.position.is_some();
+        .child(super::meter::inline_readout(
+            current,
+            unit,
+            "gauge-value",
+            t,
+            en,
+            22.,
+            width,
+            VALUE_H,
+        ));
+
+    let drawable_height = (height - super::meter::readout_extra(width, unit, 22.)).max(0.);
+    let radial = drawable_height >= 168. && width >= 180. && g.position.is_some();
     let mut end_padding = 6.;
     if radial {
         let position = g.position;
         // Keep room for the header, extrema, unit and raw number. The radius
         // follows the usable card size rather than reserving a fixed 74px.
-        let arc_height = arc_height(height, width);
+        let arc_height = arc_height(drawable_height, width);
         // Labels move inward with the arc's actual estimated horizontal span.
         let r = (width * 0.40).min(arc_height * 0.85).max(2.);
-        end_padding = (width * 0.5 - r - 20.).max(4.);
+        end_padding = (width * 0.5 - r).max(4.);
         let arc = canvas(
             |_, _, _| (),
             move |b, _, win, _| {
@@ -94,7 +88,7 @@ pub(super) fn render(
                     .max(2.);
                 let center = point(
                     b.origin.x + b.size.width * 0.5,
-                    b.origin.y + b.size.height * 0.92,
+                    b.origin.y + b.size.height - px(4.),
                 );
                 let pos = |f: f32, rad: f32| {
                     let a = std::f32::consts::PI * (1. - f);

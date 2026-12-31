@@ -1,7 +1,10 @@
 //! Online read-only dashboard. Device and protocol ownership stays in AppService.
 use gpui_kit::InteractiveElement;
+mod appearance;
 mod layout;
 mod model;
+mod orientation_model;
+mod presets;
 mod sources;
 pub(crate) use sources::shortcut;
 mod controls;
@@ -13,6 +16,7 @@ mod query;
 mod replay;
 mod state;
 mod storage;
+mod tabs;
 mod widgets;
 pub(crate) use widgets::compact_number;
 mod canvas;
@@ -51,6 +55,9 @@ pub(crate) struct Workspace {
     doc: Board,
     others: Vec<Board>,
     saved: HashMap<Uuid, Vec<u8>>,
+    // Small menu metadata from successful persisted snapshots, not live drafts.
+    saved_names: HashMap<Uuid, String>,
+    tabs: tabs::OpenTabs,
     root: Option<PathBuf>,
     initialized: bool,
     busy: bool,
@@ -334,11 +341,16 @@ pub(crate) fn render(
                 .id("board-right")
                 .child(controls::property_tabs(app, cx))
                 .child(
-                    controls::properties(app, t, cx)
+                    // The scroll viewport owns the available height, not the
+                    // form itself. A natural-height child prevents nested
+                    // property groups from flex-shrinking/overlapping when
+                    // the selected widget exposes more settings than fit.
+                    stack()
                         .id(content_id)
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll(),
+                        .overflow_y_scroll()
+                        .child(controls::properties(app, t, cx).flex_none().w_full()),
                 )
                 .into_any_element()
         } else {
@@ -411,7 +423,12 @@ mod tests {
         assert_eq!(w.others[0], b);
         assert!(w.has_unsaved());
         assert!(!w.dirty);
-        let old = w.others.remove(0);
+        let i = w
+            .others
+            .iter()
+            .position(|v| v.board_id == b.board_id)
+            .unwrap();
+        let old = w.others.remove(i);
         w.open(old);
         assert!(w.dirty);
         w.saved.insert(b.board_id, serde_json::to_vec(&b).unwrap());
@@ -420,7 +437,12 @@ mod tests {
         w.open(Board::default());
         assert!(w.queue.contains(&b.board_id));
         assert!(w.drafts.contains(&b.board_id));
-        let old = w.others.remove(0);
+        let i = w
+            .others
+            .iter()
+            .position(|v| v.board_id == b.board_id)
+            .unwrap();
+        let old = w.others.remove(i);
         w.open(old);
         assert!(w.auto_at.is_some());
         assert!(w.queue.is_empty());

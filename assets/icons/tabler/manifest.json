@@ -217,6 +217,18 @@
       "sha256": "6e914833a50dfb87ab527f0abbed03bb7bbf8755427b1da36d98493a2314ff87"
     },
     {
+      "key": "WidgetExpand",
+      "name": "arrows-maximize",
+      "upstreamPath": "icons/outline/arrows-maximize.svg",
+      "sha256": "106923855401d2164938e7db50f20c6a47c90d8f4aa4e299b94792ea87dd75e5"
+    },
+    {
+      "key": "WidgetCollapse",
+      "name": "arrows-minimize",
+      "upstreamPath": "icons/outline/arrows-minimize.svg",
+      "sha256": "7a566eea9231dfb1eff4cf17e9f5aedf1a453f7b3fced3c849f1ba131595f678"
+    },
+    {
       "key": "Sun",
       "name": "sun",
       "upstreamPath": "icons/outline/sun.svg",

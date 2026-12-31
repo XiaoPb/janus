@@ -26,6 +26,7 @@ pub(crate) enum Filter {
     Json,
     Lua,
     Elf,
+    Obj,
 }
 impl Filter {
     fn types(self) -> (Vec<COMDLG_FILTERSPEC>, Option<windows::core::PCWSTR>) {
@@ -36,6 +37,7 @@ impl Filter {
         let (name, pattern, extension) = match self {
             Filter::Json => (w!("JSON (*.json)"), w!("*.json"), w!("json")),
             Filter::Lua => (w!("Lua (*.lua)"), w!("*.lua"), w!("lua")),
+            Filter::Obj => (w!("OBJ (*.obj)"), w!("*.obj"), w!("obj")),
             Filter::Elf => {
                 return (
                     vec![spec(w!("ELF/AXF (*.elf;*.axf)"), w!("*.elf;*.axf"))],
@@ -149,6 +151,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn orientation_picker_only_offers_obj() {
+        let (types, extension) = Filter::Obj.types();
+        assert_eq!(types.len(), 1);
+        // SAFETY: Static NUL-terminated filter strings.
+        unsafe {
+            assert_eq!(types[0].pszName.to_string().unwrap(), "OBJ (*.obj)");
+            assert_eq!(types[0].pszSpec.to_string().unwrap(), "*.obj");
+            assert_eq!(extension.unwrap().to_string().unwrap(), "obj");
+        }
+    }
     #[test]
     fn automation_filters_match_only_the_intended_suffix() {
         for (kind, pattern, extension) in [

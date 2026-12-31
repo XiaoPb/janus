@@ -244,6 +244,9 @@ fn tile<'a>(
     let w = &app.dashboard;
     let rev = w.revision;
     let id = c.id;
+    let base = t;
+    let style = c.appearance.resolve(t, app.preferences.applied().contrast);
+    let t = style.map_or(t, |style| style.tokens);
     query.select(c);
     let section = c.section;
     let original = c.rect;
@@ -454,14 +457,11 @@ fn tile<'a>(
         .when(!w.editing, |d| {
             let (glyph, name) = if expanded {
                 (
-                    IconId::WindowRestore,
+                    IconId::WidgetCollapse,
                     word(en, "还原组件", "Restore widget"),
                 )
             } else {
-                (
-                    IconId::WindowMaximize,
-                    word(en, "放大组件", "Expand widget"),
-                )
+                (IconId::WidgetExpand, word(en, "放大组件", "Expand widget"))
             };
             d.child(
                 div()
@@ -581,7 +581,11 @@ fn tile<'a>(
                 )
                 .child(body),
         );
-    ui::card(&t, None, inner.into_any_element())
+    ui::card(&base, None, inner.into_any_element())
+        .when_some(style, |d, style| {
+            d.bg(gpui_kit::rgba(style.fill))
+                .text_color(rgb(style.tokens.ink))
+        })
         .relative()
         .size_full()
         .p(px(widgets::CARD_INSET))

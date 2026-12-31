@@ -1,7 +1,8 @@
-use super::super::choice::select;
+use super::super::choice::{select, select_with_menu_width};
 use super::*;
 use gpui_kit::{
-    App, RenderOnce, WeakEntity, base::input::InputState, component::button::ButtonVariants,
+    App, AppContext, RenderOnce, WeakEntity, base::input::InputState,
+    component::button::ButtonVariants,
 };
 
 // Unknown or conflicting units require a deliberate choice. Changing axis
@@ -60,6 +61,90 @@ fn tr(app: &JanusApp) -> impl Fn(&'static str, &'static str) -> &'static str + u
     let en = app.language == Language::English;
     move |z, e| word(en, z, e)
 }
+// The open-library picker uses exact UUID values, including when multiple
+// copies share an identical display title. Prefix duplicates so the identity
+// remains visible even if a very long title is ellipsized.
+fn board_picker(b: &Workspace, en: bool) -> (Option<Uuid>, Vec<(Uuid, String)>) {
+    let selected = b.tabs.id(b.doc.board_id).map(|_| b.doc.board_id);
+    if !b.can_switch_tabs() {
+        return (selected, Vec::new());
+    }
+    let mut boards = std::iter::once(&b.doc)
+        .chain(&b.others)
+        .filter(|v| v.board_id != b.doc.board_id || selected.is_some())
+        .map(|v| (v.board_id, v.label(en)))
+        .collect::<Vec<_>>();
+    boards.sort_by_key(|(id, _)| *id);
+    let mut counts = HashMap::new();
+    for (_, title) in &boards {
+        *counts.entry(title.clone()).or_insert(0usize) += 1;
+    }
+    let choices = boards
+        .into_iter()
+        .map(|(id, title)| {
+            let title = if counts[&title] > 1 {
+                format!("{} · {title}", &id.simple().to_string()[..8])
+            } else {
+                title
+            };
+            (
+                id,
+                format!("{title}{}", if b.board_dirty(id) { " *" } else { "" }),
+            )
+        })
+        .collect();
+    (selected, choices)
+}
+
+#[test]
+fn duplicate_board_picker_titles_keep_exact_uuid_selection() {
+    let mut w = Workspace::default();
+    let first = presets::HealthPreset::Gh3036.board(true);
+    let second = presets::HealthPreset::Gh3036.board(true);
+    let unique = presets::HealthPreset::Gh3220.board(true);
+    let first_id = first.board_id;
+    let second_id = second.board_id;
+    let unique_id = unique.board_id;
+    w.others
+        .extend([first.clone(), second.clone(), unique.clone()]);
+    let (pinned, entries) = board_picker(&w, true);
+    assert_eq!(pinned, None);
+    assert_eq!(entries.len(), 3);
+    for id in [first_id, second_id] {
+        let label = &entries.iter().find(|(key, _)| *key == id).unwrap().1;
+        assert_eq!(
+            label,
+            &format!("{} · {}", &id.simple().to_string()[..8], first.label(true))
+        );
+    }
+    assert_eq!(
+        entries.iter().find(|(key, _)| *key == unique_id).unwrap().1,
+        unique.label(true)
+    );
+    w.focus_board(second_id, &janus_services::AppService::new());
+    let (selected, entries) = board_picker(&w, true);
+    assert_eq!(selected, Some(second_id));
+    assert_eq!(w.doc.board_id, second_id);
+    assert_eq!(entries.len(), 3);
+    assert!(
+        entries
+            .iter()
+            .find(|(key, _)| *key == second_id)
+            .unwrap()
+            .1
+            .ends_with(" *")
+    );
+    assert!(
+        !entries
+            .iter()
+            .find(|(key, _)| *key == first_id)
+            .unwrap()
+            .1
+            .ends_with(" *")
+    );
+    assert_eq!(w.shell_tabs(true).items.len(), 1);
+}
+
 pub(super) fn toolbar(
     app: &JanusApp,
     window: &Window,
@@ -70,49 +155,49 @@ pub(super) fn toolbar(
     let b = &app.dashboard;
     let say = tr(app);
     let en = app.language == Language::English;
-    let mut boards = std::iter::once(&b.doc).chain(&b.others).collect::<Vec<_>>();
-    boards.sort_by_key(|v| v.board_id);
-    let switch = select(
+    let (selected, boards) = board_picker(b, en);
+    let menu_width =
+        (super::super::workspace_width(app, window) - 2. * space::MD).clamp(240., 400.);
+    let switch = select_with_menu_width(
+        menu_width,
         "board-picker",
-        say("仪表盘", "Dashboard"),
-        "",
-        Some(b.doc.board_id),
-        boards
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| {
-                (
-                    v.board_id,
-                    format!(
-                        "{} · {}{}",
-                        i + 1,
-                        v.label(en),
-                        if v.board_id == b.doc.board_id && b.dirty || b.drafts.contains(&v.board_id)
-                        {
-                            " *"
-                        } else {
-                            ""
-                        }
-                    ),
-                )
-            })
-            .collect(),
+        say("打开仪表盘", "Open dashboard"),
+        say("打开仪表盘", "Open dashboard"),
+        selected,
+        boards,
         |a, id, _, cx| {
-            let w = &mut a.dashboard;
-            if !w.busy
-                && let Some(i) = w.others.iter().position(|d| d.board_id == id)
-            {
-                let next = w.others.remove(i);
-                let pending = w.pending_add.take();
-                w.switch_open_board(next, &a.service);
-                if let Some(p) = pending {
-                    w.begin_add(p);
-                }
-                cx.notify()
-            }
+            a.dashboard.focus_board(id, &a.service);
+            cx.notify();
         },
         cx,
     );
+    let preset_picker = div().w(px(180.)).child(select_with_menu_width(
+        menu_width,
+        "board-preset-picker",
+        say("模板", "Templates"),
+        say("模板", "Templates"),
+        None,
+        if b.busy || b.recording.is_some() {
+            Vec::new()
+        } else {
+            presets::HealthPreset::ALL
+                .into_iter()
+                .map(|kind| {
+                    (
+                        presets::Template::BuiltIn(kind),
+                        format!("{} · {}", say("内置", "Built-in"), kind.label(en)),
+                    )
+                })
+                .chain(b.saved_templates(en))
+                .collect()
+        },
+        |a, template, _, cx| {
+            let en = a.language == Language::English;
+            a.dashboard.open_template(template, en);
+            cx.notify();
+        },
+        cx,
+    ));
     let file =
         |id: &'static str, label: &'static str, f: fn(&mut Workspace, &mut Context<JanusApp>)| {
             ui::regular_button(Button::new(id))
@@ -165,6 +250,7 @@ pub(super) fn toolbar(
             })
             .disabled(b.busy),
         )
+        .child(preset_picker)
         .child(file("board-save", say("保存", "Save"), Workspace::persist))
         .child(file(
             "board-copy",
@@ -890,9 +976,582 @@ impl ClampTarget {
     }
 }
 
+fn set_gauge_style(card: &mut Widget, style: Option<widgets::GaugeStyle>) -> bool {
+    if families::family(card.kind) != Kind::Gauge {
+        return false;
+    }
+    if let Some(style) = style {
+        card.fixed_gauge
+            .get_or_insert_with(Default::default)
+            .visual
+            .get_or_insert_with(Default::default)
+            .style = style;
+    } else if let Some(v) = card.fixed_gauge.as_mut().and_then(|s| s.visual.as_mut()) {
+        v.style = widgets::GaugeStyle::LegacyAdaptive;
+    }
+    true
+}
+
+// Pickers stage locally; applying one colour or a full preset is a single
+// board transaction, tied to the selected card, owner and exact revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaugeColorRole {
+    Accent,
+    Warning,
+    Band(usize),
+}
+#[derive(Clone, Copy)]
+struct GaugeColorTarget {
+    owner: Uuid,
+    id: u32,
+    revision: u64,
+}
+enum GaugeColorChange {
+    One(GaugeColorRole, Option<u32>),
+    Palette(Vec<Option<u32>>),
+}
+impl GaugeColorTarget {
+    fn apply(self, w: &mut Workspace, change: GaugeColorChange) -> bool {
+        if !w.editing
+            || w.busy
+            || w.recording.is_some()
+            || w.selected != Some(self.id)
+            || w.doc.board_id != self.owner
+            || w.revision != self.revision
+        {
+            return false;
+        }
+        let mut doc = w.doc.clone();
+        let Some(card) = doc
+            .widget(self.id)
+            .filter(|c| families::family(c.kind) == Kind::Gauge)
+        else {
+            return false;
+        };
+        let Some(v) = card.fixed_gauge.as_mut().and_then(|s| s.visual.as_mut()) else {
+            return false;
+        };
+        if v.style == widgets::GaugeStyle::LegacyAdaptive {
+            return false;
+        }
+        let segmented = matches!(
+            v.style,
+            widgets::GaugeStyle::SegmentedBar | widgets::GaugeStyle::SegmentedArc
+        );
+        if !match change {
+            GaugeColorChange::One(GaugeColorRole::Accent, c) => {
+                v.accent = c;
+                true
+            }
+            GaugeColorChange::One(GaugeColorRole::Warning, c) => {
+                v.warning = c;
+                true
+            }
+            GaugeColorChange::One(GaugeColorRole::Band(i), c) if segmented => {
+                v.set_band_color(i, c)
+            }
+            GaugeColorChange::Palette(colors) if segmented => v.set_band_colors(colors),
+            _ => false,
+        } || !doc.valid()
+        {
+            return false;
+        }
+        doc == w.doc || w.commit(doc)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GaugePalette {
+    Theme,
+    Contrast,
+    Cool,
+    Warm,
+}
+impl GaugePalette {
+    const ALL: [Self; 4] = [Self::Theme, Self::Contrast, Self::Cool, Self::Warm];
+    fn label(self, en: bool) -> &'static str {
+        match self {
+            Self::Theme => word(en, "跟随主题", "Theme"),
+            Self::Contrast => word(en, "高区分度", "High distinction"),
+            Self::Cool => word(en, "冷色渐变", "Cool gradient"),
+            Self::Warm => word(en, "暖色渐变", "Warm gradient"),
+        }
+    }
+    fn colors(self, n: usize, t: Tokens) -> Vec<Option<u32>> {
+        if matches!(self, Self::Theme) {
+            return vec![];
+        }
+        let palette = t.chart_colors();
+        let stops = match self {
+            Self::Cool => [0x4066D2, 0x269DC1, 0x44AD87],
+            Self::Warm => [0xD36B3D, 0xE7B74C, 0xD65B78],
+            _ => [0, 0, 0],
+        };
+        (0..n)
+            .map(|i| {
+                Some(match self {
+                    Self::Contrast => palette[i % palette.len()],
+                    _ => {
+                        let q = (i as f32 / (n.saturating_sub(1).max(1)) as f32) * 2.;
+                        let j = (q.floor() as usize).min(1);
+                        ui::mix_rgb(
+                            stops[j],
+                            stops[j + 1],
+                            ((q - j as f32) * 100.).round().clamp(0., 100.) as u32,
+                        )
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(IntoElement)]
+struct GaugeColorEditor {
+    target: GaugeColorTarget,
+    view: WeakEntity<JanusApp>,
+    visual: widgets::GaugeVisual,
+    t: Tokens,
+    en: bool,
+    advanced: Div,
+    fixed_bounds: Option<(String, String)>,
+}
+impl GaugeColorEditor {
+    fn new(
+        app: &JanusApp,
+        c: &Widget,
+        v: &widgets::GaugeVisual,
+        t: Tokens,
+        cx: &Context<JanusApp>,
+        advanced: Div,
+    ) -> Self {
+        Self {
+            target: GaugeColorTarget {
+                owner: app.dashboard.doc.board_id,
+                id: c.id,
+                revision: app.dashboard.revision,
+            },
+            view: cx.weak_entity(),
+            visual: v.clone(),
+            t,
+            en: app.language == Language::English,
+            advanced,
+            fixed_bounds: if c.kind == Kind::FixedGauge {
+                c.fixed_gauge
+                    .as_ref()
+                    .map(|s| (s.min.clone(), s.max.clone()))
+            } else {
+                None
+            },
+        }
+    }
+}
+impl RenderOnce for GaugeColorEditor {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::component::color_picker::{ColorPickerState, ColorSelect};
+        let Self {
+            target,
+            view,
+            visual,
+            t,
+            en,
+            advanced,
+            fixed_bounds,
+        } = self;
+        let label = |z, e| word(en, z, e);
+        let draft_epoch = window.use_keyed_state(
+            format!("gauge-color-epoch-{}-{}", target.owner, target.id),
+            cx,
+            |_, _| 0u64,
+        );
+        let scope = format!(
+            "{}-{}-{}-{}",
+            target.owner,
+            target.id,
+            target.revision,
+            *draft_epoch.read(cx)
+        );
+        let featured = t
+            .chart_colors()
+            .into_iter()
+            .chain([t.accent, t.warn, t.danger, t.ok])
+            .map(|c| rgb(c).into())
+            .collect::<Vec<_>>();
+        let mut picker_row = |role: GaugeColorRole, label: String, current: Option<u32>| {
+            let cid = format!("{scope}-{role:?}");
+            let picker =
+                window.use_keyed_state(format!("gauge-color-pick-{cid}"), cx, |win, cx| {
+                    let state = ColorPickerState::new(win, cx);
+                    if let Some(c) = current {
+                        state.default_value(rgb(c))
+                    } else {
+                        state
+                    }
+                });
+            let panel_view = view.clone();
+            let theme_view = view.clone();
+            let picker_apply = picker.clone();
+            let picker_reset = picker.clone();
+            stack()
+                .w_full()
+                .flex_none()
+                .gap(px(space::XXS))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(field_label(t, &label))
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .flex_none()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .bg(rgb(current.unwrap_or(match role {
+                                    GaugeColorRole::Accent => t.accent,
+                                    GaugeColorRole::Warning => t.warn,
+                                    GaugeColorRole::Band(i) => {
+                                        t.chart_colors()[i % t.chart_colors().len()]
+                                    }
+                                }))),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(space::XS))
+                        .flex_wrap()
+                        .flex_none()
+                        .child(
+                            div().flex_1().min_w(px(96.)).child(
+                                ColorSelect::new(&picker)
+                                    .w_full()
+                                    .featured_colors(featured.clone())
+                                    .placeholder(word(en, "跟随主题", "Theme color"))
+                                    .accessibility_label(label),
+                            ),
+                        )
+                        .child(
+                            ui::regular_button(Button::new(format!("gauge-apply-{cid}")))
+                                .label(word(en, "应用", "Apply"))
+                                .on_click(move |_, _, cx| {
+                                    let color = picker_apply.read(cx).value().map(|color| {
+                                        let c: gpui_kit::Rgba = color.into();
+                                        let channel =
+                                            |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+                                        (channel(c.r) << 16) | (channel(c.g) << 8) | channel(c.b)
+                                    });
+                                    let _ = panel_view.update(cx, |app, cx| {
+                                        target.apply(
+                                            &mut app.dashboard,
+                                            GaugeColorChange::One(role, color),
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            ui::regular_button(Button::new(format!("gauge-theme-{cid}")))
+                                .label(word(en, "主题", "Theme"))
+                                .on_click(move |_, window, cx| {
+                                    let changed = theme_view
+                                        .update(cx, |a, cx| {
+                                            let ok = target.apply(
+                                                &mut a.dashboard,
+                                                GaugeColorChange::One(role, None),
+                                            );
+                                            cx.notify();
+                                            ok
+                                        })
+                                        .unwrap_or(false);
+                                    if changed {
+                                        picker_reset.update(cx, |s, cx| s.clear_value(window, cx));
+                                    }
+                                }),
+                        ),
+                )
+        };
+        let mut panel = stack()
+            .w_full()
+            .flex_none()
+            .gap(px(space::XS))
+            .child(ui::section_label(&t, label("仪表配色", "Gauge colors")))
+            .child(picker_row(
+                GaugeColorRole::Accent,
+                label("主色", "Accent color").into(),
+                visual.accent,
+            ))
+            .child(picker_row(
+                GaugeColorRole::Warning,
+                label("告警色", "Warning color").into(),
+                visual.warning,
+            ));
+        if matches!(
+            visual.style,
+            widgets::GaugeStyle::SegmentedBar | widgets::GaugeStyle::SegmentedArc
+        ) && let Some((boundaries, colors)) = visual.bands()
+            && !boundaries.is_empty()
+        {
+            let n = boundaries.len() + 1;
+            panel = panel.child(field_label(t, label("推荐色带", "Recommended bands")));
+            for (i, scheme) in GaugePalette::ALL.into_iter().enumerate() {
+                let colors = scheme.colors(n, t);
+                let preview = if colors.is_empty() {
+                    t.chart_colors()
+                        .into_iter()
+                        .take(n.min(5))
+                        .collect::<Vec<_>>()
+                } else {
+                    let p = n.min(5);
+                    (0..p)
+                        .filter_map(|j| colors[j * (n - 1) / p.saturating_sub(1).max(1)])
+                        .collect::<Vec<_>>()
+                };
+                let mut swatches = row().gap(px(space::XXS)).flex_none();
+                for c in preview {
+                    swatches =
+                        swatches.child(div().flex_none().size(px(12.)).rounded(px(3.)).bg(rgb(c)));
+                }
+                let apply_view = view.clone();
+                let palette_epoch = draft_epoch.clone();
+                let name = scheme.label(en);
+                panel = panel.child(
+                    row()
+                        .w_full()
+                        .flex_none()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            ui::regular_button(Button::new(format!("gauge-palette-{scope}-{i}")))
+                                .label(name)
+                                .on_click(move |_, _, cx| {
+                                    let ok = apply_view
+                                        .update(cx, |app, cx| {
+                                            let ok = target.apply(
+                                                &mut app.dashboard,
+                                                GaugeColorChange::Palette(colors.clone()),
+                                            );
+                                            cx.notify();
+                                            ok
+                                        })
+                                        .unwrap_or(false);
+                                    if ok {
+                                        palette_epoch.update(cx, |n, cx| {
+                                            *n = n.wrapping_add(1);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(swatches),
+                );
+            }
+            panel = panel.child(field_label(
+                t,
+                label("各区间颜色", "Individual zone colors"),
+            ));
+            for i in 0..n {
+                let low = boundaries
+                    .get(i.wrapping_sub(1))
+                    .map(|v| widgets::compact_number(*v))
+                    .unwrap_or_else(|| {
+                        fixed_bounds
+                            .as_ref()
+                            .map(|b| b.0.clone())
+                            .unwrap_or_else(|| "−∞".into())
+                    });
+                let high = boundaries
+                    .get(i)
+                    .map(|v| widgets::compact_number(*v))
+                    .unwrap_or_else(|| {
+                        fixed_bounds
+                            .as_ref()
+                            .map(|b| b.1.clone())
+                            .unwrap_or_else(|| "+∞".into())
+                    });
+                panel = panel.child(picker_row(
+                    GaugeColorRole::Band(i),
+                    format!("{} {} · {}–{}", label("区间", "Zone"), i + 1, low, high),
+                    colors.get(i).copied().flatten(),
+                ));
+            }
+        }
+        // Keep manual HEX available without requiring it for ordinary use.
+        let opened = window.use_keyed_state(
+            format!("gauge-color-advanced-{}-{}", target.owner, target.id),
+            cx,
+            |_, _| false,
+        );
+        let expanded = *opened.read(cx);
+        let notify_view = view;
+        panel
+            .child(
+                ui::regular_button(Button::new("gauge-advanced-color"))
+                    .label(if expanded {
+                        label("收起高级输入", "Hide advanced input")
+                    } else {
+                        label("高级输入 (HEX)", "Advanced input (HEX)")
+                    })
+                    .on_click(move |_, _, cx| {
+                        opened.update(cx, |v, cx| {
+                            *v = !*v;
+                            cx.notify();
+                        });
+                        let _ = notify_view.update(cx, |_, cx| cx.notify());
+                    }),
+            )
+            .when(expanded, |d| d.child(advanced))
+    }
+}
+
+#[cfg(test)]
+mod gauge_palette_tests {
+    use super::*;
+    use janus_services::dashboard::Group;
+    #[test]
+    fn color_apply_is_atomic_undoable_and_stale_safe() {
+        let mut doc = Board::default();
+        doc.slots.push(Slot {
+            id: 1,
+            label: "A".into(),
+            protocol: "justfloat".into(),
+            protocol_version: Some(1),
+            max_age_ms: None,
+        });
+        let card = Card {
+            source: fields::Source::Signal("CH1".into()),
+            kind: Kind::FixedGauge,
+            span: 12,
+            group: Group::Generic,
+        };
+        let id = doc.append(1, 1, &card);
+        let other = doc.append(1, 1, &card);
+        let c = doc.widget(id).unwrap();
+        assert!(set_gauge_style(c, Some(widgets::GaugeStyle::SegmentedArc)));
+        c.fixed_gauge
+            .as_mut()
+            .unwrap()
+            .visual
+            .as_mut()
+            .unwrap()
+            .zones = "20,60".into();
+        let mut w = Workspace {
+            doc,
+            editing: true,
+            selected: Some(id),
+            ..Default::default()
+        };
+        let target = GaugeColorTarget {
+            owner: w.doc.board_id,
+            id,
+            revision: w.revision,
+        };
+        let colors = GaugePalette::Cool.colors(3, Tokens::LIGHT);
+        assert_eq!(colors.len(), 3);
+        assert_eq!(colors[0], Some(0x4066D2));
+        assert_eq!(colors[2], Some(0x44AD87));
+        assert!(target.apply(&mut w, GaugeColorChange::Palette(colors.clone())));
+        assert_eq!(
+            w.doc
+                .get(id)
+                .unwrap()
+                .fixed_gauge
+                .as_ref()
+                .unwrap()
+                .visual
+                .as_ref()
+                .unwrap()
+                .bands()
+                .unwrap()
+                .1,
+            colors
+        );
+        assert!(
+            w.doc
+                .get(other)
+                .unwrap()
+                .fixed_gauge
+                .as_ref()
+                .unwrap()
+                .visual
+                .is_none()
+        );
+        assert!(!target.apply(
+            &mut w,
+            GaugeColorChange::One(GaugeColorRole::Accent, Some(0x123456))
+        ));
+        w.history(false);
+        assert!(
+            w.doc
+                .get(id)
+                .unwrap()
+                .fixed_gauge
+                .as_ref()
+                .unwrap()
+                .visual
+                .as_ref()
+                .unwrap()
+                .zone_colors
+                .is_empty()
+        );
+        w.history(true);
+        assert_eq!(
+            w.doc
+                .get(id)
+                .unwrap()
+                .fixed_gauge
+                .as_ref()
+                .unwrap()
+                .visual
+                .as_ref()
+                .unwrap()
+                .bands()
+                .unwrap()
+                .1,
+            colors
+        );
+        let mut c = w.doc.get(id).unwrap().clone();
+        let stored = c
+            .fixed_gauge
+            .as_ref()
+            .unwrap()
+            .visual
+            .as_ref()
+            .unwrap()
+            .zone_colors
+            .clone();
+        assert!(set_gauge_style(&mut c, None));
+        assert!(set_gauge_style(&mut c, Some(widgets::GaugeStyle::Ring)));
+        assert!(set_gauge_style(
+            &mut c,
+            Some(widgets::GaugeStyle::SegmentedArc)
+        ));
+        assert_eq!(
+            c.fixed_gauge
+                .as_ref()
+                .unwrap()
+                .visual
+                .as_ref()
+                .unwrap()
+                .zone_colors,
+            stored
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ExtraField {
     FixedRange,
+    GaugeLabel,
+    GaugeTarget,
+    GaugeGoalBase,
+    GaugeAutoWarnings,
+    GaugeBands,
+    GaugeBoundaries,
+    GaugeSegments,
+    GaugeColors,
     HistogramBins,
     HistogramHistory,
     RadarRange(usize),
@@ -910,10 +1569,42 @@ fn led_entry(card: &mut Widget, i: usize) -> Option<&mut widgets::LedEntry> {
 }
 fn extra_value(card: &Widget, field: ExtraField) -> Option<String> {
     match field {
+        ExtraField::GaugeLabel
+        | ExtraField::GaugeTarget
+        | ExtraField::GaugeGoalBase
+        | ExtraField::GaugeAutoWarnings
+        | ExtraField::GaugeBands
+        | ExtraField::GaugeBoundaries
+        | ExtraField::GaugeSegments
+        | ExtraField::GaugeColors
+            if families::family(card.kind) == Kind::Gauge =>
+        {
+            let v = card
+                .fixed_gauge
+                .as_ref()
+                .and_then(|s| s.visual.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            Some(match field {
+                ExtraField::GaugeLabel => v.label,
+                ExtraField::GaugeTarget => v.target,
+                ExtraField::GaugeGoalBase => v.goal_base,
+                ExtraField::GaugeBands => format!("{};{}", v.zones, v.zone_colors),
+                ExtraField::GaugeBoundaries => v.zones,
+                ExtraField::GaugeAutoWarnings => format!("{},{}", v.auto_low, v.auto_high),
+                ExtraField::GaugeSegments => v.segments.to_string(),
+                _ => format!(
+                    "{},{}",
+                    v.accent.map(|n| format!("#{n:06X}")).unwrap_or_default(),
+                    v.warning.map(|n| format!("#{n:06X}")).unwrap_or_default()
+                ),
+            })
+        }
         ExtraField::FixedRange => card
             .fixed_gauge
             .as_ref()
-            .map(|s| format!("{},{},{},{}", s.min, s.max, s.warning_low, s.warning_high)),
+            .map(|s| format!("{},{},{},{}", s.min, s.max, s.warning_low, s.warning_high))
+            .or_else(|| (families::family(card.kind) == Kind::Gauge).then(|| "0,100,,".into())),
         ExtraField::HistogramBins => card.histogram.as_ref().map(|s| s.bins.to_string()),
         ExtraField::HistogramHistory => card.histogram.as_ref().map(|s| s.history.to_string()),
         ExtraField::RadarRange(i) if i < card.series.len() => card.radar.as_ref().map(|s| {
@@ -938,10 +1629,79 @@ fn extra_value(card: &Widget, field: ExtraField) -> Option<String> {
 }
 fn apply_extra(card: &mut Widget, field: ExtraField, text: &str) -> bool {
     match field {
-        ExtraField::FixedRange => {
-            let Some(s) = card.fixed_gauge.as_mut() else {
+        ExtraField::GaugeLabel
+        | ExtraField::GaugeTarget
+        | ExtraField::GaugeGoalBase
+        | ExtraField::GaugeAutoWarnings
+        | ExtraField::GaugeBands
+        | ExtraField::GaugeBoundaries
+        | ExtraField::GaugeSegments
+        | ExtraField::GaugeColors => {
+            if families::family(card.kind) != Kind::Gauge {
                 return false;
-            };
+            }
+            let s = card.fixed_gauge.get_or_insert_with(Default::default);
+            let v = s.visual.get_or_insert_with(Default::default);
+            match field {
+                ExtraField::GaugeLabel => v.label = text.into(),
+                ExtraField::GaugeTarget => v.target = text.into(),
+                ExtraField::GaugeGoalBase => v.goal_base = text.into(),
+                ExtraField::GaugeBoundaries => {
+                    if !v.set_boundaries(text) {
+                        return false;
+                    }
+                }
+                ExtraField::GaugeBands => {
+                    let Some((a, b)) = text.split_once(';') else {
+                        return false;
+                    };
+                    v.zones = a.trim().into();
+                    v.zone_colors = b.trim().into();
+                }
+                ExtraField::GaugeAutoWarnings => {
+                    let Some((a, b)) = text.split_once(',') else {
+                        return false;
+                    };
+                    v.auto_low = a.trim().into();
+                    v.auto_high = b.trim().into();
+                }
+                ExtraField::GaugeSegments => {
+                    let Ok(n) = text.parse() else {
+                        return false;
+                    };
+                    v.segments = n;
+                }
+                ExtraField::GaugeColors => {
+                    let Some((a, b)) = text.split_once(',') else {
+                        return false;
+                    };
+                    let parse = |x: &str| {
+                        let x = x.trim();
+                        if x.is_empty() {
+                            Some(None)
+                        } else {
+                            let x = x.strip_prefix('#').unwrap_or(x);
+                            if x.len() != 6 {
+                                return None;
+                            }
+                            u32::from_str_radix(x, 16).ok().map(Some)
+                        }
+                    };
+                    let (Some(a), Some(b)) = (parse(a), parse(b)) else {
+                        return false;
+                    };
+                    v.accent = a;
+                    v.warning = b;
+                }
+                _ => unreachable!(),
+            }
+            s.valid()
+        }
+        ExtraField::FixedRange => {
+            if families::family(card.kind) != Kind::Gauge {
+                return false;
+            }
+            let s = card.fixed_gauge.get_or_insert_with(Default::default);
             let parts = text.split(',').map(str::trim).collect::<Vec<_>>();
             if parts.len() != 2 && parts.len() != 4 {
                 return false;
@@ -1102,25 +1862,13 @@ impl RenderOnce for Name {
                                     .map(|r| &mut r.value),
                                 NameField::NumberLabel(id, index) => {
                                     if let Some(card) = b.widget(id).filter(|c| {
-                                        c.kind == Kind::NumberRows && index < c.series.len()
+                                        matches!(c.kind, Kind::Latest | Kind::NumberRows)
+                                            && index < c.series.len()
                                     }) {
-                                        let current = card
-                                            .number_labels
-                                            .get(index)
-                                            .map(String::as_str)
-                                            .unwrap_or_default();
-                                        if current != value {
+                                        if card.number_label(index) != value {
                                             return;
                                         }
-                                        card.number_labels.resize(card.series.len(), String::new());
-                                        card.number_labels[index] = text;
-                                        while card
-                                            .number_labels
-                                            .last()
-                                            .is_some_and(String::is_empty)
-                                        {
-                                            card.number_labels.pop();
-                                        }
+                                        card.set_number_label(index, text);
                                         w.commit(b);
                                         cx.notify();
                                     }
@@ -1237,6 +1985,7 @@ fn kind(k: Kind, en: bool) -> &'static str {
 fn mode_label(mode: families::Mode, en: bool) -> &'static str {
     use families::Mode;
     match mode {
+        Mode::Numeric => word(en, "数值", "Values"),
         Mode::Kind(Kind::Latest) => word(en, "大数字", "Large number"),
         Mode::Kind(Kind::NumberRows) => word(en, "单行/多行数字", "Numeric rows"),
         Mode::Kind(Kind::Sparkline) => word(en, "迷你趋势", "Mini trend"),
@@ -1370,6 +2119,97 @@ fn section_preset_is_one_layout_edit_and_fences_stale_actions() {
     assert_eq!(w.doc, before);
     w.history(true);
     assert_eq!(w.doc, after);
+}
+
+// Explicit file selection is the only external model read. The worker
+// parses and normalizes off the GUI thread; the result is committed only to
+// the unchanged owning board/card/revision and participates in normal undo.
+fn choose_orientation_model(
+    app: &mut JanusApp,
+    id: u32,
+    revision: u64,
+    _window: &mut Window,
+    cx: &mut Context<JanusApp>,
+) {
+    let w = &mut app.dashboard;
+    if w.busy
+        || w.recording.is_some()
+        || w.revision != revision
+        || !w
+            .doc
+            .get(id)
+            .is_some_and(|w| families::family(w.kind) == Kind::Orientation3)
+    {
+        return;
+    }
+    let owner = w.doc.board_id;
+    let en = app.language == Language::English;
+    w.busy = true;
+    #[cfg(windows)]
+    let picker = crate::pages::file_picker::pick(_window, crate::pages::file_picker::Filter::Obj);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let picker = async {
+        let selected = rfd::AsyncFileDialog::new()
+            .add_filter(
+                "OBJ",
+                &["obj", "obJ", "oBj", "oBJ", "Obj", "ObJ", "OBj", "OBJ"],
+            )
+            .pick_file()
+            .await;
+        Ok::<_, ()>(Ok::<_, ()>(
+            selected.map(|file| vec![file.path().to_path_buf()]),
+        ))
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: None,
+    });
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let result = match picker.await {
+            Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                cx.background_spawn(async move {
+                    orientation_model::load(&paths[0]).map(Some)
+                }).await
+            }
+            Ok(Ok(None)) => Ok(None),
+            _ => Err("File selection failed"),
+        };
+        let _ = this.update(cx, |app, cx| {
+            let w = &mut app.dashboard;
+            w.busy = false;
+            if w.doc.board_id != owner || w.revision != revision
+                || !w.doc.get(id).is_some_and(|w| families::family(w.kind) == Kind::Orientation3) {
+                cx.notify(); return;
+            }
+            let rejected = match result {
+                Ok(Some(model)) => {
+                    let mut b = w.doc.clone();
+                    b.widget(id).unwrap().orientation_model = model;
+                    if storage::encode(&b).is_ok() {
+                        w.commit(b);
+                        false
+                    } else { true }
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if rejected {
+                use crate::operation_notice::{Notice, NoticeKind};
+                app.enqueue_notice(Notice::new(
+                    NoticeKind::Error,
+                    word(en, "模型加载失败", "Could not load model"),
+                    word(en,
+                        "请选择有效的本地低多边形 OBJ（Z 轴朝上，≤1 MiB；2048 顶点、1024 面以内），并检查仪表盘容量。不会读取外部材质或纹理。",
+                        "Choose a valid local low-poly OBJ (Z-up; ≤1 MiB, 2048 vertices and 1024 faces), and check dashboard capacity. External materials and textures are not loaded."),
+                ));
+            }
+            cx.notify();
+        });
+    }).detach();
 }
 
 pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
@@ -1632,6 +2472,9 @@ pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) 
         }
     }
     panel = panel
+        .child(ui::section_label(&t, say("外观", "Appearance")))
+        .child(appearance::Editor::new(app, c, t, cx));
+    panel = panel
         .child(ui::section_label(&t, say("布局", "Layout")))
         .child(field_label(t, say("所属分区", "Section")))
         .child(select(
@@ -1755,15 +2598,159 @@ pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) 
             ),
         ));
     }
-    if c.kind == Kind::FixedGauge {
-        if let Some(text) = extra_value(c, ExtraField::FixedRange) {
-            panel = panel
-                .child(say(
-                    "最小, 最大, 低警戒, 高警戒",
-                    "Min, max, low warn, high warn",
-                ))
-                .child(name(NameField::Extra(id, ExtraField::FixedRange), &text))
-                .child(say("警戒值可留空", "Warning limits optional"));
+    if families::family(c.kind) == Kind::Gauge {
+        let visual = c.fixed_gauge.as_ref().and_then(|s| s.visual.as_ref());
+        panel = panel
+            .child(field_label(t, say("仪表样式", "Gauge style")))
+            .child(select(
+                "board-meter-style",
+                say("仪表样式", "Gauge style"),
+                "",
+                Some(
+                    visual
+                        .filter(|v| v.style != widgets::GaugeStyle::LegacyAdaptive)
+                        .map(|v| v.style),
+                ),
+                std::iter::once((None, say("传统自适应", "Legacy adaptive").into()))
+                    .chain(
+                        widgets::GaugeStyle::ALL
+                            .into_iter()
+                            .map(|style| (Some(style), style.label(en).into())),
+                    )
+                    .collect(),
+                move |a, style, _, cx| {
+                    let w = &mut a.dashboard;
+                    if w.revision != rev || !w.editing || w.busy || w.selected != Some(id) {
+                        return;
+                    }
+                    let mut b = w.doc.clone();
+                    if let Some(c) = b
+                        .widget(id)
+                        .filter(|c| families::family(c.kind) == Kind::Gauge)
+                    {
+                        if !set_gauge_style(c, style) {
+                            return;
+                        }
+                        if b.valid() {
+                            w.commit(b);
+                            cx.notify();
+                        }
+                    }
+                },
+                cx,
+            ));
+        if c.kind == Kind::FixedGauge {
+            if let Some(text) = extra_value(c, ExtraField::FixedRange) {
+                panel = panel
+                    .child(compact_field(
+                        t,
+                        say(
+                            "最小, 最大, 低警告, 高警告",
+                            "Min, max, low warn, high warn",
+                        ),
+                        name(NameField::Extra(id, ExtraField::FixedRange), &text),
+                    ))
+                    .child(say(
+                        "告警可留空；自动量程仅用观测范围",
+                        "Warnings optional; auto uses observed range",
+                    ));
+            }
+        }
+        if let Some(visual) = visual.filter(|v| v.style != widgets::GaugeStyle::LegacyAdaptive) {
+            if c.kind == Kind::Gauge {
+                if let Some(text) = extra_value(c, ExtraField::GaugeAutoWarnings) {
+                    panel = panel.child(compact_field(
+                        t,
+                        say("低, 高告警（可选）", "Low, high warn (optional)"),
+                        name(NameField::Extra(id, ExtraField::GaugeAutoWarnings), &text),
+                    ));
+                }
+            }
+            if visual.style == widgets::GaugeStyle::GoalRing {
+                if let Some(text) = extra_value(c, ExtraField::GaugeGoalBase) {
+                    panel = panel.child(compact_field(
+                        t,
+                        say("目标起点", "Goal baseline"),
+                        name(NameField::Extra(id, ExtraField::GaugeGoalBase), &text),
+                    ));
+                }
+            }
+            if matches!(
+                visual.style,
+                widgets::GaugeStyle::SegmentedBar | widgets::GaugeStyle::SegmentedArc
+            ) {
+                if let Some(text) = extra_value(c, ExtraField::GaugeBoundaries) {
+                    panel = panel
+                        .child(compact_field(
+                            t,
+                            say("区间边界（可选）", "Zone boundaries (optional)"),
+                            name(NameField::Extra(id, ExtraField::GaugeBoundaries), &text),
+                        ))
+                        .child(say(
+                            "例如 20,60；留空为等宽分段",
+                            "Example: 20,60; blank for equal segments",
+                        ));
+                }
+            }
+            for (field, label) in [
+                (
+                    ExtraField::GaugeLabel,
+                    say("读数标签（可选）", "Reading label (optional)"),
+                ),
+                (
+                    ExtraField::GaugeTarget,
+                    say("目标值（可选）", "Target (optional)"),
+                ),
+                (
+                    ExtraField::GaugeSegments,
+                    say("分段数 2–48", "Segments 2–48"),
+                ),
+            ] {
+                if matches!(field, ExtraField::GaugeSegments)
+                    && !matches!(
+                        visual.style,
+                        widgets::GaugeStyle::SegmentedBar
+                            | widgets::GaugeStyle::DigitalBar
+                            | widgets::GaugeStyle::SegmentedArc
+                    )
+                {
+                    continue;
+                }
+                if let Some(text) = extra_value(c, field) {
+                    panel = panel.child(compact_field(
+                        t,
+                        label,
+                        name(NameField::Extra(id, field), &text),
+                    ));
+                }
+            }
+            let mut advanced = stack().w_full().flex_none().gap(px(space::XS));
+            if let Some(text) = extra_value(c, ExtraField::GaugeColors) {
+                advanced = advanced.child(compact_field(
+                    t,
+                    say(
+                        "主色, 告警色 (HEX，可选)",
+                        "Accent, warning (HEX; optional)",
+                    ),
+                    name(NameField::Extra(id, ExtraField::GaugeColors), &text),
+                ));
+            }
+            if matches!(
+                visual.style,
+                widgets::GaugeStyle::SegmentedBar | widgets::GaugeStyle::SegmentedArc
+            ) {
+                if let Some(text) = extra_value(c, ExtraField::GaugeBands) {
+                    advanced = advanced.child(compact_field(
+                        t,
+                        say(
+                            "边界; 色带 (HEX，可选)",
+                            "Boundaries; colors (HEX; optional)",
+                        ),
+                        name(NameField::Extra(id, ExtraField::GaugeBands), &text),
+                    ));
+                }
+            }
+            panel = panel.child(GaugeColorEditor::new(app, c, visual, t, cx, advanced));
         }
     }
     if c.kind == Kind::Histogram {
@@ -1814,6 +2801,59 @@ pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) 
                     }
                 })
                 .selected(selected),
+            );
+        }
+    }
+    if families::family(c.kind) == Kind::Orientation3 {
+        use orientation_model::Model;
+        let selection = match &c.orientation_model {
+            Model::Cube => 0u8,
+            Model::Watch => 1,
+            Model::Custom(_) => 2,
+        };
+        panel = panel.child(compact_field(
+            t,
+            say("姿态模型", "Pose model"),
+            select(
+                "board-orientation-model",
+                say("姿态模型", "Pose model"),
+                "",
+                Some(selection),
+                vec![
+                    (0u8, say("几何立方体", "Geometry cube").into()),
+                    (1, say("智能腕表", "Smartwatch").into()),
+                    (2, say("自定义 OBJ", "Custom OBJ").into()),
+                ],
+                move |app, mode, window, cx| {
+                    if mode == 2 {
+                        choose_orientation_model(app, id, rev, window, cx);
+                        return;
+                    }
+                    let w = &mut app.dashboard;
+                    if w.revision != rev {
+                        return;
+                    }
+                    let mut b = w.doc.clone();
+                    if let Some(c) = b
+                        .widget(id)
+                        .filter(|w| families::family(w.kind) == Kind::Orientation3)
+                    {
+                        c.orientation_model = if mode == 1 { Model::Watch } else { Model::Cube };
+                        w.commit(b);
+                        cx.notify();
+                    }
+                },
+                cx,
+            ),
+        ));
+        if selection == 2 {
+            panel = panel.child(
+                ui::regular_button(Button::new("board-replace-orientation-obj"))
+                    .label(say("更换 OBJ 模型", "Replace OBJ model"))
+                    .disabled(w.busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        choose_orientation_model(app, id, rev, window, cx)
+                    })),
             );
         }
     }
@@ -1968,6 +3008,13 @@ pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) 
             name(NameField::Unit(id, 0), &c.series[0].unit),
         ));
     }
+    if c.kind == Kind::Latest && c.series.len() == 1 {
+        panel = panel.child(form_row(
+            t,
+            say("标签（可选）", "Label (optional)"),
+            name(NameField::NumberLabel(id, 0), &c.number_label(0)),
+        ));
+    }
     if c.kind != Kind::NumberRows && families::numeric(c.kind) && !c.invalid.rows.is_empty() {
         panel = panel.child(filter_editor(app, c, Some(0), cx));
     }
@@ -2063,10 +3110,9 @@ pub(super) fn properties(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) 
                         name(NameField::Unit(id, i), &line.unit),
                     ));
             if c.kind == Kind::NumberRows {
-                panel = panel.child(say("标签", "Label")).child(name(
-                    NameField::NumberLabel(id, i),
-                    c.number_labels.get(i).map(String::as_str).unwrap_or(""),
-                ));
+                panel = panel
+                    .child(say("标签（可选）", "Label (optional)"))
+                    .child(name(NameField::NumberLabel(id, i), &c.number_label(i)));
                 if InvalidFilters::supported(c) {
                     panel = panel.child(filter_editor(app, c, Some(i), cx));
                 }

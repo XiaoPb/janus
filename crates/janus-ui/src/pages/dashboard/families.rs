@@ -6,6 +6,7 @@ use super::{Kind, Line, Widget};
 pub(super) enum Mode {
     Kind(Kind),
     SingleLamp,
+    Numeric,
     OrientationEuler,
     OrientationAcceleration,
 }
@@ -14,11 +15,14 @@ impl Mode {
         match self {
             Self::Kind(kind) => kind,
             Self::SingleLamp => Kind::Bits,
+            Self::Numeric => Kind::Latest,
             Self::OrientationEuler | Self::OrientationAcceleration => Kind::Orientation3,
         }
     }
     pub fn of(w: &Widget) -> Self {
-        if w.kind == Kind::Bits && w.indicator.is_some() {
+        if matches!(w.kind, Kind::Latest | Kind::NumberRows) {
+            Self::Numeric
+        } else if w.kind == Kind::Bits && w.indicator.is_some() {
             Self::SingleLamp
         } else if w.kind == Kind::Orientation3 {
             if w.orientation3_mode.map_or_else(
@@ -56,11 +60,7 @@ pub(super) fn numeric(kind: Kind) -> bool {
 
 pub(super) fn modes(group: Kind, series: &[Line]) -> Vec<Mode> {
     let candidates: &[Mode] = match group {
-        Kind::Latest => &[
-            Mode::Kind(Kind::Latest),
-            Mode::Kind(Kind::NumberRows),
-            Mode::Kind(Kind::Sparkline),
-        ],
+        Kind::Latest => &[Mode::Numeric, Mode::Kind(Kind::Sparkline)],
         Kind::Gauge => &[Mode::Kind(Kind::Gauge), Mode::Kind(Kind::FixedGauge)],
         Kind::Bits => &[
             Mode::Kind(Kind::Bits),
@@ -76,14 +76,32 @@ pub(super) fn modes(group: Kind, series: &[Line]) -> Vec<Mode> {
         _ => {
             return vec![Mode::Kind(group)]
                 .into_iter()
-                .filter(|m| Widget::supports_series(m.kind(), series))
+                .filter(|m| {
+                    Widget::supports_series(
+                        if *m == Mode::Numeric && series.len() > 1 {
+                            Kind::NumberRows
+                        } else {
+                            m.kind()
+                        },
+                        series,
+                    )
+                })
                 .collect();
         }
     };
     candidates
         .iter()
         .copied()
-        .filter(|m| Widget::supports_series(m.kind(), series))
+        .filter(|m| {
+            Widget::supports_series(
+                if *m == Mode::Numeric && series.len() > 1 {
+                    Kind::NumberRows
+                } else {
+                    m.kind()
+                },
+                series,
+            )
+        })
         .collect()
 }
 
@@ -153,7 +171,11 @@ fn set_lamp(w: &mut Widget, enabled: bool) {
 /// Retain relevant settings across modes in a family. Cross-family type
 /// changes use the old reset behavior; unsupported modes never drop fields.
 pub(super) fn set_mode(w: &mut Widget, mode: Mode) -> bool {
-    let kind = mode.kind();
+    let kind = if mode == Mode::Numeric && (w.series.len() > 1 || w.kind == Kind::NumberRows) {
+        Kind::NumberRows
+    } else {
+        mode.kind()
+    };
     if w.panel.is_some() || w.kind == Kind::Terminal || !Widget::supports_series(kind, &w.series) {
         return false;
     }
@@ -169,6 +191,7 @@ pub(super) fn set_mode(w: &mut Widget, mode: Mode) -> bool {
             match new_family {
                 Kind::Latest => {
                     w.number_labels = previous.number_labels;
+                    w.number_labels_explicit = previous.number_labels_explicit;
                     w.invalid.rows = previous.invalid.rows;
                 }
                 Kind::Gauge => {
@@ -203,6 +226,7 @@ pub(super) fn set_mode(w: &mut Widget, mode: Mode) -> bool {
                 }
                 Kind::Orientation3 => {
                     w.orientation3_mode = previous.orientation3_mode;
+                    w.orientation_model = previous.orientation_model;
                     w.motion_rate_hz = previous.motion_rate_hz;
                 }
                 _ => {}
@@ -335,6 +359,32 @@ mod tests {
     }
 
     #[test]
+    fn numeric_mode_automatically_changes_row_count_and_keeps_optional_captions() {
+        let (mut board, id) = card(Kind::Latest);
+        let w = board.widget(id).unwrap();
+        assert_eq!(Mode::of(w), Mode::Numeric);
+        assert_eq!(
+            modes(Kind::Latest, &w.series),
+            [Mode::Numeric, Mode::Kind(Kind::Sparkline)]
+        );
+        w.set_number_label(0, "".into());
+        w.series[0].unit.clear();
+        assert!(append(w, line("CH2")));
+        assert_eq!(Mode::of(w), Mode::Numeric);
+        assert_eq!(modes(Kind::Latest, &w.series), [Mode::Numeric]);
+        assert_eq!(w.number_label(0), "");
+        assert_eq!(w.series[0].unit, "");
+        w.set_number_label(1, "Second".into());
+        w.remove_line(0);
+        assert_eq!(Mode::of(w), Mode::Numeric);
+        assert_eq!(w.number_label(0), "Second");
+        assert_eq!(w.series[0].field.label(), "CH2");
+        let restored: Board = serde_json::from_slice(&serde_json::to_vec(&board).unwrap()).unwrap();
+        assert!(restored.valid());
+        assert_eq!(restored, board);
+    }
+
+    #[test]
     fn numeric_append_promotion_and_old_layout_preserve_data() {
         let (mut b, id) = card(Kind::Latest);
         let w = b.widget(id).unwrap();
@@ -404,9 +454,65 @@ mod tests {
     }
 
     #[test]
+    fn new_orientation_cards_use_watch_without_changing_saved_model_choices() {
+        use super::super::orientation_model::{self, Model};
+        // The actual Board::append path is used for every new mode. The
+        // explicit model survives round-tripping instead of being inferred.
+        for mode in [
+            Mode::OrientationEuler,
+            Mode::OrientationAcceleration,
+            Mode::Kind(Kind::Motion6),
+        ] {
+            let (mut b, id) = card(mode.kind());
+            let w = b.widget(id).unwrap();
+            assert_eq!(w.orientation_model, Model::Watch);
+            assert!(set_mode(w, mode));
+            assert_eq!(w.orientation_model, Model::Watch);
+            let encoded = serde_json::to_string(&b).unwrap();
+            assert!(encoded.contains("orientation_model"));
+            let mut loaded: Board = serde_json::from_str(&encoded).unwrap();
+            let w = loaded.widget(id).unwrap();
+            assert_eq!(w.orientation_model, Model::Watch);
+            // User selection of Cube remains deliberate: omitting the field
+            // in the compatibility format must not silently switch it.
+            w.orientation_model = Model::Cube;
+            let encoded = serde_json::to_string(&loaded).unwrap();
+            assert!(!encoded.contains("orientation_model"));
+            let mut legacy: Board = serde_json::from_str(&encoded).unwrap();
+            let w = legacy.widget(id).unwrap();
+            assert_eq!(w.orientation_model, Model::Cube);
+            assert!(set_mode(w, Mode::OrientationEuler));
+            assert_eq!(w.orientation_model, Model::Cube);
+            assert!(set_mode(w, Mode::Kind(Kind::Motion6)));
+            assert_eq!(w.orientation_model, Model::Cube);
+        }
+        // Changing a previously non-orientation card into this family is a
+        // fresh model choice; changing physical modes is not.
+        let (mut b, id) = card(Kind::Latest);
+        let w = b.widget(id).unwrap();
+        assert_eq!(w.orientation_model, Model::Cube);
+        assert!(set_mode(w, Mode::OrientationAcceleration));
+        assert_eq!(w.orientation_model, Model::Watch);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sensor.obj");
+        std::fs::write(&path, "v -3 0 0\nv 3 0 0\nv 0 3 2\nf 1 2 3\n").unwrap();
+        let custom = orientation_model::load(&path).unwrap();
+        w.orientation_model = custom.clone();
+        assert!(set_mode(w, Mode::Kind(Kind::Motion6)));
+        assert_eq!(w.orientation_model, custom);
+        assert!(set_mode(w, Mode::OrientationEuler));
+        assert_eq!(w.orientation_model, custom);
+        let encoded = serde_json::to_vec(&b).unwrap();
+        let mut b: Board = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(b.widget(id).unwrap().orientation_model, custom);
+    }
+    #[test]
     fn orientation_modes_preserve_legacy_units_and_six_axis_settings() {
         let (mut b, id) = card(Kind::Orientation3);
         let w = b.widget(id).unwrap();
+        // Recreate the legacy V2 widget lacking an orientation_model field.
+        use super::super::orientation_model::Model;
+        w.orientation_model = Model::Cube;
         w.series[0].unit = "512LSB/G".into();
         let mut second = line("CH2");
         second.unit = "512LSB/G".into();
@@ -418,8 +524,11 @@ mod tests {
         assert!(w.orientation3_mode.is_none());
         let encoded = serde_json::to_string(&b).unwrap();
         assert!(!encoded.contains("orientation3_mode"));
+        assert!(!encoded.contains("orientation_model"));
         b = serde_json::from_str(&encoded).unwrap();
         let w = b.widget(id).unwrap();
+        assert_eq!(w.orientation_model, Model::Cube);
+        w.orientation_model = Model::Watch;
         let old_lines = w.series.clone();
         assert!(set_mode(w, Mode::OrientationEuler));
         assert_eq!(Mode::of(w), Mode::OrientationEuler);
@@ -428,6 +537,7 @@ mod tests {
         assert_eq!(Mode::of(w), Mode::OrientationAcceleration);
         assert_eq!(w.series, old_lines);
         assert!(set_mode(w, Mode::Kind(Kind::Motion6)));
+        assert_eq!(w.orientation_model, Model::Watch);
         w.motion_rate_hz = "125".into();
         for name in ["GX", "GY", "GZ"] {
             let mut gyro = line(name);
@@ -444,6 +554,7 @@ mod tests {
         assert!(b.valid());
         let mut b: Board = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
         let w = b.widget(id).unwrap();
+        assert_eq!(w.orientation_model, Model::Watch);
         for i in (3..6).rev() {
             w.remove_line(i);
         }
@@ -451,6 +562,7 @@ mod tests {
         assert_eq!(w.motion_rate_hz, "125");
         assert_eq!(w.series, old_lines);
         assert!(set_mode(w, Mode::Kind(Kind::Motion6)));
+        assert_eq!(w.orientation_model, Model::Watch);
         assert_eq!(w.motion_rate_hz, "125");
         assert_eq!(
             w.orientation3_mode,

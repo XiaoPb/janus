@@ -18,14 +18,14 @@ struct Library {
     boards: Vec<(Board, Vec<u8>)>,
     damaged: bool,
 }
-fn encode(b: &Board) -> Result<Vec<u8>, ()> {
+pub(super) fn encode(b: &Board) -> Result<Vec<u8>, ()> {
     if !b.valid() {
         return Err(());
     }
     let bytes = serde_json::to_vec_pretty(b).map_err(|_| ())?;
     (bytes.len() <= LIMIT).then_some(bytes).ok_or(())
 }
-fn decode(bytes: &[u8]) -> Result<Board, ()> {
+pub(super) fn decode(bytes: &[u8]) -> Result<Board, ()> {
     // Serde also accepts positional struct arrays. The interchange format is a
     // versioned object; deserialize directly so duplicate keys remain errors.
     if bytes.len() > LIMIT || bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
@@ -462,6 +462,90 @@ pub(super) fn export_button(app: &JanusApp, cx: &Context<JanusApp>) -> Button {
         }))
 }
 impl Workspace {
+    // The saved-board library is also the user's template library. There is
+    // one canonical persisted snapshot per UUID; a write failure must retain
+    // the previous entry and not silently expose the failed draft as a template.
+    fn remember_saved(&mut self, id: Uuid, bytes: Vec<u8>) {
+        if let Ok(board) = decode(&bytes)
+            && board.board_id == id
+        {
+            self.saved_names.insert(id, board.name);
+        }
+        self.saved.insert(id, bytes);
+    }
+
+    pub(super) fn saved_templates(&self, en: bool) -> Vec<(presets::Template, String)> {
+        let mut entries = self
+            .saved_names
+            .iter()
+            .map(|(id, name)| {
+                let title = if name.is_empty() {
+                    word(en, "仪表盘", "Dashboard").to_owned()
+                } else {
+                    name.clone()
+                };
+                (*id, title)
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|(a, an), (b, bn)| an.cmp(bn).then(a.cmp(b)));
+        entries
+            .iter()
+            .map(|(id, title)| {
+                let duplicate = entries.iter().filter(|(_, t)| t == title).count() > 1;
+                let title = if duplicate {
+                    format!("{} · {title}", &id.simple().to_string()[..8])
+                } else {
+                    title.clone()
+                };
+                (
+                    presets::Template::Saved(*id),
+                    format!("{} · {title}", word(en, "我的模板", "My template")),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn open_template(&mut self, template: presets::Template, en: bool) -> bool {
+        if self.busy || self.recording.is_some() || self.others.len() >= MAX_BOARDS {
+            return false;
+        }
+        let mut board = match template {
+            presets::Template::BuiltIn(preset) => preset.board(en),
+            presets::Template::Saved(id) => {
+                let Some(board) = self
+                    .saved
+                    .get(&id)
+                    .and_then(|bytes| decode(bytes).ok())
+                    .filter(|board| board.board_id == id)
+                else {
+                    self.error = Some(Problem::Invalid);
+                    return false;
+                };
+                board
+            }
+        };
+        // A template is a new draft: a fresh identity is never eligible to
+        // resume the saved board's parked live assignments or overwrite it.
+        loop {
+            board.board_id = Uuid::new_v4();
+            if board.board_id != self.doc.board_id
+                && !self.saved.contains_key(&board.board_id)
+                && !self
+                    .others
+                    .iter()
+                    .any(|other| other.board_id == board.board_id)
+            {
+                break;
+            }
+        }
+        if !self.open(board) {
+            return false;
+        }
+        self.editing = true;
+        self.left = true;
+        true
+    }
+
     pub(super) fn init_library(&mut self, root: Option<PathBuf>, cx: &mut Context<JanusApp>) {
         if self.initialized {
             return;
@@ -484,6 +568,7 @@ impl Workspace {
                             w.error = Some(Problem::Invalid)
                         }
                         for (b, bytes) in library.boards {
+                            w.saved_names.insert(b.board_id, b.name.clone());
                             w.saved.insert(b.board_id, bytes);
                             w.others.push(b);
                         }
@@ -582,15 +667,17 @@ impl Workspace {
                         if let Ok(copy) = decode(&bytes) {
                             self.others.push(copy);
                         }
-                        self.saved.insert(id, bytes);
+                        self.remember_saved(id, bytes);
                         return;
                     }
+                    let preserves_original = archived.is_some();
                     self.detach_for_copy(archived.as_ref());
                     self.enlarged = None;
                     if let Some(old) = archived {
                         self.others.push(old)
                     }
                     self.doc.board_id = id;
+                    self.archived_tab(owner, preserves_original);
                     self.undo.clear();
                     self.redo.clear();
                     self.revision += 1;
@@ -603,13 +690,36 @@ impl Workspace {
                         self.auto_at = None;
                     }
                 }
-                self.saved.insert(id, bytes);
+                self.remember_saved(id, bytes);
+                if self.doc.board_id == id {
+                    self.register_active_tab();
+                }
             }
             Err(problem) => self.error = problem,
         }
     }
+    fn saved_tab_close(
+        &mut self,
+        tab: u64,
+        owner: Uuid,
+        bytes: Vec<u8>,
+        service: &janus_services::AppService,
+    ) -> bool {
+        if self.tab_board(tab) != Some(owner) {
+            return false;
+        }
+        self.remember_saved(owner, bytes);
+        if self.doc.board_id == owner {
+            self.dirty = false;
+            self.auto_at = None;
+        }
+        self.drafts.remove(&owner);
+        self.queue.remove(&owner);
+        self.finish_tab_close(tab, service, false)
+    }
+
     pub(super) fn choose(&mut self, export: bool, cx: &mut Context<JanusApp>) {
-        if self.busy {
+        if self.busy || (!export && !self.can_switch_tabs()) {
             return;
         }
         let Some(dir) = crate::platform_paths::export_start_dir(None, || Some(".".into())) else {
@@ -672,6 +782,88 @@ impl Workspace {
         .detach();
     }
 }
+impl JanusApp {
+    pub(crate) fn request_dashboard_tab_close(
+        &mut self,
+        tab: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let w = &mut self.dashboard;
+        if !w.can_switch_tabs() {
+            return;
+        }
+        let Some(owner) = w.tab_board(tab) else {
+            return;
+        };
+        if !w.board_dirty(owner) {
+            w.finish_tab_close(tab, &self.service, false);
+            return;
+        }
+        let Some(board) = w.board_by_id(owner).cloned() else {
+            return;
+        };
+        let revision = w.revision;
+        let previous = w.saved.get(&owner).cloned();
+        let root = w.root.clone();
+        let en = self.language == Language::English;
+        let options = if root.is_some() {
+            vec![
+                word(en, "取消", "Cancel"),
+                word(en, "保存", "Save"),
+                word(en, "放弃修改", "Discard changes"),
+            ]
+        } else {
+            vec![
+                word(en, "取消", "Cancel"),
+                word(en, "放弃修改", "Discard changes"),
+            ]
+        };
+        w.asking = true;
+        w.busy = true;
+        let choice = window.prompt(
+            crate::gpui::PromptLevel::Info,
+            word(en, "仪表盘有未保存的修改", "Unsaved dashboard changes"),
+            Some(&board.label(en)),
+            &options,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = choice.await.ok();
+            let result = if answer == Some(1) && root.is_some() {
+                let root = root.unwrap();
+                Some(
+                    cx.background_spawn(async move { save(&root, &board, previous.as_deref()) })
+                        .await,
+                )
+            } else {
+                None
+            };
+            let _ = this.update(cx, |app, cx| {
+                let w = &mut app.dashboard;
+                w.busy = false;
+                w.asking = false;
+                if w.revision != revision || w.tab_board(tab) != Some(owner) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Some(Ok(bytes)) => {
+                        w.saved_tab_close(tab, owner, bytes, &app.service);
+                    }
+                    Some(Err(())) => w.failed = true,
+                    None if answer == Some(options.len() - 1) => {
+                        w.finish_tab_close(tab, &app.service, true);
+                    }
+                    None => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 impl JanusApp {
     pub(crate) fn guard_dashboard_close(
         &mut self,
@@ -743,7 +935,7 @@ impl JanusApp {
                         w.failed = false;
                         for (id, result) in results {
                             if let Ok(bytes) = result {
-                                w.saved.insert(id, bytes);
+                                w.remember_saved(id, bytes);
                                 if w.revision == revision {
                                     w.queue.remove(&id);
                                     w.drafts.remove(&id);
@@ -826,6 +1018,112 @@ mod tests {
             assert_eq!(encode(&board).unwrap(), before);
         }
     }
+    #[test]
+    fn successful_saves_are_reusable_templates_and_failed_drafts_are_not() {
+        use presets::{HealthPreset, Template};
+        let directory = tempfile::tempdir().unwrap();
+        let mut w = Workspace::default();
+        let mut board = HealthPreset::Gh3036.board(true);
+        board.name = "Bench".into();
+        // Extra card setting proves this is a complete persisted snapshot,
+        // not an approximation reconstructed from the built-in preset.
+        board.widgets[0].appearance.color = Some(0x987654);
+        board.widgets[0].appearance.opacity = Some(63);
+        let id = board.board_id;
+        assert!(w.saved_templates(true).is_empty());
+        w.finish_save(id, w.revision, SaveMode::Update, Err(None));
+        assert!(w.saved_templates(true).is_empty());
+        let bytes = save(directory.path(), &board, None).unwrap();
+        w.finish_save(id, w.revision, SaveMode::Update, Ok(bytes.clone()));
+        assert_eq!(
+            w.saved_templates(true),
+            vec![(Template::Saved(id), "My template · Bench".into())]
+        );
+        let mut draft = board.clone();
+        draft.name = "Unsaved rename".into();
+        w.doc = draft.clone();
+        w.dirty = true;
+        w.finish_save(
+            id,
+            w.revision,
+            SaveMode::Update,
+            Err(Some(Problem::Conflict)),
+        );
+        assert_eq!(w.saved_templates(true)[0].1, "My template · Bench");
+        assert!(w.open_template(Template::Saved(id), true));
+        let clone_id = w.doc.board_id;
+        assert_ne!(clone_id, id);
+        assert!(w.editing && w.left && w.dirty);
+        assert!(w.hub.slots.is_empty());
+        assert_eq!(w.others, vec![draft.clone()]);
+        let mut expected = board.clone();
+        expected.board_id = clone_id;
+        assert_eq!(w.doc, expected);
+        assert!(!w.saved.contains_key(&clone_id));
+        assert_eq!(w.saved[&id], bytes);
+
+        // A successful rename updates one item rather than adding a duplicate.
+        draft.name = "Renamed".into();
+        let renewed = save(directory.path(), &draft, Some(&bytes)).unwrap();
+        w.finish_save(id, w.revision, SaveMode::Update, Ok(renewed.clone()));
+        assert_eq!(
+            w.saved_templates(true),
+            vec![(Template::Saved(id), "My template · Renamed".into())]
+        );
+        let mut restart = Workspace::default();
+        for (b, bytes) in library(directory.path()).unwrap().boards {
+            restart.remember_saved(b.board_id, bytes);
+        }
+        assert_eq!(restart.saved_templates(true), w.saved_templates(true));
+        assert!(restart.open_template(Template::Saved(id), true));
+        assert_ne!(restart.doc.board_id, id);
+        let mut expected = draft.clone();
+        expected.board_id = restart.doc.board_id;
+        assert_eq!(restart.doc, expected);
+        assert!(restart.hub.slots.is_empty());
+        assert_eq!(restart.saved[&id], renewed);
+    }
+
+    #[test]
+    fn dashboard_tab_save_close_persists_the_dirty_snapshot_and_reopens_unbound() {
+        let service = janus_services::AppService::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Workspace::default();
+        let mut original = presets::HealthPreset::Gh3220.board(true);
+        original.name = "Before".into();
+        let owner = original.board_id;
+        let bytes = save(dir.path(), &original, None).unwrap();
+        w.remember_saved(owner, bytes.clone());
+        assert!(w.open(original.clone()));
+        let tab = w.shell_tabs(true).selected.unwrap();
+        let mut draft = original.clone();
+        draft.name = "After".into();
+        assert!(w.commit(draft.clone()));
+        // Cancellation/failure keeps the draft and original on disk.
+        assert!(!w.finish_tab_close(tab, &service, false));
+        assert_eq!(read(&path(dir.path(), owner)).unwrap(), bytes);
+        // Save-and-close an inactive dirty tab; the active tab and its undo
+        // state must remain intact.
+        assert!(w.open(Board::default()));
+        let other = w.doc.board_id;
+        let other_tab = w.shell_tabs(true).selected.unwrap();
+        assert!(!w.finish_tab_close(tab, &service, false));
+        assert!(w.board_dirty(owner));
+        let persisted = save(dir.path(), &draft, Some(&bytes)).unwrap();
+        assert!(w.saved_tab_close(tab, owner, persisted, &service));
+        assert_eq!(w.shell_tabs(true).items.len(), 1);
+        assert_eq!(w.shell_tabs(true).selected, Some(other_tab));
+        assert_eq!(w.doc.board_id, other);
+        assert_eq!(
+            decode(&read(&path(dir.path(), owner)).unwrap()).unwrap(),
+            draft
+        );
+        w.focus_board(owner, &service);
+        assert!(w.shell_tabs(true).selected.unwrap() > tab);
+        assert_eq!(w.doc, draft);
+        assert!(w.hub.slots.is_empty() && !w.dirty);
+    }
+
     #[test]
     fn save_as_commits_history_and_identity_only_after_success() {
         let mut w = Workspace::default();

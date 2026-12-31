@@ -141,7 +141,7 @@ impl JanusApp {
             if !event.is_held
                 && let Some(id) = self.tabs().selected
             {
-                self.close_tab(id);
+                self.request_tab_close(id, window, cx);
                 if !self.shell_locked() {
                     self.focus_tab(self.tabs().selected, window, cx);
                 }
@@ -211,6 +211,7 @@ impl JanusApp {
         let en = language == Language::English;
         match route {
             Route::Tools => self.toolbox.tabs(en),
+            Route::Dashboard => self.dashboard.shell_tabs(en),
             Route::Plot => Tabs::from_items(
                 self.plot_workspace.all_tabs(en),
                 Some(self.plot_workspace.active_tab() as u64),
@@ -277,6 +278,10 @@ impl JanusApp {
             self.retire_primary_stream_ime();
         }
         self.dismiss_search_for_navigation();
+        if self.route == Route::Dashboard {
+            self.dashboard.select_shell_tab(id, &self.service);
+            return;
+        }
         if self.route == Route::Tools {
             self.toolbox.select_tab(id);
             return;
@@ -293,8 +298,24 @@ impl JanusApp {
             self.devices_ui.select_tab(self.route.key(), id);
         }
     }
+    pub(crate) fn request_tab_close(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route == Route::Dashboard {
+            self.request_dashboard_tab_close(id, window, cx);
+        } else {
+            self.close_tab(id);
+        }
+    }
     pub(crate) fn close_tab(&mut self, id: u64) {
         self.dismiss_search_for_navigation();
+        if self.route == Route::Dashboard {
+            self.dashboard.close_clean_shell_tab(id, &self.service);
+            return;
+        }
         if self.route == Route::Tools {
             self.toolbox.close_tab(id);
             return;
