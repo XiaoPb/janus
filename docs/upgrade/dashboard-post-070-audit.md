@@ -183,3 +183,29 @@ Implementation `cb63a3a` completes the P0/P1 code scope: bounded exact table cop
 GPUI 0.3.0 的 `PathBuilder::build` 生成 tiny-skia 描边闭合轮廓，`Path` 仅保存逻辑曲线；公开 `Window::paint_path` 每次经 `PaintedPath::new` 调用内部 `Path::bin(scale_factor)` 并对内容掩码裁剪，应用层没有可安全复用分箱 tiles 的公开接口。持续 100 Hz 动态曲线大多不是前一帧的精确形状，不建议复制/修改 GPUI、降低数据精度、减少曲线或省略颜色绘制。两项候选均不入库；原始与候选、临时计时代码只保留在 `review-063/`，正式 Plot/Dashboard 源码逐字节复原，未重跑 30 分钟长测。
 
 下一步候选须先证明单项收益：每个 Y 轴的 5 个刻度目前分别由槽容器、文本、标记三个元素构成，可为 Dashboard 单独评估省去槽容器而保持绝对几何、文本裁剪、浅深主题与普通 Plot 行为完全等价。四线双卡约 40 个中间容器，收益未证实，需真实截图核对刻度及标签位置并独立 A/B 测量；另一方向是等待 GPUI 提供可正确复用路径分箱的公开接口。当前 Dashboard 已按滚动边界与一行 overscan 仅构建可见 `tile`，18 卡测试全部可见，不通过改变可见性规避负载。
+
+### Final same-SHA B / expanded C verification (2026-12-31, Windows)
+
+The 30-minute B (1920×1600) and expanded C (18 cards, 1920×3000) ran serially using the same optimized test executable built from `ca7da17` (SHA-256 `2B4732ECAC3371B9E733AF84557AA9E25E160D99D1BE059B4BAAC380BE8D0031`). Source status was unchanged between start and end; two independent localhost TCP lanes each sent 180000 frames and 5760000 fields in each case at 100 Hz × 32 fields, with zero errors. Both resource windows span approximately 1799 seconds and contain 1765 samples each.
+
+| Case | CPU cores | P95 lane 0/1 (ms) | P99 lane 0/1 (ms) | Private growth (MiB) | Working set growth (MiB) |
+|---|---:|---:|---:|---:|---:|
+| B | 0.066827 | 16.906 / 16.890 | 17.639 / 17.626 | +0.035 | +3.773 |
+| Expanded C | 0.333067 | 21.194 / 21.114 | 22.787 / 22.731 | +0.469 | +4.197 |
+
+CPU delta **+0.266240 cores exceeds the unchanged +0.25 core gate by 0.016240**; latency, C/B P95 (1.254/1.250), private and working-set growth pass. The isolated C maximum was 684.764 ms; the precise cause was not established and it is retained, not discounted. The comparison script exited 1. This is not expanded acceptance; the original 12-card same-SHA A/B/C historical result still passed. Do not substitute the 18-card comparison for it, repeat to seek favorable measurements, reduce workload, or relax thresholds.
+
+Evidence: `target/dashboard-p1-check/review-063/final-same-sha-ca7da17/` (status.txt, inputs.txt, test-exe.txt, final-soak-B.log, final-soak-C.log, compare-final.txt, compare-b-expanded.py) and actual per-lane/resource data in `target/factory-checks/dashboard-direct-release-30min-20261231-134249-817/` and `target/factory-checks/dashboard-direct-release-expanded-30min-20261231-141250-477/`. The trend profiling above gives candidate costs but does not establish a single responsible CPU cause.
+
+#### Normal Release targeted native visual verification (15:09 local)
+
+Both standard `cargo build --locked --release -p janus-ui --bin janus-ui` and `cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua` succeeded. UI 100461568 bytes, SHA-256 `F466294EA5D147E7E0BB215494CD6934AF81FECB5D5E848E515D7E9AD5146672`; Worker 1192448 bytes, SHA-256 `04D16D00F1C03AB9146F958DE630897361029006AAB2001748AFD6C45EE7A7ED`. Five existing UI compile warnings. The normal executable was launched without mock or factory-engineering flags using an isolated copy of the earlier test profile, and imported the portable 22-card gallery template through the actual file picker. The selected ordinary TCP client was explicitly 127.0.0.1:41412; JustFloat/1 and single logical slot were bound in the actual GUI. The external Python fixture independently verified 32 synthetic channels, 25 Hz, exact wire shape and FFT bins (1.5625 and 4.6875 Hz); it sent 4331 frames before the test connection closed. Only simulated data was recorded, and automatic CSV recording was stopped immediately in the isolated prior test data directory. No physical data, device write or internet map service was involved.
+
+Four original window captures (2560×1440, solid light high-contrast Chinese UI), hashes in `current-screenshot-sha256.txt`:
+
+- `waveform-waterfall-current.jpeg`: two visibly distinct colors and independent fixed legends, main and overview waveform traces both populated; FFT shows the expected dominant 1.5625 Hz and 2.6 V; waterfall is still filling.
+- `waterfall-full-history-current.jpeg`: full 16-second spectral history with both stationary frequency bands and amplitude color scale; successive spectral snapshots advance from #1830 to #2539.
+- `gps-table-current.jpeg`: real Natural Earth 1:50m offline coast boundary, 128-point synthetic track and XYZ 128/128; synchronized four-field data table with newest-first exact sequence and changing raw data.
+- `table-paused-scroll-current.jpeg`: actual GUI Pause freezes map/data; scrolling inside its virtualized grid changes the top visible sequence from 2920 to 2910, with descending distinct sequences instead of redrawing the newest row at a different scroll offset. This is a visual regression check, not an independent full numerical CSV export oracle.
+
+All four captures, fixture files and build logs are under `target/dashboard-p1-check/review-063/final-same-sha-ca7da17/`, built on the same code as the final comparison. The only test Janus process exited, simulator disconnected and was stopped, and the exact loopback listener was confirmed released. The previously captured 29 cross-material images remain historical, not current SHA coverage. The expanded CPU gate is still red; actual Linux/macOS hardware and GPU FPS remain unverified. No publication.
