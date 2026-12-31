@@ -28,3 +28,5 @@ pub mod profile;
 pub mod simple_schema;
 
 pub mod modbus;
+
+pub mod ble_gatt;
