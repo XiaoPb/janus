@@ -25,7 +25,7 @@
 
 ![定时发送回环记录](../images/automation-log.jpg)
 
-*COM9 回环记录显示 PING 定时发出并收到 PONG；本次停止时累计发送 13 次。*
+*COM9 回环记录显示 PING 定时发出并收到 PONG；本次配置发送 3 次并正常完成。*
 
 ## 自动回复与 Lua
 

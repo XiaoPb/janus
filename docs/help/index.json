@@ -729,6 +729,20 @@
               }
             },
             {
+              "id": "dashboard-gauge-arc",
+              "alt": {
+                "zh-CN": "环形与弧形仪表样式",
+                "en": "Ring and arc gauge styles"
+              }
+            },
+            {
+              "id": "dashboard-gauge-linear",
+              "alt": {
+                "zh-CN": "线性与容量仪表样式",
+                "en": "Linear and capacity gauge styles"
+              }
+            },
+            {
               "id": "dashboard-gallery-overview",
               "alt": {
                 "zh-CN": "多组件在线仪表盘总览",
@@ -750,6 +764,13 @@
               }
             },
             {
+              "id": "dashboard-orientation-model",
+              "alt": {
+                "zh-CN": "三种姿态模式的腕表模型",
+                "en": "Watch models in all three orientation modes"
+              }
+            },
+            {
               "id": "dashboard-gallery-data",
               "alt": {
                 "zh-CN": "六轴姿态、位置轨迹、表格及接收日志",
@@ -768,6 +789,34 @@
               "alt": {
                 "zh-CN": "重新打开布局后单灯状态",
                 "en": "Single-lamp state after reopening layout"
+              }
+            },
+            {
+              "id": "dashboard-health-gh3036",
+              "alt": {
+                "zh-CN": "GH3036 健康数据仪表盘",
+                "en": "GH3036 health dashboard"
+              }
+            },
+            {
+              "id": "dashboard-health-gh3220",
+              "alt": {
+                "zh-CN": "GH3220 健康数据仪表盘",
+                "en": "GH3220 health dashboard"
+              }
+            },
+            {
+              "id": "dashboard-health-waveforms",
+              "alt": {
+                "zh-CN": "健康数据独立全宽波形",
+                "en": "Full-width health-data waveforms"
+              }
+            },
+            {
+              "id": "dashboard-health-tabs",
+              "alt": {
+                "zh-CN": "仪表盘多个布局标签与我的模板",
+                "en": "Multiple dashboard layout tabs and My templates"
               }
             },
             {

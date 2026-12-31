@@ -46,7 +46,7 @@
 
 ![在线仪表盘宣传图](images/dashboard.jpg)
 
-*真实 Windows Release 界面，独立本机 TCP 合成数据，不代表真机测量。上方宣传图及部分旧组件示例沿用此前版本；下方总览、频谱、轨迹/数据表来自 v0.7.1 功能复验。*
+*真实 Windows Release 界面，独立本机 TCP 合成数据，不代表真机测量。上方宣传图为此前版本；下方使用本次玻璃材质与背景图实屏，展示数值、仪表、姿态、过滤与数据表。*
 
 <table>
   <tr>
@@ -60,6 +60,22 @@
   <tr>
     <td width="50%" align="center"><a href="../help/images/dashboard-heatmap-filter.jpg"><img src="../help/images/dashboard-heatmap-filter.jpg" alt="独立热力图无效值过滤" width="100%"></a><br>独立热力图无效值过滤</td>
     <td width="50%" align="center"><a href="../help/images/dashboard-lamp-reopen.jpg"><img src="../help/images/dashboard-lamp-reopen.jpg" alt="重新打开布局后的状态灯" width="100%"></a><br>重新打开布局后的状态灯</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gauge-arc.jpg"><img src="../help/images/dashboard-gauge-arc.jpg" alt="环形、弧形和指针仪表" width="100%"></a><br>环形、弧形和指针仪表</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gauge-linear.jpg"><img src="../help/images/dashboard-gauge-linear.jpg" alt="分段条、容量槽与竖直填充仪表" width="100%"></a><br>分段条、容量槽与竖直填充仪表</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-orientation-model.jpg"><img src="../help/images/dashboard-orientation-model.jpg" alt="三种姿态模式的内置腕表" width="100%"></a><br>三种姿态模式的内置腕表</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-table-paused-scroll.jpg"><img src="../help/images/dashboard-table-paused-scroll.jpg" alt="暂停后滚动历史数据表" width="100%"></a><br>暂停后滚动历史数据表</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-gh3036.jpg"><img src="../help/images/dashboard-health-gh3036.jpg" alt="GH3036 健康数据仪表盘" width="100%"></a><br>GH3036 健康数据仪表盘</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-gh3220.jpg"><img src="../help/images/dashboard-health-gh3220.jpg" alt="GH3220 健康数据仪表盘" width="100%"></a><br>GH3220 健康数据仪表盘</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-waveforms.jpg"><img src="../help/images/dashboard-health-waveforms.jpg" alt="各功能独立波形" width="100%"></a><br>各功能独立波形</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-tabs.jpg"><img src="../help/images/dashboard-health-tabs.jpg" alt="多个布局标签与模板" width="100%"></a><br>多个布局标签与模板</td>
   </tr>
 </table>
 

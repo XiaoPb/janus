@@ -46,7 +46,7 @@
 
 ![Online dashboard artwork](images/dashboard-en.jpg)
 
-*Actual Windows Release UI with independent local TCP synthetic data, not device measurements. Artwork and some component examples are retained from the previous version; the overview, spectrum and position/data captures verify v0.7.1 functionality. English artwork and captions reuse Chinese UI captures; they are not English-UI screenshots.*
+*Actual Windows Release UI with independent local TCP synthetic data, not device measurements. The artwork above is retained from the previous version; the captures below verify the updated glass material, gauges, orientation models, filtering and data displays. English artwork and captions reuse Chinese UI captures; they are not English-UI screenshots.*
 
 <table>
   <tr>
@@ -60,6 +60,22 @@
   <tr>
     <td width="50%" align="center"><a href="../help/images/dashboard-heatmap-filter.jpg"><img src="../help/images/dashboard-heatmap-filter.jpg" alt="Independent heatmap invalid-value filtering" width="100%"></a><br>Independent heatmap invalid-value filtering</td>
     <td width="50%" align="center"><a href="../help/images/dashboard-lamp-reopen.jpg"><img src="../help/images/dashboard-lamp-reopen.jpg" alt="State lamps after reopening the layout" width="100%"></a><br>State lamps after reopening the layout</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gauge-arc.jpg"><img src="../help/images/dashboard-gauge-arc.jpg" alt="Ring, arc and pointer gauges" width="100%"></a><br>Ring, arc and pointer gauges</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-gauge-linear.jpg"><img src="../help/images/dashboard-gauge-linear.jpg" alt="Bar, capacity and vertical gauges" width="100%"></a><br>Bar, capacity and vertical gauges</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-orientation-model.jpg"><img src="../help/images/dashboard-orientation-model.jpg" alt="Built-in watch in all three orientation modes" width="100%"></a><br>Built-in watch in all three orientation modes</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-table-paused-scroll.jpg"><img src="../help/images/dashboard-table-paused-scroll.jpg" alt="Paused data-grid historical scrolling" width="100%"></a><br>Paused data-grid historical scrolling</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-gh3036.jpg"><img src="../help/images/dashboard-health-gh3036.jpg" alt="GH3036 health dashboard" width="100%"></a><br>GH3036 health dashboard</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-gh3220.jpg"><img src="../help/images/dashboard-health-gh3220.jpg" alt="GH3220 health dashboard" width="100%"></a><br>GH3220 health dashboard</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-waveforms.jpg"><img src="../help/images/dashboard-health-waveforms.jpg" alt="Independent waveform rows" width="100%"></a><br>Independent waveform rows</td>
+    <td width="50%" align="center"><a href="../help/images/dashboard-health-tabs.jpg"><img src="../help/images/dashboard-health-tabs.jpg" alt="Multi-layout tabs and templates" width="100%"></a><br>Multi-layout tabs and templates</td>
   </tr>
 </table>
 

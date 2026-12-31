@@ -5,7 +5,7 @@ The dashboard combines **live decoded data** from one or more connected devices 
 ## Open and bind sources
 
 1. Open a serial, TCP, BLE, RTT, or other supported session. To visualize numeric fields, select and apply the correct rule in [Device protocols and recording](protocols.en.md) and wait for a valid record. Use the read-only terminal for raw RX text or HEX.
-2. Select **Dashboard** in the main navigation or use the dashboard shortcut on a device-protocol page. **New** creates a blank layout; the board picker switches saved layouts. Enter **Edit** to configure the board; **Done** returns to monitoring.
+2. Select **Dashboard** in the main navigation or use the dashboard shortcut on a device-protocol page. **New** creates a blank layout; the board picker opens saved layouts. Each complete layout has one top-bar tab; click a tab to switch, or focus an already-open tab when selecting the same layout. Enter **Edit** to configure the board; **Done** returns to monitoring.
 3. Open **Sources**, select a current open device/protocol, then create or bind a logical source (S1, S2, and so on). Expand its functions or fields and choose a widget. For related data, add the first field and then append other fields from the same record to that widget. Do not treat fields from separate devices as one sample.
 4. Select a card and open **Properties → Component** to set its type, display mode, unit and widget parameters. **Properties → Layout** sets its section, width, height and position. Click Done when finished.
 
@@ -21,12 +21,18 @@ Logical source, protocol version, function/field identity and the actual active 
 
 ## Layouts and templates
 
+- In edit mode, select a card and open **Properties → Component → Appearance**. Choose a background color or follow the theme; set background opacity from 0% (no fill) to 100% (opaque) and click Apply. Theme color resets only the color; Reset clears both overrides. Text, traces, lamps and source data do not inherit background alpha. The plot legend remains independent. High contrast temporarily uses the theme background while preserving custom settings. Older templates continue to load; appearance is saved and exported with the layout.
+
+
 The 24-column canvas supports dragging a card title, resizing its lower-right handle, or setting geometry in Properties. Widgets have their own minimum dimensions; narrow windows reflow cards without dropping fields, and gaps can compact upward. Sections support collapse, source filters and explicit numeric predicates (equal, greater than or equal, less than or equal); a section filter only affects the display.
 
 - The two editing sidebars start collapsed; open Sources or Properties as needed. A narrow window prioritizes the last chosen sidebar. Use Done to monitor the canvas, or Full screen to expand the work area.
 - Section column presets (1, 2, 3 or 4) arrange only the selected section into equal-width columns, preserving card heights, content and bindings. One Undo restores its previous layout.
-- Undo and Redo apply to layout edits. Save records the current layout; Save as creates an independent copy. Reopen saved layouts from the picker.
+- Undo and Redo apply to layout edits. Save records the current layout; Save as creates an independent copy. Reopen saved layouts from the picker. Closing a layout tab does not delete the saved board or template. Unsaved changes require Save, Discard or Cancel before closing.
 - Import and Export use layout JSON. Export shows the titles, aliases, fields, rules and other shared data for review. A template includes logical sources, protocol IDs/versions, fields, units, geometry, display settings and rules, not runtime samples, connection credentials or transient session IDs. Explicitly match current sessions after import; avoid putting sensitive data in labels.
+- Different tabs can bind different connections, or use different layouts on the same connection. Switching releases the inactive live display cache while the connection remains open; returning resumes from available history and explicitly reports gaps when the retained window is exceeded. Switching a paused live view resumes live display; exit CSV replay before switching.
+- A successful Save or Save As automatically makes the saved board available under My templates in the Templates picker, including previously saved boards. Selecting a template creates an independent board with its layout, settings and logical sources, not live connection bindings. Rebind the sources to use it; unsaved changes do not replace the saved template.
+- Open **Templates** and choose GH3036 Health dashboard (GH-RPC) or GH3220 Health dashboard (µProtocol). The preset creates a new independent board and opens the source pane, without replacing other boards. Bind the logical source to an existing matching connection, then save if desired. Row one displays a coral-red heart-rate ring (40–240 BPM), a segmented-color SpO₂ arc (60–100%, cuts at 70/80/90/95; green from 95 to 100), an adjacent raw protocol R card, four RRI values and the wear state code. Zero is independently filtered for HR, SpO₂, R and RRI; no initial valid value stays empty, and a previously valid reading is held. A zero wear state is preserved. Row two shows each function’s own gravity-tilt watch using its ACC axes at 512 LSB/g. From row three onward, each function has its own full-width row, with up to four raw waveform channels; missing channels stay missing and bindings are editable. GH3036 groups are HR 1, SpO₂ 2, HRV 3, ADT 0; GH3220 groups are HR 1, SpO₂ 6, HRV 2, green SADT 9. The preset does not connect or start sampling.
 - Up to 64 saved layouts; each permits up to 16 logical sources, 32 sections and 64 widgets. Each template is at most 512 KiB. Unknown or incompatible templates are not silently interpreted. Layouts are not raw data backups.
 
 ![Dashboard layout properties](../images/dashboard-layout.jpg)
@@ -39,14 +45,12 @@ The picker groups display modes into families, such as Numeric card, Gauge, Stat
 
 | Widget or mode | Required data and parameters | Behavior |
 | --- | --- | --- |
-| Numeric card: Large number | One numeric field, unit; optional display clamp | Current valid reading; missing does not become zero. |
-| Numeric card: Numeric rows | 1–4 same-source fields; per-row label, unit and invalid rule; optional display clamp | Stable label/value/unit columns; rows independently hold valid readings. |
+| Numeric card: Values | 1–4 same-source numeric fields, optional label and unit per field, independent invalid rules and optional display clamp. One field may also display text. | One field uses a large reading; adding fields automatically shows multiple rows. Stable label/value/unit columns; filtered rows independently hold valid readings, and missing readings are not filled with zero. |
 | Numeric card: Mini trend | One numeric field, unit | Latest reading and up to 128 recent records. |
 | Trend | Up to four traces | Independent Y axes; explicitly share compatible axes, reviewing unknown or mixed units. Sharing does not rescale samples. Separate sources are allowed, but never treated as one record. |
 | Table | One field or up to four same-source fields | Most recent 128 exact same-source rows, scrollable newest first; relative time, sequence and original values, with absent cells left blank. The card header offers Copy table as CSV and Export table CSV (sequence, time, gap marker, fields and units; the currently displayed, paused/filtered window only, not a full recording; spreadsheet-safe text escaping). |
 | Statistics | One numeric field | Up to 128 recent records: current, delta between adjacent valid continuous records, min, max, mean, standard deviation and valid count; not full-file statistics. |
-| Gauge: Auto range | One numeric field | Uses observed recent extrema and displays the current value, not engineering alarm limits. |
-| Gauge: Fixed range | Min, max, optional low/high warnings | Comma-separated values such as `0,100,10,90`; default 0–100, optional warnings blank. Finite min < max; warnings within the range. Out-of-range raw reading remains visible; no device action. |
+| Gauge: Auto or fixed range | One numeric field, unit, style, optional low/high warnings, target and colors | Auto range uses recent observed extrema; fixed range defaults to 0–100. Display style and range mode are independent. Out-of-range readings and status remain visible without device actions. |
 | Status panel: Bit grid | One native integer bit field | No inferred bitmask from a floating-point value. |
 | Status panel: Single lamp | Bit index 0–31, invert | Reads the specified integer bit; missing is unknown, not off. Single-lamp mode independently remembers its selected bit and invert flag. |
 | Status panel: LED panel | Up to 16 same-record fields; label, color, optional bit and invert | Without a bit, finite nonzero numeric values mean on. Bit mode requires a native integer. Green, accent, amber and red are available. Missing is unknown. Switching modes never overwrites an existing panel’s per-entry bit, inversion, label or color. Only the first promotion from a single lamp to a previously unconfigured panel may initialize its first lamp from the single-lamp bit and inversion. |
@@ -65,7 +69,25 @@ The picker groups display modes into families, such as Numeric card, Gauge, Stat
 | 3D trajectory | Same-record X/Y/Z position fields, equal units (e.g. `m`) or all blank | Up to 128 real position points with a common scale and interactive orientation/zoom. No displacement derived by integrating accelerometer data. |
 | Read-only terminal | One logical source; HEX, timestamps, Follow | Actual RX bytes, not reconstructed numeric values. Ordinary serial/TCP, default RTT channel or selected BLE receive characteristic. Does not mix auxiliary RTT channels, MQTT topics or UDP peers, and cannot send. Up to 256 cached chunks, most recent 64 displayed, each at most 1024 bytes; truncated/omitted data is indicated. The card header opens only the matching existing connection; disabled for disconnected, stale, rebound, recording-replay or missing tabs. It never opens or reconnects a session. |
 
-The following Windows Release captures use independent local TCP synthetic sources; device labels and readings are examples, not hardware measurements. The overview, spectrum, position/data grid and paused-scroll captures verify v0.7.1 functionality; orientation and lamp examples are retained from the prior version. The UI captures are in Chinese (English fixture/card labels are shown where provided); this English guide uses translated captions, not separately captured English screens.
+**Orientation model.** Euler angles, gravity tilt and six-axis fusion can use the original cube, the built-in smartwatch, or a custom OBJ selected in Properties. The choice changes only display geometry; pose calculations, sample rate and units are unchanged. New orientation cards use the built-in watch by default; existing cube and explicitly selected custom models are preserved. The built-in watch is an original strapless illustration. Choose a local low-poly Z-up OBJ (+Z up, +X right, +Y forward); geometry is centered and uniformly normalized. No MTL, textures, network references or scripts are read or executed. The normalized geometry is embedded in the dashboard layout, so saving, reopening and exporting do not require the original file. Per-model limits are 1 MiB, 2048 vertices, 1024 polygon faces and 8192 face indices; dashboard-wide budgets also apply. An unavailable pose never invents an orientation.
+
+**Gauge styles and configuration.** Choose the Gauge component, then choose Display mode (Auto/Fixed range) independently of Gauge style. Older layouts retain their legacy adaptive appearance. The twelve optional styles are Ring, Open arc, Segmented bar, Goal ring, Wide arc, Segmented arc, Bipolar bar, Capacity, Digital bar, Needle, Vertical fill and Bullet. Any style can monitor any compatible numeric field: the bound field defines the unit, with no built-in medical, vehicle or electrical thresholds.
+
+- For a fixed range, enter `min,max,low warn,high warn`, e.g. `0,100,10,90`; min must be below max and warnings may be blank. Auto range has separate optional low/high warnings; a blank disables that warning, and low must be below high.
+- Progress-style gauges such as Ring show the reading's relative position within the active range, not the reading itself as a percentage. For example, Auto range 43–67 with a reading of 43 is 0% progress. Use a fixed 0–100 range for an actual percentage. The first reading or constant observations do not yet yield a valid span.
+- Explicit styles support an optional Reading label and Target. In Gauge colors, choose Accent color and Warning color using the visual color picker or recommended swatches, then Apply; Theme restores the theme color. Goal ring also accepts a Goal baseline (default 0); the inner ring represents progress from baseline to target independently of the outer observed/fixed range. Bipolar bar uses the actual zero position. Segmented bar, Segmented arc and Digital bar allow 2–48 segments (default 12). Card background color and opacity remain independent appearance settings.
+- For Segmented bar and Segmented arc, enter Zone boundaries (optional), e.g. `20,60`, for three intervals. Choose a Recommended bands palette (Theme, High distinction, Cool gradient or Warm gradient), or use Individual zone colors to choose and apply each color with a visual picker. Blank boundaries restore equal-width segments. Up to 47 finite, strictly increasing internal boundaries and 48 intervals are allowed; fixed-range boundaries must be inside the range, and auto range shows only intervals intersecting observed data. Expand Advanced input (HEX) only when exact text entry is needed; the existing `20,60;#4A90E2,#35A879,#E3A43A` syntax remains compatible, and `auto` follows theme for an individual interval.
+- Missing or invalid readings are never fabricated. Fixed-range outliers retain their actual value and a warning, without unbounded geometry. Gauges observe values; they do not control devices or diagnose health conditions.
+
+The following Windows Release captures use independent local TCP synthetic sources; device labels and readings are examples, not hardware measurements. The glass gallery shows the newer configurable card backgrounds, spectrum, orientation and position/data grid. Other captures illustrate the dedicated filter, pause and lamp workflows. The UI captures are in Chinese (English fixture/card labels are shown where provided); this English guide uses translated captions, not separately captured English screens.
+
+![Ring and arc gauge styles](../images/dashboard-gauge-arc.jpg)
+
+*Ring, Open arc, Goal ring, Wide arc, Segmented arc and Needle share one gauge component.*
+
+![Linear and capacity gauge styles](../images/dashboard-gauge-linear.jpg)
+
+*Segmented bar, Bipolar bar, Capacity, Digital bar, Vertical fill and Bullet; lower examples demonstrate long units in smaller cards without overlap.*
 
 ![Multi-widget online dashboard overview](../images/dashboard-gallery-overview.jpg)
 
@@ -79,6 +101,10 @@ The following Windows Release captures use independent local TCP synthetic sourc
 
 *Compass, Euler angles and gravity tilt use explicitly selected angle/physical units; other motion and position widgets are visible below.*
 
+![Watch models in all three orientation modes](../images/dashboard-orientation-model.jpg)
+
+*Euler angles, three-axis gravity tilt, and six-axis fusion use the built-in rounded watch on the same live synthetic source. Gravity tilt does not determine heading.*
+
 ![Six-axis orientation, position tracks, data grid and RX log](../images/dashboard-gallery-data.jpg)
 
 *Six-axis orientation, offline GPS, actual XYZ trajectory, same-record data grid and actual raw RX bytes in one workspace.*
@@ -90,6 +116,22 @@ The following Windows Release captures use independent local TCP synthetic sourc
 ![Single-lamp state after reopening layout](../images/dashboard-lamp-reopen.jpg)
 
 *After reopening the saved layout, inspect the single-lamp bit/state using synthetic frame 10; no device control is sent.*
+
+![GH3036 health dashboard](../images/dashboard-health-gh3036.jpg)
+
+*Live synthetic GH-RPC frames update readings and each function’s gravity orientation.*
+
+![GH3220 health dashboard](../images/dashboard-health-gh3220.jpg)
+
+*Independent layout for synthetic µProtocol samples; bindings remain editable.*
+
+![Full-width health-data waveforms](../images/dashboard-health-waveforms.jpg)
+
+*Each function occupies a full-width waveform row, with four distinctly colored raw fields.*
+
+![Multiple dashboard layout tabs and My templates](../images/dashboard-health-tabs.jpg)
+
+*Each whole layout has one tab. Successfully saved layouts appear in the Templates picker.*
 
 ## Invalid-value filtering
 
@@ -109,7 +151,7 @@ With an invalid rule enabled, the heatmap examines the actual channel family tha
 
 If no valid sample exists, the display is a placeholder/No valid value. Once a valid sample exists, newly invalid values keep the last valid display with an explicit held state and the original sequence/time. No new valid record is fabricated. On a valid new sample, the widget updates normally. Decoder errors and protocol-level missing values are separate conditions; a display filter cannot fix an incorrect protocol.
 
-Large-number and numeric-row cards also accept an optional finite `min,max` under **Properties → Display settings → Display clamp**, e.g. `-10,100`; min must not exceed max. Clear the field and confirm to disable (the default). Each numeric row in that card uses this numeric range independently, without converting units. A reading outside the range displays the exact boundary in the warning color; the tooltip identifies the clamp and the complete original value. Click to copy the **unclamped original value** (with filtering enabled, this is the currently selected or held reading). Missing and non-finite values are not filled or fabricated. Filter decisions, timestamps/sequence, trends, statistics, other widgets, CSV and device data stay unchanged. Switching to an unsupported display mode clears the clamp.
+Numeric cards also accept an optional finite `min,max` under **Properties → Display settings → Display clamp**, e.g. `-10,100`; min must not exceed max. Clear the field and confirm to disable (the default). Each numeric row in that card uses this numeric range independently, without converting units. A reading outside the range displays the exact boundary in the warning color; the tooltip identifies the clamp and the complete original value. Click to copy the **unclamped original value** (with filtering enabled, this is the currently selected or held reading). Missing and non-finite values are not filled or fabricated. Filter decisions, timestamps/sequence, trends, statistics, other widgets, CSV and device data stay unchanged. Switching to an unsupported display mode clears the clamp.
 
 ![Invalid-value held comparison](../images/dashboard-invalid-held.jpg)
 

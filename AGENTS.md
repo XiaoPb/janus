@@ -105,7 +105,11 @@
 - 保留 Windows 便携默认行为；其他平台使用各自的用户数据目录。明确配置的目录与已有文件不得自动迁移。不为打开目录而修改系统关联，不绕过平台权限。
 - 涉及平台差异的变更须维护[三端验收清单](docs/upgrade/34-cross-platform-desktop.md)；分别记录编译/测试、真实桌面与硬件结果，未实测不得标记已通过。
 
+- 新建姿态卡默认内置腕表，反序列化缺字段仍需维持旧立方体，已保存的立方体/自定义 OBJ 与同家族模式切换保持不变。模板必须使用真实协议分组和字段键；GH3036/RPC 的 HR/SpO₂/HRV/ADT 对应 1/2/3/0，GH3220/µProtocol 的 HR/SpO₂/HRV/绿光 SADT 对应 1/6/2/9。算法结果逐字段过滤零值，佩戴状态零值不能过滤；原始波形、记录和 CSV 不受影响。新模板只生成未绑定布局，不自动连接或发命令。用独立 TCP 真协议帧和正常 Release 复验，不把模拟数值描述为真实人体测量。
+
 ## 验证与交付
+
+- 本地 Windows 全工作区测试若大量夹具在 std::env::temp_dir() 创建文件或目录时报 PermissionDenied（os error 5），先定位到具体创建失败，用项目 target 下独立物理临时目录仅对测试子进程设置 TEMP/TMP/TMPDIR，先运行原失败用例确认，再按相同测试范围完整回归。不得将此当成业务失败、删除测试或放宽应用路径权限。
 
 - 波形分窗读取共享状态，GPUI 会自动跟踪依赖。纯采样批次可跳过仍绑定同一数据、可见结构未变的暂停分窗；会话生命周期、错误、设置和交互仍照常通知。优化刷新不得改变后台接收、解析和录制。
 - Windows 本地交付统一用 `cargo build --release --locked -p janus-ui --bin janus-ui` 生成 `target/release/janus-ui.exe`。重新编译前若有旧版 Janus 窗口，先正常关闭并确认已退出；不要强杀有未保存数据的进程。不要另编译或复制 `target/release/janus-ui-<提交号>.exe` 或其他带后缀的 EXE 作为替代。只要求编译时不启动窗口。
@@ -291,3 +295,5 @@
 - CSV 回放每次打开和定位都用录制 Feed 的零点构建时间轴，不能用异步发布时刻。定位须验证目标记录存在，暂停时保留待播首行，末行后一行不能当作成功。录制期间空区入口也受只读保护。放大视图中旋转时首个 Esc 只取消手势，用完整外壳验证按键传播。
 
 - When adding or replacing embedded help screenshots, update both languages in `docs/help/index.json` and the matching asset IDs and actual pixel dimensions in `crates/janus-ui/src/help/catalog.rs`. Run the `janus-ui` help tests before pushing release documentation; the catalog must reject mismatched image lists rather than silently omit them.
+
+- Dashboard tabs own complete board UUIDs, not individual widget IDs. The saved library is the reusable template source: only successful persisted snapshots enter My templates, and cloning creates a fresh board identity without runtime bindings. Opening the same board focuses its existing tab; closing a saved tab must never remove its persisted snapshot. Same-name labels must remain distinguishable without using display text as identity. Inactive live caches are bounded; report genuine history gaps, never silently fabricate a paused view on resume. Test independent same-source and different-source boards, dirty close decisions, and real restart recovery.

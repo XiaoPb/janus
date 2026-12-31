@@ -25,7 +25,7 @@ On an isolated UART loopback or local TCP test peer, send a query, expect `VER:`
 
 ![Timer loopback log](../images/automation-log.jpg)
 
-*The COM9 loopback log shows timed PING requests and PONG responses; the run stopped after 13 sends.*
+*The COM9 loopback log shows timed PING requests and PONG responses; the configured run completed after three sends.*
 
 ## Auto-reply and Lua
 
