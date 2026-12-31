@@ -32,7 +32,7 @@ cargo run -p janus-ui --locked
 
 Open the UART, BLE, TCP, RTT, or MQTT page to connect. To view waveforms without a device, open the data source page in the Plot workspace, then open a local CSV file. The native picker defaults to CSV and offers TXT and All files filters.
 
-[Releases](https://github.com/XiaoPb/janus/releases) · [v0.7.1 highlights](../releases/v0.7.1.md) · [Build and packaging guide](../../scripts/packaging/README.md)
+[Releases](https://github.com/XiaoPb/janus/releases) · [v0.7.2 highlights](../releases/v0.7.2.md) · [Build and packaging guide](../../scripts/packaging/README.md)
 
 Windows x64: ZIP / EXE / MSI. macOS Apple Silicon: ZIP / PKG / DMG. Ubuntu 24.04 x64: tar.gz / DEB / AppImage (starting with v0.2.0).
 
@@ -74,7 +74,7 @@ On first opening, RTT enumerates USB probes without automatically connecting to 
 
 ![Janus online dashboard](../help/images/dashboard-gallery-overview.jpg)
 
-*Online dashboard: actual Windows Release verification of v0.7.1 functionality with local TCP synthetic data. This capture uses the Chinese UI. [More real screens and settings](gallery.en.md#online-dashboard).*
+*Online dashboard: actual Windows Release verification of v0.7.2 functionality with local TCP synthetic data. This capture uses the Chinese UI. [More real screens and settings](gallery.en.md#online-dashboard).*
 
 ![Janus waveform workspace](images/waveform-en.jpg)
 

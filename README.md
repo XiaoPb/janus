@@ -32,7 +32,7 @@ cargo run -p janus-ui --locked
 
 打开串口、BLE、TCP、RTT 或 MQTT 页面建立连接。只想看波形时，在绘图页打开数据源并选择本地 CSV 文件，不会连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
 
-[查看发布页](https://github.com/XiaoPb/janus/releases) · [v0.7.1 变更说明](docs/releases/v0.7.1.md) · [构建与打包说明](scripts/packaging/README.md)
+[查看发布页](https://github.com/XiaoPb/janus/releases) · [v0.7.2 变更说明](docs/releases/v0.7.2.md) · [构建与打包说明](scripts/packaging/README.md)
 
 Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 24.04 x64：tar.gz / DEB / AppImage（从 v0.2.0 起）。
 
@@ -74,7 +74,7 @@ RTT 首次打开自动枚举 USB 探针，不自动连接目标。原厂模式�
 
 ![Janus 在线仪表盘](docs/help/images/dashboard-gallery-overview.jpg)
 
-*在线仪表盘：v0.7.1 对应功能的 Windows Release 验证界面、本机 TCP 合成数据，按字段组合多种组件。[更多实际界面与设置说明](docs/readme/gallery.md#在线仪表盘)。*
+*在线仪表盘：v0.7.2 对应功能的 Windows Release 验证界面、本机 TCP 合成数据，按字段组合多种组件。[更多实际界面与设置说明](docs/readme/gallery.md#在线仪表盘)。*
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 
