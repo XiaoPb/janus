@@ -185,6 +185,45 @@ impl<R: BufRead + Seek> Recording<R> {
                 Schema::Long
             }
             Format::Wide { clock, fields, .. } => {
+                // Infer only from complete bounded evidence; malformed later
+                // records still fail at playback after the preceding valid prefix.
+                use crate::indexed_csv::{
+                    HeaderEvidence, MAX_INDEXED_CSV_BYTES, MAX_INDEXED_CSV_CELLS,
+                    MAX_INDEXED_CSV_ROWS, resolve_header,
+                };
+                let start = reader.stream_position()?;
+                let size = reader.seek(SeekFrom::End(0))?;
+                reader.seek(SeekFrom::Start(start))?;
+                let mut evidence = HeaderEvidence::default();
+                let mut complete = size <= MAX_INDEXED_CSV_BYTES;
+                let mut rows = 0;
+                let mut cells = headers.len() as u64;
+                while complete {
+                    check(cancel)?;
+                    match record(&mut reader) {
+                        Ok(Some(row)) => {
+                            rows += 1;
+                            cells = cells.saturating_add(row.len() as u64);
+                            if rows > MAX_INDEXED_CSV_ROWS || cells > MAX_INDEXED_CSV_CELLS {
+                                complete = false;
+                            } else {
+                                evidence.observe(&row);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            complete = false;
+                        }
+                    }
+                }
+                reader.seek(SeekFrom::Start(start))?;
+                let width = if complete {
+                    evidence.width(&headers)
+                } else {
+                    headers.len()
+                };
+                let headers = resolve_header(&headers, width, false)
+                    .map_err(|_| bad("invalid or duplicate recording header"))?;
                 if headers.iter().any(|name| !key(name))
                     || headers.iter().collect::<HashSet<_>>().len() != headers.len()
                     || fields.len() > MAX_FIELDS
@@ -563,6 +602,76 @@ mod tests {
         assert_eq!(poll.state, PlaybackState::Completed);
         assert_eq!(r.feed().rows().count(), 4);
     }
+    #[test]
+    fn csv_missing_headers_fixed_width_and_explicit_blanks() {
+        let mut r = wide(
+            "time,N/A,,N/A 2,\n0,1,2,3,,\n1,4,5,6,7,8",
+            Clock::Milliseconds("time".into()),
+        );
+        r.play();
+        let poll = r.poll(Duration::from_millis(10), &cancel());
+        assert_eq!(poll.state, PlaybackState::Completed);
+        let rows = r.feed().recent_samples(
+            Group::Generic,
+            &[Field::Signal("N/A 3"), Field::Signal("N/A 5")],
+            128,
+        );
+        assert_eq!(rows[0].values, [Some(Value::Number(2.)), None]);
+        assert_eq!(
+            rows[1].values,
+            [Some(Value::Number(5.)), Some(Value::Number(8.))]
+        );
+        let mut r = wide("a,b,,,\n1,2,\n3,4,,", Clock::SampleRateHz(25.));
+        r.play();
+        assert_eq!(
+            r.poll(Duration::from_secs(1), &cancel()).state,
+            PlaybackState::Completed
+        );
+    }
+    #[test]
+    fn csv_missing_headers_replay_matrix() {
+        for (raw, names) in [
+            ("a,b,,,\n1,2\n3,4", vec!["a", "b"]),
+            ("a,b\n1,2,3,\n4,5,6", vec!["a", "b", "N/A"]),
+            ("a,,\"\",b\n1,2,3,4", vec!["a", "N/A", "N/A 2", "b"]),
+            ("a,b\n1,2,,,\n3,4,\"\",", vec!["a", "b"]),
+            ("a,b,c\n1,2,3\n4,5", vec!["a", "b", "c"]),
+            ("a,b\n1,2\n\n", vec!["a", "b"]),
+        ] {
+            let mut r = wide(raw, Clock::SampleRateHz(25.));
+            assert_eq!(r.wide_fields().unwrap().collect::<Vec<_>>(), names);
+            r.play();
+            assert_eq!(
+                r.poll(Duration::from_secs(1), &cancel()).state,
+                PlaybackState::Completed,
+                "{raw:?}"
+            );
+        }
+        let mut r = wide("a,b\n1,2,3\n4,5", Clock::SampleRateHz(25.));
+        r.play();
+        assert_eq!(
+            r.poll(Duration::from_secs(1), &cancel()).state,
+            PlaybackState::Failed
+        );
+        let fmt = Format::Wide {
+            skip: 1,
+            clock: Clock::Milliseconds("N/A".into()),
+            fields: vec!["b".into()],
+        };
+        let mut r = Recording::new(
+            Cursor::new("\u{feff}meta\r\na,b\r\n1,2,0\r\n3,4,10"),
+            fmt,
+            &cancel(),
+        )
+        .unwrap();
+        r.play();
+        assert_eq!(
+            r.poll(Duration::from_secs(1), &cancel()).state,
+            PlaybackState::Completed
+        );
+        assert_eq!(r.wide_fields().unwrap().collect::<Vec<_>>(), ["b"]);
+    }
+
     #[test]
     fn wide_header_authoritative_empty_surplus_and_omitted_tail_are_compatible() {
         let mut r = wide(

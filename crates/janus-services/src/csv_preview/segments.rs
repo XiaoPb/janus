@@ -31,6 +31,7 @@ pub struct CsvSegments {
     path: PathBuf,
     identity: FileIdentity,
     prefix_end: u64,
+    resolved_header: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,10 @@ fn identity(file: &File) -> Result<FileIdentity, String> {
 }
 
 impl CsvSegments {
+    pub fn resolved_header(&self) -> Option<&[String]> {
+        self.resolved_header.as_deref()
+    }
+
     pub fn verify_current(&self) -> Result<(), String> {
         let file = open_local_filtered(&self.path, None)?;
         if identity(&file)? != self.identity {
@@ -128,12 +133,12 @@ struct IndexBuilder {
 }
 
 impl IndexBuilder {
-    fn new(header: bool, prefix_end: u64) -> Self {
+    fn new(header: bool, prefix_end: u64, width: Option<usize>) -> Self {
         Self {
             has_header: header,
             prefix_end,
             header_cells: 0,
-            width: None,
+            width,
             data_records: 0,
             segments: vec![],
             segment_cells: 0,
@@ -157,8 +162,8 @@ impl IndexBuilder {
         if self.has_header {
             self.has_header = false;
             self.prefix_end = end;
-            self.header_cells = cells;
-            self.width = Some(cells);
+            self.header_cells = cells.max(self.width.unwrap_or(cells));
+            self.width.get_or_insert(cells);
             if self.prefix_end >= MAX_PLOT_CSV_BYTES as u64 {
                 return Err("CSV metadata and header exceed the segment budget.".into());
             }
@@ -224,6 +229,16 @@ pub fn index_plot_csv(
     }
     let path = fs::canonicalize(path).map_err(|_| "Could not resolve the selected CSV file.")?;
     let mut reader = BufReader::new(file);
+    let resolved_header = if header {
+        Some(crate::indexed_csv::plot_segment_header(
+            &mut reader,
+            skip,
+            cancel,
+            initial.size,
+        )?)
+    } else {
+        None
+    };
     let mut offset = 0u64;
     if reader
         .fill_buf()
@@ -235,7 +250,7 @@ pub fn index_plot_csv(
     }
     let mut remaining_skip = skip;
     let mut record_start = offset;
-    let mut builder = IndexBuilder::new(header, offset);
+    let mut builder = IndexBuilder::new(header, offset, resolved_header.as_ref().map(Vec::len));
     let mut field = Field::Start;
     let mut cells = 1usize;
     // Width screening must not rewrite source bytes or split quoted records.
@@ -354,6 +369,7 @@ pub fn index_plot_csv(
         skip,
         header,
         segments: builder.segments,
+        resolved_header,
     })
 }
 
@@ -422,6 +438,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+    #[test]
+    fn csv_missing_headers_segments_keep_source_bytes() {
+        let c = AtomicBool::new(false);
+        let (f, mut file) = Fixture::new();
+        let raw = "a,,b,\n1,2,3,,\n4,5,6,7,8";
+        file.write_all(raw.as_bytes()).unwrap();
+        drop(file);
+        let index = index_plot_csv(&f.0, 0, true, &c).unwrap();
+        assert_eq!(read_plot_csv_segment(&index, 0, &c).unwrap(), raw);
+        assert_eq!(
+            index.resolved_header().unwrap(),
+            ["a", "N/A", "b", "N/A 2", "N/A 3"]
+        );
     }
     #[test]
     fn csv_tail_legacy_segments_preserve_bytes_and_budget() {

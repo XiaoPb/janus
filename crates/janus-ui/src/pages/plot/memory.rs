@@ -1,6 +1,5 @@
 //! Bounded, deterministic, memory-only stand-in for DatasetApi/PlotApi.
 //! No device, file, network, clipboard, or protocol parser access.
-use std::collections::HashSet;
 
 pub(super) const MAX_TRACES: usize = 4;
 const NS: i64 = 1_000_000_000;
@@ -730,6 +729,12 @@ impl Import {
         }
     }
     pub fn parse(&self) -> Result<Dataset, CsvIssue> {
+        self.parse_with_header(None)
+    }
+    pub(super) fn parse_with_header(
+        &self,
+        resolved: Option<&[String]>,
+    ) -> Result<Dataset, CsvIssue> {
         if self.raw.len() > janus_services::MAX_PLOT_CSV_BYTES {
             return Err("预览仅接受 8 MiB 以内的 CSV 文本".into());
         }
@@ -749,7 +754,22 @@ impl Import {
         if rows.len().saturating_sub(self.header as usize) > MAX_PLOT_ROWS {
             return Err("预览最多 100000 个样本".into());
         }
-        let width = head.len();
+        let names = if self.header {
+            if let Some(names) = resolved {
+                names.to_vec()
+            } else {
+                use janus_services::indexed_csv::{HeaderEvidence, resolve_header};
+                let mut evidence = HeaderEvidence::default();
+                for (_, row) in rows.iter().skip(1) {
+                    evidence.observe(row);
+                }
+                resolve_header(head, evidence.width(head), true)
+                    .map_err(|i| CsvIssue::Header(skip + 1, i + 1))?
+            }
+        } else {
+            (1..=head.len()).map(|n| format!("C{n}")).collect()
+        };
+        let width = names.len();
         // Count both physical overflow and implicit missing cells. Do not
         // materialize a padded matrix until this shared import budget fits.
         if rows
@@ -759,18 +779,6 @@ impl Import {
             > MAX_PLOT_CELLS
         {
             return Err("预览最多 2000000 个单元格".into());
-        }
-        let mut names = if self.header {
-            head.clone()
-        } else {
-            (1..=width).map(|n| format!("C{n}")).collect()
-        };
-        let mut seen = HashSet::new();
-        for (i, col) in names.iter_mut().enumerate() {
-            *col = col.trim().to_owned();
-            if col.is_empty() || !seen.insert(col.to_lowercase()) {
-                return Err(CsvIssue::Header(skip + 1, i + 1));
-            }
         }
         let time = if self.numeric_x {
             Some(self.time_column.ok_or("请选择数字 X 列")?)
@@ -2101,6 +2109,101 @@ mod tests {
             columns: String::new(),
         }
     }
+    #[test]
+    fn csv_missing_headers_fixed_width_and_explicit_blanks() {
+        let raw = "\u{feff}time,N/A,,N/A 2,\r\n0,1,2,3,,\r\n1,4,5,6,7,8\r\n";
+        let mut file = Import::picked(raw.into());
+        let d = file.parse().unwrap();
+        assert_eq!(d.names, ["N/A", "N/A 3", "N/A 2", "N/A 4", "N/A 5"]);
+        assert_eq!(d.values[4], [None, Some(8.)]);
+        assert_eq!(file.raw, raw);
+        file.columns = "6".into();
+        assert_eq!(file.parse().unwrap().names, ["N/A 5"]);
+        let file = Import::picked("a,b,,,\n1,2,\n3,4,,".into());
+        assert_eq!(file.parse().unwrap().names, ["a", "b"]);
+        let file = Import::picked("a,b\n1,2,3\n4,5".into());
+        assert!(matches!(file.parse(), Err(CsvIssue::Width { .. })));
+    }
+    #[test]
+    fn csv_missing_headers_memory_matrix() {
+        for (raw, names, last) in [
+            ("a,b\n1,2\n3,4", vec!["a", "b"], vec![Some(3.), Some(4.)]),
+            ("a,b,,,\n1,2\n3,4", vec!["a", "b"], vec![Some(3.), Some(4.)]),
+            (
+                "a,b\n1,2,,,\n3,4,\"\",",
+                vec!["a", "b"],
+                vec![Some(3.), Some(4.)],
+            ),
+            (
+                "a,,b,\n1,2,3,\n4,5,6",
+                vec!["a", "N/A", "b"],
+                vec![Some(4.), Some(5.), Some(6.)],
+            ),
+            (
+                "a,\"\", ,b\n1,2,3,4\n5,6,7,8",
+                vec!["a", "N/A", "N/A 2", "b"],
+                vec![Some(5.), Some(6.), Some(7.), Some(8.)],
+            ),
+            (
+                "a,b\n1,2,,,\n3,4,5,6",
+                vec!["a", "b", "N/A", "N/A 2"],
+                vec![Some(3.), Some(4.), Some(5.), Some(6.)],
+            ),
+            (
+                "a,b\n1,2,3,\n4,5,6",
+                vec!["a", "b", "N/A"],
+                vec![Some(4.), Some(5.), Some(6.)],
+            ),
+            (
+                "a,b,c\n1,2,3\n4,5",
+                vec!["a", "b", "c"],
+                vec![Some(4.), Some(5.), None],
+            ),
+            ("a,b\n1,2\n\n", vec!["a", "b"], vec![None, None]),
+            (
+                "\"a,b\",\"c\"\"d\",\"line\nname\"\r\n1,2,3\r\n4,5,6",
+                vec!["a,b", "c\"d", "line\nname"],
+                vec![Some(4.), Some(5.), Some(6.)],
+            ),
+        ] {
+            let file = Import::picked(raw.into());
+            let d = file.parse().unwrap();
+            assert_eq!(d.names, names, "{raw:?}");
+            assert_eq!(
+                d.values
+                    .iter()
+                    .map(|column| *column.last().unwrap())
+                    .collect::<Vec<_>>(),
+                last,
+                "{raw:?}"
+            );
+            assert_eq!(file.raw, raw);
+        }
+        for raw in [
+            "a,b\n1,2,3\n4,5",
+            "a,b\n1,2,3\n4,5,6,7",
+            "a,a\n1,2",
+            "a,b\n1,2, ",
+            "a,b\n1,\"2",
+            "x,time\n1",
+            "a,b\n1,2,3",
+        ] {
+            assert!(Import::picked(raw.into()).parse().is_err(), "{raw:?}");
+        }
+        let mut file = Import::picked("axis,v\n1,2,10\n2,4,20".into());
+        file.numeric_x = true;
+        file.time_column = Some(2);
+        file.columns = "2".into();
+        let d = file.parse().unwrap();
+        assert_eq!(d.source_x.unwrap().0, "N/A");
+        assert_eq!(d.names, ["v"]);
+        let mut file = Import::picked("1,2\n3,4".into());
+        file.header = false;
+        assert_eq!(file.parse().unwrap().names, ["C1", "C2"]);
+        file.raw = "1,2\n3,4,5".into();
+        assert!(file.parse().is_err());
+    }
+
     #[test]
     fn csv_tail_176_columns_preserve_positions_and_time() {
         let mut names = ["TimeStamp", "FRAME_ID", "ACCX", "ACCY", "ACCZ"]

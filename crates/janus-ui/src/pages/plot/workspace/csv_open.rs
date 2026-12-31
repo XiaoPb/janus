@@ -80,9 +80,10 @@ fn header(raw: &str) -> Option<usize> {
         if cells.len() == 1 && !has_signal && cells[0].chars().any(char::is_alphabetic) {
             continue;
         }
-        if cells
-            .iter()
-            .all(|s| !s.trim().is_empty() && s.trim().parse::<f64>().is_err())
+        if cells.iter().any(|s| !s.trim().is_empty())
+            && cells
+                .iter()
+                .all(|s| s.trim().is_empty() || s.trim().parse::<f64>().is_err())
         {
             return Some(number - 1);
         }
@@ -145,7 +146,10 @@ fn detect_options(file: &mut Import) {
             .is_some_and(|line| {
                 records(line, 1).is_ok_and(|rows| {
                     rows.first().is_some_and(|(_, cells)| {
-                        cells.iter().all(|s| s.trim().parse::<f64>().is_ok())
+                        cells.iter().any(|s| s.trim().parse::<f64>().is_ok())
+                            && cells
+                                .iter()
+                                .all(|s| s.trim().is_empty() || s.trim().parse::<f64>().is_ok())
                     })
                 })
             })
@@ -373,7 +377,10 @@ pub(super) fn load_segment(
     match janus_services::read_plot_csv_segment(&selection.source, selection.part, cancel) {
         Ok(raw) => {
             file.raw = raw;
-            (parse_selected(file), Some(selection))
+            (
+                parse_selected_with_header(file, selection.source.resolved_header()),
+                Some(selection),
+            )
         }
         Err(error) => {
             file.raw.clear();
@@ -401,7 +408,13 @@ pub(super) fn parse_or_segment(
 }
 
 pub(super) fn parse_selected(file: &mut Import) -> Result<Dataset, CsvIssue> {
-    let result = file.parse();
+    parse_selected_with_header(file, None)
+}
+fn parse_selected_with_header(
+    file: &mut Import,
+    resolved: Option<&[String]>,
+) -> Result<Dataset, CsvIssue> {
+    let result = file.parse_with_header(resolved);
     if result.is_ok() {
         return result;
     }
@@ -414,7 +427,7 @@ pub(super) fn parse_selected(file: &mut Import) -> Result<Dataset, CsvIssue> {
     {
         // Large millisecond counters and unordered timestamps aren't a seconds axis.
         file.auto_time = false;
-        if let Ok(data) = file.parse() {
+        if let Ok(data) = file.parse_with_header(resolved) {
             return Ok(data);
         }
         file.auto_time = true;
@@ -754,6 +767,43 @@ mod indexed_import_tests {
         )
         .unwrap();
         assert_eq!(source.metadata().names, ["time", "signal"]);
+    }
+
+    #[test]
+    fn csv_missing_headers_workspace_auto_detect_and_segments() {
+        let mut file = Import::picked("metadata\nseq,,signal,\n1,2,3,\n4,5,6,7".into());
+        let d = prepare(&mut file).unwrap();
+        assert_eq!(file.skip, "1");
+        assert!(file.header);
+        assert_eq!(d.names, ["seq", "N/A", "signal", "N/A 2"]);
+        let mut headerless = Import::picked("1,2,\n3,4,".into());
+        let d = prepare(&mut headerless).unwrap();
+        assert!(!headerless.header);
+        assert_eq!(d.names, ["C1", "C2", "C3"]);
+        assert_eq!(d.values[0], [Some(1.), Some(3.)]);
+        let fixture = Fixture::new(|out| {
+            writeln!(out, "seq,value").unwrap();
+            for i in 0..70_000 {
+                writeln!(
+                    out,
+                    "{},0.{},{}",
+                    i,
+                    "0".repeat(120),
+                    if i == 69_999 { "77" } else { "" }
+                )
+                .unwrap();
+            }
+        });
+        let c = AtomicBool::new(false);
+        let mut file = picked_for_workspace();
+        let (data, selection) = load_segment(&mut file, &fixture.0, None, &c);
+        assert_eq!(data.unwrap().names, ["seq", "value", "N/A"]);
+        let mut selection = selection.unwrap();
+        selection.part = selection.source.segments.len() - 1;
+        let (data, _) = load_segment(&mut file, &fixture.0, Some(selection), &c);
+        let data = data.unwrap();
+        assert_eq!(data.names, ["seq", "value", "N/A"]);
+        assert_eq!(data.values[2].last(), Some(&Some(77.)));
     }
 
     #[test]

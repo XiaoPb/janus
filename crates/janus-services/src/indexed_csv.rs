@@ -538,6 +538,164 @@ fn numeric_x(text: &str) -> Option<i64> {
     let ticks = value.checked_mul(10_i128.checked_pow(u32::try_from(power).ok()?)?)?;
     i64::try_from(sign.checked_mul(ticks)?).ok()
 }
+/// Bounded evidence for a positional CSV schema. A wider implicit table
+/// requires at least two records covering every real data column. Blank surplus
+/// cells alone never create new columns.
+#[derive(Clone, Debug, Default)]
+pub struct HeaderEvidence {
+    rows: u64,
+    min: usize,
+    last_value: usize,
+}
+impl HeaderEvidence {
+    pub fn observe(&mut self, row: &[String]) {
+        self.rows += 1;
+        self.min = if self.rows == 1 {
+            row.len()
+        } else {
+            self.min.min(row.len())
+        };
+        self.last_value = self
+            .last_value
+            .max(row.iter().rposition(|v| !v.is_empty()).map_or(0, |i| i + 1));
+    }
+
+    pub fn width(&self, header: &[String]) -> usize {
+        let declared = header.len();
+        if self.rows == 0 {
+            return declared;
+        }
+        if self.rows >= 2 && self.min >= self.last_value && self.last_value > declared {
+            return self.last_value;
+        }
+        let last_named = header
+            .iter()
+            .rposition(|v| !v.trim().is_empty())
+            .map_or(0, |i| i + 1);
+        declared.min(last_named.max(self.last_value))
+    }
+}
+
+/// Preserve positions and genuine names; assign collision-free placeholders in
+/// original column order, including when an explicit N/A already exists.
+pub fn resolve_header(header: &[String], width: usize, trim: bool) -> Result<Vec<String>, usize> {
+    if width == 0 {
+        return Err(0);
+    }
+    let mut names = Vec::with_capacity(width);
+    let mut seen = HashSet::new();
+    let mut reserved = HashSet::new();
+    for i in 0..width {
+        let value = header.get(i).map(String::as_str).unwrap_or("");
+        let name = if trim { value.trim() } else { value };
+        if name.trim().is_empty() {
+            names.push(String::new());
+        } else {
+            let key = if trim {
+                name.to_lowercase()
+            } else {
+                name.to_owned()
+            };
+            if !seen.insert(key) {
+                return Err(i);
+            }
+            reserved.insert(name.to_lowercase());
+            names.push(name.to_owned());
+        }
+    }
+    let mut suffix = 1;
+    for name in &mut names {
+        if !name.is_empty() {
+            continue;
+        }
+        loop {
+            let candidate = if suffix == 1 {
+                "N/A".into()
+            } else {
+                format!("N/A {suffix}")
+            };
+            suffix += 1;
+            if reserved.insert(candidate.to_lowercase()) {
+                *name = candidate;
+                break;
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn scan_header<R: BufRead + Seek>(
+    reader: &mut RecordReader<R>,
+    head: &Record,
+    cancel: &AtomicBool,
+    limits: Limits,
+    size: u64,
+    progress: &mut impl FnMut(u64),
+) -> Result<Vec<String>, String> {
+    let (start, line) = (reader.offset, reader.line);
+    let mut evidence = HeaderEvidence::default();
+    let mut cells = head.cells.len() as u64;
+    while let Some(row) = reader.next(cancel)? {
+        if row.end > size {
+            return Err(changed());
+        }
+        evidence.observe(&row.cells);
+        cells = cells
+            .checked_add(row.cells.len() as u64)
+            .ok_or("CSV cell limit.")?;
+        if evidence.rows > limits.rows {
+            return Err("CSV exceeds the indexed row limit.".into());
+        }
+        if cells > limits.cells {
+            return Err("CSV exceeds the indexed cell limit.".into());
+        }
+        progress(row.end);
+    }
+    reader
+        .input
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    reader.line = line;
+    reader.offset = start;
+    resolve_header(&head.cells, evidence.width(&head.cells), true).map_err(|i| {
+        format!(
+            "CSV invalid or duplicate header at physical line {}, column {}.",
+            head.line,
+            i + 1
+        )
+    })
+}
+
+/// Use the identical global header policy for legacy segment imports,
+/// while keeping the original file and individual segment byte ranges intact.
+pub(crate) fn plot_segment_header<R: BufRead + Seek>(
+    input: &mut R,
+    skip: usize,
+    cancel: &AtomicBool,
+    size: u64,
+) -> Result<Vec<String>, String> {
+    let mut reader = RecordReader::new(input, 0, 1, MAX_INDEXED_CSV_RECORD_BYTES);
+    reader.bom_and_skip(skip, cancel)?;
+    let head = reader.next(cancel)?.ok_or("CSV contains no records.")?;
+    let result = scan_header(
+        &mut reader,
+        &head,
+        cancel,
+        Limits {
+            rows: size,
+            cells: size.saturating_add(1),
+            ..Limits::default()
+        },
+        size,
+        &mut |_| {},
+    );
+    reader
+        .input
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
+    result
+}
+
 /// A declared header fixes field positions. Only omitted Y cells and
 /// genuinely empty extra fields are compatible; preserve whitespace,
 /// quotes and any other nonempty decoded overflow as a width error.
@@ -561,24 +719,10 @@ struct Schema {
     numeric_x: bool,
 }
 impl Schema {
-    fn new(head: &Record, o: &CsvOptions) -> Result<Self, String> {
-        let width = head.cells.len();
-        let mut names = if o.header {
-            head.cells.clone()
-        } else {
-            (1..=width).map(|i| format!("C{i}")).collect()
-        };
-        let mut seen = HashSet::new();
-        for (i, n) in names.iter_mut().enumerate() {
-            *n = n.trim().to_owned();
-            if n.is_empty() || !seen.insert(n.to_lowercase()) {
-                return Err(format!(
-                    "CSV invalid or duplicate header at physical line {}, column {}.",
-                    head.line,
-                    i + 1
-                ));
-            }
-        }
+    fn new(head: &Record, o: &CsvOptions, resolved: Option<Vec<String>>) -> Result<Self, String> {
+        let names =
+            resolved.unwrap_or_else(|| (1..=head.cells.len()).map(|i| format!("C{i}")).collect());
+        let width = names.len();
         let time = if o.numeric_x {
             Some(o.time_column.ok_or("Select a numeric X column.")?)
         } else {
@@ -924,9 +1068,27 @@ impl IndexedCsv {
         );
         reader.bom_and_skip(options.skip, cancel)?;
         let head = reader.next(cancel)?.ok_or("CSV contains no records.")?;
-        let mut schema = Schema::new(&head, options)?;
+        let mut scan_reported = 0;
+        let resolved = if options.header {
+            Some(scan_header(
+                &mut reader,
+                &head,
+                cancel,
+                limits,
+                identity.size,
+                &mut |end| {
+                    if end.saturating_sub(scan_reported) >= 1024 * 1024 {
+                        scan_reported = end;
+                        progress(end / 2, identity.size);
+                    }
+                },
+            )?)
+        } else {
+            None
+        };
+        let mut schema = Schema::new(&head, options, resolved)?;
         let mut total_cells = if options.header {
-            schema.width as u64
+            schema.width.max(head.cells.len()) as u64
         } else {
             0
         };
@@ -1025,7 +1187,14 @@ impl IndexedCsv {
                 }
                 current = Some(Builder::new(&rec, &row, schema.selected.len()));
                 if rec.end.saturating_sub(reported) >= 256 * 1024 {
-                    progress(rec.end, identity.size);
+                    progress(
+                        if options.header {
+                            identity.size / 2 + rec.end / 2
+                        } else {
+                            rec.end
+                        },
+                        identity.size,
+                    );
                     reported = rec.end;
                 }
             }
@@ -1433,6 +1602,187 @@ mod tests {
     fn open_small(f: &Fixture, o: &CsvOptions) -> IndexedCsv {
         IndexedCsv::with_limits(&f.0, o, &AtomicBool::new(false), |_, _| {}, two_rows()).unwrap()
     }
+    #[test]
+    fn csv_missing_headers_fixed_width_and_explicit_blanks() {
+        let f = Fixture::new(b"\xef\xbb\xbftime,N/A,,N/A 2,\r\n0,1,2,3,,\r\n1,4,5,6,7,8\r\n");
+        let s = open_small(&f, &CsvOptions::default());
+        let c = AtomicBool::new(false);
+        assert_eq!(
+            s.metadata().names,
+            ["N/A", "N/A 3", "N/A 2", "N/A 4", "N/A 5"]
+        );
+        assert_eq!(
+            s.row(0, &c).unwrap().unwrap().values,
+            [Some(1.), Some(2.), Some(3.), None, None]
+        );
+        assert_eq!(
+            s.row(1, &c).unwrap().unwrap().values,
+            [Some(4.), Some(5.), Some(6.), Some(7.), Some(8.)]
+        );
+        let f = Fixture::new(b"a,b,,,\n1,2,\n3,4,,");
+        let s = open_small(&f, &CsvOptions::default());
+        assert_eq!(s.metadata().names, ["a", "b"]);
+        let f = Fixture::new(b"a,b\n1,2,3\n4,5");
+        assert!(IndexedCsv::open(&f.0, &CsvOptions::default(), &c, |_, _| {}).is_err());
+    }
+    #[test]
+    fn csv_missing_headers_matrix() {
+        let cancel = AtomicBool::new(false);
+        for (raw, names, values) in [
+            ("a,b\n1,2\n3,4", vec!["a", "b"], vec![Some(3.), Some(4.)]),
+            (
+                "a,b\n1,2,,,\n3,4,\"\",",
+                vec!["a", "b"],
+                vec![Some(3.), Some(4.)],
+            ),
+            ("a,b,,,\n1,2\n3,4", vec!["a", "b"], vec![Some(3.), Some(4.)]),
+            (
+                "a,,b,\n1,2,3,\n4,5,6",
+                vec!["a", "N/A", "b"],
+                vec![Some(4.), Some(5.), Some(6.)],
+            ),
+            (
+                "a,\"\", ,b\n1,2,3,4\n5,6,7,8",
+                vec!["a", "N/A", "N/A 2", "b"],
+                vec![Some(5.), Some(6.), Some(7.), Some(8.)],
+            ),
+            (
+                "a,b\n1,2,,,\n3,4,5,6",
+                vec!["a", "b", "N/A", "N/A 2"],
+                vec![Some(3.), Some(4.), Some(5.), Some(6.)],
+            ),
+            (
+                "a,b\n1,2,3,\n4,5,6",
+                vec!["a", "b", "N/A"],
+                vec![Some(4.), Some(5.), Some(6.)],
+            ),
+            (
+                "a,b,c\n1,2,3\n4,5",
+                vec!["a", "b", "c"],
+                vec![Some(4.), Some(5.), None],
+            ),
+            ("a,b\n1,2\n", vec!["a", "b"], vec![Some(1.), Some(2.)]),
+            ("a,b\n1,2\n\n", vec!["a", "b"], vec![None, None]),
+            (
+                "\"a,b\",\"c\"\"d\",\"line\nname\"\r\n1,2,3\r\n4,5,6",
+                vec!["a,b", "c\"d", "line\nname"],
+                vec![Some(4.), Some(5.), Some(6.)],
+            ),
+        ] {
+            let f = Fixture::new(raw.as_bytes());
+            let s = open_small(&f, &CsvOptions::default());
+            assert_eq!(s.metadata().names, names, "{raw:?}");
+            assert_eq!(
+                s.row(s.metadata().rows - 1, &cancel)
+                    .unwrap()
+                    .unwrap()
+                    .values,
+                values,
+                "{raw:?}"
+            );
+            assert_eq!(fs::read(&f.0).unwrap(), raw.as_bytes());
+        }
+        for raw in [
+            "a,b\n1,2,3\n4,5",
+            "a,b\n1,2,3\n4,5,6,7",
+            "a,a\n1,2",
+            "a,b\n1,2, ",
+            "a,b\n1,\"2",
+            "x,time\n1",
+            "a,b\n1,2,3",
+        ] {
+            let f = Fixture::new(raw.as_bytes());
+            assert!(
+                IndexedCsv::open(&f.0, &CsvOptions::default(), &cancel, |_, _| {}).is_err(),
+                "{raw:?}"
+            );
+        }
+        let f = Fixture::new(b"axis,v\n1,2,10\n2,4,20");
+        let x = CsvOptions {
+            numeric_x: true,
+            time_column: Some(2),
+            columns: vec![1],
+            ..Default::default()
+        };
+        let s = open_small(&f, &x);
+        assert_eq!(s.metadata().source_x.as_deref(), Some("N/A"));
+        assert_eq!(s.metadata().names, ["v"]);
+        assert_eq!(
+            s.row(1, &cancel).unwrap().unwrap().raw_x.as_deref(),
+            Some("20")
+        );
+        let f = Fixture::new(b"1,2\n3,4");
+        let s = open_small(
+            &f,
+            &CsvOptions {
+                header: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.metadata().names, ["C1", "C2"]);
+        let f = Fixture::new(b"1,2\n3,4,5");
+        assert!(
+            IndexedCsv::open(
+                &f.0,
+                &CsvOptions {
+                    header: false,
+                    ..Default::default()
+                },
+                &cancel,
+                |_, _| {}
+            )
+            .is_err()
+        );
+        let f = Fixture::new(b"a,b\n1,N/A\n2, ");
+        let s = open_small(
+            &f,
+            &CsvOptions {
+                allow_na: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.metadata().na_cells, 1);
+        assert_eq!(s.metadata().blank_cells, 1);
+    }
+
+    #[test]
+    fn csv_missing_headers_real_large_index_and_segments() {
+        let mut raw = String::from("seq,value\n");
+        // Exactly one implicit column, empty until the final record.
+        for i in 0..70_000 {
+            raw.push_str(&format!(
+                "{},0.{},{}\n",
+                i,
+                "0".repeat(120),
+                if i == 69_999 { "77" } else { "" }
+            ));
+        }
+        assert!(raw.len() > 8 * 1024 * 1024);
+        let f = Fixture::new(raw.as_bytes());
+        let c = AtomicBool::new(false);
+        let o = CsvOptions {
+            numeric_x: true,
+            time_column: Some(0),
+            ..Default::default()
+        };
+        let mut progress = 0;
+        let s = IndexedCsv::open(&f.0, &o, &c, |bytes, max| {
+            assert!((progress..=max).contains(&bytes));
+            progress = bytes;
+        })
+        .unwrap();
+        assert_eq!(s.metadata().names, ["value", "N/A"]);
+        assert_eq!(s.metadata().rows, 70_000);
+        assert_eq!(s.row(0, &c).unwrap().unwrap().values[1], None);
+        assert_eq!(s.row(69_999, &c).unwrap().unwrap().values[1], Some(77.));
+        let query = s.query(&[1], s.metadata().extent, 32, &c).unwrap();
+        assert_eq!(query[0].stats.n, 1);
+        let parts = crate::index_plot_csv(&f.0, 0, true, &c).unwrap();
+        assert!(parts.segments.len() > 1);
+        assert_eq!(parts.resolved_header().unwrap(), ["seq", "value", "N/A"]);
+        assert_eq!(fs::read(&f.0).unwrap(), raw.as_bytes());
+    }
+
     #[test]
     fn csv_tail_requery_keeps_gaps_selected_columns_and_raw_x() {
         let f = Fixture::new(b"x,a,b,c\r\n 1 ,2,,4,,\"\"\r\n2,5\r\n3,7,8,9,");
