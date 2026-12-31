@@ -377,20 +377,13 @@ fn record(id: u32, sample: SampleRow<'_>, column: f32, t: Tokens, en: bool) -> D
             .truncate(),
         );
     for (i, value) in sample.values.into_iter().enumerate() {
-        item = item.child(
-            div()
-                .w(px(column))
-                .flex_none()
-                .min_w_0()
-                .text_right()
-                .child(format::value(
-                    value,
-                    format!("grid-cell-{id}-{}-{i}", sample.seq),
-                    t,
-                    en,
-                    crate::theme::typography::FONT_SIZE_SM,
-                )),
-        );
+        item = item.child(format::grid_cell(
+            value,
+            format!("grid-cell-{id}-{}-{i}", sample.seq),
+            column,
+            t,
+            en,
+        ));
     }
     item
 }
@@ -480,6 +473,55 @@ pub(super) fn render(
                     .child(body),
             ),
     )
+}
+
+#[cfg(all(test, feature = "fixture-driver", debug_assertions))]
+#[gpui_kit::test]
+fn grid_cell_hit_regions_preserve_raw_values_and_skip_missing(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Render, point, size};
+    struct Grid;
+    impl Render for Grid {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            record(
+                7,
+                SampleRow {
+                    seq: 99,
+                    time_ms: 42,
+                    gap_before: true,
+                    values: vec![
+                        Some(Value::Number(1.23456789)),
+                        None,
+                        Some(Value::Unsigned(u64::MAX)),
+                    ],
+                },
+                CELL_MIN,
+                Tokens::LIGHT,
+                true,
+            )
+        }
+    }
+    cx.update(|cx| gpui_kit::init(cx));
+    let (_, view) = cx.add_window_view(|_, _| Grid);
+    view.simulate_resize(size(px(grid_width(0., 3).0), px(control::FORM)));
+    view.update(|win, cx| {
+        win.refresh();
+        win.draw(cx).clear(cx);
+    });
+    for (i, expected) in ["1.23456789", "1.23456789", "18446744073709551615"]
+        .iter()
+        .enumerate()
+    {
+        let x = SEQUENCE_WIDTH
+            + TIME_WIDTH
+            + space::SM * 2.
+            + CELL_MIN / 2.
+            + i as f32 * (CELL_MIN + space::SM);
+        view.simulate_click(point(px(x), px(control::FORM / 2.)), Default::default());
+        assert_eq!(
+            view.read_from_clipboard().unwrap().text().as_deref(),
+            Some(*expected)
+        );
+    }
 }
 
 #[test]

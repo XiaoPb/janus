@@ -77,6 +77,39 @@ pub(super) fn value_with_limits(
     en: bool,
     size: f32,
 ) -> Div {
+    let (d, clamped) = value_label(v, limits, t, size);
+    match v {
+        Some(v) => div()
+            .w_full()
+            .min_w_0()
+            .child(selectable(d, key, v, clamped, en)),
+        None => d,
+    }
+}
+
+// A grid cell already has its own fixed column. Let the interactive label
+// occupy it directly instead of measuring two extra flex containers per cell.
+pub(super) fn grid_cell(
+    value: Option<Value<'_>>,
+    key: impl Into<gpui_kit::ElementId>,
+    column: f32,
+    t: Tokens,
+    en: bool,
+) -> gpui_kit::AnyElement {
+    let (label, _) = value_label(value, None, t, crate::theme::typography::FONT_SIZE_SM);
+    let cell = label.w(px(column)).flex_none().text_right();
+    match value {
+        Some(v) => selectable(cell, key, v, None, en).into_any_element(),
+        None => cell.into_any_element(),
+    }
+}
+
+fn value_label(
+    v: Option<Value<'_>>,
+    limits: Option<&CompiledLimits<'_>>,
+    t: Tokens,
+    size: f32,
+) -> (Div, Option<String>) {
     let (label, clamped) = visible_limited(v, limits);
     let clamped_label = clamped.then(|| label.clone());
     let d = div()
@@ -93,36 +126,44 @@ pub(super) fn value_with_limits(
         }))
         .truncate()
         .child(label);
-    if let Some(v) = v {
-        let exact = raw(v);
-        let tooltip = if let Some(clamped_label) = clamped_label {
-            format!(
-                "{}: {} · {}: {} · {}",
-                word(en, "显示限幅", "Display clamp"),
-                clamped_label,
-                word(en, "完整数值", "Full value"),
-                exact,
-                word(en, "点击复制原值", "Click to copy original")
-            )
-        } else {
-            format!(
-                "{}: {} · {}",
-                word(en, "完整数值", "Full value"),
-                exact,
-                word(en, "点击复制", "Click to copy")
-            )
-        };
-        // Clipboard receives the exact original textual representation, never the compact label.
-        return div().w_full().min_w_0().child(
-            d.id(key)
-                .cursor_pointer()
-                .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(exact.clone()))
-                }),
-        );
-    }
-    d
+    (d, clamped_label)
+}
+
+fn selectable(
+    d: Div,
+    key: impl Into<gpui_kit::ElementId>,
+    v: Value<'_>,
+    clamped_label: Option<String>,
+    en: bool,
+) -> gpui_kit::Stateful<Div> {
+    let exact = gpui_kit::SharedString::from(raw(v));
+    let copy = exact.clone();
+    d.id(key)
+        .cursor_pointer()
+        .tooltip(move |w, cx| {
+            let tooltip = if let Some(clamped_label) = &clamped_label {
+                format!(
+                    "{}: {} · {}: {} · {}",
+                    word(en, "显示限幅", "Display clamp"),
+                    clamped_label,
+                    word(en, "完整数值", "Full value"),
+                    exact,
+                    word(en, "点击复制原值", "Click to copy original")
+                )
+            } else {
+                format!(
+                    "{}: {} · {}",
+                    word(en, "完整数值", "Full value"),
+                    exact,
+                    word(en, "点击复制", "Click to copy")
+                )
+            };
+            Tooltip::new(tooltip).build(w, cx)
+        })
+        // Clipboard always receives the original representation.
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()))
+        })
 }
 pub(super) fn finite(
     v: Option<f64>,
