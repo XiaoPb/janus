@@ -289,3 +289,5 @@
 - 仪表盘地图底图路径使用绝对逻辑像素，复用须同时匹配精确投影视口、位置和尺寸，颜色在绘制时按当前主题解析。瀑布图合并色块只在同一有效列内按最终颜色连续合并，保留原始频点供悬停，回归逐频点核色并覆盖缺测列。
 - 原生 JSON 协议的小数和指数须同时跑默认依赖、serde_json/arbitrary_precision 和 UI 试解。后者会把数字传给 map visitor，真实对象也能有相同拼写或转义的键。既要验证小数解码，也要验证同名对象不会伪装成数字、重复键仍被拒绝。
 - CSV 回放每次打开和定位都用录制 Feed 的零点构建时间轴，不能用异步发布时刻。定位须验证目标记录存在，暂停时保留待播首行，末行后一行不能当作成功。录制期间空区入口也受只读保护。放大视图中旋转时首个 Esc 只取消手势，用完整外壳验证按键传播。
+
+- When adding or replacing embedded help screenshots, update both languages in `docs/help/index.json` and the matching asset IDs and actual pixel dimensions in `crates/janus-ui/src/help/catalog.rs`. Run the `janus-ui` help tests before pushing release documentation; the catalog must reject mismatched image lists rather than silently omit them.

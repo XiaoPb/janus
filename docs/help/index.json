@@ -757,6 +757,13 @@
               }
             },
             {
+              "id": "dashboard-table-paused-scroll",
+              "alt": {
+                "zh-CN": "数据表暂停后的历史记录滚动",
+                "en": "Scrolling historical data grid rows while paused"
+              }
+            },
+            {
               "id": "dashboard-lamp-reopen",
               "alt": {
                 "zh-CN": "重新打开布局后单灯状态",
