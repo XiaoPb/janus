@@ -20,9 +20,22 @@ Explicit time/numeric X must be nondecreasing. Equal X values keep original row 
 
 Choose **Use legacy segmented mode** for older recordings up to 64 MiB: select complete segments by number or Previous/Next, preserving headers and raw explicit X. You can switch back to the full indexed mode. Index/sample-rate X and preview error row numbers are relative to the selected legacy segment.
 
+## CSV column compatibility
+
+| File shape | Handling |
+| --- | --- |
+| Extra empty trailing delimiters in data | Ignore excess empty cells without shifting values. |
+| Extra unnamed trailing header slots with no data | Drop only those unnamed empty columns. |
+| Interior unnamed header or populated unnamed trailing header | Generate unique N/A, N/A 2, etc. names while preserving column positions. |
+| Consistent populated columns beyond the header | Generate N/A names if at least two records physically cover the last populated extra column; counts of trailing empty delimiters may vary. |
+| Missing named trailing data | Preserve named columns and leave gaps, not zeros. |
+| One-record undeclared overflow, or inconsistent populated overflow | Report an error rather than guess column alignment. |
+
+Explicit X must still be valid and nondecreasing. Headerless mode requires consistent width; genuine duplicate names, malformed CSV and invalid encoding remain errors. Source files are never modified.
+
 ## Configure CSV and the X axis
 
-1. **Skip rows** counts physical lines at the start of the file. Enter 1, for example, to ignore a comment on the first line. Turn **Header** on if the first remaining record names the columns; otherwise it is a data row and columns become C1, C2, and so on. Headers must be nonempty and unique ignoring case. All data rows must have the same width.
+1. **Skip rows** counts physical lines at the start of the file. Enter 1, for example, to ignore a comment on the first line. Turn **Header** on if the first remaining record names the columns; otherwise it is a data row and columns become C1, C2, and so on. Real header names must be unique ignoring case. Blank headers and trailing delimiters follow the compatibility rules above.
 2. **Default X:** With no X column, the sample rate can turn sample order into relative time. At the default 25 Hz, samples are 0.04 s apart. If the rate is unknown, leave it blank to use the sample index. Estimated time is not a device clock, and a live sample index is not the device's Frame ID.
 3. **Time X:** Let Janus recognize a seconds header (Time, Time (s), Timestamp, or Timestamp (s)), or choose a one-based column explicitly. Use decimal seconds, not ISO dates or integer milliseconds disguised as seconds. Recognized Unix-seconds columns can display in the local time zone. An explicit time column takes precedence over the sample rate.
 4. **Numeric X:** Choose numeric X and a column to retain its units, such as distance, ticks, or sequence numbers. The sample rate does not convert it. Time and numeric X must contain valid, non-decreasing values. Ties are allowed; correct blanks and reversals in the source. Don't also select the X column as a Y series.

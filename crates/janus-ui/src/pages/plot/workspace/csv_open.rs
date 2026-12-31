@@ -607,12 +607,20 @@ mod tests {
 
     #[test]
     fn ordinary_csv_and_explicit_time_remain_strict() {
+        // A stable extra column is now legal, but invalid numeric cells must
+        // still fail at the original physical row without skipping a table.
         let mut ordinary = Import::picked("a,b\nx,y,z\n1,2,3\n4,5,6".into());
         assert!(matches!(
             prepare(&mut ordinary),
-            Err(CsvIssue::Width { line: 2, .. })
+            Err(CsvIssue::InvalidNumber(2, 1))
         ));
         assert_eq!(ordinary.skip, "0");
+        let mut irregular = Import::picked("a,b\n1,2,3\n4,5".into());
+        assert!(matches!(
+            prepare(&mut irregular),
+            Err(CsvIssue::Width { line: 2, .. })
+        ));
+        assert_eq!(irregular.skip, "0");
         let mut explicit = Import::picked("id:a,type:b\ntime,a,b\n2,1,2\n1,3,4".into());
         explicit.time_column = Some(0);
         assert_eq!(
