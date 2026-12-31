@@ -286,7 +286,11 @@ fn render_panel(
                 .gap(px(space::MD))
                 .child(params)
                 .child(receive)
-                .when(!s.screen_visible(), |el| el.child(send))
+                .when(
+                    !s.screen_visible()
+                        && !s.network.as_ref().is_some_and(|link| link.ble_read_only),
+                    |el| el.child(send),
+                )
                 .child(div().flex_1())
                 .children(sections.protocol.map(|form| {
                     section()

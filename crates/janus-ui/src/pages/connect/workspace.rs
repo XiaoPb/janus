@@ -511,7 +511,13 @@ impl DeviceWorkspace {
         self.mock
             .sessions
             .values()
-            .filter(|s| s.hardware && s.online && !s.hidden_tcp_peer && s.kind != "udp")
+            .filter(|s| {
+                s.hardware
+                    && s.online
+                    && !s.hidden_tcp_peer
+                    && s.kind != "udp"
+                    && !s.network.as_ref().is_some_and(|link| link.ble_read_only)
+            })
             .filter_map(|s| {
                 let key = service
                     .session_key(s.id)
@@ -4700,7 +4706,8 @@ fn terminal(
         after_draft.push(tx);
     }
     let l = |zh, english| if en { english } else { zh };
-    if s.hardware && s.kind != "udp" {
+    let ble_read_only = s.network.as_ref().is_some_and(|link| link.ble_read_only);
+    if s.hardware && s.kind != "udp" && !ble_read_only {
         after_draft.push(automation_button(s, expanded, en, cx));
     }
     let repeat_label = if f.repeat.is_some() {
@@ -4767,8 +4774,8 @@ fn terminal(
         .flex_col()
         .gap(px(space::SM))
         .child(upper)
-        .children(inline_repeat.filter(|_| !screen_mode))
-        .when(!screen_mode, |el| {
+        .children(inline_repeat.filter(|_| !screen_mode && !ble_read_only))
+        .when(!screen_mode && !ble_read_only, |el| {
             el.child(
                 composer
                     .items_end()
@@ -4876,8 +4883,12 @@ fn terminal(
             session_sidebar::Sections {
                 groups,
                 routes: sidebar_routes,
-                send_tools: if screen_mode { Vec::new() } else { send_tools },
-                send_details: if screen_mode {
+                send_tools: if screen_mode || ble_read_only {
+                    Vec::new()
+                } else {
+                    send_tools
+                },
+                send_details: if screen_mode || ble_read_only {
                     Vec::new()
                 } else {
                     send_details

@@ -758,6 +758,7 @@ pub(crate) struct Link {
     ble_peer: Option<ScanDevice>,
     pub(super) gatt: Option<GattDraft>,
     pub(crate) ble_route: Option<String>,
+    pub(crate) ble_read_only: bool,
     gatt_session: Option<ble_terminal::GattSession>,
     gh: Option<janus_services::GhStats>,
 }
@@ -922,6 +923,11 @@ struct Scan {
 pub(super) struct GattDraft {
     notify: Entity<InputState>,
     write: Entity<InputState>,
+    standard: bool,
+    monitor: Vec<janus_services::ble::MonitorChannel>,
+    monitor_discovered: bool,
+    monitor_notify: Vec<janus_services::ble::Path>,
+    monitor_read: Vec<janus_services::ble::Path>,
 }
 impl GattDraft {
     fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
@@ -929,7 +935,187 @@ impl GattDraft {
         Self {
             notify: field(),
             write: field(),
+            standard: false,
+            monitor: Vec::new(),
+            monitor_discovered: false,
+            monitor_notify: Vec::new(),
+            monitor_read: Vec::new(),
         }
+    }
+    fn monitor_ready(&self) -> bool {
+        self.monitor_discovered
+            && (!self.monitor_notify.is_empty() || !self.monitor_read.is_empty())
+    }
+    fn monitor_controls(
+        &self,
+        peer: &ScanDevice,
+        en: bool,
+        busy: bool,
+        t: &Tokens,
+        cx: &mut Cx<'_>,
+    ) -> Div {
+        use gpui_kit::component::checkbox::Checkbox;
+        let label = |cn: &'static str, eng: &'static str| if en { eng } else { cn };
+        let peer_mode = peer.clone();
+        let mut out = col().gap(px(space::SM)).w_full().min_w_0().child(
+            crate::pages::choice::select_at_height(
+                control::FORM,
+                "ble-connect-mode",
+                label("连接模式", "Connection mode"),
+                label("连接模式", "Connection mode"),
+                Some(self.standard),
+                vec![
+                    (
+                        false,
+                        label("原始 Notify / Write", "Raw Notify / Write").to_owned(),
+                    ),
+                    (
+                        true,
+                        label("标准 GATT（只读）", "Standard GATT (read-only)").to_owned(),
+                    ),
+                ],
+                move |app, standard, _, cx| {
+                    if let Some(net) = app
+                        .devices_ui
+                        .network
+                        .as_mut()
+                        .filter(|net| !net.scan.busy && !net.busy.contains(&Route::Ble))
+                        && let Some(draft) = net.draft_mut(&peer_mode)
+                    {
+                        draft.standard = standard;
+                        cx.notify();
+                    }
+                },
+                cx,
+            )
+            .w_full(),
+        );
+        if !self.standard {
+            return out;
+        }
+        let peer_discover = peer.clone();
+        out = out.child(
+            crate::ui::regular_button(Button::new("ble-gatt-discover"))
+                .label(label(
+                    "发现标准 GATT 通道",
+                    "Discover standard GATT channels",
+                ))
+                .disabled(busy)
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| app.discover_ble_standard(peer_discover.clone(), cx),
+                )),
+        );
+        if !self.monitor_discovered {
+            return out;
+        }
+        if self.monitor.is_empty() {
+            return out.child(text(
+                label(
+                    "未发现支持的标准特征",
+                    "No supported standard characteristics discovered",
+                ),
+                t.ink_muted,
+            ));
+        }
+        let mut rows = col().gap(px(space::SM)).min_w_0();
+        for (i, c) in self.monitor.iter().enumerate() {
+            let Some(info) = janus_services::ble_gatt::characteristic_info(
+                c.path.service,
+                c.path.characteristic,
+            ) else {
+                continue;
+            };
+            let description = format!(
+                "{} / {} · {:032x} / {:032x}",
+                info.service_name, info.characteristic_name, c.path.service, c.path.characteristic
+            );
+            let mut row = col()
+                .id(("ble-gatt-path", i))
+                .aria_label(description.clone())
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(description.clone()).build(w, cx)
+                })
+                .gap(px(space::XS))
+                .min_w_0()
+                .child(
+                    text(
+                        format!("{} · {}", info.service_name, info.characteristic_name),
+                        t.ink,
+                    )
+                    .truncate(),
+                )
+                .child(
+                    text(
+                        format!("{:04X} / {:04X}", info.service, info.characteristic),
+                        t.ink_muted,
+                    )
+                    .truncate(),
+                );
+            let mut flags = line().flex_wrap();
+            for (supported, notify, checked, name) in [
+                (
+                    c.notify,
+                    true,
+                    self.monitor_notify.contains(&c.path),
+                    label("通知/指示", "Notify/Indicate"),
+                ),
+                (
+                    c.read,
+                    false,
+                    self.monitor_read.contains(&c.path),
+                    label("读取", "Read"),
+                ),
+            ] {
+                if !supported {
+                    continue;
+                }
+                let peer = peer.clone();
+                let path = c.path;
+                flags = flags.child(
+                    Checkbox::new(format!("ble-gatt-choice-{i}-{notify}"))
+                        .label(name)
+                        .checked(checked)
+                        .disabled(busy)
+                        .on_change(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, _, _, cx| {
+                                if let Some(net) =
+                                    app.devices_ui.network.as_mut().filter(|net| {
+                                        !net.scan.busy && !net.busy.contains(&Route::Ble)
+                                    })
+                                    && let Some(draft) = net.draft_mut(&peer)
+                                    && draft.standard
+                                    && draft.monitor.iter().any(|c| {
+                                        c.path == path && if notify { c.notify } else { c.read }
+                                    })
+                                {
+                                    let paths = if notify {
+                                        &mut draft.monitor_notify
+                                    } else {
+                                        &mut draft.monitor_read
+                                    };
+                                    if paths.contains(&path) {
+                                        paths.retain(|p| *p != path);
+                                    } else {
+                                        paths.push(path);
+                                    }
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                );
+            }
+            row = row.child(flags);
+            rows = rows.child(row);
+        }
+        out.child(
+            div()
+                .id("ble-gatt-discovered")
+                .max_h(px(224.))
+                .overflow_y_scroll()
+                .child(rows),
+        )
     }
     pub(super) fn fields(&self, en: bool, busy: bool, t: &Tokens, compact: bool) -> Div {
         let mut fields = if compact {
@@ -1283,6 +1469,7 @@ impl Link {
             ble_peer: None,
             gatt: None,
             ble_route: None,
+            ble_read_only: false,
             gatt_session: None,
             gh: None,
         }
@@ -1309,6 +1496,9 @@ impl Link {
     ) -> Option<(SessionKey, janus_services::Route, bool, bool)> {
         let route = match kind {
             "ble" => {
+                if self.ble_read_only {
+                    return None;
+                }
                 let gatt = self.gatt_session.as_ref()?;
                 gatt.tx.filter(|p| gatt.writable(*p))?.into()
             }
@@ -1431,13 +1621,14 @@ impl DeviceWorkspace {
         devices
             .iter()
             .filter(|dev| {
-                !self.mock.sessions.values().any(|s| {
-                    s.online
-                        && s.network
-                            .as_ref()
-                            .and_then(|link| link.ble_peer.as_ref())
-                            .is_some_and(|peer| peer.same_device(dev))
-                })
+                !net.draft(dev).is_some_and(|draft| draft.standard)
+                    && !self.mock.sessions.values().any(|s| {
+                        s.online
+                            && s.network
+                                .as_ref()
+                                .and_then(|link| link.ble_peer.as_ref())
+                                .is_some_and(|peer| peer.same_device(dev))
+                    })
             })
             .map(|dev| {
                 let (rx, tx) = net
@@ -2615,6 +2806,79 @@ impl JanusApp {
         }
         link.close_tab |= close_tab;
     }
+    fn discover_ble_standard(&mut self, peer: ScanDevice, cx: &mut Cx<'_>) {
+        let ui = &mut self.devices_ui;
+        let Some(net) = &mut ui.network else {
+            return;
+        };
+        if net.scan.busy
+            || net.busy.contains(&Route::Ble)
+            || !net
+                .selected_ble()
+                .is_some_and(|selected| selected.same_device(&peer))
+            || !net.draft(&peer).is_some_and(|draft| draft.standard)
+        {
+            return;
+        }
+        if net
+            .lua_ble_reservations
+            .iter()
+            .any(|(p, hold)| p.same_device(&peer) && hold.strong_count() != 0)
+            || ui.mock.sessions.values().any(|s| {
+                s.online
+                    && s.network
+                        .as_ref()
+                        .and_then(|l| l.ble_peer.as_ref())
+                        .is_some_and(|p| p.same_device(&peer))
+            })
+        {
+            net.record_error(Route::Ble, UiNotice::DeviceConnected);
+            cx.notify();
+            return;
+        }
+        net.busy.insert(Route::Ble);
+        if let Some(draft) = net.draft_mut(&peer) {
+            draft.monitor_discovered = false;
+            draft.monitor.clear();
+            draft.monitor_notify.clear();
+            draft.monitor_read.clear();
+        }
+        let device = peer.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { device.discover_standard_gatt() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(net) = app.devices_ui.network.as_mut() else {
+                    return;
+                };
+                net.busy.remove(&Route::Ble);
+                match result {
+                    Ok(channels) => {
+                        if let Some(draft) = net.draft_mut(&peer) {
+                            draft.monitor = channels
+                                .into_iter()
+                                .filter(|c| {
+                                    (c.notify || c.read)
+                                        && janus_services::ble_gatt::characteristic_info(
+                                            c.path.service,
+                                            c.path.characteristic,
+                                        )
+                                        .is_some()
+                                })
+                                .collect();
+                            draft.monitor_discovered = true;
+                        }
+                    }
+                    Err(e) => net.record_error(Route::Ble, UiNotice::Raw(e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     pub(crate) fn start_scan(&mut self, cx: &mut Cx<'_>) {
         if self.is_mock() || self.route != Route::Ble {
             return;
@@ -2992,6 +3256,20 @@ impl JanusApp {
                     )
                 })
                 .unwrap_or_default();
+            let standard = gatt.as_ref().is_some_and(|d| d.standard);
+            if standard && !gatt.as_ref().is_some_and(|d| d.monitor_ready()) {
+                net.busy.remove(&route);
+                cx.notify();
+                return;
+            }
+            let monitor_notify = gatt
+                .as_ref()
+                .map(|d| d.monitor_notify.clone())
+                .unwrap_or_default();
+            let monitor_read = gatt
+                .as_ref()
+                .map(|d| d.monitor_read.clone())
+                .unwrap_or_default();
             let device_name = device.name.clone();
             let peer = device.clone();
             cx.notify();
@@ -2999,7 +3277,11 @@ impl JanusApp {
                 let ready = cx
                     .background_executor()
                     .spawn(async move {
-                        if crate::real_gh_plot() || crate::real_gh_smoke() {
+                        if standard {
+                            device
+                                .open_standard_gatt(monitor_notify, monitor_read)
+                                .map(|p| (p, 0, 0, false))
+                        } else if crate::real_gh_plot() || crate::real_gh_smoke() {
                             device.open_selected_for_smoke()
                         } else {
                             device.open_with_characteristics(&requested.0, &requested.1)
@@ -3026,6 +3308,7 @@ impl JanusApp {
                             link.recording_alias = device_name;
                             link.ble_peer = Some(peer);
                             link.gatt = gatt;
+                            link.ble_read_only = app.service.is_ble_monitor(key);
                             link.gatt_session = app.service.live_session(key).map(|session| {
                                 ble_terminal::GattSession::new(
                                     app.service.ble_channels(key),
@@ -3034,11 +3317,20 @@ impl JanusApp {
                                     app.service.ble_unavailable_notifications(key).len(),
                                 )
                             });
-                            link.ble_route = Some(format!(
-                                "Notify {} · Write {}",
-                                gatt_label(rx),
-                                gatt_label(tx)
-                            ));
+                            if link.ble_read_only
+                                && let Some(session) = link.gatt_session.as_mut()
+                            {
+                                session.set_monitor(app.service.ble_monitor_readable_paths(key));
+                            }
+                            link.ble_route = if link.ble_read_only {
+                                Some("Standard GATT · RX".into())
+                            } else {
+                                Some(format!(
+                                    "Notify {} · Write {}",
+                                    gatt_label(rx),
+                                    gatt_label(tx)
+                                ))
+                            };
                             link.gh = gh.then(Default::default);
                             s.network = Some(link);
                             s.route = 1;
@@ -3927,6 +4219,12 @@ impl Network {
             .find(|(p, _)| p.same_device(peer))
             .map(|(_, draft)| draft)
     }
+    fn draft_mut(&mut self, peer: &ScanDevice) -> Option<&mut GattDraft> {
+        self.gatt_drafts
+            .iter_mut()
+            .find(|(p, _)| p.same_device(peer))
+            .map(|(_, d)| d)
+    }
     fn selected_ble(&self) -> Option<ScanDevice> {
         let devices = self.scan.result.as_ref()?.as_ref().ok()?;
         devices.get(self.scan.selected?).cloned()
@@ -4067,13 +4365,18 @@ impl Network {
                     );
                 }
             }
-            if let Some(draft) = self.selected_ble().and_then(|peer| self.draft(&peer)) {
-                details = details.child(draft.fields(
-                    en,
-                    busy,
-                    t,
-                    details_width(panel_grid(ui.workspace_width, k), k).is_none(),
-                ));
+            if let Some(peer) = self.selected_ble()
+                && let Some(draft) = self.draft(&peer)
+            {
+                details = details.child(draft.monitor_controls(&peer, en, busy, t, cx));
+                if !draft.standard {
+                    details = details.child(draft.fields(
+                        en,
+                        busy,
+                        t,
+                        details_width(panel_grid(ui.workspace_width, k), k).is_none(),
+                    ));
+                }
             }
             if let Some(hint) = ble_hint(
                 self.scan.selected.is_some(),
@@ -4163,7 +4466,14 @@ impl Network {
                 w("连接", "Connect")
             })
             .with_variant(ButtonVariant::Primary)
-            .disabled(busy || k == "ble" && self.selected_ble().is_none())
+            .disabled(
+                busy || k == "ble"
+                    && (self.selected_ble().is_none()
+                        || self
+                            .selected_ble()
+                            .and_then(|p| self.draft(&p))
+                            .is_some_and(|d| d.standard && !d.monitor_ready())),
+            )
             .on_click(crate::JanusApp::window_listener(
                 cx,
                 move |app, _, _, cx| app.connect_network(route, false, cx),

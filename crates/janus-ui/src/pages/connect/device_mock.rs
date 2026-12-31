@@ -363,7 +363,10 @@ impl Session {
     pub fn can_send(&self) -> bool {
         self.online
             && !self.disconnect_after_flush
-            && !self.network.as_ref().is_some_and(|link| link.rtt_read_only)
+            && !self
+                .network
+                .as_ref()
+                .is_some_and(|link| link.rtt_read_only || link.ble_read_only)
             && (self.kind != "udp" || self.network.as_ref().and_then(|l| l.udp_peer()).is_some())
             && self.panel.is_none()
             && !(self.native_ble() && self.route == 3)

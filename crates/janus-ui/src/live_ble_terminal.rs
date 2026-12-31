@@ -21,6 +21,8 @@ pub(super) struct GattSession {
     pub(super) tx: Option<Path>,
     pub(super) filter: Vec<Path>,
     pub(super) unavailable: usize,
+    monitor: bool,
+    readable: Vec<Path>,
 }
 
 impl GattSession {
@@ -36,10 +38,102 @@ impl GattSession {
             tx,
             filter: Vec::new(),
             unavailable,
+            monitor: false,
+            readable: Vec::new(),
         }
     }
 
+    pub(super) fn set_monitor(&mut self, readable: Vec<Path>) {
+        self.monitor = true;
+        self.tx = None;
+        self.readable = readable;
+    }
+    fn receive_path(&self, path: Path) -> bool {
+        self.readable.contains(&path) || self.channels.iter().any(|c| c.notify && c.path == path)
+    }
+    fn read_control(&self, key: SessionKey, en: bool, cx: &mut Cx<'_>) -> Option<AnyElement> {
+        use gpui_kit::{
+            Anchor,
+            component::menu::{DropdownMenu, PopupMenuItem},
+        };
+        if !self.monitor || self.readable.is_empty() {
+            return None;
+        }
+        let choices: Vec<_> = self
+            .readable
+            .iter()
+            .map(|&path| (path, self.label(path)))
+            .collect();
+        let app = cx.weak_entity();
+        let label = if en {
+            "Read characteristic"
+        } else {
+            "读取特征"
+        };
+        Some(
+            crate::ui::regular_button(Button::new(format!(
+                "ble-read-{}-{}",
+                key.session_id, key.epoch
+            )))
+            .label(label)
+            .h(px(control::TERMINAL))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                menu = menu
+                    .scrollable(true)
+                    .max_h(px(UUID_MENU_MAX_HEIGHT))
+                    .max_w(px(UUID_MENU_WIDTH));
+                for (path, name) in &choices {
+                    let app = app.clone();
+                    let path = *path;
+                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                        move |_, window, cx| {
+                            let _ = app.update(cx, |app, cx| {
+                                app.with_session_window(window, cx, |app, _, cx| {
+                                    if !app.service.is_ble_monitor(key)
+                                        || !selected(app, key)
+                                            .and_then(|link| link.gatt_session.as_ref())
+                                            .is_some_and(|g| {
+                                                g.monitor && g.readable.contains(&path)
+                                            })
+                                    {
+                                        return;
+                                    }
+                                    match app.service.read_ble_monitor(key, path) {
+                                        Ok(id) => {
+                                            if let Some(link) = selected(app, key) {
+                                                link.pending.insert(id, "GATT read".into());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if let Some(net) = app.devices_ui.network.as_mut() {
+                                                net.record_error(
+                                                    Route::Ble,
+                                                    UiNotice::Raw(e.to_string()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element(),
+        )
+    }
     pub(super) fn label(&self, path: Path) -> String {
+        if self.monitor
+            && let Some(info) =
+                janus_services::ble_gatt::characteristic_info(path.service, path.characteristic)
+        {
+            return format!(
+                "{} / {} ({:04X}/{:04X})",
+                info.service_name, info.characteristic_name, info.service, info.characteristic
+            );
+        }
         let label = gatt_label(path.characteristic);
         if self
             .channels
@@ -60,9 +154,11 @@ impl GattSession {
             .collect()
     }
     pub(super) fn writable(&self, path: Path) -> bool {
-        self.channels
-            .iter()
-            .any(|c| c.path == path && (c.write || c.write_without_response))
+        !self.monitor
+            && self
+                .channels
+                .iter()
+                .any(|c| c.path == path && (c.write || c.write_without_response))
     }
 
     fn rx_picker(&self, key: SessionKey, en: bool, cx: &mut Cx<'_>) -> RxPicker {
@@ -72,9 +168,16 @@ impl GattSession {
                 .channels
                 .iter()
                 .filter(|c| c.notify)
-                .map(|c| RxItem {
-                    path: c.path,
-                    label: self.label(c.path).into(),
+                .map(|c| c.path)
+                .chain(
+                    self.readable
+                        .iter()
+                        .copied()
+                        .filter(|p| !self.channels.iter().any(|c| c.notify && c.path == *p)),
+                )
+                .map(|path| RxItem {
+                    path,
+                    label: self.label(path).into(),
                 })
                 .collect(),
             values: self.filter.clone(),
@@ -87,6 +190,7 @@ impl GattSession {
         control_group()
             .child(text(RX_UUID_LABEL, t.ink_muted))
             .child(self.rx_picker(key, en, cx))
+            .children(self.read_control(key, en, cx))
     }
 
     pub(super) fn tx_control(
@@ -112,6 +216,9 @@ impl GattSession {
             component::menu::{DropdownMenu, PopupMenuItem},
         };
         let label = if en { "Write UUID" } else { "发送 UUID" };
+        if self.monitor {
+            return None;
+        }
         let tx = self
             .channels
             .iter()
@@ -200,7 +307,8 @@ impl Link {
                         .child(Icon::new(IconId::Receive).size(px(control::INLINE_ICON)))
                         .child(text(RX_UUID_LABEL, t.ink_muted)),
                 )
-                .child(gatt.rx_picker(self.key, en, cx)),
+                .child(gatt.rx_picker(self.key, en, cx))
+                .children(gatt.read_control(self.key, en, cx)),
         )
     }
 
@@ -293,9 +401,7 @@ impl RenderOnce for RxPicker {
                             app.with_session_window(window, cx, |app, _, cx| {
                                 if let Some(link) = selected(app, key)
                                     && let Some(gatt) = &mut link.gatt_session
-                                    && paths.iter().all(|p| {
-                                        gatt.channels.iter().any(|c| c.notify && c.path == *p)
-                                    })
+                                    && paths.iter().all(|p| gatt.receive_path(*p))
                                 {
                                     gatt.filter.clone_from(paths);
                                     cx.notify();
@@ -337,5 +443,40 @@ impl RenderOnce for RxPicker {
                     .w_full()
                     .h(px(control::TERMINAL)),
             )
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+    use janus_services::ble_gatt::uuid16;
+    fn path(service: u16, characteristic: u16) -> Path {
+        Path {
+            service: uuid16(service),
+            characteristic: uuid16(characteristic),
+        }
+    }
+    #[test]
+    fn monitor_exact_read_paths_and_labels_never_enable_write() {
+        let battery = path(0x180f, 0x2a19);
+        let unrelated = path(0x180d, 0x2a19);
+        let heart = path(0x180d, 0x2a37);
+        let channel = Channel {
+            path: heart,
+            notify: true,
+            write: true,
+            write_without_response: true,
+        };
+        let mut gatt = GattSession::new(vec![channel], Some(heart), Some(heart), 0);
+        assert!(gatt.writable(heart));
+        gatt.set_monitor(vec![battery]);
+        assert!(!gatt.writable(heart));
+        assert_eq!(gatt.tx, None);
+        assert!(gatt.receive_path(battery));
+        assert!(gatt.receive_path(heart));
+        assert!(!gatt.receive_path(unrelated));
+        assert!(gatt.label(battery).contains("Battery Level"));
+        assert!(!gatt.label(unrelated).contains("Battery Level"));
+        assert!(gatt.label(heart).contains("Heart Rate Measurement"));
     }
 }
