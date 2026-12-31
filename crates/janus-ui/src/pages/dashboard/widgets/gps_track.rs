@@ -8,6 +8,7 @@ use gpui_kit::{
 mod basemap;
 use basemap::{Geo, Viewport, VisibleLand};
 use janus_services::dashboard::SampleRow;
+use std::rc::Rc;
 
 const LIMIT: usize = 128;
 const LABEL_H: f32 = space::MD + space::XS;
@@ -106,7 +107,82 @@ fn geographic(p: TrackPoint) -> Geo {
     (p.lon_unwrapped, p.coord.lat)
 }
 
+// One entry per visible canvas layer (main or inset). GPUI drops it when
+// the element leaves the window. Larger shapes still draw in full.
+const MAX_CACHED_VERTICES: usize = 1024;
+
+#[derive(Default)]
+struct MapLayer(Option<(Viewport, Bounds<Pixels>, Rc<LandPaths>)>);
+
+struct LandPaths {
+    land: Option<gpui_kit::Path>,
+    coast: Option<gpui_kit::Path>,
+}
+
+fn project(view: Viewport, b: Bounds<Pixels>, coord: Geo) -> gpui_kit::Point<Pixels> {
+    let (x, y) = view
+        .rect
+        .screen(coord, f32::from(b.size.width), f32::from(b.size.height));
+    point(b.origin.x + px(x), b.origin.y + px(y))
+}
+
+impl MapLayer {
+    fn resolve(&mut self, view: Viewport, b: Bounds<Pixels>) -> Rc<LandPaths> {
+        // Paths use absolute logical pixels. Moving the card (including a
+        // scroll) changes the projection even when its size is unchanged.
+        if let Some((previous, bounds, paths)) = &self.0
+            && *previous == view
+            && *bounds == b
+        {
+            return paths.clone();
+        }
+        let geo = VisibleLand::collect(view);
+        let at = |p| project(view, b, p);
+        let mut vertices = 0;
+        let mut land = PathBuilder::fill();
+        for ring in geo.polygons.iter().flatten() {
+            vertices += ring.len();
+            for (i, &p) in ring.iter().enumerate() {
+                if i == 0 {
+                    land.move_to(at(p));
+                } else {
+                    land.line_to(at(p));
+                }
+            }
+            land.close();
+        }
+        let mut coast = PathBuilder::stroke(px(space::HAIRLINE));
+        for &(a, b) in &geo.coast {
+            coast.move_to(at(a));
+            coast.line_to(at(b));
+        }
+        let paths = Rc::new(LandPaths {
+            land: (vertices > 0).then(|| land.build().ok()).flatten(),
+            coast: (!geo.coast.is_empty())
+                .then(|| coast.build().ok())
+                .flatten(),
+        });
+        let cacheable = vertices + 2 * geo.coast.len() <= MAX_CACHED_VERTICES
+            && (vertices == 0 || paths.land.is_some())
+            && (geo.coast.is_empty() || paths.coast.is_some());
+        self.0 = cacheable.then(|| (view, b, paths.clone()));
+        paths
+    }
+}
+
+impl LandPaths {
+    fn paint(&self, t: Tokens, mut emit: impl FnMut(gpui_kit::Path, gpui_kit::Rgba)) {
+        if let Some(path) = &self.land {
+            emit(path.clone(), rgb(t.surface));
+        }
+        if let Some(path) = &self.coast {
+            emit(path.clone(), rgba((t.ink_muted << 8) | 0x99));
+        }
+    }
+}
+
 fn draw_map(
+    layer: &'static str,
     b: Bounds<Pixels>,
     view: Viewport,
     points: &[TrackPoint],
@@ -123,42 +199,18 @@ fn draw_map(
         origin: point(b.origin.x + px(left), b.origin.y + px(top)),
         size: size(px(w), px(h)),
     };
-    let at = |coord| {
-        let (x, y) = view.rect.screen(coord, w, h);
-        point(b.origin.x + px(x), b.origin.y + px(y))
-    };
-    let geo = VisibleLand::collect(view);
+    let at = |coord| project(view, b, coord);
     win.paint_quad(fill(b, rgb(t.accent_soft)));
-    let mut land_builder = PathBuilder::fill();
-    let mut has_land = false;
-    for polygon in &geo.polygons {
-        for ring in polygon {
-            for (i, &p) in ring.iter().enumerate() {
-                if i == 0 {
-                    land_builder.move_to(at(p));
-                } else {
-                    land_builder.line_to(at(p));
-                }
-            }
-            land_builder.close();
-            has_land = true;
-        }
-    }
-    if has_land {
-        if let Ok(path) = land_builder.build() {
-            win.paint_path(path, rgb(t.surface));
-        }
-    }
-    let mut coast = PathBuilder::stroke(px(space::HAIRLINE));
-    for &(a, b) in &geo.coast {
-        coast.move_to(at(a));
-        coast.line_to(at(b));
-    }
-    if !geo.coast.is_empty() {
-        if let Ok(path) = coast.build() {
-            win.paint_path(path, rgba((t.ink_muted << 8) | 0x99));
-        }
-    }
+    // The parent board-body ID scopes both layers to this exact card.
+    win.with_global_id(layer.into(), |id, win| {
+        win.with_element_state(id, |state: Option<MapLayer>, win| {
+            let mut cache = state.unwrap_or_default();
+            cache
+                .resolve(view, b)
+                .paint(t, |path, color| win.paint_path(path, color));
+            ((), cache)
+        })
+    });
     for i in 0..=4 {
         let f = i as f32 / 4.;
         win.paint_quad(fill(
@@ -184,10 +236,11 @@ fn draw_map(
             continue;
         }
         for (a, b) in view.segment(geographic(pair[0]), geographic(pair[1])) {
-            route.move_to(at(a));
-            route.line_to(at(b));
-            halo.move_to(at(a));
-            halo.line_to(at(b));
+            let (a, b) = (at(a), at(b));
+            route.move_to(a);
+            route.line_to(b);
+            halo.move_to(a);
+            halo.line_to(b);
             has_route = true;
         }
     }
@@ -319,6 +372,7 @@ pub(super) fn render(
             };
             let view = Viewport::fit(&coordinates, main_w, h, false);
             draw_map(
+                "gps-main",
                 Bounds {
                     origin: point(left, top),
                     size: size(px(main_w), px(h)),
@@ -332,6 +386,7 @@ pub(super) fn render(
             if context_width > 0. {
                 let context = Viewport::fit(&coordinates, context_width, h, true);
                 draw_map(
+                    "gps-context",
                     Bounds {
                         origin: point(left + px(main_w + space::SM), top),
                         size: size(px(context_width), px(h)),
@@ -456,6 +511,54 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_land_uses_exact_projection_and_current_theme() {
+        let view = Viewport::fit(&[(-122.68, 37.58), (-122.12, 38.02)], 240., 150., false);
+        let b = Bounds::new(point(px(10.), px(20.)), size(px(240.), px(150.)));
+        let mut cache = MapLayer::default();
+        let first = cache.resolve(view, b);
+        let again = cache.resolve(view, b);
+        assert!(Rc::ptr_eq(&first, &again));
+        let colors = |paths: &LandPaths, t: Tokens| {
+            let mut colors = Vec::new();
+            paths.paint(t, |_, color| colors.push(color));
+            colors
+        };
+        for t in [Tokens::LIGHT, Tokens::DARK, Tokens::LIGHT] {
+            assert_eq!(
+                colors(&again, t),
+                [rgb(t.surface), rgba((t.ink_muted << 8) | 0x99)]
+            );
+        }
+        drop((first, again));
+        let mut shifted = view;
+        shifted.rect.left = f64::from_bits(view.rect.left.to_bits() + 1);
+        let mut larger = b;
+        larger.size.width += px(1.);
+        let mut moved = b;
+        moved.origin.y += px(1.);
+        for (other, bounds) in [(shifted, b), (view, larger), (view, moved)] {
+            let previous = cache.resolve(view, b);
+            assert!(!Rc::ptr_eq(&previous, &cache.resolve(other, bounds)));
+            // Only one entry is retained, even after repeated changes.
+            assert_eq!(Rc::strong_count(&previous), 1);
+        }
+    }
+
+    #[test]
+    fn cached_land_distinguishes_dateline_and_draws_large_maps_uncached() {
+        let b = Bounds::new(point(px(0.), px(0.)), size(px(240.), px(120.)));
+        let mut cache = MapLayer::default();
+        let local = Viewport::fit(&[(179.8, 10.), (180.2, 10.2)], 240., 120., false);
+        let paths = cache.resolve(local, b);
+        assert!(Rc::ptr_eq(&paths, &cache.resolve(local, b)));
+        let world = Viewport::fit(&[], 240., 120., false);
+        let full = cache.resolve(world, b);
+        assert!(full.land.is_some() && full.coast.is_some());
+        assert!(cache.0.is_none());
+        assert!(!Rc::ptr_eq(&paths, &cache.resolve(local, b)));
+    }
+
     fn sample(
         seq: u64,
         lat: Option<f64>,

@@ -125,6 +125,41 @@ fn color(value: f64, max: f64, t: Tokens) -> u32 {
     ui::mix_rgb(t.accent_soft, t.accent, (amount * 100.).round() as u32)
 }
 
+// Group only adjacent bins of this completed snapshot, after palette
+// quantization. The original bin values stay available for exact hover.
+fn column_quads(
+    bounds: Bounds<Pixels>,
+    values: &[f64],
+    max: f64,
+    t: Tokens,
+    mut paint: impl FnMut(Bounds<Pixels>, u32),
+) {
+    let n = values.len();
+    let dy = bounds.size.height / n as f32;
+    let y = |k: usize| bounds.origin.y + dy * (n - 1 - k) as f32;
+    let mut bins = values
+        .iter()
+        .map(|&v| color(v, max, t))
+        .enumerate()
+        .peekable();
+    while let Some((lo, shade)) = bins.next() {
+        let mut hi = lo;
+        while let Some((k, _)) = bins.next_if(|&(_, c)| c == shade) {
+            hi = k;
+        }
+        // Use the old outer cell edges before GPUI snaps to device pixels.
+        let top = y(hi);
+        let height = if lo == hi { dy } else { y(lo) + dy - top };
+        paint(
+            Bounds {
+                origin: point(bounds.origin.x, top),
+                size: size(bounds.size.width, height),
+            },
+            shade,
+        );
+    }
+}
+
 fn reason(error: Error, en: bool) -> &'static str {
     match error {
         Error::InvalidConfig => word(en, "参数无效", "Invalid configuration"),
@@ -180,7 +215,6 @@ pub(super) fn render(
             // Background marks time with no computed snapshot; it is distinct
             // from both zero spectral power and a rejected (patterned) window.
             win.paint_quad(fill(b, rgb(t.surface_hover)));
-            let dy = b.size.height / n as f32;
             for (i, c) in snapshot.columns.iter().enumerate() {
                 let Some((l, r)) = snapshot.interval(i) else {
                     continue;
@@ -188,15 +222,13 @@ pub(super) fn render(
                 let x = b.origin.x + b.size.width * l;
                 let width = b.size.width * (r - l);
                 if let Ok(values) = &c.bins {
-                    for (k, value) in values.iter().enumerate() {
-                        win.paint_quad(fill(
-                            Bounds {
-                                origin: point(x, b.origin.y + dy * (n - 1 - k) as f32),
-                                size: size(width, dy),
-                            },
-                            rgb(color(*value, max, t)),
-                        ));
-                    }
+                    let column = Bounds {
+                        origin: point(x, b.origin.y),
+                        size: size(width, b.size.height),
+                    };
+                    column_quads(column, values, max, t, |rect, shade| {
+                        win.paint_quad(fill(rect, rgb(shade)));
+                    });
                 } else {
                     win.paint_quad(fill(
                         Bounds {
@@ -366,6 +398,45 @@ mod tests {
             })
             .collect::<Vec<_>>();
         math::compute(&samples, 128, 25., Window::Rectangular, Mode::Amplitude)
+    }
+
+    #[test]
+    fn column_quads_match_every_bin_and_merge_only_adjacent_equal_colors() {
+        let column = Bounds {
+            origin: point(px(3.25), px(7.5)),
+            size: size(px(2.75), px(31.25)),
+        };
+        let check = |values: &[f64], max: f64, t: Tokens| {
+            let dy = column.size.height / values.len() as f32;
+            let mut quads = Vec::new();
+            column_quads(column, values, max, t, |rect, shade| {
+                assert_eq!(rect.origin.x, column.origin.x);
+                assert_eq!(rect.size.width, column.size.width);
+                quads.push((rect, shade));
+            });
+            let expected = values.iter().map(|&v| color(v, max, t)).collect::<Vec<_>>();
+            assert_eq!(
+                quads.len(),
+                1 + expected.windows(2).filter(|w| w[0] != w[1]).count()
+            );
+            for (k, shade) in expected.into_iter().enumerate() {
+                let y = column.origin.y + dy * (values.len() - 1 - k) as f32 + dy / 2.;
+                let mut hits = quads.iter().filter(|(r, _)| r.top() <= y && y < r.bottom());
+                assert_eq!(hits.next().map(|q| q.1), Some(shade), "bin {k}");
+                assert!(hits.next().is_none());
+            }
+            quads.len()
+        };
+        let fft = tone(8).unwrap();
+        let values = fft.bins.iter().map(|b| b.value).collect::<Vec<_>>();
+        assert_eq!(values.len(), 65);
+        for t in [Tokens::LIGHT, Tokens::DARK] {
+            assert_eq!(check(&values, values[8], t), 3);
+            assert_eq!(check(&[0.; MAX_BINS], 0., t), 1);
+            let edge = [1., 0., 0.0049, 0.005, 0.0051, 1., 0., 1.];
+            check(&edge, 1., t);
+            check(&edge, 2., t);
+        }
     }
 
     #[test]

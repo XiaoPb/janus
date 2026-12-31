@@ -106,7 +106,7 @@ fn dataset(regional: bool) -> Option<&'static Land> {
 /// Fit local geographic context, preserving north-up and approximate
 /// equirectangular aspect. For very broad or repeated-world tracks, use an
 /// explicit canonical overview rather than painting unbounded world copies.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Viewport {
     pub rect: Rect,
     pub wrapped_world: bool,
@@ -184,18 +184,16 @@ impl Viewport {
     }
     /// Clip actual track segments, duplicating only the adjacent date-line
     /// portion when a canonical world view needs seam wrapping.
-    pub fn segment(self, a: Geo, b: Geo) -> Vec<(Geo, Geo)> {
-        if !self.wrapped_world {
-            return clip_segment(self.rect, a, b).into_iter().collect();
-        }
-        let a_lon = self.map_point(a).0;
-        let delta = b.0 - a.0;
-        let a = (a_lon, a.1);
-        let b = (a_lon + delta, b.1);
-        [-360., 0., 360.]
-            .into_iter()
-            .filter_map(|s| clip_segment(self.rect, (a.0 + s, a.1), (b.0 + s, b.1)))
-            .collect()
+    pub fn segment(self, a: Geo, b: Geo) -> impl Iterator<Item = (Geo, Geo)> {
+        let (a, b, shifts): (_, _, &[f64]) = if self.wrapped_world {
+            let x = self.map_point(a).0;
+            ((x, a.1), (x + (b.0 - a.0), b.1), &[-360., 0., 360.])
+        } else {
+            (a, b, &[0.])
+        };
+        shifts
+            .iter()
+            .filter_map(move |&s| clip_segment(self.rect, (a.0 + s, a.1), (b.0 + s, b.1)))
     }
 }
 /// Liang-Barsky clipping, including crossing segments with both endpoints
@@ -369,10 +367,10 @@ mod tests {
         let v = Viewport::fit(&[(179.8, 10.), (180.2, 10.2)], 240., 100., false);
         assert!(!v.wrapped_world);
         assert!(v.rect.left < 180. && v.rect.right > 180.);
-        assert_eq!(v.segment((179.8, 10.), (180.2, 10.2)).len(), 1);
+        assert_eq!(v.segment((179.8, 10.), (180.2, 10.2)).count(), 1);
         let v = Viewport::fit(&[(0., 1.), (361., 2.)], 240., 100., false);
         assert!(v.wrapped_world);
-        let pieces = v.segment((179.8, 10.), (180.2, 10.2));
+        let pieces = v.segment((179.8, 10.), (180.2, 10.2)).collect::<Vec<_>>();
         assert_eq!(pieces.len(), 2);
         assert!(
             pieces
