@@ -26,6 +26,8 @@ use std::sync::Arc;
 pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
+// Limit the discovery list to seven standard control heights; the rest scrolls.
+const BLE_GATT_DISCOVERY_MAX_HEIGHT: f32 = crate::ui::design::control::FORM * 7.;
 const RTT_BRIDGE_PORT: u16 = 19021;
 
 fn rtt_reset_choices(
@@ -1112,7 +1114,7 @@ impl GattDraft {
         out.child(
             div()
                 .id("ble-gatt-discovered")
-                .max_h(px(224.))
+                .max_h(px(BLE_GATT_DISCOVERY_MAX_HEIGHT))
                 .overflow_y_scroll()
                 .child(rows),
         )
