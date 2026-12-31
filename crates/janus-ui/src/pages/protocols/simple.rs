@@ -135,6 +135,9 @@ fn apply(
     win: &mut Window,
     cx: &mut Context<JanusApp>,
 ) {
+    if b.protocol.id == "ble-gatt" {
+        return;
+    }
     if app
         .service
         .protocol_csv_status(b)
@@ -201,8 +204,10 @@ pub(super) fn render(
             form.title_en.as_str()
         } else {
             form.title.as_str()
-        }))
-        .child(advanced::controls(
+        }));
+    let monitor = b.protocol.id == "ble-gatt";
+    if !monitor {
+        card = card.child(advanced::controls(
             fields(form, &d.pattern, &d.mapping, d.named, lang, t),
             b.protocol.id,
             "session",
@@ -225,58 +230,89 @@ pub(super) fn render(
                 }
             },
         ));
-    let sample = if binary(b.protocol.id) {
-        "HEX"
-    } else {
-        w("样本行", "Sample line")
-    };
-    let mut actions = row()
-        .flex_wrap()
-        .child(labeled(
-            sample,
-            regular_input(&d.sample).aria_label(sample),
-            t,
-        ))
-        .child(
-            regular_button(Button::new("simple-preview"))
-                .label(w("试解", "Decode"))
-                .on_click(crate::JanusApp::window_listener(
-                    cx,
-                    move |app, _, _, cx| {
-                        if let Some(d) = draft(app, id, b) {
-                            d.result = Some(
-                                preview_with_options(
-                                    b.protocol.id,
-                                    &d.pattern.read(cx).value(),
-                                    &d.mapping.read(cx).value(),
-                                    &d.sample.read(cx).value(),
-                                    &d.options(cx),
-                                )
-                                .map(|s| preview_lines(&s, lang)),
-                            );
-                            cx.notify();
-                        }
-                    },
-                )),
-        );
-    if !form.fields.is_empty() || advanced::supported(b.protocol.id) {
-        let busy = app
-            .service
-            .protocol_csv_status(b)
-            .is_some_and(|s| !s.finished);
-        actions = actions.child(
-            regular_button(Button::new("simple-apply"))
-                .primary()
-                .label(w("应用规则", "Apply rule"))
-                .disabled(busy)
-                .on_click(crate::JanusApp::window_listener(
-                    cx,
-                    move |app, _, win, cx| apply(app, id, b, win, cx),
-                )),
-        );
+        let sample = if binary(b.protocol.id) {
+            "HEX"
+        } else {
+            w("样本行", "Sample line")
+        };
+        let mut actions = row()
+            .flex_wrap()
+            .child(labeled(
+                sample,
+                regular_input(&d.sample).aria_label(sample),
+                t,
+            ))
+            .child(
+                regular_button(Button::new("simple-preview"))
+                    .label(w("试解", "Decode"))
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, _, cx| {
+                            if let Some(d) = draft(app, id, b) {
+                                d.result = Some(
+                                    preview_with_options(
+                                        b.protocol.id,
+                                        &d.pattern.read(cx).value(),
+                                        &d.mapping.read(cx).value(),
+                                        &d.sample.read(cx).value(),
+                                        &d.options(cx),
+                                    )
+                                    .map(|s| preview_lines(&s, lang)),
+                                );
+                                cx.notify();
+                            }
+                        },
+                    )),
+            );
+        if !form.fields.is_empty() || advanced::supported(b.protocol.id) {
+            let busy = app
+                .service
+                .protocol_csv_status(b)
+                .is_some_and(|s| !s.finished);
+            actions = actions.child(
+                regular_button(Button::new("simple-apply"))
+                    .primary()
+                    .label(w("应用规则", "Apply rule"))
+                    .disabled(busy)
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, win, cx| apply(app, id, b, win, cx),
+                    )),
+            );
+        }
+        card = render_preview(card.child(actions), d.result.as_ref(), lang);
     }
-    card = render_preview(card.child(actions), d.result.as_ref(), lang);
     if let Ok(s) = app.service.protocol_snapshot(b, 0) {
+        if monitor {
+            if s.records.is_empty() {
+                card = card.child(hint(
+                    w(
+                        "等待已选特征的读取或通知结果",
+                        "Waiting for selected characteristic reads or notifications",
+                    ),
+                    t,
+                ));
+            } else {
+                for r in s.records.iter().rev().take(8) {
+                    let values = r
+                        .fields
+                        .iter()
+                        .map(|(k, v)| {
+                            let unit = app.service.protocol_field_unit(b, k).unwrap_or("");
+                            format!("{k}: {v} {unit}")
+                        })
+                        .chain(r.text.iter().map(|(k, v)| format!("{k}: {v}")))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    card = card.child(
+                        stack()
+                            .gap(px(space::XS))
+                            .child(hint(r.route.clone(), t).truncate())
+                            .child(hint(values, t).truncate()),
+                    );
+                }
+            }
+        }
         let fields = route_fields(&s);
         let selected = d.field.clone().filter(|f| fields.contains(f)).or_else(|| {
             if janus_services::is_waveform(b.protocol.id) {

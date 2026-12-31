@@ -460,7 +460,10 @@ impl JanusApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.binding_open(b) || self.protocol_panel.live.target != Some(b) {
+        if !self.binding_open(b)
+            || self.protocol_panel.live.target != Some(b)
+            || b.protocol.id == "ble-gatt"
+        {
             return;
         }
         let e = &mut self.protocol_panel.live;
@@ -795,6 +798,20 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         },
         cx,
     );
+    if let Some(b) = active.filter(|b| b.protocol.id == "ble-gatt") {
+        return stack()
+            .w_full()
+            .gap(px(space::MD))
+            .child(modbus::switcher(app, t, cx))
+            .child(
+                panel(t)
+                    .gap(px(space::MD))
+                    .child(heading(w("协议绑定", "Protocol binding")))
+                    .child(labeled(target, choose_target, t))
+                    .child(sidebar::monitor_controls(app, b, t, cx)),
+            )
+            .child(workspace::list(app, t, cx));
+    }
     let choose_protocol = select(
         "live-codec",
         protocol,

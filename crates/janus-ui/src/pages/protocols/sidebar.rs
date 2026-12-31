@@ -3,6 +3,58 @@ use super::*;
 
 use gpui_kit::{Anchor, AnyElement, IntoElement, component::popover::Popover};
 
+fn monitor_binding(app: &JanusApp, b: StreamBinding) -> bool {
+    b.protocol.id == "ble-gatt"
+        && app
+            .service
+            .session_key(b.device_id)
+            .is_some_and(|key| app.service.is_ble_monitor(key))
+}
+
+pub(super) fn monitor_controls(
+    app: &JanusApp,
+    b: StreamBinding,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let id = b.device_id;
+    stack()
+        .gap(px(space::SM))
+        .child(hint(
+            wf(
+                app.language,
+                "标准 GATT（只读）",
+                "Standard GATT (read-only)",
+            ),
+            t,
+        ))
+        .child(
+            regular_button(Button::new(("ble-gatt-decoded", id)))
+                .label(wf(
+                    app.language,
+                    "解析与 CSV 录制",
+                    "Decoded data & CSV recording",
+                ))
+                .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                    if app.binding_open(b) && monitor_binding(app, b) {
+                        app.goto(Route::Protocols);
+                        workspace::open_after_binding(app, b, window, cx);
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            regular_button(Button::new(("ble-gatt-plot", id)))
+                .label(wf(app.language, "实时绘图", "Live plot"))
+                .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                    if app.binding_open(b) && monitor_binding(app, b) {
+                        app.open_device_waveform_window(b, window, cx);
+                        cx.notify();
+                    }
+                })),
+        )
+}
+
 fn waveform_supported(id: &str) -> bool {
     !matches!(id, "raw" | "rpc")
 }
@@ -29,6 +81,19 @@ pub(crate) fn waveform_action(
     else {
         return trigger.disabled(true).into_any_element();
     };
+    if monitor_binding(app, b) {
+        return trigger
+            .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                if app.waveform_session_current(id, epoch)
+                    && app.binding_open(b)
+                    && monitor_binding(app, b)
+                {
+                    app.open_device_waveform_window(b, window, cx);
+                    cx.notify();
+                }
+            }))
+            .into_any_element();
+    }
     let open = app
         .protocol_panel
         .live
@@ -118,7 +183,7 @@ fn choose(
     window: &mut Window,
     cx: &mut Context<JanusApp>,
 ) {
-    if !app.binding_open(b) {
+    if !app.binding_open(b) || monitor_binding(app, b) {
         return;
     }
     let e = &mut app.protocol_panel.live;
@@ -180,7 +245,7 @@ pub(super) fn change_route(
     window: &mut Window,
     cx: &mut Context<JanusApp>,
 ) {
-    if !app.binding_open(b) {
+    if !app.binding_open(b) || monitor_binding(app, b) {
         return;
     }
     if !app
@@ -249,7 +314,7 @@ fn unchanged(app: &JanusApp, b: StreamBinding, d: &Draft, cx: &Context<JanusApp>
 }
 
 fn apply(app: &mut JanusApp, b: StreamBinding, window: &mut Window, cx: &mut Context<JanusApp>) {
-    if !app.binding_open(b) {
+    if !app.binding_open(b) || monitor_binding(app, b) {
         return;
     }
     let draft = app
@@ -320,6 +385,11 @@ pub(crate) fn protocol_sidebar(
     };
     if !app.binding_open(b) {
         return div();
+    }
+    if monitor_binding(app, b) {
+        return stack()
+            .child(heading(wf(app.language, "协议", "Protocol")))
+            .child(monitor_controls(app, b, t, cx));
     }
     let draft = app
         .protocol_panel
@@ -500,6 +570,7 @@ mod tests {
             "line-delimited",
             "line-regex",
             "json-lines",
+            "ble-gatt",
         ] {
             assert!(waveform_supported(id), "{id}");
         }

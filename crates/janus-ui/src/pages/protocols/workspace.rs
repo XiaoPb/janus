@@ -541,7 +541,10 @@ pub(super) fn open_after_binding(
         .applied
         .get(&binding.device_id)
         .cloned();
-    let auto_record = binding.protocol.id != "gh-uprotocol" || app.load_gh3220_auto_csv();
+    // GATT is attached with its descriptor already. Opening its existing
+    // decode workspace must never start recording without an explicit action.
+    let auto_record = binding.protocol.id != "ble-gatt"
+        && (binding.protocol.id != "gh-uprotocol" || app.load_gh3220_auto_csv());
     let mut capture = Capture::after_binding(
         &mut app.service,
         binding,
@@ -644,6 +647,10 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                         },
                     )),
             );
+        if b.protocol.id == "ble-gatt" {
+            card = card.child(line);
+            continue;
+        }
         let confirm = app.protocol_panel.live.desk.confirm == Some(b);
         let mut line = line.child(
             regular_button(Button::new(format!("unbind-{id}")))
