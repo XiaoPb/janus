@@ -1,6 +1,6 @@
 # Online dashboard
 
-The dashboard combines **live decoded data** from one or more connected devices into a reusable layout for monitoring signals, states, waveforms, and receive logs. It complements the independent [Charts and CSV](plot.en.md) workspace: the dashboard is intended for online monitoring and layout reuse; open historical CSV files, index large recordings, zoom, measure, and export in Charts. A dashboard is not a transport protocol and never opens connections, sends commands, or changes the target automatically.
+The dashboard combines **live decoded data** from one or more connected devices into a reusable layout for monitoring signals, states, waveforms, and receive logs. It also supports offline local CSV replay through a reusable layout. It complements the independent [Charts and CSV](plot.en.md) workspace: the dashboard is intended for online monitoring and layout reuse; index large historical recordings, zoom, measure, and export in Charts. A dashboard is not a transport protocol and never opens connections, sends commands, or changes the target automatically.
 
 ## Open and bind sources
 
@@ -65,11 +65,11 @@ The picker groups display modes into families, such as Numeric card, Gauge, Stat
 | 3D trajectory | Same-record X/Y/Z position fields, equal units (e.g. `m`) or all blank | Up to 128 real position points with a common scale and interactive orientation/zoom. No displacement derived by integrating accelerometer data. |
 | Read-only terminal | One logical source; HEX, timestamps, Follow | Actual RX bytes, not reconstructed numeric values. Ordinary serial/TCP, default RTT channel or selected BLE receive characteristic. Does not mix auxiliary RTT channels, MQTT topics or UDP peers, and cannot send. Up to 256 cached chunks, most recent 64 displayed, each at most 1024 bytes; truncated/omitted data is indicated. The card header opens only the matching existing connection; disabled for disconnected, stale, rebound, recording-replay or missing tabs. It never opens or reconnects a session. |
 
-The following final Windows Release captures use independent local TCP synthetic sources; device labels and readings are examples, not hardware measurements. The UI captures are in Chinese (English fixture/card labels are shown where provided); this English guide uses translated captions, not separately captured English screens.
+The following Windows Release captures use independent local TCP synthetic sources; device labels and readings are examples, not hardware measurements. The overview, spectrum, position/data grid and paused-scroll captures verify v0.7.1 functionality; orientation and lamp examples are retained from the prior version. The UI captures are in Chinese (English fixture/card labels are shown where provided); this English guide uses translated captions, not separately captured English screens.
 
 ![Multi-widget online dashboard overview](../images/dashboard-gallery-overview.jpg)
 
-*Combine large and multi-row values, auto/fixed gauges, four-trace trends, a mini trend and state lamps in the same layout.*
+*Combine large and multi-row values, auto/fixed gauges, a two-trace trend (the widget supports up to four traces), a mini trend and state lamps in the same layout.*
 
 ![Live spectrum and statistical analysis widgets](../images/dashboard-gallery-analysis.jpg)
 
@@ -82,6 +82,10 @@ The following final Windows Release captures use independent local TCP synthetic
 ![Six-axis orientation, position tracks, data grid and RX log](../images/dashboard-gallery-data.jpg)
 
 *Six-axis orientation, offline GPS, actual XYZ trajectory, same-record data grid and actual raw RX bytes in one workspace.*
+
+![Scrolling historical data grid rows while paused](../images/dashboard-table-paused-scroll.jpg)
+
+*Pausing the dashboard and scrolling the table shows earlier records from the same frozen window without changing field-to-row alignment.*
 
 ![Single-lamp state after reopening layout](../images/dashboard-lamp-reopen.jpg)
 

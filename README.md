@@ -32,7 +32,7 @@ cargo run -p janus-ui --locked
 
 打开串口、BLE、TCP、RTT 或 MQTT 页面建立连接。只想看波形时，在绘图页打开数据源并选择本地 CSV 文件，不会连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
 
-[查看发布页](https://github.com/XiaoPb/janus/releases) · [构建与打包说明](scripts/packaging/README.md)
+[查看发布页](https://github.com/XiaoPb/janus/releases) · [v0.7.1 变更说明](docs/releases/v0.7.1.md) · [构建与打包说明](scripts/packaging/README.md)
 
 Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 24.04 x64：tar.gz / DEB / AppImage（从 v0.2.0 起）。
 
@@ -61,7 +61,7 @@ RTT 首次打开自动枚举 USB 探针，不自动连接目标。原厂模式�
 | [设备协议](docs/help/modules/protocols.md) | 协议绑定、规则预览、数据解析、命令与 CSV 录制 | 文本、分隔符、正则、JSON、Wave Text / Regex、JustFloat、Wave Binary、Native Frame（COBS / SLIP + MessagePack / TLV）、GH µProtocol / GH RPC / RPC |
 | [Modbus](docs/help/modules/protocols.md) | RTU / TCP 主站、读写寄存器及线圈、TCP 模拟从站 | 读取 FC01–04，写入 FC05/06/15/16；本机模拟器，设备写入需确认 |
 | [波形与 CSV](docs/help/modules/plot.md) | 多图实时绘图、大 CSV 离线分析、缩放、悬停读数、统计与导出 | 离线 CSV 使用 UTF-8；每图最多 4 条曲线，支持 X 轴联动、分通道偏移及后台索引 |
-| [在线仪表盘](docs/help/modules/dashboard.md) | 多来源实时监控、数值卡、状态、趋势、频谱、姿态、离线轨迹及只读终端 | 24 列布局、分区、组件独立无效值规则、布局模板导入导出；不发送控制指令 |
+| [在线仪表盘](docs/help/modules/dashboard.md) | 多来源实时监控、离线 CSV 回放、数值卡、状态、趋势、频谱、姿态、离线轨迹及只读终端 | 24 列布局、分区、组件独立无效值规则、数据表导出、布局模板导入导出；不发送控制指令 |
 | [记录与回放](docs/help/modules/tools.md#记录与回放) | 设备收发录制、离线回放、暂停、单步、导出 | JCAP 与传统 DAT/LOG 录制；JCAP、DAT/IDX 离线回放，不向设备发送数据 |
 | [自动化](docs/help/modules/automation.md) | 命令库、定时发送、命令序列、自动回复 | 指定设备和收发线路，支持响应匹配与任务控制 |
 | [Lua 脚本](docs/guides/lua/zh-CN/README.md) | 多设备协同、协议调用、定制自动化 | 独立 Lua Worker，正式发行默认包含；按运行权限操作 |
@@ -72,9 +72,9 @@ RTT 首次打开自动枚举 USB 探针，不自动连接目标。原厂模式�
 | [工作区与外观](docs/help/modules/workspace.md) | 多会话标签、独立窗口、搜索、浅色/深色与整窗背景 | 窗口材质、组件透明度、折叠栏提示；桌面使用 GPUI Kit 1.0（[组件版本](docs/screens/settings/README.md)） |
 | [设置与诊断](docs/help/modules/settings.md) | 本地存储配置、统一通知、应用诊断日志 | 操作原因与诊断编号、Windows J-Link 只读驱动检测 |
 
-![Janus 在线仪表盘](docs/readme/images/dashboard.jpg)
+![Janus 在线仪表盘](docs/help/images/dashboard-gallery-overview.jpg)
 
-*在线仪表盘：真实 Windows Release 界面、本机 TCP 合成数据，按字段组合多种组件。[更多实际界面与设置说明](docs/readme/gallery.md#在线仪表盘)。*
+*在线仪表盘：v0.7.1 对应功能的 Windows Release 验证界面、本机 TCP 合成数据，按字段组合多种组件。[更多实际界面与设置说明](docs/readme/gallery.md#在线仪表盘)。*
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 

@@ -46,7 +46,7 @@
 
 ![Online dashboard artwork](images/dashboard-en.jpg)
 
-*Actual Windows Release UI with independent local TCP synthetic data, not device measurements. English artwork and captions reuse the Chinese UI captures; they are not English-UI screenshots.*
+*Actual Windows Release UI with independent local TCP synthetic data, not device measurements. Artwork and some component examples are retained from the previous version; the overview, spectrum and position/data captures verify v0.7.1 functionality. English artwork and captions reuse Chinese UI captures; they are not English-UI screenshots.*
 
 <table>
   <tr>

@@ -46,7 +46,7 @@
 
 ![在线仪表盘宣传图](images/dashboard.jpg)
 
-*真实 Windows Release 界面，独立本机 TCP 合成数据，不代表真机测量。*
+*真实 Windows Release 界面，独立本机 TCP 合成数据，不代表真机测量。上方宣传图及部分旧组件示例沿用此前版本；下方总览、频谱、轨迹/数据表来自 v0.7.1 功能复验。*
 
 <table>
   <tr>
