@@ -535,6 +535,63 @@ impl ScanDevice {
             })
     }
 
+    /// User-selected device discovery only: exact known SIG values, with
+    /// explicitly reported read/notify capabilities; no characteristic reads.
+    pub fn discover_standard_gatt(&self) -> Result<Vec<crate::ble::MonitorChannel>, String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?
+            .block_on(async {
+                let backend = crate::ble::NativeBle::new()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let entries = crate::ble::discover_monitor(&backend, &self.native_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(entries
+                    .into_iter()
+                    .filter(|c| {
+                        (c.read || c.notify)
+                            && janus_protocols::ble_gatt::characteristic_info(
+                                c.path.service,
+                                c.path.characteristic,
+                            )
+                            .is_some()
+                    })
+                    .collect())
+            })
+    }
+
+    /// Open only the explicitly selected routes. Nothing is automatically read.
+    /// The transport revalidates discovery on this exact connection.
+    pub fn open_standard_gatt(
+        self,
+        notify: Vec<crate::ble::Path>,
+        read: Vec<crate::ble::Path>,
+    ) -> Result<crate::PreparedBle, String> {
+        if notify.iter().chain(read.iter()).any(|p| {
+            janus_protocols::ble_gatt::characteristic_info(p.service, p.characteristic).is_none()
+        }) {
+            return Err("Unsupported standard GATT value".into());
+        }
+        let backend = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?
+            .block_on(crate::ble::NativeBle::new())
+            .map_err(|e| e.to_string())?;
+        crate::PreparedBle::open_monitor(
+            backend,
+            crate::ble::BleMonitorConfig {
+                id: self.native_id,
+                notify,
+                read,
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
         self.open_checked(false, true, None)
             .map(|(ready, _, _, _)| ready)

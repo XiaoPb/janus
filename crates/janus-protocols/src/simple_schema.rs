@@ -80,6 +80,19 @@ fn load(yaml: &str) -> Option<Vec<Form>> {
     (forms.len() == 9).then_some(forms)
 }
 pub fn builtin(id: &str) -> Option<&'static Form> {
+    // This metadata is for the receive-only form/CSV UI. Standard GATT
+    // payloads can only be decoded with an actual characteristic route.
+    if id == "ble-gatt" {
+        static GATT: OnceLock<Form> = OnceLock::new();
+        return Some(GATT.get_or_init(|| Form {
+            id: "ble-gatt".into(),
+            version: 1,
+            title: "BLE 标准 GATT".into(),
+            title_en: "BLE Standard GATT".into(),
+            function: "Gatt".into(),
+            fields: Vec::new(),
+        }));
+    }
     static CACHE: OnceLock<Option<Vec<Form>>> = OnceLock::new();
     CACHE
         .get_or_init(|| load(include_str!("simple_schema.yaml")))

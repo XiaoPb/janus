@@ -15,6 +15,7 @@ pub enum Group {
     Generic,
     Rpc(Option<u8>),
     Gh { function: u8, revision: u64 },
+    Gatt { service: u16, characteristic: u16 },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field<'a> {
@@ -70,9 +71,32 @@ pub fn group(row: &ProtocolRecord) -> Group {
             function: g.function_id,
             revision: g.revision,
         }
+    } else if let Some(rest) = row.route.strip_prefix("ble/gatt/") {
+        let mut parts = rest.split('/');
+        let service = parts
+            .next()
+            .filter(|p| p.len() == 4)
+            .and_then(|p| u16::from_str_radix(p, 16).ok());
+        let characteristic = parts
+            .next()
+            .filter(|p| p.len() == 4)
+            .and_then(|p| u16::from_str_radix(p, 16).ok());
+        if let (Some(service), Some(characteristic), Some("rx"), None) =
+            (service, characteristic, parts.next(), parts.next())
+        {
+            Group::Gatt {
+                service,
+                characteristic,
+            }
+        } else {
+            Group::Generic
+        }
     } else {
         Group::Generic
     }
+}
+fn route_matches(row: &ProtocolRecord, route: &str) -> bool {
+    row.route == route || (route == "ble/gatt/rx" && matches!(group(row), Group::Gatt { .. }))
 }
 fn read<'a>(row: &'a ProtocolRecord, field: Field<'_>) -> Option<Value<'a>> {
     let rpc = row.rpc.as_deref();
@@ -125,7 +149,11 @@ impl Window {
             .map_or(history.stats.records, |r| r.seq - 1);
         self.lost += first.saturating_sub(self.cursor);
         if history.stats.errors != self.errors {
-            self.rows.clear();
+            // GATT errors are represented by a gap row for the exact
+            // characteristic. They must not erase unrelated service readings.
+            if route != "ble/gatt/rx" {
+                self.rows.clear();
+            }
             self.errors = history.stats.errors;
         }
         while self.rows.front().is_some_and(|r| r.seq <= first) {
@@ -136,8 +164,8 @@ impl Window {
             .iter()
             .skip(self.cursor.saturating_sub(first) as usize)
         {
-            if row.route == route {
-                self.rows.push_back(row.clone())
+            if route_matches(row, route) {
+                self.rows.push_back(row.clone());
             }
         }
         self.cursor = history.stats.records;

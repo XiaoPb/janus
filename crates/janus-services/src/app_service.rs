@@ -1080,6 +1080,10 @@ impl AppService {
     }
 
     pub(crate) fn automation_ready(&self, key: crate::SessionKey) -> bool {
+        #[cfg(feature = "ble-native")]
+        if self.is_ble_monitor(key) {
+            return false;
+        }
         if self.lua_typed_session(key) || self.rtt_reset_admitted_for(key) {
             return false;
         }
@@ -1109,6 +1113,12 @@ impl AppService {
     }
 
     fn ensure_manual_send(&mut self, key: crate::SessionKey) -> Result<(), Error> {
+        #[cfg(feature = "ble-native")]
+        if self.is_ble_monitor(key) {
+            return Err(Error::Operation(
+                "BLE standard GATT connection is read-only".into(),
+            ));
+        }
         self.reject_lua_typed(key)?;
         if self.automation.exclusive(key) {
             return Err(Error::Operation("automation busy".into()));
@@ -1372,6 +1382,14 @@ impl AppService {
                 } else if stream.source == "udp" {
                     if let crate::TransportEvent::Data { packet, .. } = &event {
                         stream.receive_datagram(packet);
+                    }
+                } else {
+                    #[cfg(feature = "ble-native")]
+                    if stream.protocol.id == "ble-gatt"
+                        && self.devices.key(device_id) == Some(session)
+                        && let crate::TransportEvent::Data { packet, .. } = &event
+                    {
+                        stream.receive_standard_gatt(packet);
                     }
                 }
                 self.event_bus.publish(AppEvent::Transport {

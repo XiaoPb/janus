@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     PreparedBle,
-    ble::{BleBackend, BleConfig},
+    ble::{BleBackend, BleConfig, BleMonitorConfig, Path},
 };
 
 impl AppService {
@@ -69,6 +69,55 @@ impl AppService {
             .map(|s| s.ble_unavailable_notifications())
             .unwrap_or_default()
     }
+    /// Monitor mode is separate from the legacy RX/TX terminal.
+    pub fn is_ble_monitor(&self, key: crate::SessionKey) -> bool {
+        self.devices
+            .ble_session(key)
+            .is_some_and(|s| s.is_ble_monitor())
+    }
+    pub fn ble_monitor_readable_paths(&self, key: crate::SessionKey) -> Vec<Path> {
+        self.devices
+            .ble_session(key)
+            .map(|s| s.ble_monitor_readable_paths())
+            .unwrap_or_default()
+    }
+    /// One explicitly selected characteristic read. Its ordinary routed RX
+    /// packet is decoded exactly once by AppService's authoritative L0 path.
+    pub fn read_ble_monitor(
+        &self,
+        key: crate::SessionKey,
+        path: Path,
+    ) -> Result<crate::RequestId, Error> {
+        let session = self
+            .devices
+            .ble_session(key)
+            .filter(|s| s.is_ble_monitor())
+            .ok_or(Error::Disconnected(key.session_id))?;
+        session
+            .read_ble_monitor(path)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
+    /// Generic opening path for deterministic mock transport tests and native UI.
+    pub fn begin_ble_monitor<B: BleBackend>(
+        &self,
+        backend: B,
+        cfg: BleMonitorConfig<B::Id>,
+    ) -> Result<mpsc::Receiver<Result<PreparedBle, Error>>, Error> {
+        if self.mode != ServiceMode::Hardware {
+            return Err(Error::InvalidConfiguration(
+                "BLE requires hardware mode".into(),
+            ));
+        }
+        let (tx, rx) = mpsc::sync_channel(0);
+        thread::Builder::new()
+            .name("janus-ble-monitor-open".into())
+            .spawn(move || {
+                let _ = tx.send(PreparedBle::open_monitor(backend, cfg));
+            })
+            .map_err(|e| Error::Operation(e.to_string()))?;
+        Ok(rx)
+    }
+
     /// Start an explicit GATT connection without scanning or waiting on the caller.
     /// Poll with try_recv, then call attach_ble. Drop the receiver to abandon opening.
     pub fn begin_ble<B: BleBackend>(
@@ -100,8 +149,12 @@ impl AppService {
         }
         let id = self.next_device_id;
         let mut stream = PlainStream::new("ble", ready.started);
-        stream.paths = Some(ready.paths);
-        stream.protocol = &binding::RAW;
+        stream.paths = ready.paths;
+        stream.protocol = if ready.paths.is_none() {
+            &binding::BLE_GATT
+        } else {
+            &binding::RAW
+        };
         let peer = ready.peer.clone();
         self.devices.attach_ble(id, ready)?;
         if !peer.is_empty() {

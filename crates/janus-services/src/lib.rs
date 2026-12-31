@@ -9,6 +9,7 @@ pub use app_service::{
     PinnedRttReconnect, PreparedRttReconnect, RttResetId, RttResetMethod, RttResetPreview,
     RttResetStatus,
 };
+pub use janus_protocols::ble_gatt;
 pub mod automation;
 pub mod lua_protocol;
 pub use janus_tools::automation as automation_plans;

@@ -646,10 +646,12 @@ impl DeviceHandle {
 #[cfg(feature = "ble-native")]
 mod ble {
     use super::*;
-    use janus_transports::ble::{BleBackend, BleConfig, BleTransport, Path};
+    use janus_transports::ble::{
+        BleBackend, BleConfig, BleMonitorConfig, BleMonitorTransport, BleTransport, Path,
+    };
     pub struct PreparedBle {
         handle: DeviceHandle,
-        pub(crate) paths: [Path; 2],
+        pub(crate) paths: Option<[Path; 2]>,
         pub(crate) peer: String,
         pub(crate) started: std::time::Instant,
     }
@@ -697,6 +699,26 @@ mod ble {
         ) -> Result<Self, Error> {
             Self::with_scope(backend, cfg, false)
         }
+        pub(crate) fn open_monitor<B: BleBackend>(
+            backend: B,
+            cfg: BleMonitorConfig<B::Id>,
+        ) -> Result<Self, Error> {
+            let started = std::time::Instant::now();
+            let peer = backend.address(&cfg.id);
+            let handle = DeviceHandle::open(Session::from(BleMonitorTransport::new(backend, cfg)))
+                .map_err(|e| {
+                    Error::Operation(
+                        report_transport_io(janus_core::diagnostic::Domain::Ble, e).to_string(),
+                    )
+                })?;
+            Ok(Self {
+                handle,
+                paths: None,
+                peer,
+                started,
+            })
+        }
+
         pub(crate) fn with_scope<B: BleBackend>(
             backend: B,
             cfg: BleConfig<B::Id>,
@@ -718,7 +740,7 @@ mod ble {
             })?;
             Ok(Self {
                 handle,
-                paths,
+                paths: Some(paths),
                 peer,
                 started,
             })

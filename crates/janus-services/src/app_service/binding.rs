@@ -37,6 +37,13 @@ pub(super) const RAW: ProtocolDescriptor = ProtocolDescriptor {
     name: "Raw",
     max_frame_bytes: 0,
 };
+/// A complete, route-aware Bluetooth SIG GATT value; not a byte-stream codec.
+pub(super) const BLE_GATT: ProtocolDescriptor = ProtocolDescriptor {
+    id: "ble-gatt",
+    version: 1,
+    name: "BLE Standard GATT",
+    max_frame_bytes: 512,
+};
 impl AppService {
     /// Receive bytes only. No attempt is made to decode or replay earlier data.
     pub fn unbind_protocol(&mut self, expected: StreamBinding) -> Result<StreamBinding, Error> {
@@ -113,6 +120,13 @@ impl AppService {
         }
         self.require_idle_csv(expected.device_id)?;
         self.checked_stream(expected)?;
+        // A monitor has no TX and must never be rebound to a command/stream codec.
+        // GATT decoding requires the full characteristic identity.
+        if expected.protocol == BLE_GATT || *protocol == BLE_GATT {
+            return Err(Error::InvalidConfiguration(
+                "Standard GATT is selected when opening a read-only BLE connection".into(),
+            ));
+        }
         if expected.transport == TransportType::Udp
             && *protocol != RAW
             && !MessageProtocol::supports(protocol.id)

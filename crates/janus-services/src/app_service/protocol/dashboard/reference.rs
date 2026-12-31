@@ -33,6 +33,10 @@ impl Source {
         };
         match self.group {
             Group::Generic => field,
+            Group::Gatt {
+                service,
+                characteristic,
+            } => format!("{service:04X}/{characteristic:04X} · {field}"),
             Group::Gh { function, .. } => format!("F{function} · {field}"),
             Group::Rpc(Some(id)) => format!("RPC {id} · {field}"),
             Group::Rpc(None) => format!("RPC · {field}"),
@@ -91,7 +95,12 @@ pub fn sources(app: &AppService, binding: StreamBinding) -> Vec<Source> {
     }
     let mut seen = Vec::new();
     let mut result = Vec::new();
-    for row in history.rows.iter().rev().filter(|r| r.route == route) {
+    for row in history
+        .rows
+        .iter()
+        .rev()
+        .filter(|r| super::route_matches(r, &route))
+    {
         let group = group(row);
         if seen.iter().any(|&g| same_function(g, group)) {
             continue;
@@ -170,7 +179,9 @@ impl Cursor {
                 return None;
             }
             self.seq = row.seq;
-            if row.route != self.source.route || !same_function(group(row), self.source.group) {
+            if !super::route_matches(row, &self.source.route)
+                || !same_function(group(row), self.source.group)
+            {
                 continue;
             }
             if group(row) != self.source.group {

@@ -2,6 +2,8 @@ use super::*;
 mod capture;
 pub mod dashboard;
 mod factory_ingress;
+#[cfg(feature = "ble-native")]
+mod gatt;
 pub(super) mod modbus;
 mod transactions;
 pub use modbus::{ModbusPhase, ModbusStatus};
@@ -225,6 +227,7 @@ pub(super) struct History {
     rows: VecDeque<Arc<ProtocolRecord>>,
     // Bound binding-wide ordering state independently of the record ring.
     numeric_order: Vec<String>,
+    gatt_units: std::collections::BTreeMap<String, &'static str>,
     seen_numeric: HashSet<String>,
     rpc_orders: std::collections::BTreeMap<u8, Vec<String>>,
     rpc_first_function: Option<u8>,
@@ -512,7 +515,11 @@ impl AppService {
     pub fn protocol_route(&self, binding: StreamBinding) -> Result<String, Error> {
         self.protocol_history(binding)?;
         match self.connections.get(&binding.device_id) {
-            Some(Connection::Hardware { stream, .. }) => Ok(stream.raw_channel(Direction::Rx)),
+            Some(Connection::Hardware { stream, .. }) => Ok(if stream.protocol.id == "ble-gatt" {
+                "ble/gatt/rx".to_string()
+            } else {
+                stream.raw_channel(Direction::Rx)
+            }),
             _ => Err(Error::DeviceNotFound(binding.device_id)),
         }
     }
@@ -521,6 +528,13 @@ impl AppService {
         expected: StreamBinding,
     ) -> Option<&janus_protocols::session::FunctionInfo> {
         self.protocol_history(expected).ok()?.function_info.as_ref()
+    }
+    pub fn protocol_field_unit(&self, binding: StreamBinding, field: &str) -> Option<&'static str> {
+        self.protocol_history(binding)
+            .ok()?
+            .gatt_units
+            .get(field)
+            .copied()
     }
     pub fn protocol_summary(&self, expected: StreamBinding) -> Result<ProtocolSummary, Error> {
         Ok(self.protocol_history(expected)?.summary())

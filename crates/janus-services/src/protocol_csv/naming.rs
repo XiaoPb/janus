@@ -274,6 +274,7 @@ pub(super) fn reserve_named(
                 "line-delimited" => "Delimited",
                 "line-regex" => "Regex",
                 "json-lines" => "JSON-Lines",
+                "ble-gatt" => "BLE-GATT",
                 _ => return Err(invalid("unknown CSV protocol")),
             };
             (form.function.clone(), label)
