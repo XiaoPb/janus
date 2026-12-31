@@ -153,6 +153,20 @@ Windows 下从仓库根目录运行 `pwsh -NoProfile -File scripts/test-dashboar
 
 全部 1772 个采样点的工作集峰值 110.523 MiB、私有峰值 91.816 MiB，平均占用 0.5762 核。第 5–10 分钟与最后五分钟相比，私有中位数下降 0.080 MiB，工作集中位数上升 3.430 MiB。测试本身逐帧写入预分配的延迟与抖动数组，未分离其驻留开销。延迟和完整性达标，私有内存稳定，尚不能认定工作集完全趋平。没有关闭仪表盘的同负载对照。
 
+### 2026-12-31 软件收尾补验（ec57059）
+
+- Windows 当前工程 Release 使用 `cargo build --release --locked -p janus-ui --features factory-engineering --bin janus-ui`，构建成功；`target/release/janus-ui.exe` SHA-256 `2BF839428FAA0C80B1897A6566796C573CB86E6BA229EEACD3B0F39C2F238E1E`。使用已有隔离验收配置，正常入口、无 Mock，与独立模拟器 `9bc8e22` 联调。PnP 确认两端分别为 ELTIMA COM9→COM10、COM10→COM9，状态 OK，独占打开可用；每次只连接 COM10，模拟器只打开 COM9，测试后断开、退出并再次独占打开两端确认释放。无实际 DUT。
+- 当日 09:30 独立模拟器复验（`9bc8e22`）：CTest 17/17，两芯片单步及六项整轮虚拟回环共 4/4，回环端口已释放。证据保存在独立模拟器 `build/review-20261231-092936`。此处不重复累加旧版本用例数。
+- **F2/F3、J32-8：历史淘汰不解锁。** 新增 [`unknown_factory_recovery_blocks_csv_after_history_eviction`](../../crates/janus-services/src/app_service/factory_jobs.rs)：实际本机 TCP 发出 MPT Enter 后不给应答，连接保持、恢复 Unknown；另一连接正常取消 32 轮，原报告被淘汰、原事务保留位仍真。旧代码允许原连接启动命名协议 CSV，实际红测试失败；`ec57059` 修复后拒绝录制，原连接外发及重绑仍拒绝，另一连接可启停 CSV。简单协议 CSV 入口不接受 GH 两种协议。没有降低事务或重连门禁。`factory_jobs` 27/27，完整 `janus-services --lib` 396 通过、0 失败、1 忽略；该 crate fmt 检查通过。全仓 fmt 仍有第三方已有格式差异。红绿日志及完整服务日志见本机 `target/factory-checks/factory-csv-eviction-{red,green,services}.log`。
+
+|路径与实窗操作|本轮实际结果|边界|
+|---|---|---|
+|GH3220 单步，设备版本与 25 查询 → 1A → 再查 25 → A1 → 03|界面明确 `SIM-GH3220-MCU`；25 应答五字节全零，1A 请求 `AA 11 1A 01 FF A5`，回 00，显示链路码 00；重新确认空闲后 A1 加载 `0234=ABCD`，请求 `AA 11 A1 04 02 34 AB CD 4D`，回 00；独立 03 读回 `AB CD`，界面一致。六次请求应答，日志 `target/factory-checks/gh3220-current-gui.log`。|只验证原生 SDK 模拟器内存；不证明真机连接、休眠或实际寄存器写入。GH3220 App 在线组合仍关闭。|
+|GH3036 正常 App 单项（此前原生窗口仅断帧夹具）|确认 `SIM-GH3036-MCU`；先停止 CSV、已同步 0，再导入历史单通道本底噪方案（`app-round-2/gap.yaml`、一对寄存器；此次模拟器使用正常 `--app-stream`，未使用 gap 模式）。执行前明确 COM10、方案版本 1、底噪并单独确认。157 条实际 G 帧中计算完整 152 帧，0 间断/重复；界面 PASS 1.037997830862259 µV，单一结果行，3474 ms，恢复 confirmed、清理无错误。导出的 JSON `source=engineering_rpc_sample`、`selected_item=base_noise`。|本机软件夹具的单项试采，不是完整 App，也不进入每日产测归档。未进行初始化、UID/eFuse、光学校准或多通道真实性校验。|
+|GH3036 正常收尾与再次发起取消|模拟器共接收 11 个控制请求：版本、M2、StopAll、link、D0/L/D1、TEST1 开、TEST1 停、StopAll、M0。完成后再次打开确认框并取消，控制帧计数仍 11，原 PASS 保持；模拟器日志没有新增控制请求。|运行中取消、断流、重连、短窗口以及 MCU 归档重启去重已经在历史原生窗口验收（见[执行手册](48-gh-factory.md#windows-隔离窗口--断帧复测与归档)），本轮未重复这些原生场景，不把历史不同版本当作本轮验收。|
+
+本轮工件位于 `target/factory-checks/`：`gh3036-current-gui-app.log` SHA-256 `671F98CE0E338CBF6CB860B7A553BB29FC6D81D778844F9C09273CC9F339F69C`；`gh3036-current-gui-app-report-ec57059.json` SHA-256 `2C730F3E7AAF287EC4F9BCC628FAB2022432F79C43DBEE887E46EA90FCB13FBA`。全程只使用虚拟回环，不以软件 PASS 作为产线放行；完整 GH3036 App 仍限 TCP 合成全流程夹具，GH3220 App 仍限离线状态机和原生 0B 离线夹具（完整计数零及 2C 未验）。禁止为软件收尾绕过这些固件和实物门禁。
+
 ### 放行条件
 
 四路径均未完成真机签认。按 §6.3 仍需同一 DUT 与工装对照、实际链路与重连、每模式连续 30 轮、分阶段取消及磁盘失败、测量容差签认。双路合成负载结果见上节，最高实际速率、原生显示延迟及现场仪表盘开关对照仍需实测。软件演练结果不能用于生产放行。

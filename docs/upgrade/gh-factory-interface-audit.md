@@ -100,3 +100,12 @@
 **额外入口**　`link_status` 的 kind 0 为独立查询，返回 0 匹配或 1 不匹配。批量位域未开放，G、Event、F、FW 为接收项。工程页可单独启动 MCU 或 GH3036 App 单项试采。后者只输出 `engineering_rpc_sample` JSON；完整 App 的 eFuse 路径限[合成 TCP 夹具](../../crates/janus-services/src/app_service/factory_jobs/gh3036_app.rs)。[溯源与结果校验](../../crates/janus-services/src/app_service/factory_jobs/engineering_csv.rs)按来源区分 MCU 31 列与完整 App 36 列，试采不进入归档。
 
 **自动化边界**　[本机 MCP 查询表](../../crates/janus-ui/src/mcp_resident/protocol.rs)只列 GH3220 版本、最大长度、已开功能、寄存器读，以及 GH3036 链路和寄存器读，具体操作仍受授权约束。[MCP 离线演练](../../crates/janus-ui/src/mcp_factory.rs)使用合成 Rehearsal，未接管在线工厂任务。参考值监控使用[本机单调时间配对](../../crates/janus-services/src/app_service/protocol/dashboard/reference.rs)，不参与生产放行。
+
+## 2026-12-31 增量接口复核（ec57059）
+
+本节只追加当前正常工程 Release 外部虚拟串口及安全回归证据；先前各行所列真机限制不变。详细版本、原始控制帧、报告摘要及历史异常验证范围见[交付矩阵](gh-factory-delivery-matrix.md)。
+
+- GH3220 连接状态（1A）与加载寄存器表（A1）：已在正常实际窗口通过 ELTIMA COM10、原生模拟器 COM9 核对版本，先分别查询 25 全零；1A 的 FF 占位请求收到 00，界面链路码 00；A1 地址和值保持大端，模拟地址 `0234=ABCD`，应答 00 后用 03 独立读回 AB CD。这两项原生窗口补验此前缺口已关闭。无真实设备，不能把 ACK 当成真实写入或休眠证明。
+- GH3036 工程 App 单项：正常 `--app-stream` 原生模拟器，157 条 G 帧，单项真实界面和导出 `engineering_rpc_sample` JSON 均为 152 帧、零间断及重复、1.037997830862259 µV、恢复 confirmed；停止 TEST1、停全部、M0 都有 ACK。再次打开确认框取消不发帧。只运行本底噪，未进入初始化、UID、eFuse，不开放完整 App；此前历史原生窗口完成断帧后复测、运行中取消、断流超时/恢复未知、重连、短窗口失败及 MCU JSON/日表归档重启去重，本轮未重复这些场景。
+- F2/F3、J32-8：`ec57059` 纠正真实 TCP 任务恢复未知时报告被 32 条历史上限淘汰导致的命名协议 CSV 放行。当前连接事务 `factory_reserved` 保留，录制与外发、重绑仍拒绝，其他连接录制不受影响。新增实测红绿用例，27 项产测服务及完整 396 项服务库测试通过（另 1 忽略）。没有开放任何新增设备写入路径。
+- 完整 GH3036 App 依旧仅 TCP 合成完整流程，真实 eFuse、增益/电流多通道校准未验；GH3220 App 功能 0 的原生离线编码/状态机已验证有限样本，在线步骤仍未开放，完整计数零与 2C 缺证据。四条路径同工装真机比较、每模式 30 轮、实际链路边界、容差和生产签认均未完成。不能依据模拟器 PASS 推断物理测量或生产资格。
