@@ -511,6 +511,7 @@ impl Workspace {
         }
         let mut board = match template {
             presets::Template::BuiltIn(preset) => preset.board(en),
+            presets::Template::GattLive(..) => return false,
             presets::Template::Saved(id) => {
                 let Some(board) = self
                     .saved

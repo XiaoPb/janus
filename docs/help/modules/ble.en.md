@@ -26,6 +26,8 @@ Example with test firmware: Service A provides a writable command characteristic
 
 For peripherals such as heart-rate straps, pulse oximeters and environmental sensors, select **Standard GATT (read-only)** in the connection setup and discover the available standard GATT channels. Select supported notification and/or read characteristics. After connecting, use the explicit read action for selected readable characteristics. A write characteristic is unnecessary; Janus does not automatically read or write values.
 
+After connecting, use the device-specific **Standard BLE dashboard** in the dashboard Templates menu to generate a layout from selected characteristics and actual decoded fields. Receive or explicitly read unit-dependent fields first.
+
 | Standard service | Decoded examples |
 | --- | --- |
 | Battery / Heart Rate | Battery level, heart rate and RR intervals |

@@ -9,6 +9,7 @@ use super::{
     widgets::{GaugeStyle, GaugeVisual},
 };
 use janus_services::dashboard::Group;
+mod gatt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HealthPreset {
@@ -20,6 +21,7 @@ pub(super) enum HealthPreset {
 pub(super) enum Template {
     BuiltIn(HealthPreset),
     Saved(uuid::Uuid),
+    GattLive(janus_services::StreamBinding, janus_services::SessionKey),
 }
 
 #[derive(Clone, Copy)]

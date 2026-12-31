@@ -188,12 +188,38 @@ pub(super) fn toolbar(
                         format!("{} · {}", say("内置", "Built-in"), kind.label(en)),
                     )
                 })
+                .chain(
+                    sources::names(app)
+                        .into_iter()
+                        .filter_map(|(target, name)| {
+                            (target.binding.protocol.id == "ble-gatt"
+                                && app.service.is_ble_monitor(target.session))
+                            .then(|| {
+                                (
+                                    presets::Template::GattLive(target.binding, target.session),
+                                    format!(
+                                        "{} · {} · {name}",
+                                        say("内置", "Built-in"),
+                                        say("标准 BLE 仪表盘", "Standard BLE dashboard")
+                                    ),
+                                )
+                            })
+                        }),
+                )
                 .chain(b.saved_templates(en))
                 .collect()
         },
         |a, template, _, cx| {
             let en = a.language == Language::English;
-            a.dashboard.open_template(template, en);
+            match template {
+                presets::Template::GattLive(binding, session) => {
+                    a.dashboard
+                        .open_gatt_template(&a.service, binding, session, en);
+                }
+                _ => {
+                    a.dashboard.open_template(template, en);
+                }
+            }
             cx.notify();
         },
         cx,
