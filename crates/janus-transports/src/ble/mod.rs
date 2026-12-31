@@ -17,12 +17,14 @@ use tokio::{
     time::timeout,
 };
 mod lease;
+mod monitor;
 mod native;
 pub use bluest::DeviceId as NativeDeviceId;
 #[cfg(windows)]
 pub use lease::PendingGattRead;
 use lease::Port;
 pub use lease::{GattLease, GattNotifyPermit, PendingGattNotifications};
+pub use monitor::{BleMonitorConfig, BleMonitorTransport, MonitorChannel, discover_monitor};
 pub use native::NativeBle;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -128,13 +130,15 @@ pub trait BleBackend: Send + Sync + 'static {
 }
 #[allow(async_fn_in_trait)]
 pub trait Gatt {
-    #[cfg(windows)]
     fn readable(&self, _path: Path) -> bool {
         false
     }
-    #[cfg(windows)]
     async fn read(&self, _path: Path) -> Result<Vec<u8>> {
         Err(Error::Unsupported)
+    }
+    /// Wait for the underlying link to close (independent of subscriptions).
+    async fn monitor_disconnected(&self) -> Result<()> {
+        std::future::pending().await
     }
     fn indicates(&self, _path: Path) -> bool {
         false

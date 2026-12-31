@@ -2259,6 +2259,10 @@ fn pump_control(
                     pending = Some((id, request, 0, Instant::now() + WRITE_TIMEOUT));
                 }
             }
+            #[cfg(feature = "ble-native")]
+            Ok(Some(Command::BleMonitorRead(id, _))) => {
+                out.completed(id, Err(TransportError::Unsupported))
+            }
             Ok(Some(Command::MqttPublish(id, request, _))) => {
                 out.sent(id, request, Err(TransportError::Unsupported))
             }

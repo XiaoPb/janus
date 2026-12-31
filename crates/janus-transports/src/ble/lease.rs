@@ -363,6 +363,9 @@ impl Session {
     /// perform its own session/epoch/run and read authorization first.
     #[cfg(windows)]
     pub fn begin_gatt_read(&self, path: Path, deadline: Instant) -> Result<PendingGattRead> {
+        if self.is_ble_monitor() {
+            return Err(Error::Unsupported);
+        }
         let now = Instant::now();
         if deadline <= now || deadline.saturating_duration_since(now) > LIMIT {
             return Err(Error::InvalidConfiguration(
@@ -424,6 +427,9 @@ impl Session {
             .is_none_or(|p| p.leased() || p.retired.load(Ordering::Acquire))
     }
     pub fn lease_gatt(&self) -> Result<GattLease> {
+        if !self.can_send() {
+            return Err(Error::Unsupported);
+        }
         let port = self
             .gatt
             .as_ref()

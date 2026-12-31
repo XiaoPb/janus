@@ -99,6 +99,10 @@ pub(crate) fn run_with<T: Transport + Send>(
                     break Err(e);
                 }
             }
+            #[cfg(feature = "ble-native")]
+            Selected::Command(Ok(Command::BleMonitorRead(id, _))) => {
+                out.completed(id, Err(TransportError::Unsupported))
+            }
             Selected::Command(Ok(Command::SetSerialLine(id, control))) => {
                 out.serial_line_set(id, control, transport.set_serial_line(control));
             }

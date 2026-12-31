@@ -50,7 +50,6 @@ pub struct Connection {
     adapter: Adapter,
     device: Device,
     indications: Vec<Path>,
-    #[cfg(windows)]
     readable: Vec<Path>,
     chars: Vec<(Path, Characteristic)>,
 }
@@ -91,22 +90,33 @@ impl BleBackend for NativeBle {
             adapter: self.0.clone(),
             device,
             indications: Vec::new(),
-            #[cfg(windows)]
             readable: Vec::new(),
             chars: Vec::new(),
         })
     }
 }
 impl Gatt for Connection {
-    #[cfg(windows)]
     fn readable(&self, path: Path) -> bool {
         self.readable.contains(&path)
     }
-    #[cfg(windows)]
     async fn read(&self, path: Path) -> Result<Vec<u8>> {
         // Bluest's Windows backend calls ReadValueWithCacheModeAsync(Uncached).
         // This is a private OS result, independent of ValueChanged callbacks.
         self.get(path)?.read().await.map_err(error)
+    }
+    async fn monitor_disconnected(&self) -> Result<()> {
+        let events = self
+            .adapter
+            .device_connection_events(&self.device)
+            .await
+            .map_err(error)?;
+        futures_util::pin_mut!(events);
+        while let Some(event) = events.next().await {
+            if matches!(event, ConnectionEvent::Disconnected) {
+                return Err(Error::Operation("BLE disconnected".into()));
+            }
+        }
+        Err(Error::Operation("BLE connection events ended".into()))
     }
     fn indicates(&self, path: Path) -> bool {
         self.indications.contains(&path)
@@ -117,7 +127,6 @@ impl Gatt for Connection {
     async fn discover(&mut self) -> Result<Vec<Channel>> {
         self.chars.clear();
         self.indications.clear();
-        #[cfg(windows)]
         self.readable.clear();
         let mut channels = Vec::new();
         for svc in self.device.discover_services().await.map_err(error)? {
@@ -128,7 +137,6 @@ impl Gatt for Connection {
                     characteristic: c.uuid_async().await.map_err(error)?.as_u128(),
                 };
                 let props = c.properties().await.map_err(error)?;
-                #[cfg(windows)]
                 if props.read {
                     self.readable.push(path);
                 }

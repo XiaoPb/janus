@@ -170,6 +170,8 @@ pub(crate) enum Command {
     ResetRtt(RequestId, RttResetMethod, Instant),
     #[cfg(feature = "ble-native")]
     GattWrite(RequestId, SendRequest, crate::ble::WriteMode),
+    #[cfg(feature = "ble-native")]
+    BleMonitorRead(RequestId, crate::ble::Path),
     Close,
 }
 
@@ -600,6 +602,8 @@ pub struct Session {
     #[cfg(feature = "ble-native")]
     pub(crate) gatt: Option<crate::ble::SharedCatalog>,
     capabilities: Capabilities,
+    #[cfg(feature = "ble-native")]
+    pub(crate) ble_monitor_read: Option<Vec<crate::ble::Path>>,
     mqtt5: bool,
     serial_lines: bool,
     driver: Arc<Mutex<Driver>>,
@@ -646,6 +650,35 @@ impl RttResetWitness {
 }
 
 impl Session {
+    /// False for explicitly receive-only BLE monitoring sessions.
+    pub fn can_send(&self) -> bool {
+        #[cfg(feature = "ble-native")]
+        if self.is_ble_monitor() {
+            return false;
+        }
+        true
+    }
+    #[cfg(feature = "ble-native")]
+    pub fn is_ble_monitor(&self) -> bool {
+        self.ble_monitor_read.is_some()
+    }
+    #[cfg(feature = "ble-native")]
+    pub fn ble_monitor_readable_paths(&self) -> Vec<crate::ble::Path> {
+        self.ble_monitor_read.clone().unwrap_or_default()
+    }
+    /// Explicit monitor read. A successful read emits exactly one routed RX
+    /// packet and one command completion, never a private Lua read.
+    #[cfg(feature = "ble-native")]
+    pub fn read_ble_monitor(&self, path: crate::ble::Path) -> Result<RequestId> {
+        if !self
+            .ble_monitor_read
+            .as_ref()
+            .is_some_and(|paths| paths.contains(&path))
+        {
+            return Err(TransportError::Unsupported);
+        }
+        self.submit(Operation::Control, |id| Command::BleMonitorRead(id, path))
+    }
     pub fn rtt_reset_capable(&self) -> bool {
         self.rtt_reset_capable_for(RttResetMethod::System)
     }
@@ -841,6 +874,8 @@ impl Session {
             #[cfg(feature = "ble-native")]
             gatt: None,
             capabilities,
+            #[cfg(feature = "ble-native")]
+            ble_monitor_read: None,
             mqtt5: false,
             serial_lines: false,
             driver: Arc::new(Mutex::new(Box::new(driver))),
@@ -959,6 +994,9 @@ impl Session {
         active: impl FnOnce() -> bool,
         make: impl FnOnce(RequestId) -> Command,
     ) -> Result<RequestId> {
+        if matches!(op, Operation::Write) && !self.can_send() {
+            return Err(TransportError::Unsupported);
+        }
         let mut p = self.output.progress.lock();
         if p.state != State::Open || p.mqtt_recovering || p.rtt_reset.is_some() {
             return Err(TransportError::NotOpen);
