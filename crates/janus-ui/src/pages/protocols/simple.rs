@@ -332,6 +332,30 @@ pub(super) fn render(
 mod tests {
     use super::*;
     #[test]
+    fn review_native_json_preview_includes_fractions_and_exponents() {
+        // Real UI dependency graph enables serde_json arbitrary_precision.
+        let hex = b"{\"x\":1.25}\n{\"x\":275e-2}\n"
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let snap = preview_line(
+            "native-frame",
+            "line",
+            r#"json;"/x":x;x>avg:1:0:mean:2"#,
+            &hex,
+        )
+        .unwrap();
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.records.len(), 2);
+        assert_eq!(snap.records[0].fields, vec![("x".into(), 1.25)]);
+        assert_eq!(
+            snap.records[1].fields,
+            vec![("x".into(), 2.75), ("avg".into(), 2.)]
+        );
+    }
+
+    #[test]
     fn native_frame_preview_uses_complete_hex_frames_and_an_explicit_schema() {
         let id = "native-frame";
         let (p, m) = defaults(id);

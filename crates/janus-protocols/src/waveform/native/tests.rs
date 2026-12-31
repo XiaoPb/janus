@@ -426,6 +426,64 @@ fn json_native_invalid_mapping_and_payload_recover_without_partial_output() {
 }
 
 #[test]
+fn review_native_json_decimal_and_exponent_advance_the_same_window() {
+    let mut d = Wave::new(ID, "line", r#"json;"/x":x;x>avg:1:0:mean:2"#).unwrap();
+    assert_eq!(
+        feed(&mut d, b"{\"x\":1.25}\n{\"x\":275e-2}\n"),
+        [row(&[("x", 1.25)]), row(&[("x", 2.75), ("avg", 2.)])]
+    );
+    assert_eq!(feed(&mut d, b"{\"x\":1.25,\"\\u0078\":2e-1}\n"), [BAD]);
+    assert_eq!(feed(&mut d, b"{\"x\":-5E-1}\n"), [row(&[("x", -0.5)])]);
+}
+
+#[test]
+fn review_native_json_number_lookalike_keys_remain_object_members() {
+    let mut scalar = Wave::new(ID, "line", r#"json;"/x":x"#).unwrap();
+    let mut member = Wave::new(
+        ID,
+        "line",
+        r#"json;"/x/$serde_json::private::Number":literal:text"#,
+    )
+    .unwrap();
+    for wire in [
+        br#"{"x":{"$serde_json::private::Number":"1.25"}}"#.as_slice(),
+        br#"{"x":{"\u0024serde_json::private::Number":"1.25"}}"#,
+    ] {
+        let line = [wire, b"\n"].concat();
+        assert_eq!(feed(&mut scalar, &line), [BAD]);
+        assert_eq!(
+            feed(&mut member, &line),
+            [Line {
+                fields: vec![],
+                text: vec![("literal".into(), "1.25".into())],
+            }]
+        );
+    }
+    let duplicate =
+        br#"{"x":{"$serde_json::private::Number":"1","\u0024serde_json::private::Number":"2"}}"#;
+    assert_eq!(
+        feed(&mut member, &[duplicate.as_slice(), b"\n"].concat()),
+        [BAD]
+    );
+    assert_eq!(feed(&mut member, b"{\"x\":1.25}\n"), [row(&[])]);
+}
+
+#[test]
+fn review_native_mean_retains_residual_after_large_terms_cancel() {
+    let large = 1_i64 << 53;
+    for values in [[large, 1, -large], [-large, 1, large], [large, -large, 1]] {
+        let mut d = Wave::new(ID, "line", r#"json;"":x;x>avg:1:0:mean:3"#).unwrap();
+        for (i, v) in values.into_iter().enumerate() {
+            let mut expected = vec![("x", v as f64)];
+            if i == 2 {
+                expected.push(("avg", 1. / 3.));
+            }
+            assert_eq!(feed(&mut d, format!("{v}\n").as_bytes()), [row(&expected)]);
+        }
+    }
+}
+
+#[test]
 fn moving_average_and_explicit_units_preserve_raw_fields_and_reset_independently() {
     let mapping = r#"json;"/x":x;"/y":y;x>avg:1:0:mean:3;y>avgY:1:0:mean:2;x>mv:unit:V:mV"#;
     let mut d = Wave::new(ID, "line", mapping).unwrap();

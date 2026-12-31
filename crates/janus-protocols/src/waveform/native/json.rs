@@ -15,6 +15,42 @@ use std::fmt;
 
 struct Unique(JsonValue);
 
+// With arbitrary_precision, serde_json delivers decimal tokens as a
+// single-entry map. A real JSON key can have exactly the same spelling,
+// even after unescaping. Request an option so a real MapKey visits Some
+// while the synthetic number key forwards directly to the string visitor.
+enum Member {
+    Key(String),
+    Decimal,
+}
+
+impl<'de> Deserialize<'de> for Member {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct MemberVisitor;
+
+        impl<'de> Visitor<'de> for MemberVisitor {
+            type Value = Member;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key or a decimal token")
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Member, D::Error> {
+                String::deserialize(d).map(Member::Key)
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<Member, E> {
+                match key {
+                    "$serde_json::private::Number" => Ok(Member::Decimal),
+                    _ => Err(E::custom("unexpected JSON token")),
+                }
+            }
+        }
+
+        d.deserialize_option(MemberVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         d.deserialize_any(UniqueVisitor)
@@ -69,7 +105,15 @@ impl<'de> Visitor<'de> for UniqueVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
         let mut values = Map::new();
-        while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
+        while let Some(member) = map.next_key::<Member>()? {
+            let Member::Key(key) = member else {
+                let token = map.next_value::<String>()?;
+                if !values.is_empty() || map.next_key::<Member>()?.is_some() {
+                    return Err(de::Error::custom("invalid decimal token"));
+                }
+                return self.visit_f64(token.parse().map_err(de::Error::custom)?);
+            };
+            let Unique(value) = map.next_value()?;
             if values.insert(key, value).is_some() {
                 return Err(de::Error::custom("duplicate object key"));
             }

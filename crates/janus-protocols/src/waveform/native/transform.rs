@@ -53,14 +53,25 @@ impl State {
                 if self.samples.len() < n {
                     return None;
                 }
-                // Normalize before summation to avoid spurious overflow for
-                // very large finite inputs; scale by max magnitude to retain
-                // small finite values and handle cancellation deterministically.
+                // Normalize to avoid overflow, then use Neumaier summation
+                // to recover small terms when large opposite values cancel.
                 let scale = self.samples.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
                 if scale == 0.0 {
                     return Some(0.0);
                 }
-                let average = self.samples.iter().map(|v| v / scale).sum::<f64>() / n as f64;
+                let mut sum = 0.0_f64;
+                let mut correction = 0.0;
+                for sample in &self.samples {
+                    let term = sample / scale;
+                    let next = sum + term;
+                    correction += if sum.abs() >= term.abs() {
+                        (sum - next) + term
+                    } else {
+                        (term - next) + sum
+                    };
+                    sum = next;
+                }
+                let average = (sum + correction) / n as f64;
                 // Mathematically bounded by [-1,1]; a rounding overshoot is
                 // not a reason to manufacture an out-of-range infinity.
                 let result = average.clamp(-1., 1.) * scale;
