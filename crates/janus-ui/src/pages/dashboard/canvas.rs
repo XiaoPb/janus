@@ -676,6 +676,7 @@ pub(super) fn render(
         );
     }
     let mut top = 0.;
+    let revision = w.revision;
     for (index, section) in w
         .doc
         .sections
@@ -693,6 +694,7 @@ pub(super) fn render(
             };
             main = main.child(
                 row()
+                    .debug_selector(move || format!("board-section-{sid}"))
                     .flex_none()
                     .h(px(control::FORM))
                     .child(
@@ -701,6 +703,9 @@ pub(super) fn render(
                             if section.collapsed { "▸" } else { "▾" },
                             cx,
                             move |w| {
+                                if w.recording.is_some() || w.revision != revision {
+                                    return;
+                                }
                                 let mut b = w.doc.clone();
                                 if let Some(s) = b.sections.iter_mut().find(|s| s.id == sid) {
                                     s.collapsed = !s.collapsed;
@@ -708,6 +713,7 @@ pub(super) fn render(
                                 }
                             },
                         )
+                        .disabled(w.recording.is_some())
                         .accessibility_label(name.clone()),
                     )
                     .child(
@@ -727,6 +733,7 @@ pub(super) fn render(
             top += STEP;
             main = main.child(
                 div()
+                    .debug_selector(move || format!("board-empty-{sid}"))
                     .flex()
                     .when(!w.editing && w.doc.sections.len() == 1, |d| d.flex_1())
                     .items_center()
@@ -737,12 +744,16 @@ pub(super) fn render(
                     })
                     .child(
                         action(format!("add-{sid}"), "+", cx, move |w| {
+                            if w.recording.is_some() || w.revision != revision {
+                                return;
+                            }
                             w.editing = true;
                             w.left = true;
                             w.last_right = false;
                             w.section = sid;
                             w.selected = None
                         })
+                        .disabled(w.recording.is_some())
                         .accessibility_label(word(en, "添加", "Add")),
                     ),
             );

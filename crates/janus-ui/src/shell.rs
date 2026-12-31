@@ -652,8 +652,17 @@ impl JanusApp {
             }))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
-                    this.dashboard.cancel_trajectory_drag();
                     this.rail.end_resize();
+                    // One Escape cancels the orbit. Only the next Escape
+                    // should reach the dashboard's expanded-card handler.
+                    if this.dashboard.cancel_trajectory_drag()
+                        && this.route == Route::Dashboard
+                        && !this.searching
+                        && !this.shell_locked()
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 if this.device_log_filter_key(e, window, cx) {
                     return;

@@ -203,6 +203,168 @@ fn draw(v: &mut VisualTestContext) {
         w.draw(cx).clear(cx);
     });
 }
+
+// Use the full shell so both Escape capture and the dashboard's bubble
+// handler see the same event. Feed an actual read-only recording to the UI.
+fn review_gesture_setup(a: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    use janus_services::dashboard::replay::{Clock, Format, Recording};
+    use std::sync::atomic::AtomicBool;
+
+    a.layout_probe = Some(crate::state::layout::LayoutProbe::new(1440., 900.));
+    a.goto(crate::Route::Dashboard);
+    let w = &mut a.dashboard;
+    w.init_library(None, cx);
+    w.doc.slots.push(Slot {
+        id: 1,
+        protocol: "justfloat".into(),
+        protocol_version: Some(1),
+        label: "XYZ".into(),
+        max_age_ms: None,
+    });
+    let mut other = w.doc.sections[0].clone();
+    other.id = 2;
+    w.doc.sections.push(other);
+    let mut card = Card {
+        group: janus_services::dashboard::Group::Generic,
+        source: fields::Source::Signal("X".into()),
+        kind: Kind::Trajectory3d,
+        span: 24,
+    };
+    let id = w.doc.append(1, 1, &card);
+    assert_eq!(id, 1);
+    for axis in ["Y", "Z"] {
+        card.source = fields::Source::Signal(axis.into());
+        w.doc.widget(id).unwrap().series.push(Line::new(1, &card));
+    }
+    assert!(w.doc.valid());
+    let stop = AtomicBool::new(false);
+    let mut player = Recording::new(
+        std::io::Cursor::new("TimeMs,X,Y,Z\n0,1,2,3\n40,4,5,6\n"),
+        Format::Wide {
+            skip: 0,
+            clock: Clock::Milliseconds("TimeMs".into()),
+            fields: vec![],
+        },
+        &stop,
+    )
+    .unwrap();
+    player.play();
+    player.poll(Duration::from_secs(1), &stop);
+    assert_eq!(player.feed().rows().count(), 2);
+    w.recording = Some(replay::Runtime::gesture_fixture(player.feed().clone()));
+    cx.notify();
+}
+
+fn gesture_click(v: &mut VisualTestContext, p: gpui_kit::Point<gpui_kit::Pixels>) {
+    v.simulate_mouse_move(p, None, Default::default());
+    v.simulate_mouse_down(p, MouseButton::Left, Default::default());
+    v.simulate_mouse_up(p, MouseButton::Left, Default::default());
+    draw(v);
+}
+
+#[gpui_kit::test]
+fn review_gesture_replay_empty_section_cannot_enter_edit_mode(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (app, v) = cx.add_window_view(|win, cx| {
+        JanusApp::new(
+            win,
+            cx,
+            AppService::with_mode(ServiceMode::Mock),
+            crate::pages::settings::Preferences::fixture(),
+        )
+    });
+    v.simulate_resize(size(px(1440.), px(900.)));
+    let original = v.update(|_, cx| {
+        app.update(cx, review_gesture_setup);
+        app.read(cx).dashboard.doc.clone()
+    });
+    draw(v);
+    draw(v);
+    let fold = |v: &mut VisualTestContext| {
+        let row = v.debug_bounds("board-section-1").unwrap();
+        gesture_click(v, point(row.left() + px(16.), row.center().y));
+    };
+    let add = |v: &mut VisualTestContext| {
+        let p = v.debug_bounds("board-empty-2").unwrap().center();
+        gesture_click(v, p);
+    };
+    fold(v);
+    add(v);
+    v.update(|_, cx| {
+        app.update(cx, |a, cx| {
+            let w = &mut a.dashboard;
+            assert!(w.recording.is_some());
+            assert_eq!(w.doc, original);
+            assert!(w.undo.is_empty());
+            assert!(!w.editing && !w.left, "replay cannot finish editing");
+            w.stop_recording();
+            cx.notify();
+        });
+    });
+    draw(v);
+    draw(v);
+    // Positive controls: both clicks really hit their buttons after Stop.
+    fold(v);
+    v.update(|_, cx| assert!(app.read(cx).dashboard.doc.sections[0].collapsed));
+    add(v);
+    v.update(|_, cx| {
+        let w = &app.read(cx).dashboard;
+        assert!(w.editing && w.left && w.section == 2);
+    });
+}
+
+#[gpui_kit::test]
+fn review_gesture_escape_cancels_orbit_before_exiting_detail(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (app, v) = cx.add_window_view(|win, cx| {
+        JanusApp::new(
+            win,
+            cx,
+            AppService::with_mode(ServiceMode::Mock),
+            crate::pages::settings::Preferences::fixture(),
+        )
+    });
+    v.simulate_resize(size(px(1440.), px(900.)));
+    v.update(|_, cx| app.update(cx, review_gesture_setup));
+    draw(v);
+    draw(v);
+    let expand = v.debug_bounds("board-detail-1").unwrap().center();
+    gesture_click(v, expand);
+    draw(v);
+    let center = v.update(|_, cx| {
+        let w = &app.read(cx).dashboard;
+        assert_eq!(w.enlarged, Some(1));
+        w.detail_scroll.bounds().center()
+    });
+    let end = point(center.x + px(24.), center.y);
+    let orbit = |v: &mut VisualTestContext| {
+        v.simulate_mouse_move(center, None, Default::default());
+        v.simulate_mouse_down(center, MouseButton::Left, Default::default());
+        v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        draw(v);
+    };
+    let escape = |v: &mut VisualTestContext| {
+        v.update(|win, cx| {
+            win.dispatch_keystroke(gpui_kit::Keystroke::parse("escape").unwrap(), cx)
+        });
+        draw(v);
+    };
+    orbit(v);
+    v.update(|_, cx| assert!(app.update(cx, |a, _| a.dashboard.cancel_trajectory_drag())));
+    v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    orbit(v);
+    escape(v);
+    v.update(|_, cx| {
+        app.update(cx, |a, _| {
+            assert!(!a.dashboard.cancel_trajectory_drag());
+            assert_eq!(a.dashboard.enlarged, Some(1));
+        });
+    });
+    v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    escape(v);
+    v.update(|_, cx| assert_eq!(app.read(cx).dashboard.enlarged, None));
+}
+
 fn write(peer: &mut TcpStream, n: f32) {
     for value in [n, n * 2., n * 3., n * 4., f32::INFINITY] {
         peer.write_all(&value.to_le_bytes()).unwrap()
