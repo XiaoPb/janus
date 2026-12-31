@@ -845,7 +845,7 @@ impl Import {
         }
         let source_name = self.time_column.map(|i| names[i].clone());
         let mut source_cells = Vec::new();
-        names = names
+        let names: Vec<_> = names
             .into_iter()
             .zip(&use_col)
             .filter_map(|(name, used)| used.then_some(name))
