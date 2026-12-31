@@ -25,7 +25,7 @@ pub(super) fn default_selection() -> Option<Selection> {
         opacity: 100,
         blur: default_blur(),
         mix: default_mix(),
-        rim: default_rim(),
+        rim: 65,
     })
 }
 impl Selection {
@@ -1029,12 +1029,12 @@ mod tests {
             .remove("component_transparency");
         let migrated: super::Values = serde_json::from_value(json).unwrap();
         assert_eq!(migrated.component_transparency, 0);
-        p.state.draft.component_transparency = 65;
+        p.state.draft.component_transparency = 45;
         assert!(p.state.dirty(Appearance));
         p.commit(None).unwrap();
         let restored: super::Values =
             serde_json::from_value(serde_json::to_value(&p.state.applied).unwrap()).unwrap();
-        assert_eq!(restored.component_transparency, 65);
+        assert_eq!(restored.component_transparency, 45);
         assert_eq!(restored.artwork, original.artwork);
         // Exercise the same disk-backed commit/restore path as Save, using an
         // isolated profile rather than touching the user's actual preferences.

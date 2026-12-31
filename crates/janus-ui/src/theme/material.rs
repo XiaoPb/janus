@@ -182,13 +182,9 @@ pub(crate) fn resolve(index: usize, high_contrast: bool) -> Resolution {
     }
 }
 
-// The default Windows build opts into Mica Alt. Never turn a normal process into a fixture:
-// probe mode deliberately bypasses both loading and saving preferences.
-pub(crate) const DEFAULT_INDEX: usize = if cfg!(all(windows, feature = "windows-mica-alt")) {
-    3
-} else {
-    0
-};
+// Fresh installations use cross-platform, app-rendered Glass. Explicit saved
+// material choices and native backdrop capability remain independent.
+pub(crate) const DEFAULT_INDEX: usize = 4;
 
 pub(crate) fn native_enabled() -> bool {
     cfg!(all(windows, feature = "windows-mica-alt")) || probe_enabled()

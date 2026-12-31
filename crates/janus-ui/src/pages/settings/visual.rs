@@ -2005,12 +2005,8 @@ mod material_tests {
     }
     #[test]
     fn material_default_never_overrides_an_explicit_saved_choice() {
-        let expected = if cfg!(all(windows, feature = "windows-mica-alt")) {
-            3
-        } else {
-            0
-        };
-        assert_eq!(Values::default().material, expected);
+        assert_eq!(Values::default().material, 4);
+        assert_eq!(Values::default().component_transparency, 65);
         for material in 0..=4 {
             let saved = Values {
                 material,

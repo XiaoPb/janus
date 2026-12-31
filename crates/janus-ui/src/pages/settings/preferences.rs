@@ -239,7 +239,7 @@ impl Default for Values {
             custom_background: None,
             legacy_mqtt_bubbles: (),
             artwork: super::artwork::default_selection(),
-            component_transparency: 0,
+            component_transparency: 65,
             tint: None,
             density: ListDensity::Standard,
             interface_font: None,
