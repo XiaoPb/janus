@@ -20,6 +20,7 @@ enum Stream {
     Generic,
     Rpc(Option<u8>),
     Gh(u8),
+    Gatt { service: u16, characteristic: u16 },
 }
 impl From<Group> for Stream {
     fn from(g: Group) -> Self {
@@ -27,6 +28,13 @@ impl From<Group> for Stream {
             Group::Generic => Self::Generic,
             Group::Rpc(id) => Self::Rpc(id),
             Group::Gh { function, .. } => Self::Gh(function),
+            Group::Gatt {
+                service,
+                characteristic,
+            } => Self::Gatt {
+                service,
+                characteristic,
+            },
         }
     }
 }
@@ -167,6 +175,13 @@ pub(crate) fn legacy(bytes: &[u8]) -> Result<(String, Vec<Card>), ()> {
                 Stream::Gh(function) => Group::Gh {
                     function,
                     revision: 0,
+                },
+                Stream::Gatt {
+                    service,
+                    characteristic,
+                } => Group::Gatt {
+                    service,
+                    characteristic,
                 },
             },
             source: w.source,
@@ -679,4 +694,31 @@ mod tests {
             assert!(decode(protocol, &choices, &serde_json::to_vec(&obj).unwrap()).is_err());
         }
     }
+}
+
+#[test]
+fn gatt_legacy_template_retains_exact_service_characteristic() {
+    let mut card = Card {
+        group: Group::Gatt {
+            service: 0x180d,
+            characteristic: 0x2a37,
+        },
+        source: Source::Signal("gatt.180d.2a37.heart_rate_bpm".into()),
+        kind: Kind::Latest,
+        span: 8,
+    };
+    let bytes = encode("ble-gatt", &[card.clone()]).unwrap();
+    assert_eq!(
+        legacy(&bytes).unwrap(),
+        ("ble-gatt".into(), vec![card.clone()])
+    );
+    assert_eq!(
+        decode("ble-gatt", &[card.clone()], &bytes).unwrap(),
+        vec![card.clone()]
+    );
+    card.group = Group::Gatt {
+        service: 0x180f,
+        characteristic: 0x2a37,
+    };
+    assert!(decode("ble-gatt", &[card], &bytes).is_err());
 }

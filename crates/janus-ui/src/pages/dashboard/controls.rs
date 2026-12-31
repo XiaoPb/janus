@@ -536,6 +536,14 @@ pub(super) fn sources_panel(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp
                             Group::Rpc(None) => "RPC".into(),
                             Group::Rpc(Some(n)) => format!("RPC {n}"),
                             Group::Gh { function, .. } => format!("F{function}"),
+                            Group::Gatt {
+                                service,
+                                characteristic,
+                            } => fields::gatt_group_label(
+                                service,
+                                characteristic,
+                                app.language == Language::English,
+                            ),
                         },
                     )
                 }))
@@ -614,7 +622,14 @@ pub(super) fn sources_panel(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp
             if a.dashboard.revision == rev
                 && sources::Target::read(&a.service, target.binding).as_ref() == Some(&target)
             {
-                a.dashboard.add_field(id, &target, &card, append);
+                let unit = match &card.source {
+                    fields::Source::Signal(key) if matches!(card.group, Group::Gatt { .. }) => {
+                        a.service.protocol_field_unit(target.binding, key)
+                    }
+                    _ => None,
+                };
+                a.dashboard
+                    .add_field_with_unit(id, &target, &card, append, unit);
                 cx.notify()
             }
         }))

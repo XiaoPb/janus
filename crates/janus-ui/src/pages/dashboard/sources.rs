@@ -459,7 +459,18 @@ impl Workspace {
         self.candidate_group = None;
         self.revision += 1;
     }
+    #[cfg(test)]
     pub(super) fn add_field(&mut self, id: u32, target: &Target, card: &Card, append: bool) {
+        self.add_field_with_unit(id, target, card, append, None)
+    }
+    pub(super) fn add_field_with_unit(
+        &mut self,
+        id: u32,
+        target: &Target,
+        card: &Card,
+        append: bool,
+        unit: Option<&str>,
+    ) {
         if self.paused
             || !self.editing
             || self.busy
@@ -477,7 +488,10 @@ impl Workspace {
             let Some(w) = self.selected.and_then(|n| doc.widget(n)) else {
                 return;
             };
-            let line = Line::new(id, card);
+            let mut line = Line::new(id, card);
+            if let Some(unit) = unit {
+                line.unit = unit.to_owned();
+            }
             if !families::append(w, line) {
                 return;
             }
@@ -490,7 +504,13 @@ impl Workspace {
             }
             key
         } else {
-            doc.append(self.section, id, card)
+            let key = doc.append(self.section, id, card);
+            if let Some(unit) = unit {
+                if let Some(w) = doc.widget(key) {
+                    w.series[0].unit = unit.to_owned();
+                }
+            }
+            key
         };
         if let Some(s) = doc.sections.iter_mut().find(|s| s.id == self.section) {
             s.collapsed = false;

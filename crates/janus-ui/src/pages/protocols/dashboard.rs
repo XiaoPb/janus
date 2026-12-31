@@ -122,6 +122,62 @@ impl Kind {
         )
     }
 }
+/// Preserve exact UUID identity in the selector even if a future service
+/// reuses a characteristic name. Only registered pairs get friendly names.
+pub(crate) fn gatt_group_label(service: u16, characteristic: u16, english: bool) -> String {
+    use janus_services::ble_gatt::{characteristic_info, uuid16};
+    let ids = format!("{service:04X}/{characteristic:04X}");
+    let Some(info) = characteristic_info(uuid16(service), uuid16(characteristic)) else {
+        return ids;
+    };
+    let labels = if english {
+        None
+    } else {
+        match (service, characteristic) {
+            (0x180f, 0x2a19) => Some(("电池", "电量")),
+            (0x180d, 0x2a37) => Some(("心率", "心率测量")),
+            (0x180d, 0x2a38) => Some(("心率", "传感位置")),
+            (0x180a, 0x2a23) => Some(("设备信息", "系统标识")),
+            (0x180a, 0x2a24) => Some(("设备信息", "型号")),
+            (0x180a, 0x2a25) => Some(("设备信息", "序列号")),
+            (0x180a, 0x2a26) => Some(("设备信息", "固件版本")),
+            (0x180a, 0x2a27) => Some(("设备信息", "硬件版本")),
+            (0x180a, 0x2a28) => Some(("设备信息", "软件版本")),
+            (0x180a, 0x2a29) => Some(("设备信息", "制造商")),
+            (0x180a, 0x2a50) => Some(("设备信息", "即插即用标识")),
+            (0x1809, 0x2a1c) => Some(("健康体温", "体温测量")),
+            (0x1809, 0x2a1d) => Some(("健康体温", "温度类型")),
+            (0x1809, 0x2a1e) => Some(("健康体温", "中间温度")),
+            (0x1809, 0x2a21) => Some(("健康体温", "测量间隔")),
+            (0x1822, 0x2a5e) => Some(("脉搏血氧", "点测")),
+            (0x1822, 0x2a5f) => Some(("脉搏血氧", "连续测量")),
+            (0x1810, 0x2a35) => Some(("血压", "血压测量")),
+            (0x1810, 0x2a36) => Some(("血压", "袖带压力")),
+            (0x1810, 0x2a49) => Some(("血压", "功能标识")),
+            (0x181a, 0x2a6d) => Some(("环境传感", "气压")),
+            (0x181a, 0x2a6e) => Some(("环境传感", "温度")),
+            (0x181a, 0x2a6f) => Some(("环境传感", "湿度")),
+            _ => None,
+        }
+    };
+    let (service_name, characteristic_name) =
+        labels.unwrap_or((info.service_name, info.characteristic_name));
+    format!("{service_name} · {characteristic_name} ({ids})")
+}
+pub(crate) fn gatt_field_label(service: u16, characteristic: u16, source: &Source) -> String {
+    use janus_services::ble_gatt::{characteristic_info, uuid16};
+    let prefix = format!("gatt.{service:04x}.{characteristic:04x}.");
+    let field = match source {
+        Source::Signal(s) | Source::Text(s) | Source::Meta(s) => s.strip_prefix(&prefix),
+        _ => None,
+    };
+    let key = field.map_or_else(|| source.label(), str::to_owned);
+    let name = characteristic_info(uuid16(service), uuid16(characteristic)).map_or_else(
+        || format!("{service:04X}/{characteristic:04X}"),
+        |info| info.characteristic_name.to_owned(),
+    );
+    format!("{name} · {key}")
+}
 impl Card {
     pub(crate) fn label(&self) -> String {
         let key = self.source.label();
@@ -130,6 +186,10 @@ impl Card {
             Group::Gh { function, .. } => format!("F{function} · {key}"),
             Group::Rpc(None) => format!("RPC · {key}"),
             Group::Generic => key,
+            Group::Gatt {
+                service,
+                characteristic,
+            } => gatt_field_label(service, characteristic, &self.source),
         }
     }
     pub(crate) fn next(&self) -> Kind {
@@ -270,6 +330,9 @@ pub(crate) fn collect_after(feed: &Feed, include_sparse: bool, since: Option<u64
             break;
         }
         let g = group(r);
+        // GATT optional fields (e.g. distinct RR intervals) can be absent on
+        // the newest notification without retiring the existing field.
+        let include_sparse = include_sparse || matches!(g, Group::Gatt { .. });
         if seen
             .iter()
             .any(|s| same_stream(*s, g) && (!include_sparse || *s != g))

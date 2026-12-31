@@ -230,6 +230,14 @@ impl Workspace {
         };
         let target = &p.live.target;
         let b = target.binding;
+        let unit = match &card.source {
+            fields::Source::Signal(key)
+                if matches!(card.group, janus_services::dashboard::Group::Gatt { .. }) =>
+            {
+                app.protocol_field_unit(b, key)
+            }
+            _ => None,
+        };
         if Target::read(app, b).as_ref() != Some(target) {
             return;
         }
@@ -247,7 +255,7 @@ impl Workspace {
                 live.update(app, true);
             }
             let before = self.revision;
-            self.add_field(slot, &target, &card, false);
+            self.add_field_with_unit(slot, &target, &card, false, unit);
             if before != self.revision {
                 self.pending_add = None;
                 self.slot = Some(slot);
@@ -269,6 +277,11 @@ impl Workspace {
             max_age_ms: None,
         });
         let key = doc.append(self.section, id, &card);
+        if let Some(unit) = unit {
+            if let Some(w) = doc.widget(key) {
+                w.series[0].unit = unit.to_owned();
+            }
+        }
         let Some(section) = doc.sections.iter_mut().find(|s| s.id == self.section) else {
             return;
         };

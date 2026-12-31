@@ -15,6 +15,7 @@ pub enum Channel {
     Generic,
     Rpc(Option<u8>),
     Gh(u8),
+    Gatt { service: u16, characteristic: u16 },
 }
 impl From<Group> for Channel {
     fn from(g: Group) -> Self {
@@ -22,6 +23,13 @@ impl From<Group> for Channel {
             Group::Generic => Self::Generic,
             Group::Rpc(id) => Self::Rpc(id),
             Group::Gh { function, .. } => Self::Gh(function),
+            Group::Gatt {
+                service,
+                characteristic,
+            } => Self::Gatt {
+                service,
+                characteristic,
+            },
         }
     }
 }
@@ -73,6 +81,10 @@ impl Line {
             Channel::Gh(f) => format!("F{f} · {key}"),
             Channel::Rpc(Some(id)) => format!("RPC {id} · {key}"),
             Channel::Rpc(None) => format!("RPC · {key}"),
+            Channel::Gatt {
+                service,
+                characteristic,
+            } => super::fields::gatt_field_label(service, characteristic, &self.field),
         }
     }
     pub fn kinds(&self) -> Vec<Kind> {
@@ -1425,4 +1437,44 @@ mod tests {
         d.name = "token=abc".into();
         assert!(!d.valid());
     }
+}
+
+#[test]
+fn gatt_layout_serde_and_sync_group_identity() {
+    use super::fields::{Card, Source};
+    let hr = Group::Gatt {
+        service: 0x180d,
+        characteristic: 0x2a37,
+    };
+    let battery = Group::Gatt {
+        service: 0x180f,
+        characteristic: 0x2a19,
+    };
+    let card = |group, name: &str| Card {
+        group,
+        source: Source::Signal(name.into()),
+        kind: Kind::Latest,
+        span: 8,
+    };
+    let h = card(hr, "gatt.180d.2a37.heart_rate_bpm");
+    let rr = card(hr, "gatt.180d.2a37.rr_interval_ms[0]");
+    let b = card(battery, "gatt.180f.2a19.battery_level_percent");
+    let lines = [Line::new(1, &h), Line::new(1, &rr), Line::new(1, &b)];
+    let bytes = serde_json::to_vec(&lines).unwrap();
+    let restored: Vec<Line> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(restored, lines);
+    assert!(lines[0].matches(&h));
+    assert!(!lines[0].matches(&b));
+    assert!(Widget::supports_series(Kind::NumberRows, &lines[..2]));
+    assert!(!Widget::supports_series(
+        Kind::NumberRows,
+        &[lines[0].clone(), lines[2].clone()]
+    ));
+    assert!(Widget::supports_series(Kind::Trend, &lines));
+    assert!(lines[0].label().contains("Heart Rate Measurement"));
+    assert!(lines[2].label().contains("Battery Level"));
+    assert_eq!(
+        serde_json::from_str::<Channel>(r#""generic""#).unwrap(),
+        Channel::Generic
+    );
 }

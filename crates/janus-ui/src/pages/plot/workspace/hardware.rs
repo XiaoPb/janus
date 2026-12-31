@@ -197,6 +197,27 @@ fn wave_document(data: Dataset, order: Vec<String>) -> Document {
     }
     doc
 }
+// Generic waveform projection keeps each characteristic's full namespaced
+// fields separate; only accept records of a supported exact GATT pair.
+fn standard_gatt_route(route: &str) -> bool {
+    use janus_services::ble_gatt::{characteristic_info, uuid16};
+    let Some(path) = route
+        .strip_prefix("ble/gatt/")
+        .and_then(|s| s.strip_suffix("/rx"))
+    else {
+        return false;
+    };
+    let Some((s, c)) = path.split_once('/') else {
+        return false;
+    };
+    if s.len() != 4 || c.len() != 4 || !s.bytes().chain(c.bytes()).all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let (Ok(s), Ok(c)) = (u16::from_str_radix(s, 16), u16::from_str_radix(c, 16)) else {
+        return false;
+    };
+    characteristic_info(uuid16(s), uuid16(c)).is_some()
+}
 impl Feed {
     fn cached(&self) -> usize {
         if janus_services::is_waveform(self.binding.protocol.id) {
@@ -221,6 +242,12 @@ impl Feed {
         }
     }
     fn accepts_route(&self, route: &str) -> bool {
+        if self.binding.transport == janus_services::TransportType::BleNative
+            && self.binding.protocol.id == "ble-gatt"
+            && self.route == "ble/gatt/rx"
+        {
+            return standard_gatt_route(route);
+        }
         if self.binding.transport != janus_services::TransportType::Udp {
             return route == self.route;
         }
@@ -1028,6 +1055,65 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> Option<AnyElem
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ble_gatt_snapshot_keeps_characteristic_fields_independent() {
+        let binding = StreamBinding {
+            transport: janus_services::TransportType::BleNative,
+            device_id: 42,
+            generation: 1,
+            protocol: ProtocolDescriptor {
+                id: "ble-gatt",
+                version: 1,
+                name: "BLE GATT",
+                max_frame_bytes: 512,
+            },
+        };
+        let mut feed = Feed {
+            binding,
+            route: "ble/gatt/rx".into(),
+            cursor: 0,
+            series: ChannelSeries::new(8),
+            wave: Default::default(),
+            stale: false,
+        };
+        let row = |seq, field: &str, route: &str, value| janus_services::ProtocolRecord {
+            rpc: None,
+            gh: None,
+            metadata: vec![],
+            text: vec![],
+            seq,
+            time_ms: seq,
+            route: route.into(),
+            fields: vec![(field.into(), value)],
+        };
+        let hr = "gatt.180d.2a37.heart_rate_bpm";
+        let battery = "gatt.180f.2a19.battery_level_percent";
+        feed.consume_wave(ProtocolSnapshot {
+            binding,
+            cursor: 4,
+            dropped: 0,
+            records: vec![
+                row(1, hr, "ble/gatt/180d/2a37/rx", 72.),
+                row(2, battery, "ble/gatt/180f/2a19/rx", 0.),
+                row(3, hr, "ble/gatt/180f/2a37/rx", 100.),
+                row(4, hr, "ble/gatt/180d/2a37/tx", 102.),
+            ],
+            fields: vec![hr.into(), battery.into()],
+            errors: 0,
+            replies: 0,
+            unknown: 0,
+            unmatched: 0,
+        });
+        assert_eq!(feed.wave.rows.len(), 2);
+        assert_eq!(feed.wave.names, [hr, battery]);
+        let data = wave_data(&feed.wave);
+        assert_eq!(data.values[0], vec![Some(72.), None]);
+        assert_eq!(data.values[1], vec![None, Some(0.)]);
+        assert!(!standard_gatt_route("ble/gatt/+180/2a37/rx"));
+        assert!(!standard_gatt_route("ble/gatt/180d/2a37/a/rx"));
+        assert!(!standard_gatt_route("ble/gatt/rx"));
+    }
+
     #[test]
     fn udp_snapshot_routes_preserve_separate_peer_fields() {
         let binding = StreamBinding {
