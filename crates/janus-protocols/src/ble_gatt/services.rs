@@ -222,7 +222,7 @@ pub(super) fn decode(r: &mut GattRecord, value: &[u8]) -> Result<(), GattError> 
             }
         }
         // Kept in lockstep with CHARACTERISTICS; never interpret unknown values.
-        _ => return Err(GattError::InvalidValue),
+        _ => super::ext::decode(r, &mut c)?,
     }
     c.finish()
 }

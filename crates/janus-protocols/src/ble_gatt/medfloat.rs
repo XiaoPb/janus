@@ -9,6 +9,8 @@ pub enum MedFloatSpecial {
     NotAtResolution,
     Reserved,
     Unknown,
+    MeasurementUnsuccessful,
+    Overrun,
 }
 
 pub(super) fn sfloat(raw: u16) -> GattValue {

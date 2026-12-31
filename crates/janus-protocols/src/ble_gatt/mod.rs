@@ -2,6 +2,9 @@
 //! No stream framing, connection control, scanning, reads or writes occur here.
 //! See Bluetooth SIG Assigned Numbers, GSS and individual service specifications.
 //! Unassigned/vendor UUIDs are never matched by their low bits.
+mod ext;
+#[cfg(test)]
+mod ext_tests;
 mod medfloat;
 mod services;
 #[cfg(test)]
@@ -92,6 +95,17 @@ characteristics! {
     (0x181a,0x2a6d,"Environmental Sensing","Pressure"),
     (0x181a,0x2a6e,"Environmental Sensing","Temperature"),
     (0x181a,0x2a6f,"Environmental Sensing","Humidity"),
+    (0x181d,0x2a9d,"Weight Scale","Weight Measurement"),
+    (0x181d,0x2a9e,"Weight Scale","Weight Scale Feature"),
+    (0x1814,0x2a53,"Running Speed and Cadence","RSC Measurement"),
+    (0x1814,0x2a54,"Running Speed and Cadence","RSC Feature"),
+    (0x1816,0x2a5b,"Cycling Speed and Cadence","CSC Measurement"),
+    (0x1816,0x2a5c,"Cycling Speed and Cadence","CSC Feature"),
+    (0x1805,0x2a2b,"Current Time","Current Time"),
+    (0x1808,0x2a18,"Glucose","Glucose Measurement"),
+    (0x1808,0x2a34,"Glucose","Glucose Measurement Context"),
+    (0x1808,0x2a51,"Glucose","Glucose Feature"),
+    (0x1822,0x2a60,"Pulse Oximeter","PLX Features"),
 }
 
 pub const fn uuid16(short: u16) -> u128 {
