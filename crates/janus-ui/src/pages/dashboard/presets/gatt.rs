@@ -875,6 +875,15 @@ mod tests {
         }
         let status = app.protocol_csv_status(binding).unwrap();
         assert!(status.error.is_none());
+        #[cfg(windows)]
+        assert!(
+            status.files[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&format!("MAC-{}", expected.to_ascii_uppercase())),
+            "recording name must contain the exact selected fixture MAC"
+        );
         let csv = std::fs::read_to_string(&status.files[0]).unwrap();
         assert!(csv.contains(model));
         println!(

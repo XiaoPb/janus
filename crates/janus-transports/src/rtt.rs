@@ -106,6 +106,17 @@ pub struct ProbeId {
     kind: String,
 }
 impl ProbeId {
+    /// Local, explicitly requested recording filename identity; never use
+    /// this in diagnostics, discovery output, or remote access grants.
+    pub fn recording_serial(&self) -> Option<&str> {
+        self.serial.as_deref().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    }
+
     /// Exact, nonempty serial match for a locally selected probe. Does not
     /// enumerate hardware, expose the identifier, or confer access.
     pub fn matches_serial(&self, serial: &str) -> bool {

@@ -188,7 +188,7 @@ impl Sink {
         selected: &[u8],
         display_name: &str,
     ) -> io::Result<(Self, Monitor)> {
-        Self::start_with_session(root, binding, None, profile, selected, display_name)
+        Self::start_with_session(root, binding, None, profile, selected, display_name, None)
     }
     pub fn start_with_session(
         root: &Path,
@@ -197,6 +197,7 @@ impl Sink {
         profile: Arc<Profile>,
         selected: &[u8],
         display_name: &str,
+        source_id: Option<&str>,
     ) -> io::Result<(Self, Monitor)> {
         naming::validate_root(root)?;
         if selected.is_empty()
@@ -227,6 +228,7 @@ impl Sink {
             Some(profile),
             selected,
             display_name,
+            source_id,
             headers,
             false,
         )
@@ -237,6 +239,7 @@ impl Sink {
         binding: StreamBinding,
         key: Option<SessionKey>,
         display_name: &str,
+        source_id: Option<&str>,
         partial: bool,
     ) -> io::Result<(Self, Monitor)> {
         naming::validate_root(root)?;
@@ -258,6 +261,7 @@ impl Sink {
             None,
             &[],
             display_name,
+            source_id,
             headers,
             partial,
         )
@@ -270,6 +274,7 @@ impl Sink {
         profile: Option<Arc<Profile>>,
         selected: &[u8],
         display_name: &str,
+        source_id: Option<&str>,
         headers: BTreeMap<u8, (String, String, usize)>,
         partial: bool,
     ) -> io::Result<(Self, Monitor)> {
@@ -286,7 +291,7 @@ impl Sink {
         let (tx, rx) = flume::bounded(MAX_ROWS);
         let worker = Worker {
             key,
-            device: naming::device_key(display_name, binding.device_id),
+            device: naming::device_key_with_source(display_name, binding.device_id, source_id),
             root: root.into(),
             headers,
             binding,

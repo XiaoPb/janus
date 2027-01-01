@@ -763,6 +763,7 @@ mod tests {
             profile.into(),
             ids,
             "",
+            None,
         )
         .unwrap();
         assert!(run.csv_opened(&open, true));

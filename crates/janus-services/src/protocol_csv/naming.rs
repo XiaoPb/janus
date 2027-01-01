@@ -198,9 +198,9 @@ pub fn reserve(
 }
 
 // Only sanitized, bounded device names cross onto the writer thread.
-pub(super) struct DeviceKey(String);
+pub(super) struct DeviceKey(String, Option<String>);
 pub(super) fn device_key(display: &str, id: u64) -> DeviceKey {
-    let fallback = || DeviceKey(format!("Device{id:02}"));
+    let fallback = || DeviceKey(format!("Device{id:02}"), None);
     if display.len() > 512 {
         return fallback();
     }
@@ -238,8 +238,115 @@ pub(super) fn device_key(display: &str, id: u64) -> DeviceKey {
     if out.is_empty() {
         fallback()
     } else {
-        DeviceKey(out.into())
+        DeviceKey(out.into(), None)
     }
+}
+
+/// Recording-only identifiers from trusted live transport metadata. Never
+/// derive these from a user-editable display label or a connection URI path.
+pub(crate) fn compact_recording_id(value: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if value.is_empty() || value.len() > 65535 || value.chars().any(char::is_control) {
+        return None;
+    }
+    let safe: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut safe = safe.trim_matches(['.', '-', '_']).to_owned();
+    if safe.is_empty() {
+        return None;
+    }
+    // A readable prefix plus a stable digest prevents collisions introduced
+    // by escaping or truncation. A short literal identifier needs no suffix.
+    if safe != value || safe.len() > 36 {
+        let digest = Sha256::digest(value.as_bytes());
+        let hash = digest[..5]
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>();
+        safe.truncate(safe.len().min(25));
+        safe.push('-');
+        safe.push_str(&hash);
+    }
+    Some(safe)
+}
+
+pub(crate) fn endpoint_recording_id(endpoint: &str) -> Option<String> {
+    // MQTT WebSocket paths/queries can hold credentials. Retain authority only.
+    let authority = if let Some(rest) = endpoint
+        .strip_prefix("ws://")
+        .or_else(|| endpoint.strip_prefix("wss://"))
+    {
+        rest.split(['/', '?', '#']).next()?
+    } else {
+        endpoint
+    };
+    if authority.contains(['@', '/', '\\', '?', '#']) {
+        return None;
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let host = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        ip.to_string().replace(':', "_")
+    } else if host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        host.to_ascii_lowercase()
+    } else {
+        return None;
+    };
+    compact_recording_id(&format!("{host}-p{port}"))
+}
+
+pub(crate) fn ble_recording_id(peer: &str) -> Option<String> {
+    // A MAC has exactly six octets, or a platform may provide a UUID instead.
+    let compact: String = peer.chars().filter(|c| !matches!(c, ':' | '-')).collect();
+    if !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if compact.len() == 12 {
+        return Some(format!("MAC-{}", compact.to_ascii_uppercase()));
+    }
+    if compact.len() == 32 {
+        return compact_recording_id(&format!("BLE-{}", compact.to_ascii_lowercase()));
+    }
+    None
+}
+
+pub(super) fn device_key_with_source(display: &str, id: u64, source: Option<&str>) -> DeviceKey {
+    let mut key = device_key(display, id);
+    if let Some(source) = source {
+        let source = compact_recording_id(source).unwrap_or_else(|| format!("D{id}"));
+        // Keep the original total device-component budget, including the separator.
+        let max_name = 48usize.saturating_sub(source.len() + 1).max(1);
+        key.0 = key
+            .0
+            .chars()
+            .take(max_name)
+            .collect::<String>()
+            .trim_end_matches([' ', '.', '-', '_'])
+            .to_owned();
+        if key.0.is_empty() {
+            key.0 = "Device".into();
+        }
+        key.1 = Some(source);
+    }
+    key
 }
 
 pub(super) fn reserve_named(
@@ -282,7 +389,11 @@ pub(super) fn reserve_named(
         }
     };
     let directory = root.join(&key);
-    let prefix = format!("{key}-{}-{protocol}-{stamp}", device.0);
+    let source_suffix = device
+        .1
+        .as_ref()
+        .map_or_else(String::new, |part| format!("-{part}"));
+    let prefix = format!("{key}-{}-{protocol}{source_suffix}-{stamp}", device.0);
     let filename = |segment: u32| {
         if segment == 1 {
             format!("{prefix}.csv")
@@ -411,6 +522,133 @@ mod tests {
     }
 
     #[test]
+    fn recording_source_identifiers_are_bounded_and_do_not_include_uri_credentials() {
+        assert_eq!(
+            ble_recording_id("02:11:22:33:44:55").as_deref(),
+            Some("MAC-021122334455")
+        );
+        assert_eq!(
+            ble_recording_id("02-11-22-33-44-55"),
+            ble_recording_id("021122334455")
+        );
+        assert!(ble_recording_id("device@secret").is_none());
+        assert_eq!(
+            ble_recording_id("bd1270c4-3e07-4f1e-907a-75406d4124c4").as_deref(),
+            Some("BLE-bd1270c43e074f1e907a75406d4124c4")
+        );
+        assert_eq!(
+            endpoint_recording_id("Example.COM:1883").as_deref(),
+            Some("example.com-p1883")
+        );
+        assert_eq!(
+            endpoint_recording_id("wss://example.com:443/mqtt?token=secret").as_deref(),
+            Some("example.com-p443")
+        );
+        assert!(endpoint_recording_id("wss://user:password@example.com:443/mqtt").is_none());
+        let v6 = endpoint_recording_id("[::1]:8000").unwrap();
+        assert!(v6.contains("p8000") && !v6.contains(':'));
+        assert_ne!(v6, endpoint_recording_id("[::2]:8000").unwrap());
+        let x = compact_recording_id("a/b").unwrap();
+        assert_ne!(x, compact_recording_id("a_b").unwrap());
+        let long = compact_recording_id(&"abcdefghij".repeat(10)).unwrap();
+        assert!(long.len() <= 36 && long.starts_with("abcdefghij"));
+        let key = device_key_with_source(&"A".repeat(60), 9, Some(&long));
+        assert!(key.0.len() + key.1.as_ref().unwrap().len() + 1 <= 48);
+        assert_eq!(
+            device_key_with_source("Bench", 9, Some("")).1.as_deref(),
+            Some("D9")
+        );
+    }
+
+    #[test]
+    fn simultaneous_same_name_distinct_sources_do_not_need_collision_suffix() {
+        let dir = Temp::new();
+        let a = device_key_with_source("Sensor", 1, Some("MAC-112233445566"));
+        let b = device_key_with_source("Sensor", 2, Some("MAC-112233445577"));
+        let first = reserve_named(&dir.0, 0, &a, "gh-uprotocol", "HR", 1).unwrap();
+        let second = reserve_named(&dir.0, 0, &b, "gh-uprotocol", "HR", 1).unwrap();
+        assert_ne!(first.final_path, second.final_path);
+        assert_eq!((first.segment, second.segment), (1, 1));
+        assert!(
+            first
+                .final_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("MAC-112233445566")
+        );
+        let same = reserve_named(&dir.0, 0, &a, "gh-uprotocol", "HR", 1).unwrap();
+        assert_eq!(same.segment, 2); // identical source/time still preserves earlier data
+    }
+
+    #[test]
+    fn same_display_name_keeps_real_tcp_recordings_and_data_separate() {
+        use crate::AppService;
+        use std::{
+            net::TcpListener,
+            time::{Duration, Instant},
+        };
+        let root = Temp::new();
+        let mut app = AppService::new();
+        let mut open = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let id = app.connect_tcp(addr).unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            let binding = app
+                .bind_protocol(app.stream_binding(id).unwrap(), "plain-text", 1, None)
+                .unwrap();
+            app.start_simple_protocol_csv(binding, &root.0, "SameSensor")
+                .unwrap();
+            (addr, binding, peer)
+        };
+        let (addr_a, a, mut peer_a) = open();
+        let (addr_b, b, mut peer_b) = open();
+        peer_a.write_all(b"alpha\n").unwrap();
+        peer_b.write_all(b"beta\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while [a, b]
+            .iter()
+            .any(|binding| app.protocol_csv_status(*binding).unwrap().queued < 1)
+        {
+            app.pump();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.stop_protocol_csv(a).unwrap();
+        app.stop_protocol_csv(b).unwrap();
+        while [a, b]
+            .iter()
+            .any(|binding| !app.protocol_csv_status(*binding).unwrap().finished)
+        {
+            app.pump();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for (addr, binding, marker, other) in
+            [(addr_a, a, "alpha", "beta"), (addr_b, b, "beta", "alpha")]
+        {
+            let status = app.protocol_csv_status(binding).unwrap();
+            assert!(status.error.is_none());
+            assert_eq!(status.files.len(), 1);
+            let file = &status.files[0];
+            let name = file.file_name().unwrap().to_string_lossy();
+            assert!(
+                name.contains(&format!(
+                    "SameSensor-Plain-text-TCP-127.0.0.1-p{}",
+                    addr.port()
+                )),
+                "{name}"
+            );
+            assert!(!name.contains("-s0002"));
+            let txt = fs::read_to_string(file).unwrap();
+            assert!(txt.contains(marker) && !txt.contains(other));
+        }
+        app.disconnect(a.device_id).unwrap();
+        app.disconnect(b.device_id).unwrap();
+    }
+
+    #[test]
     fn native_frame_csv_uses_the_wave_boundary_and_excludes_a_started_frame() {
         use crate::{AppService, ProtocolConfig, line_rules::LineRule};
         use std::{
@@ -510,6 +748,13 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .starts_with("NativeFrame-Bench-NativeFrame-")
+        );
+        let endpoint = format!("TCP-127.0.0.1-p{}", listener.local_addr().unwrap().port());
+        assert!(
+            file.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&endpoint)
         );
         assert!(!file.with_extension("csv.partial").exists());
         let text = fs::read_to_string(file).unwrap();

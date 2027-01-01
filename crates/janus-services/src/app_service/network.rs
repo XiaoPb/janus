@@ -85,6 +85,7 @@ pub struct PreparedNetwork {
     pub peer_endpoint: Option<SocketAddr>,
     udp_local: Option<SocketAddr>,
     pub rtt_channels: Option<janus_transports::rtt::Catalog>,
+    rtt_recording_id: Option<String>,
     identity: Option<crate::automation_plans::DeviceIdentity>,
     mqtt_ready: Option<MqttReady>,
     mqtt_version: MqttVersion,
@@ -227,6 +228,7 @@ impl NetworkTarget {
         let mut udp_local = None;
         let rfc = matches!(&self, Self::Rfc2217 { .. });
         let mut rtt_catalog = None;
+        let mut rtt_recording_id = None;
         let (session, kind, endpoint) = match self {
             Self::MqttTcp {
                 host,
@@ -385,6 +387,10 @@ impl NetworkTarget {
                 (session, TransportType::Tcp, probe.endpoint())
             }
             Self::RttUsb(config) => {
+                rtt_recording_id = config.probe.recording_serial().map(|serial| {
+                    let up = config.up.map_or_else(|| "auto".into(), |v| v.to_string());
+                    format!("RTT-{serial}-up{up}")
+                });
                 let endpoint = config.chip.trim().to_owned();
                 let (session, catalog) = match reconnect_cancel {
                     Some(cancelled) => {
@@ -466,6 +472,7 @@ impl NetworkTarget {
             peer_endpoint,
             udp_local,
             rtt_channels: rtt_catalog.and_then(|catalog| catalog.get().cloned()),
+            rtt_recording_id,
             identity,
             mqtt_ready,
             mqtt_version,
@@ -493,6 +500,31 @@ impl AppService {
         let typed = ready.handle.is_typed_sealed();
         self.devices.register_opened(key, ready.handle);
         let mut stream = PlainStream::new(stream_kind, ready.started);
+        use crate::protocol_csv::naming::{compact_recording_id, endpoint_recording_id};
+        stream.csv_connection_id = match ready.kind {
+            TransportType::Rtt => ready
+                .rtt_recording_id
+                .as_deref()
+                .and_then(compact_recording_id)
+                .or_else(|| {
+                    ready
+                        .peer_endpoint
+                        .and_then(|peer| endpoint_recording_id(&peer.to_string()))
+                        .and_then(|v| compact_recording_id(&format!("RTT-{v}-up0")))
+                }),
+            TransportType::Udp => ready
+                .peer_endpoint
+                .or(ready.udp_local)
+                .and_then(|peer| endpoint_recording_id(&peer.to_string())),
+            TransportType::Tcp | TransportType::Mqtt => endpoint_recording_id(&ready.endpoint)
+                .or_else(|| {
+                    ready
+                        .peer_endpoint
+                        .and_then(|peer| endpoint_recording_id(&peer.to_string()))
+                }),
+            _ => None,
+        };
+
         if typed {
             stream.protocol = &binding::RAW;
         }
@@ -594,6 +626,7 @@ impl LuaAcceptedSocket {
                 peer_endpoint: Some(self.endpoint),
                 udp_local: None,
                 rtt_channels: None,
+                rtt_recording_id: None,
                 identity: None,
                 mqtt_ready: None,
                 mqtt_version: MqttVersion::V311,
@@ -822,6 +855,7 @@ impl AppService {
                 peer_endpoint: Some(endpoint),
                 udp_local: None,
                 rtt_channels: None,
+                rtt_recording_id: None,
                 // Ephemeral remote ports cannot identify a durable automation target.
                 identity: None,
                 mqtt_ready: None,

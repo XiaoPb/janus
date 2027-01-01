@@ -7,6 +7,41 @@ use janus_protocols::profile::{self, Profile};
 use std::path::Path;
 
 impl AppService {
+    fn csv_source_id(&self, binding: StreamBinding) -> String {
+        use crate::automation_plans::DeviceIdentity;
+        use crate::protocol_csv::naming::{
+            ble_recording_id, compact_recording_id, endpoint_recording_id,
+        };
+        let runtime = match self.connections.get(&binding.device_id) {
+            Some(Connection::Hardware { stream, .. }) => stream.csv_connection_id.clone(),
+            _ => None,
+        };
+        let identity = self
+            .session_key(binding.device_id)
+            .and_then(|key| self.live_device_identity(key));
+        let value = runtime.or_else(|| match identity {
+            Some(DeviceIdentity::Uart { port }) => compact_recording_id(port),
+            Some(DeviceIdentity::Ble { peer }) => ble_recording_id(peer),
+            Some(DeviceIdentity::Tcp { endpoint } | DeviceIdentity::Mqtt { endpoint, .. }) => {
+                endpoint_recording_id(endpoint)
+            }
+            None => None,
+        });
+        let value = match (binding.transport, value) {
+            (crate::TransportType::Tcp, Some(v)) => compact_recording_id(&format!("TCP-{v}")),
+            (crate::TransportType::Udp, Some(v)) => compact_recording_id(&format!("UDP-{v}")),
+            (crate::TransportType::Mqtt, Some(v)) => compact_recording_id(&format!("MQTT-{v}")),
+            (_, v) => v,
+        }
+        .unwrap_or_else(|| format!("D{}", binding.device_id));
+        if binding.transport == crate::TransportType::Mqtt {
+            if let Ok(topic) = self.protocol_route(binding) {
+                return compact_recording_id(&format!("{value}-topic-{topic}")).unwrap_or(value);
+            }
+        }
+        value
+    }
+
     pub fn bind_profile(
         &mut self,
         expected: StreamBinding,
@@ -92,6 +127,7 @@ impl AppService {
         {
             return Err(Error::Disconnected(binding.device_id));
         }
+        let source_id = self.csv_source_id(binding);
         let (sink, monitor) = Sink::start_with_session(
             root,
             binding,
@@ -99,6 +135,7 @@ impl AppService {
             profile,
             functions,
             display_name,
+            Some(&source_id),
         )
         .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
         self.checked_stream(binding)?.history.csv = Some(sink);
@@ -138,11 +175,13 @@ impl AppService {
             },
             _ => stream.partial && !stream.skip_tail,
         };
+        let source_id = self.csv_source_id(binding);
         let (sink, monitor) = Sink::start_simple(
             root,
             binding,
             self.session_key(binding.device_id),
             display_name,
+            Some(&source_id),
             partial,
         )
         .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;

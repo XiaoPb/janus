@@ -151,6 +151,8 @@ struct PlainStream {
     // One explicitly configured concrete MQTT topic view; never a byte stream.
     mqtt_feed: Option<Box<protocol::mqtt_feed::MqttFeed>>,
     source: &'static str,
+    // Local recording name only; not a durable device or authorization identity.
+    csv_connection_id: Option<String>,
     diagnostic_domain: janus_core::diagnostic::Domain,
     diagnostic_receipts: std::collections::VecDeque<janus_core::diagnostic::Incident>,
     terminal_diagnostic: Option<janus_core::diagnostic::DiagnosticId>,
@@ -182,6 +184,7 @@ impl PlainStream {
             modbus_read: None,
             mqtt_feed: None,
             source,
+            csv_connection_id: None,
             diagnostic_domain: match source {
                 "serial" => janus_core::diagnostic::Domain::Uart,
                 "tcp" => janus_core::diagnostic::Domain::Tcp,
