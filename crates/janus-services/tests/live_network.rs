@@ -694,3 +694,150 @@ asyncio.run(main())
     assert_eq!(line.trim(), "both closed");
     assert!(fixture.0.wait().unwrap().success());
 }
+
+// Real local MQTT transport: only an explicit, confirmed exact topic can
+// produce a dashboard source; no subscriber is created by binding.
+#[test]
+fn mqtt_dashboard_exact_topic_publish_receipts_and_stale_binding() {
+    use janus_services::{
+        ProtocolConfig,
+        mqtt::{Mqtt311Options, MqttQos},
+    };
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let broker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let read = |socket: &mut std::net::TcpStream| {
+            let mut fixed = [0; 2];
+            socket.read_exact(&mut fixed).unwrap();
+            let mut body = vec![0; fixed[1] as usize];
+            socket.read_exact(&mut body).unwrap();
+            (fixed[0], body)
+        };
+        assert_eq!(read(&mut socket).0, 0x10);
+        socket.write_all(&[0x20, 2, 0, 0]).unwrap();
+        let (header, body) = read(&mut socket);
+        assert_eq!(header, 0x82);
+        assert_eq!(&body[2..], b"\0\x01a\0");
+        socket.write_all(&[0x90, 3, body[0], body[1], 0]).unwrap();
+        let (header, body) = read(&mut socket);
+        assert_eq!(header, 0x32, "QoS1 and retain=false");
+        assert_eq!(&body[..3], b"\0\x01q");
+        assert_eq!(&body[5..], b"hello");
+        // Include unrelated exact topic to ensure no cross-topic contamination.
+        socket
+            .write_all(b"\x30\x06\0\x01bx=9\x30\x06\0\x01ax=3")
+            .unwrap();
+        socket.write_all(&[0x40, 2, body[3], body[4]]).unwrap();
+        let (header, body) = read(&mut socket);
+        assert_eq!(header, 0x30, "QoS0 and retain=false");
+        assert_eq!(&body, b"\0\x01qgo");
+        socket.write_all(b"\x30\x06\0\x01ax=4").unwrap();
+        assert_eq!(read(&mut socket).0, 0xe0, "no implicit subscribe/publish");
+    });
+    let mut app = AppService::new();
+    let key = app
+        .attach_network(
+            NetworkTarget::MqttTcpConfigured {
+                host: "127.0.0.1".into(),
+                port,
+                options: Mqtt311Options::new("dash-fixture").unwrap(),
+            }
+            .open()
+            .unwrap(),
+        )
+        .unwrap();
+    let config = || ProtocolConfig {
+        id: "wave-text".into(),
+        version: 1,
+        line: None,
+    };
+    assert!(app.bind_mqtt_dashboard(key, "a", config()).is_err());
+    assert!(app.bind_mqtt_dashboard(key, "#", config()).is_err());
+    let sub = app.execute(key, Control::Subscribe("a".into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !app.mqtt_dashboard_topics(key).contains(&"a".to_string()) {
+        assert!(Instant::now() < deadline, "subscription {sub} not granted");
+        app.pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let binding = app.bind_mqtt_dashboard(key, "a", config()).unwrap();
+    assert_eq!(app.protocol_route(binding).unwrap(), "a");
+    assert!(app.protocol_bindings().contains(&binding));
+    assert!(
+        app.acquisition_mqtt_publish(key, binding, "q/#", vec![1], MqttQos::AtMostOnce)
+            .is_err()
+    );
+    let receipt = app
+        .acquisition_mqtt_publish(key, binding, "q", b"hello".to_vec(), MqttQos::AtLeastOnce)
+        .unwrap();
+    assert_eq!(app.mqtt_acquisition_status(key, receipt), None);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while app.mqtt_acquisition_status(key, receipt).is_none() {
+        assert!(Instant::now() < deadline, "publish not confirmed");
+        app.pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.mqtt_acquisition_status(key, receipt), Some(Ok(())));
+    let snapshot = app.protocol_snapshot(binding, 0).unwrap();
+    assert_eq!(snapshot.records.len(), 1);
+    assert_eq!(snapshot.records[0].route, "a");
+    use janus_services::acquisition::{Action, Definition, Scheduler, Source, State};
+    let mut scheduler = Scheduler::default();
+    let start = Instant::now();
+    assert!(scheduler.start(
+        Definition {
+            id: 1,
+            slot: 1,
+            interval_ms: 100,
+            action: Action::MqttPublish {
+                topic: "q".into(),
+                qos: 0,
+                hex: false,
+                payload: "go".into(),
+            },
+        },
+        Source {
+            session: key,
+            binding
+        },
+        start
+    ));
+    scheduler.tick(&mut app, start, |_, _| true);
+    assert_eq!(scheduler.state(1), Some(State::Pending));
+    // Stop while pending: the admitted publish may finish, never admit another.
+    scheduler.stop(1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.protocol_snapshot(binding, 0).unwrap().records.len() < 2 {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        scheduler.tick(&mut app, Instant::now(), |_, _| true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    scheduler.tick(&mut app, start + Duration::from_secs(2), |_, _| true);
+    assert_eq!(scheduler.state(1), Some(State::Stopped));
+    let binding2 = app.bind_mqtt_dashboard(key, "a", config()).unwrap();
+    assert_ne!(binding2.generation, binding.generation);
+    assert!(app.protocol_snapshot(binding, 0).is_err());
+    assert!(
+        app.acquisition_mqtt_publish(key, binding, "q", vec![1], MqttQos::AtMostOnce)
+            .is_err()
+    );
+    assert!(
+        app.protocol_snapshot(binding2, 0)
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    app.clear_mqtt_dashboard(binding2).unwrap();
+    assert!(!app.protocol_bindings().contains(&binding2));
+    app.disconnect(key.session_id).unwrap();
+    broker.join().unwrap();
+}

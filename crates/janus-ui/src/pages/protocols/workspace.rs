@@ -246,8 +246,10 @@ pub(super) struct Desk {
     active: Option<u64>,
     pub(super) tabs: Vec<Tab>,
     csv_polled_at: Option<std::time::Instant>,
-    csv_observed:
-        std::collections::HashMap<u64, (StreamBinding, janus_core::diagnostic::DiagnosticId)>,
+    csv_observed: std::collections::HashMap<
+        (u64, &'static str),
+        (StreamBinding, janus_core::diagnostic::DiagnosticId),
+    >,
 }
 impl Desk {
     fn matches_origin(&self, tab: u64, lease: &Lease) -> bool {
@@ -376,8 +378,16 @@ impl JanusApp {
             let Some(id) = status.error.as_deref().and_then(csv_incident) else {
                 continue;
             };
-            seen.insert(binding.device_id, (binding, id));
-            if desk.csv_observed.get(&binding.device_id) == Some(&(binding, id)) {
+            let key = (
+                binding.device_id,
+                match binding.protocol.id {
+                    "ble-gatt" => "ble-gatt",
+                    "modbus-read" => "modbus-read",
+                    _ => "primary",
+                },
+            );
+            seen.insert(key, (binding, id));
+            if desk.csv_observed.get(&key) == Some(&(binding, id)) {
                 continue;
             }
             let mut notice = crate::operation_notice::Notice::new(
@@ -543,7 +553,8 @@ pub(super) fn open_after_binding(
         .cloned();
     // GATT is attached with its descriptor already. Opening its existing
     // decode workspace must never start recording without an explicit action.
-    let auto_record = binding.protocol.id != "ble-gatt"
+    let auto_record = binding.transport != janus_services::TransportType::Mqtt
+        && !matches!(binding.protocol.id, "ble-gatt" | "modbus-read")
         && (binding.protocol.id != "gh-uprotocol" || app.load_gh3220_auto_csv());
     let mut capture = Capture::after_binding(
         &mut app.service,
@@ -589,7 +600,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
         let line = row()
             .flex_wrap()
             .child(
-                regular_button(Button::new(format!("open-bound-{id}")))
+                regular_button(Button::new(format!("open-bound-{id}-{}", b.protocol.id)))
                     .neutral_outline()
                     .label(name)
                     .on_click(crate::JanusApp::window_listener(
@@ -632,7 +643,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
             .child(hint(protocol, t))
             .child(div().flex_1())
             .child(
-                regular_button(Button::new(format!("locate-bound-{id}")))
+                regular_button(Button::new(format!("locate-bound-{id}-{}", b.protocol.id)))
                     .label(w("定位", "Locate"))
                     .on_click(crate::JanusApp::window_listener(
                         cx,
@@ -647,7 +658,9 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                         },
                     )),
             );
-        if b.protocol.id == "ble-gatt" {
+        if matches!(b.protocol.id, "ble-gatt" | "modbus-read")
+            || b.transport == janus_services::TransportType::Mqtt
+        {
             card = card.child(line);
             continue;
         }

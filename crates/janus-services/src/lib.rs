@@ -10,6 +10,7 @@ pub use app_service::{
     RttResetStatus,
 };
 pub use janus_protocols::ble_gatt;
+pub mod acquisition;
 pub mod automation;
 pub mod lua_protocol;
 pub use janus_tools::automation as automation_plans;

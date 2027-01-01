@@ -13,6 +13,8 @@ pub(crate) enum Notice {
     GattRx(crate::ble::Path, Vec<u8>),
     #[cfg(feature = "ble-native")]
     Written(RequestId, SendRequest, Result),
+    #[cfg(feature = "ble-native")]
+    ReadCompleted(RequestId, Result),
     End(Result),
 }
 
@@ -40,6 +42,8 @@ impl Notice {
             Self::GattRx(path, bytes) => out.rx(path.into(), bytes, false),
             #[cfg(feature = "ble-native")]
             Self::Written(id, request, result) => out.sent(id, request, result),
+            #[cfg(feature = "ble-native")]
+            Self::ReadCompleted(id, result) => out.completed(id, result),
             Self::End(result) => return Some(result),
         }
         None
@@ -71,6 +75,8 @@ pub(crate) fn run<T: Transport + Send>(
             out.sent(id, request, result.clone());
             result
         },
+        #[cfg(feature = "ble-native")]
+        |_, id, _, out| out.completed(id, Err(TransportError::Unsupported)),
     )
 }
 
@@ -81,6 +87,7 @@ pub(crate) fn run_with<T: Transport + Send>(
     out: Output,
     route: Route,
     write: impl Fn(&mut T, RequestId, SendRequest, &Output, WriteIntent) -> Result,
+    #[cfg(feature = "ble-native")] read: impl Fn(&mut T, RequestId, crate::ble::Path, &Output),
 ) -> Result {
     let result = loop {
         match flume::Selector::new()
@@ -100,8 +107,8 @@ pub(crate) fn run_with<T: Transport + Send>(
                 }
             }
             #[cfg(feature = "ble-native")]
-            Selected::Command(Ok(Command::BleMonitorRead(id, _))) => {
-                out.completed(id, Err(TransportError::Unsupported))
+            Selected::Command(Ok(Command::BleMonitorRead(id, path))) => {
+                read(transport, id, path, &out)
             }
             Selected::Command(Ok(Command::SetSerialLine(id, control))) => {
                 out.serial_line_set(id, control, transport.set_serial_line(control));

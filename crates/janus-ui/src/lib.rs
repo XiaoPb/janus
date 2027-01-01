@@ -1145,6 +1145,7 @@ impl JanusApp {
 
     pub fn goto(&mut self, route: Route) {
         if self.route == Route::Dashboard && route != self.route {
+            self.dashboard.stop_acquisition();
             self.dashboard.finish_edit();
         }
         if route != self.route {
@@ -1391,6 +1392,9 @@ impl JanusApp {
                     }
                 }
                 AppEvent::Transport { session, event, .. } => {
+                    changed |= self
+                        .dashboard
+                        .observe_acquisition(session, &event, refresh_now);
                     let network_notice = self.devices_ui.transport_failure_notice(session, &event);
                     changed |= self.observe_serial_settings(session, &event);
                     let repeat_notice = self.devices_ui.repeat_timeout_notice(session, &event);
@@ -1429,6 +1433,15 @@ impl JanusApp {
         }
         let samples_due = self.event_refresh.take_due(refresh_now);
         let mut board_changed = false;
+        let before_poll = self.dashboard.deadline();
+        changed |= self.dashboard.tick_acquisition(
+            &mut self.service,
+            refresh_now,
+            self.route == Route::Dashboard,
+        );
+        if before_poll != self.dashboard.deadline() && self.dashboard.deadline().is_some() {
+            let _ = self.event_continue.try_send(());
+        }
         if self.route == Route::Dashboard {
             let before = self.dashboard.deadline();
             board_changed = self.dashboard.present(&self.service, refresh_now, changed);

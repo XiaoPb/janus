@@ -1734,6 +1734,9 @@ pub(super) struct View {
     pub(super) retain: bool,
     pub(super) confirm_empty: Option<String>,
     pub(super) aliases: HashMap<String, String>,
+    dashboard_topic: Option<String>,
+    dashboard_protocol: Option<String>,
+    dashboard_binding: Option<janus_services::StreamBinding>,
     subscription_ui: subscriptions::Ui,
     subscription_colors: std::cell::RefCell<SubscriptionColors>,
     receive_format: received_format::Format,
@@ -2445,6 +2448,117 @@ fn stream(
     }
     wrap
 }
+/// MQTT source creation is an explicit local operation, separate from the
+/// publisher. Selecting a topic never subscribes or publishes anything.
+fn dashboard_feed(s: &Session, t: &Tokens, en: bool, off: bool, cx: &mut Cx<'_>) -> Div {
+    let l = |zh, eng| tr2(en, zh, eng);
+    let id = s.id;
+    let link = s.network.as_ref().unwrap();
+    let v = &link.view;
+    let key = link.key;
+    let topics: Vec<_> = v
+        .snapshot
+        .granted_qos
+        .keys()
+        .filter(|topic| {
+            !topic.contains(['#', '+'])
+                && !topic.starts_with("$share/")
+                && !v.snapshot.pending_unsubscribes.contains(topic)
+        })
+        .map(|topic| (topic.clone(), topic.clone()))
+        .collect();
+    let chosen = v
+        .dashboard_topic
+        .clone()
+        .filter(|topic| topics.iter().any(|(key, _)| key == topic));
+    let decoder = v
+        .dashboard_protocol
+        .clone()
+        .unwrap_or_else(|| "wave-text".into());
+    let topic = crate::pages::choice::select(
+        format!("mqtt-dashboard-topic-{id}"),
+        l("仪表盘订阅主题", "Dashboard RX topic"),
+        l("已订阅的具体主题", "Confirmed exact topic"),
+        chosen.clone(),
+        topics,
+        move |a, topic, _, cx| mutate(a, id, |v| v.dashboard_topic = Some(topic), cx),
+        cx,
+    );
+    let protocol = crate::pages::choice::select(
+        format!("mqtt-dashboard-protocol-{id}"),
+        l("仪表盘协议", "Dashboard protocol"),
+        "Text",
+        Some(decoder.clone()),
+        vec![
+            ("wave-text".to_string(), "CSV / Wave text".into()),
+            ("justfloat".to_string(), "JustFloat".into()),
+            ("plain-text".to_string(), "Plain text".into()),
+        ],
+        move |a, protocol, _, cx| mutate(a, id, |v| v.dashboard_protocol = Some(protocol), cx),
+        cx,
+    );
+    let can_apply = !off && chosen.is_some();
+    let active = v.dashboard_binding;
+    row()
+        .flex_wrap()
+        .child(text(l("仪表盘解析", "Dashboard decode"), t.ink_muted))
+        .child(div().flex_1().min_w(px(TOPIC_MIN_WIDTH)).child(topic))
+        .child(div().w(px(ENCODING_WIDTH + 48.)).child(protocol))
+        .child(
+            crate::ui::regular_button(Button::new(("mqtt-dashboard-apply", id)))
+                .label(l("应用", "Apply"))
+                .disabled(!can_apply)
+                .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
+                    if !can_apply
+                        || a.route != Route::Mqtt
+                        || a.devices_ui.active_tab("mqtt") != Some(id)
+                    {
+                        return;
+                    }
+                    let Some(topic) = chosen.as_ref() else {
+                        return;
+                    };
+                    let config = janus_services::ProtocolConfig {
+                        id: decoder.clone(),
+                        version: 1,
+                        line: None,
+                    };
+                    match a.service.bind_mqtt_dashboard(key, topic, config) {
+                        Ok(binding) => mutate(a, id, |v| v.dashboard_binding = Some(binding), cx),
+                        Err(error) => a.report_operation_error(
+                            crate::operation_notice::NoticeScope::Tab(Route::Mqtt, id),
+                            error.to_string(),
+                        ),
+                    }
+                    cx.notify();
+                })),
+        )
+        .children(active.map(|binding| {
+            crate::ui::regular_button(Button::new(("mqtt-dashboard-clear", id)))
+                .label(l("关闭解析", "Disable"))
+                .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
+                    if a.route != Route::Mqtt || a.devices_ui.active_tab("mqtt") != Some(id) {
+                        return;
+                    }
+                    if a.service
+                        .mqtt_dashboard_binding(binding.device_id)
+                        .is_none()
+                    {
+                        mutate(a, id, |v| v.dashboard_binding = None, cx);
+                    } else {
+                        match a.service.clear_mqtt_dashboard(binding) {
+                            Ok(()) => mutate(a, id, |v| v.dashboard_binding = None, cx),
+                            Err(error) => a.report_operation_error(
+                                crate::operation_notice::NoticeScope::Tab(Route::Mqtt, id),
+                                error.to_string(),
+                            ),
+                        }
+                    }
+                    cx.notify();
+                }))
+        }))
+}
+
 #[allow(clippy::too_many_arguments)] // Keep the window owner and material explicit.
 pub(in super::super) fn session(
     s: &Session,
@@ -2658,7 +2772,8 @@ pub(in super::super) fn session(
         .size_full()
         .p(px(space::MD))
         .overflow_y_scroll()
-        .child(toolbar);
+        .child(toolbar)
+        .child(dashboard_feed(s, t, en, off, cx));
     // Empty/retained payload prompts are an intentional safety confirmation,
     // not operation failures. Keep the existing local confirmation affordance.
     if matches!(s.error, SESSION_CONFIRM_RETAIN | SESSION_CONFIRM_EMPTY) {

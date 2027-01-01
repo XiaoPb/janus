@@ -48,6 +48,9 @@ impl GattSession {
         self.tx = None;
         self.readable = readable;
     }
+    pub(super) fn set_standard_readable(&mut self, readable: Vec<Path>) {
+        self.readable = readable;
+    }
     fn receive_path(&self, path: Path) -> bool {
         self.readable.contains(&path) || self.channels.iter().any(|c| c.notify && c.path == path)
     }
@@ -56,7 +59,7 @@ impl GattSession {
             Anchor,
             component::menu::{DropdownMenu, PopupMenuItem},
         };
-        if !self.monitor || self.readable.is_empty() {
+        if self.readable.is_empty() {
             return None;
         }
         let choices: Vec<_> = self
@@ -89,16 +92,13 @@ impl GattSession {
                         move |_, window, cx| {
                             let _ = app.update(cx, |app, cx| {
                                 app.with_session_window(window, cx, |app, _, cx| {
-                                    if !app.service.is_ble_monitor(key)
-                                        || !selected(app, key)
-                                            .and_then(|link| link.gatt_session.as_ref())
-                                            .is_some_and(|g| {
-                                                g.monitor && g.readable.contains(&path)
-                                            })
+                                    if !selected(app, key)
+                                        .and_then(|link| link.gatt_session.as_ref())
+                                        .is_some_and(|g| g.readable.contains(&path))
                                     {
                                         return;
                                     }
-                                    match app.service.read_ble_monitor(key, path) {
+                                    match app.service.read_standard_gatt(key, path) {
                                         Ok(id) => {
                                             if let Some(link) = selected(app, key) {
                                                 link.pending.insert(id, "GATT read".into());
@@ -125,9 +125,8 @@ impl GattSession {
         )
     }
     pub(super) fn label(&self, path: Path) -> String {
-        if self.monitor
-            && let Some(info) =
-                janus_services::ble_gatt::characteristic_info(path.service, path.characteristic)
+        if let Some(info) =
+            janus_services::ble_gatt::characteristic_info(path.service, path.characteristic)
         {
             return format!(
                 "{} / {} ({:04X}/{:04X})",

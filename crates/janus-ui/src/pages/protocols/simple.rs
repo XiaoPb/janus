@@ -135,7 +135,9 @@ fn apply(
     win: &mut Window,
     cx: &mut Context<JanusApp>,
 ) {
-    if b.protocol.id == "ble-gatt" {
+    if matches!(b.protocol.id, "ble-gatt" | "modbus-read")
+        || b.transport == janus_services::TransportType::Mqtt
+    {
         return;
     }
     if app
@@ -205,7 +207,8 @@ pub(super) fn render(
         } else {
             form.title.as_str()
         }));
-    let monitor = b.protocol.id == "ble-gatt";
+    let monitor = matches!(b.protocol.id, "ble-gatt" | "modbus-read")
+        || b.transport == janus_services::TransportType::Mqtt;
     if !monitor {
         card = card.child(advanced::controls(
             fields(form, &d.pattern, &d.mapping, d.named, lang, t),

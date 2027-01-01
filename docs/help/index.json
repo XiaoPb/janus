@@ -170,8 +170,8 @@
             {
               "id": "standard-gatt-read-only",
               "headings": {
-                "zh-CN": "标准 GATT（只读）",
-                "en": "Standard GATT (read-only)"
+                "zh-CN": "标准 GATT 与自定义协议并行",
+                "en": "Standard GATT and custom protocols in parallel"
               }
             },
             {
@@ -689,6 +689,13 @@
               "headings": {
                 "zh-CN": "进入与绑定",
                 "en": "Open and bind sources"
+              }
+            },
+            {
+              "id": "active-acquisition",
+              "headings": {
+                "zh-CN": "主动采集",
+                "en": "Active acquisition"
               }
             },
             {

@@ -101,6 +101,34 @@ impl View {
     }
 }
 impl Views {
+    /// A dashboard feed must bind a concrete, broker-confirmed subscription.
+    /// A wildcard or shared subscription may still be displayed in the ordinary
+    /// MQTT UI, but cannot silently authorize a derived exact-topic feed.
+    pub(crate) fn dashboard_topic_confirmed(&self, key: SessionKey, topic: &str) -> bool {
+        !topic.is_empty()
+            && !topic.contains(['\0', '#', '+'])
+            && !topic.starts_with("$share/")
+            && self.sessions.get(&key).is_some_and(|view| {
+                view.subscriptions.get(topic).is_some_and(Option::is_some)
+                    && !view
+                        .pending_removals
+                        .values()
+                        .any(|filter| &**filter == topic)
+            })
+    }
+
+    pub(crate) fn confirmed_dashboard_topics(&self, key: SessionKey) -> Vec<String> {
+        self.sessions
+            .get(&key)
+            .map(|view| {
+                view.subscriptions
+                    .keys()
+                    .filter(|topic| self.dashboard_topic_confirmed(key, topic))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     pub(crate) fn validate(&self, key: SessionKey, topic: &str) -> Result<(), Error> {
         let mut total_bytes = 0;
         let mut total_count = 0;
@@ -517,6 +545,34 @@ fn save_profiles(path: &Path, version: u32, profiles: &[MqttProfile]) -> io::Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dashboard_topics_never_infer_a_concrete_subscription() {
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 1,
+        };
+        let mut views = super::Views::default();
+        let view = views.sessions.entry(key).or_default();
+        view.subscriptions
+            .insert(Arc::from("sensor/#"), Some(MqttQos::AtMostOnce));
+        view.subscriptions.insert(
+            Arc::from("$share/group/sensor/value"),
+            Some(MqttQos::AtMostOnce),
+        );
+        view.subscriptions.insert(Arc::from("sensor/pending"), None);
+        assert!(views.confirmed_dashboard_topics(key).is_empty());
+        assert!(!views.dashboard_topic_confirmed(key, "sensor/value"));
+        views
+            .sessions
+            .get_mut(&key)
+            .unwrap()
+            .subscriptions
+            .insert(Arc::from("sensor/value"), Some(MqttQos::AtMostOnce));
+        assert_eq!(views.confirmed_dashboard_topics(key), vec!["sensor/value"]);
+        assert!(!views.dashboard_topic_confirmed(SessionKey { epoch: 2, ..key }, "sensor/value"));
+        views.pending_remove(key, 42, Arc::from("sensor/value"));
+        assert!(!views.dashboard_topic_confirmed(key, "sensor/value"));
+    }
     use super::*;
     use crate::{Boundary, Packet};
     use std::time::Instant;

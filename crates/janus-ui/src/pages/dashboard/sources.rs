@@ -29,7 +29,7 @@ impl Target {
         if !app
             .live_session(session)
             .is_some_and(|s| s.state == janus_services::TransportState::Open)
-            || app.stream_binding(binding.device_id).ok() != Some(binding)
+            || !app.binding_is_current(binding)
         {
             return None;
         }
@@ -197,9 +197,7 @@ impl Live {
                     .live_session(self.target.session)
                     .is_none_or(|s| s.state != janus_services::TransportState::Open);
             let known_mismatch = same_session
-                && (service
-                    .stream_binding(self.target.binding.device_id)
-                    .is_ok_and(|b| b != self.target.binding)
+                && (!service.binding_is_current(self.target.binding)
                     || service
                         .protocol_route(self.target.binding)
                         .is_ok_and(|r| r != self.target.route));

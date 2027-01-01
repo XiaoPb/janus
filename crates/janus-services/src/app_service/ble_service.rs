@@ -69,6 +69,61 @@ impl AppService {
             .map(|s| s.ble_unavailable_notifications())
             .unwrap_or_default()
     }
+    /// Recognized, exact SIG GATT routes from this open connection.
+    pub fn standard_gatt_channels(&self, key: crate::SessionKey) -> Vec<crate::ble::Channel> {
+        self.devices
+            .ble_session(key)
+            .filter(|s| s.standard_gatt_enabled())
+            .map(|s| s.ble_channels())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| {
+                janus_protocols::ble_gatt::characteristic_info(
+                    c.path.service,
+                    c.path.characteristic,
+                )
+                .is_some()
+            })
+            .collect()
+    }
+    pub fn standard_gatt_readable_paths(&self, key: crate::SessionKey) -> Vec<Path> {
+        self.devices
+            .ble_session(key)
+            .map(|s| s.standard_gatt_readable_paths())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                janus_protocols::ble_gatt::characteristic_info(p.service, p.characteristic)
+                    .is_some()
+            })
+            .collect()
+    }
+    pub fn read_standard_gatt(
+        &self,
+        key: crate::SessionKey,
+        path: Path,
+    ) -> Result<crate::RequestId, Error> {
+        if janus_protocols::ble_gatt::characteristic_info(path.service, path.characteristic)
+            .is_none()
+        {
+            return Err(Error::InvalidConfiguration(
+                "Unknown standard GATT characteristic".into(),
+            ));
+        }
+        self.reject_lua_typed(key)?;
+        if self.factory_jobs.owns(key)
+            || !matches!(self.connections.get(&key.session_id), Some(Connection::Hardware { stream,.. }) if stream.history.transactions.check_external().is_ok())
+        {
+            return Err(Error::Operation("BLE session reserved".into()));
+        }
+        let session = self
+            .devices
+            .ble_session(key)
+            .ok_or(Error::Disconnected(key.session_id))?;
+        session
+            .read_ble_monitor(path)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
     /// Monitor mode is separate from the legacy RX/TX terminal.
     pub fn is_ble_monitor(&self, key: crate::SessionKey) -> bool {
         self.devices
@@ -156,7 +211,19 @@ impl AppService {
             &binding::RAW
         };
         let peer = ready.peer.clone();
+        let standard_enabled = ready.standard_enabled;
         self.devices.attach_ble(id, ready)?;
+        if standard_enabled
+            && stream.protocol != &binding::BLE_GATT
+            && self
+                .devices
+                .key(id)
+                .is_some_and(|key| !self.standard_gatt_channels(key).is_empty())
+        {
+            let mut gatt = PlainStream::new("ble", stream.started);
+            gatt.protocol = &binding::BLE_GATT;
+            stream.standard_gatt = Some(Box::new(gatt));
+        }
         if !peer.is_empty() {
             self.automation_devices
                 .insert(id, crate::automation_plans::DeviceIdentity::Ble { peer });

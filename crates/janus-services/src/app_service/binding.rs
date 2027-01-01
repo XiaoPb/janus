@@ -44,6 +44,13 @@ pub(super) const BLE_GATT: ProtocolDescriptor = ProtocolDescriptor {
     name: "BLE Standard GATT",
     max_frame_bytes: 512,
 };
+pub(super) const MODBUS_READ: ProtocolDescriptor = ProtocolDescriptor {
+    id: "modbus-read",
+    version: 1,
+    name: "Modbus Read",
+    max_frame_bytes: 260,
+};
+
 impl AppService {
     /// Receive bytes only. No attempt is made to decode or replay earlier data.
     pub fn unbind_protocol(&mut self, expected: StreamBinding) -> Result<StreamBinding, Error> {
@@ -61,6 +68,13 @@ impl AppService {
             "udp" => TransportType::Udp,
             "rtt" => TransportType::Rtt,
             "ble" => TransportType::BleNative,
+            "mqtt" => {
+                return self
+                    .mqtt_dashboard_binding(device_id)
+                    .ok_or(Error::InvalidConfiguration(
+                        "select an exact MQTT topic and protocol".into(),
+                    ));
+            }
             _ => return Err(Error::InvalidConfiguration("unsupported stream".into())),
         };
         Ok(StreamBinding {
@@ -71,13 +85,140 @@ impl AppService {
         })
     }
 
+    /// Standard GATT is a parallel read-only binding on a GUI BLE connection.
+    /// The same DeviceId identifies the physical session. Its generation is
+    /// independent of a custom decoder's rebind; no additional link is opened.
+    pub fn standard_gatt_binding(&self, device_id: DeviceId) -> Option<StreamBinding> {
+        #[cfg(feature = "ble-native")]
+        {
+            let primary = self.stream_binding(device_id).ok()?;
+            if primary.protocol == BLE_GATT {
+                return Some(primary);
+            }
+            let Connection::Hardware { stream, .. } = self.connections.get(&device_id)? else {
+                return None;
+            };
+            stream.standard_gatt.as_ref()?;
+            Some(StreamBinding {
+                protocol: BLE_GATT,
+                generation: 0,
+                ..primary
+            })
+        }
+        #[cfg(not(feature = "ble-native"))]
+        {
+            let _ = device_id;
+            None
+        }
+    }
+
+    /// Typed read projections use the physical Raw generation, never a
+    /// fabricated second session or an inferred transport.
+    pub fn modbus_read_binding(&self, device_id: DeviceId) -> Option<StreamBinding> {
+        let primary = self.stream_binding(device_id).ok()?;
+        let key = self.session_key(device_id)?;
+        if primary.protocol != RAW
+            || !self
+                .modbus_target(key, false)
+                .is_some_and(|target| target.raw)
+        {
+            return None;
+        }
+        let Connection::Hardware { stream, .. } = self.connections.get(&device_id)? else {
+            return None;
+        };
+        stream.modbus_read.as_ref()?;
+        Some(StreamBinding {
+            protocol: MODBUS_READ,
+            ..primary
+        })
+    }
+
+    pub fn binding_is_current(&self, binding: StreamBinding) -> bool {
+        self.stream_binding(binding.device_id).ok() == Some(binding)
+            || (binding.protocol == BLE_GATT
+                && self.standard_gatt_binding(binding.device_id) == Some(binding))
+            || (binding.protocol == MODBUS_READ
+                && self.modbus_read_binding(binding.device_id) == Some(binding))
+    }
+
+    pub(super) fn protocol_stream(&self, expected: StreamBinding) -> Result<&PlainStream, Error> {
+        if !self.binding_is_current(expected) {
+            return Err(Error::InvalidConfiguration("stale binding".into()));
+        }
+        let Some(Connection::Hardware { stream, .. }) = self.connections.get(&expected.device_id)
+        else {
+            return Err(Error::DeviceNotFound(expected.device_id));
+        };
+        #[cfg(feature = "ble-native")]
+        if expected.protocol == BLE_GATT && *stream.protocol != BLE_GATT {
+            return stream
+                .standard_gatt
+                .as_deref()
+                .ok_or(Error::DeviceNotFound(expected.device_id));
+        }
+        if expected.protocol == MODBUS_READ {
+            return stream
+                .modbus_read
+                .as_deref()
+                .ok_or(Error::DeviceNotFound(expected.device_id));
+        }
+        if expected.transport == TransportType::Mqtt {
+            return stream
+                .mqtt_feed
+                .as_ref()
+                .map(|feed| &feed.stream)
+                .ok_or(Error::DeviceNotFound(expected.device_id));
+        }
+        Ok(stream)
+    }
+
+    // This mutable variant is reserved for passive history/CSV only. Existing
+    // checked_stream remains primary-only for command and rebind operations.
+    pub(super) fn passive_protocol_stream_mut(
+        &mut self,
+        expected: StreamBinding,
+    ) -> Result<&mut PlainStream, Error> {
+        if !self.binding_is_current(expected) {
+            return Err(Error::InvalidConfiguration("stale binding".into()));
+        }
+        let Some(Connection::Hardware { stream, .. }) =
+            self.connections.get_mut(&expected.device_id)
+        else {
+            return Err(Error::DeviceNotFound(expected.device_id));
+        };
+        #[cfg(feature = "ble-native")]
+        if expected.protocol == BLE_GATT && *stream.protocol != BLE_GATT {
+            return stream
+                .standard_gatt
+                .as_deref_mut()
+                .ok_or(Error::DeviceNotFound(expected.device_id));
+        }
+        if expected.protocol == MODBUS_READ {
+            return stream
+                .modbus_read
+                .as_deref_mut()
+                .ok_or(Error::DeviceNotFound(expected.device_id));
+        }
+        if expected.transport == TransportType::Mqtt {
+            return stream
+                .mqtt_feed
+                .as_mut()
+                .map(|feed| &mut feed.stream)
+                .ok_or(Error::DeviceNotFound(expected.device_id));
+        }
+        Ok(stream)
+    }
+
     pub(super) fn checked_stream(
         &mut self,
         expected: StreamBinding,
     ) -> Result<&mut PlainStream, Error> {
-        if self.stream_binding(expected.device_id)? != expected {
+        if expected.transport == TransportType::Mqtt
+            || self.stream_binding(expected.device_id)? != expected
+        {
             return Err(Error::InvalidConfiguration(
-                "stale or mismatched binding".into(),
+                "stale, mismatched, or non-stream binding".into(),
             ));
         }
         match self.connections.get_mut(&expected.device_id) {
@@ -118,7 +259,12 @@ impl AppService {
         {
             return Err(Error::Operation("RTT reset is closing this session".into()));
         }
-        self.require_idle_csv(expected.device_id)?;
+        self.require_idle_csv_binding(expected)?;
+        if expected.protocol == RAW
+            && let Some(modbus) = self.modbus_read_binding(expected.device_id)
+        {
+            self.require_idle_csv_binding(modbus)?;
+        }
         self.checked_stream(expected)?;
         // A monitor has no TX and must never be rebound to a command/stream codec.
         // GATT decoding requires the full characteristic identity.

@@ -451,7 +451,7 @@ impl JanusApp {
             .session_key(b.device_id)
             .and_then(|k| self.service.live_session(k))
             .is_some_and(|s| s.state == TransportState::Open)
-            && self.service.stream_binding(b.device_id).ok() == Some(b)
+            && self.service.binding_is_current(b)
     }
     fn apply_protocol(
         &mut self,
@@ -462,7 +462,8 @@ impl JanusApp {
     ) {
         if !self.binding_open(b)
             || self.protocol_panel.live.target != Some(b)
-            || b.protocol.id == "ble-gatt"
+            || matches!(b.protocol.id, "ble-gatt" | "modbus-read")
+            || b.transport == janus_services::TransportType::Mqtt
         {
             return;
         }
@@ -624,6 +625,7 @@ pub(crate) struct TargetCaption {
     route: Route,
     name: String,
     udp: bool,
+    auxiliary: Option<&'static str>,
 }
 
 impl TargetCaption {
@@ -632,6 +634,7 @@ impl TargetCaption {
             route,
             name,
             udp: false,
+            auxiliary: None,
         }
     }
 
@@ -640,7 +643,12 @@ impl TargetCaption {
             route: Route::Tcp,
             name,
             udp: true,
+            auxiliary: None,
         }
+    }
+    fn auxiliary(mut self, label: &'static str) -> Self {
+        self.auxiliary = Some(label);
+        self
     }
     pub(crate) fn endpoint(&self) -> &str {
         &self.name
@@ -648,7 +656,7 @@ impl TargetCaption {
 
     pub(crate) fn render(&self, language: Language) -> String {
         format!(
-            "{} · {}",
+            "{} · {}{}",
             if self.udp {
                 "UDP".into()
             } else if self.route == Route::Tcp {
@@ -656,14 +664,16 @@ impl TargetCaption {
             } else {
                 self.route.title(language)
             },
-            self.endpoint()
+            self.endpoint(),
+            self.auxiliary
+                .map_or_else(String::new, |label| format!(" · {label}"))
         )
     }
 }
 
 pub(crate) fn target_captions(app: &JanusApp) -> Vec<(StreamBinding, TargetCaption)> {
     let mut out = vec![];
-    for route in [Route::Uart, Route::Ble, Route::Tcp] {
+    for route in [Route::Uart, Route::Ble, Route::Tcp, Route::Rtt, Route::Mqtt] {
         let tabs = if route == Route::Uart {
             app.live_configs
                 .iter()
@@ -681,11 +691,26 @@ pub(crate) fn target_captions(app: &JanusApp) -> Vec<(StreamBinding, TargetCapti
                 } else {
                     TargetCaption::new(route, label)
                 };
-                out.push((b, caption));
+                if b.protocol.id == "ble-gatt" {
+                    out.push((b, caption.auxiliary("GATT")));
+                } else {
+                    if let Some(gatt) = app.service.standard_gatt_binding(id)
+                        && gatt != b
+                        && app.binding_open(gatt)
+                    {
+                        out.push((gatt, caption.clone().auxiliary("GATT")));
+                    }
+                    if let Some(modbus) = app.service.modbus_read_binding(id)
+                        && app.binding_open(modbus)
+                    {
+                        out.push((modbus, caption.clone().auxiliary("Modbus")));
+                    }
+                    out.push((b, caption));
+                }
             }
         }
     }
-    out.sort_by_key(|(b, _)| b.device_id);
+    out.sort_by_key(|(b, _)| (b.device_id, b.protocol.id == "ble-gatt"));
     out
 }
 pub(crate) fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
@@ -798,7 +823,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         },
         cx,
     );
-    if let Some(b) = active.filter(|b| b.protocol.id == "ble-gatt") {
+    if let Some(b) = active.filter(|b| {
+        matches!(b.protocol.id, "ble-gatt" | "modbus-read")
+            || b.transport == janus_services::TransportType::Mqtt
+    }) {
         return stack()
             .w_full()
             .gap(px(space::MD))

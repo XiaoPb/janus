@@ -49,7 +49,11 @@ impl Workspace {
         changed
     }
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.cadence.pending
+        self.cadence
+            .pending
+            .into_iter()
+            .chain(self.polling.deadline())
+            .min()
     }
     pub(crate) fn present(
         &mut self,
@@ -107,6 +111,7 @@ impl Workspace {
         self.release_views();
     }
     pub(super) fn release_views(&mut self) {
+        self.polling.release_board();
         self.stop_recording();
         self.cancel_drag();
         self.pending_add = None;
@@ -185,6 +190,9 @@ impl Workspace {
         } else {
             self.undo.last()
         };
+        if let Some(before) = prior {
+            self.polling.stop_changed(before, &self.doc);
+        }
         self.charts.retain_views(|id| {
             let Some((old, current)) = prior.and_then(|p| p.get(id)).zip(self.doc.get(id)) else {
                 return false;
@@ -233,6 +241,8 @@ impl Workspace {
         if self.busy || self.recording.is_some() {
             return false;
         }
+        b.acquisitions
+            .retain(|d| b.slots.iter().any(|s| s.id == d.slot));
         if !b.valid() {
             self.error = Some(Problem::Invalid);
             return false;

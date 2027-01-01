@@ -221,3 +221,225 @@ fn standard_gatt_monitor_routes_reads_and_notifications_without_double_publish()
     std::fs::remove_dir(capture.join("Gatt")).unwrap();
     std::fs::remove_dir(capture).unwrap();
 }
+
+const CUSTOM_RX: Path = Path {
+    service: 1,
+    characteristic: 2,
+};
+const CUSTOM_TX: Path = Path {
+    service: 1,
+    characteristic: 3,
+};
+#[derive(Clone)]
+struct HybridFixture {
+    raw: flume::Receiver<Vec<u8>>,
+    hr: flume::Receiver<Vec<u8>>,
+    reads: flume::Sender<Path>,
+    writes: flume::Sender<Vec<u8>>,
+}
+impl BleBackend for HybridFixture {
+    type Id = u8;
+    type Connection = Self;
+    async fn advertisements(&self) -> R<impl Stream<Item = Advertisement<u8>> + '_> {
+        Ok(stream::empty())
+    }
+    async fn connect(&self, _: &u8) -> R<Self> {
+        Ok(self.clone())
+    }
+}
+impl Gatt for HybridFixture {
+    async fn discover(&mut self) -> R<Vec<Channel>> {
+        Ok(vec![CUSTOM_RX, CUSTOM_TX, HR, BAS]
+            .into_iter()
+            .map(|path| Channel {
+                path,
+                notify: path == CUSTOM_RX || path == HR,
+                write: path == CUSTOM_TX,
+                write_without_response: false,
+            })
+            .collect())
+    }
+    fn readable(&self, path: Path) -> bool {
+        path == BAS || path == CUSTOM_TX
+    }
+    async fn read(&self, path: Path) -> R<Vec<u8>> {
+        assert_eq!(path, BAS);
+        self.reads.send(path).unwrap();
+        Ok(vec![88])
+    }
+    async fn subscribe(&self, path: Path) -> R<impl Stream<Item = R<Vec<u8>>> + '_> {
+        assert!(path == CUSTOM_RX || path == HR);
+        Ok((if path == CUSTOM_RX {
+            &self.raw
+        } else {
+            &self.hr
+        })
+        .stream()
+        .map(Ok))
+    }
+    async fn write(&self, path: Path, bytes: &[u8], _: bool) -> R<()> {
+        assert_eq!(path, CUSTOM_TX);
+        self.writes.send(bytes.to_vec()).unwrap();
+        Ok(())
+    }
+    async fn disconnect(self) -> R<()> {
+        Ok(())
+    }
+}
+fn pump_until(app: &mut AppService, mut predicate: impl FnMut(&AppService) -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.pump();
+        if predicate(app) {
+            return;
+        }
+        assert!(Instant::now() < until, "expected event not received");
+        thread::yield_now();
+    }
+}
+#[test]
+fn hybrid_source_keeps_gatt_binding_during_custom_rebind_and_independent_csv() {
+    let (raw_tx, raw) = flume::bounded(8);
+    let (hr_tx, hr) = flume::bounded(8);
+    let (reads, read_seen) = flume::bounded(8);
+    let (writes, write_seen) = flume::bounded(8);
+    let mut app = AppService::new();
+    let ready = app
+        .begin_ble(
+            HybridFixture {
+                raw,
+                hr,
+                reads,
+                writes,
+            },
+            BleConfig {
+                id: 1,
+                rx: CUSTOM_RX,
+                tx: CUSTOM_TX,
+                without_response: false,
+            },
+        )
+        .unwrap()
+        .recv_timeout(Duration::from_secs(4))
+        .unwrap()
+        .unwrap();
+    let id = app.attach_ble(ready).unwrap();
+    let key = app.session_key(id).unwrap();
+    let raw_binding = app.stream_binding(id).unwrap();
+    let gatt = app.standard_gatt_binding(id).unwrap();
+    assert_eq!(gatt.device_id, raw_binding.device_id);
+    assert!(!app.is_ble_monitor(key));
+    assert_eq!(app.protocol_route(gatt).unwrap(), "ble/gatt/rx");
+    assert_eq!(app.standard_gatt_readable_paths(key), vec![BAS]);
+    assert_eq!(read_seen.recv_timeout(Duration::from_secs(4)).unwrap(), BAS);
+    assert!(write_seen.is_empty());
+    assert!(app.read_standard_gatt(key, CUSTOM_TX).is_err());
+    assert!(app.read_standard_gatt(key, HR).is_err());
+    pump_until(&mut app, |a| a.protocol_summary(gatt).unwrap().records == 1);
+    let before = app.protocol_snapshot(gatt, 0).unwrap();
+    let plain = || ProtocolConfig {
+        id: "plain-text".into(),
+        version: 1,
+        line: None,
+    };
+    let custom = app.bind_protocol_config(raw_binding, plain()).unwrap();
+    assert_eq!(app.standard_gatt_binding(id), Some(gatt));
+    let after = app.protocol_snapshot(gatt, 0).unwrap();
+    assert_eq!(after.records.len(), before.records.len());
+    for (actual, expected) in after.records.iter().zip(&before.records) {
+        assert_eq!(actual.seq, expected.seq);
+        assert_eq!(actual.route, expected.route);
+        assert_eq!(actual.fields, expected.fields);
+    }
+    assert!(app.bind_protocol_config(gatt, plain()).is_err());
+    assert!(app.unbind_protocol(gatt).is_err());
+    assert!(app.protocol_bindings().contains(&custom));
+    assert!(app.protocol_bindings().contains(&gatt));
+    let capture = std::env::temp_dir().join(format!(
+        "janus-hybrid-gatt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&capture).unwrap();
+    app.start_simple_protocol_csv(gatt, &capture, "HybridFixture")
+        .unwrap();
+    app.start_simple_protocol_csv(custom, &capture, "HybridFixture")
+        .unwrap();
+    hr_tx.send(vec![0, 72]).unwrap();
+    raw_tx.send(b"temp=45\n".to_vec()).unwrap();
+    app.read_standard_gatt(key, BAS).unwrap();
+    assert_eq!(read_seen.recv_timeout(Duration::from_secs(4)).unwrap(), BAS);
+    pump_until(&mut app, |a| {
+        a.protocol_summary(gatt).unwrap().records == 3
+            && a.protocol_summary(custom).unwrap().records == 1
+    });
+    assert!(read_seen.is_empty(), "initial read and explicit read only");
+    let mut feed = Feed::attach(&app, gatt).unwrap();
+    let ghr = Group::Gatt {
+        service: 0x180d,
+        characteristic: 0x2a37,
+    };
+    assert_eq!(
+        feed.points(ghr, Field::Signal("gatt.180d.2a37.heart_rate_bpm"))
+            .map(|p| p.value)
+            .collect::<Vec<_>>(),
+        vec![Some(Value::Number(72.0))]
+    );
+    app.stop_protocol_csv(custom).unwrap();
+    pump_until(&mut app, |a| {
+        a.protocol_csv_status(custom).unwrap().finished
+    });
+    let custom_status = app.protocol_csv_status(custom).unwrap();
+    assert!(custom_status.error.is_none());
+    assert_eq!(custom_status.files.len(), 1);
+    let custom_csv = std::fs::read_to_string(&custom_status.files[0]).unwrap();
+    assert!(custom_csv.contains(",temp,45,"));
+    assert!(!custom_csv.contains("gatt."));
+    let next = app.unbind_protocol(custom).unwrap();
+    assert_eq!(app.standard_gatt_binding(id), Some(gatt));
+    assert!(app.binding_is_current(gatt));
+    assert!(!app.binding_is_current(custom));
+    assert_eq!(next.protocol.id, "raw");
+    assert!(feed.refresh(&app));
+    hr_tx.send(vec![0, 74]).unwrap();
+    pump_until(&mut app, |a| a.protocol_summary(gatt).unwrap().records == 4);
+    assert!(feed.refresh(&app));
+    app.stop_protocol_csv(gatt).unwrap();
+    pump_until(&mut app, |a| a.protocol_csv_status(gatt).unwrap().finished);
+    let status = app.protocol_csv_status(gatt).unwrap();
+    assert!(status.error.is_none());
+    assert_eq!(status.files.len(), 1);
+    let csv = std::fs::read_to_string(&status.files[0]).unwrap();
+    assert!(csv.contains("gatt.180d.2a37.heart_rate_bpm,72,"));
+    assert!(csv.contains("gatt.180d.2a37.heart_rate_bpm,74,"));
+    assert!(csv.contains("gatt.180f.2a19.battery_level_percent,88,"));
+    assert!(!csv.contains(",temp,45,"));
+    app.send_request(key, SendRequest::bytes(vec![6])).unwrap();
+    assert_eq!(
+        write_seen.recv_timeout(Duration::from_secs(4)).unwrap(),
+        vec![6]
+    );
+    app.disconnect(id).unwrap();
+    pump_until(&mut app, |a| !a.is_connected(id));
+    assert!(app.read_standard_gatt(key, BAS).is_err());
+    assert!(!app.binding_is_current(gatt));
+    assert!(app.protocol_snapshot(gatt, 0).is_err());
+    for file in [&custom_status.files[0], &status.files[0]] {
+        std::fs::remove_file(file).unwrap();
+    }
+    let mut parents = vec![
+        custom_status.files[0].parent().unwrap(),
+        status.files[0].parent().unwrap(),
+    ];
+    parents.sort();
+    parents.dedup();
+    for parent in parents {
+        if parent != capture {
+            std::fs::remove_dir(parent).unwrap();
+        }
+    }
+    std::fs::remove_dir(capture).unwrap();
+}

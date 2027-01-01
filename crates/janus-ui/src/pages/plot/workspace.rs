@@ -151,7 +151,7 @@ pub(crate) mod mcp_view {
             && service
                 .live_session(target.key)
                 .is_some_and(|session| session.state == TransportState::Open)
-            && service.stream_binding(target.binding.device_id).ok() == Some(target.binding)
+            && service.binding_is_current(target.binding)
     }
 
     pub(super) fn summary(doc: &Document, target: Target) -> Option<Summary> {

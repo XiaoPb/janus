@@ -385,6 +385,155 @@ fn terminal_default(
         .ok_or_else(|| "No unambiguous GATT endpoints / 无可用收发特征".into())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalAutoPlan {
+    Raw(crate::ble::Path, crate::ble::Path, bool),
+    Standard {
+        notify: Vec<crate::ble::Path>,
+        read: Vec<crate::ble::Path>,
+    },
+}
+
+fn terminal_auto_plan(
+    channels: &[crate::ble::Channel],
+    monitor: &[crate::ble::MonitorChannel],
+) -> Result<TerminalAutoPlan, String> {
+    let standard = |path: crate::ble::Path| {
+        janus_protocols::ble_gatt::characteristic_info(path.service, path.characteristic).is_some()
+    };
+    // GAP (0x1800) and GATT (0x1801) are Bluetooth infrastructure, not
+    // application command channels. A peripheral with Service Changed and
+    // Client Supported Features otherwise looks like a raw Notify/Write pair.
+    // In particular Windows owns these operations and can deny access.
+    // This only affects automatic selection, not explicitly chosen routes.
+    let infrastructure = |service: u128| {
+        service == 0x0000180000001000800000805f9b34fb
+            || service == 0x0000180100001000800000805f9b34fb
+    };
+    // Recognized standard routes do not become the default custom RX/TX.
+    let custom: Vec<_> = channels
+        .iter()
+        .copied()
+        .filter(|c| !standard(c.path) && !infrastructure(c.path.service))
+        .collect();
+    match terminal_default(&custom) {
+        Ok((rx, tx, no_response)) => Ok(TerminalAutoPlan::Raw(rx, tx, no_response)),
+        Err(original) => {
+            let mut notify = Vec::new();
+            let mut read = Vec::new();
+            for route in monitor.iter().filter(|c| standard(c.path)) {
+                if route.notify {
+                    notify.push(route.path);
+                }
+                if route.read {
+                    read.push(route.path);
+                }
+            }
+            if notify.is_empty() && read.is_empty() {
+                Err(original)
+            } else {
+                Ok(TerminalAutoPlan::Standard { notify, read })
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_auto_prefers_raw_and_falls_back_only_to_exact_standard_routes() {
+    use crate::ble::{Channel, MonitorChannel, Path};
+    let sig = |short: u16| ((short as u128) << 96) | 0x0000000000001000800000805f9b34fb;
+    let hr = Path {
+        service: sig(0x180d),
+        characteristic: sig(0x2a37),
+    };
+    let bas = Path {
+        service: sig(0x180f),
+        characteristic: sig(0x2a19),
+    };
+    let fake_hr = Path {
+        service: 123,
+        characteristic: hr.characteristic,
+    };
+    let raw_rx = Path {
+        service: 123,
+        characteristic: 1,
+    };
+    let raw_tx = Path {
+        service: 123,
+        characteristic: 2,
+    };
+    let notify = |path| Channel {
+        path,
+        notify: true,
+        write: false,
+        write_without_response: false,
+    };
+    let tx = Channel {
+        path: raw_tx,
+        notify: false,
+        write: true,
+        write_without_response: false,
+    };
+    let monitor = [
+        MonitorChannel {
+            path: hr,
+            notify: true,
+            read: false,
+        },
+        MonitorChannel {
+            path: bas,
+            notify: false,
+            read: true,
+        },
+        MonitorChannel {
+            path: fake_hr,
+            notify: true,
+            read: true,
+        },
+    ];
+    assert_eq!(
+        terminal_auto_plan(&[notify(hr), notify(raw_rx), tx], &monitor).unwrap(),
+        TerminalAutoPlan::Raw(raw_rx, raw_tx, false)
+    );
+    assert_eq!(
+        terminal_auto_plan(&[notify(hr), tx], &monitor).unwrap(),
+        TerminalAutoPlan::Standard {
+            notify: vec![hr],
+            read: vec![bas]
+        }
+    );
+    // Zephyr with GATT caching enabled advertises this infrastructure pair.
+    let changed = Path {
+        service: sig(0x1801),
+        characteristic: sig(0x2a05),
+    };
+    let features = Channel {
+        path: Path {
+            service: sig(0x1801),
+            characteristic: sig(0x2b29),
+        },
+        notify: false,
+        write: true,
+        write_without_response: false,
+    };
+    assert_eq!(
+        terminal_auto_plan(&[notify(hr), notify(changed), features], &monitor).unwrap(),
+        TerminalAutoPlan::Standard {
+            notify: vec![hr],
+            read: vec![bas]
+        }
+    );
+    assert!(terminal_auto_plan(&[notify(changed), features], &[]).is_err());
+    assert!(terminal_auto_plan(&[tx], &monitor[2..]).is_err());
+    assert!(
+        configured_pair(
+            &[notify(hr), tx],
+            (Some(raw_rx.characteristic), Some(raw_tx.characteristic))
+        )
+        .is_err()
+    );
+}
+
 fn configured_pair(
     ch: &[crate::ble::Channel],
     requested: (Option<u128>, Option<u128>),
@@ -668,7 +817,7 @@ impl ScanDevice {
             .enable_time()
             .build()
             .map_err(|e| e.to_string())?;
-        let (backend, ch) = runtime.block_on(async {
+        let (backend, ch, monitor) = runtime.block_on(async {
             let b = crate::ble::NativeBle::new()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -681,10 +830,10 @@ impl ScanDevice {
             if lua_active.is_some_and(|active| !active()) {
                 return Err("expired".into());
             }
-            let ch = crate::ble::discover(&b, &self.native_id)
+            let (ch, monitor) = crate::ble::discover_capabilities(&b, &self.native_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok::<_, String>((b, ch))
+            Ok::<_, String>((b, ch, monitor))
         })?;
         if lua_active.is_some_and(|active| !active()) {
             return Err("expired".into());
@@ -693,7 +842,26 @@ impl ScanDevice {
             resolve(&ch)?
         } else {
             match requested {
-                Some((None, None)) if lua_active.is_none() => terminal_default(&ch)?,
+                Some((None, None)) if lua_active.is_none() => {
+                    match terminal_auto_plan(&ch, &monitor)? {
+                        TerminalAutoPlan::Raw(rx, tx, without_response) => {
+                            (rx, tx, without_response)
+                        }
+                        TerminalAutoPlan::Standard { notify, read } => {
+                            return crate::PreparedBle::open_monitor_scoped(
+                                backend,
+                                crate::ble::BleMonitorConfig {
+                                    id: self.native_id,
+                                    notify,
+                                    read,
+                                },
+                                true,
+                            )
+                            .map(|ready| (ready, 0, 0, false))
+                            .map_err(|e| e.to_string());
+                        }
+                    }
+                }
                 Some(explicit) => configured_pair(&ch, explicit)?,
                 None => resolve_selected(&ch)?,
             }

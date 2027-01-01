@@ -29,6 +29,9 @@ const FAIL: Path = Path {
 struct Fake {
     multi: bool,
     dual_mode: bool,
+    standard_fixture: bool,
+    standard_reads: Arc<Mutex<Vec<Path>>>,
+    standard_read_fails: Arc<std::sync::atomic::AtomicBool>,
     writes: Arc<Mutex<Vec<(Path, bool)>>>,
     calls: Arc<Mutex<Vec<&'static str>>>,
     ends: bool,
@@ -84,19 +87,44 @@ impl BleBackend for Fake {
     }
 }
 impl Gatt for Fake {
-    #[cfg(windows)]
     fn readable(&self, path: Path) -> bool {
-        self.read_burst.is_some() && (path == RX || self.duplicate_read && path == EXTRA)
+        if self.standard_fixture {
+            return path == EXTRA || path == TX;
+        }
+        #[cfg(windows)]
+        {
+            self.read_burst.is_some() && (path == RX || self.duplicate_read && path == EXTRA)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
-    #[cfg(windows)]
     async fn read(&self, path: Path) -> Result<Vec<u8>> {
-        let read = self.read_burst.as_ref().ok_or(Error::Unsupported)?;
-        read.started.send(path).unwrap();
-        read.release.notified().await;
-        if read.fail.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            Err(Error::Operation("fixture ATT error".into()))
-        } else {
-            Ok(vec![99])
+        if self.standard_fixture {
+            self.standard_reads.lock().unwrap().push(path);
+            if self
+                .standard_read_fails
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(Error::Operation("fixture ATT error".into()));
+            }
+            return Ok(vec![99]);
+        }
+        #[cfg(windows)]
+        {
+            let read = self.read_burst.as_ref().ok_or(Error::Unsupported)?;
+            read.started.send(path).unwrap();
+            read.release.notified().await;
+            if read.fail.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                Err(Error::Operation("fixture ATT error".into()))
+            } else {
+                Ok(vec![99])
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err(Error::Unsupported)
         }
     }
     async fn discover(&mut self) -> Result<Vec<Channel>> {
@@ -926,4 +954,160 @@ fn secondary_private_notifications_preserve_primary_and_revoke_on_drop() {
     session.close().unwrap();
     assert_eq!(next(), Event::Closing);
     assert!(matches!(next(), Event::Closed { .. }));
+}
+
+#[test]
+fn standard_auto_read_and_notify_share_raw_link_and_keep_exact_routes() {
+    use crate::session::{Event, Transport as _};
+    let fake = Fake {
+        multi: true,
+        standard_fixture: true,
+        ..Default::default()
+    };
+    let mut session =
+        Session::from(BleTransport::new(fake.clone(), config()).with_standard_gatt(vec![EXTRA]));
+    let events = session.take_events().unwrap();
+    let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    assert!(session.standard_gatt_enabled());
+    assert_eq!(session.standard_gatt_readable_paths(), vec![EXTRA]);
+    assert!(
+        session.read_ble_monitor(TX).is_err(),
+        "same characteristic UUID in another service must not be read"
+    );
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        match next() {
+            Event::Data {
+                packet,
+                request_id: None,
+            } => seen.push((
+                Path::from_route(&packet.route).unwrap(),
+                packet.payload.to_vec(),
+            )),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert!(seen.contains(&(RX, vec![0, 255])));
+    assert!(seen.contains(&(EXTRA, vec![0, 255])));
+    assert!(seen.contains(&(EXTRA, vec![99])));
+    assert_eq!(*fake.standard_reads.lock().unwrap(), vec![EXTRA]);
+    assert!(fake.writes.lock().unwrap().is_empty());
+    assert!(session.can_send());
+    let id = session.read_ble_monitor(EXTRA).unwrap();
+    assert!(
+        matches!(next(),Event::Data {packet,request_id:None} if packet.route==EXTRA.into() && packet.payload.as_ref()==[99])
+    );
+    assert!(matches!(next(),Event::CommandCompleted {request_id,result:Ok(())} if request_id==id));
+    let send = session.send(SendRequest::bytes(vec![1, 2])).unwrap();
+    assert!(
+        matches!(next(),Event::Data {packet,request_id:Some(id)} if id==send && packet.route==TX.into())
+    );
+    session.close().unwrap();
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|x| **x == "connect").count(), 1);
+    assert_eq!(calls.iter().filter(|x| **x == "subscribe").count(), 2);
+}
+
+#[test]
+fn standard_read_failure_preserves_raw_and_primary_only_never_reads() {
+    use crate::session::{Event, Transport as _};
+    for primary_only in [false, true] {
+        let fake = Fake {
+            multi: true,
+            standard_fixture: true,
+            ..Default::default()
+        };
+        fake.standard_read_fails
+            .store(true, std::sync::atomic::Ordering::Release);
+        let transport = BleTransport::new(fake.clone(), config()).with_standard_gatt(vec![EXTRA]);
+        let mut session = Session::from(if primary_only {
+            transport.primary_only()
+        } else {
+            transport
+        });
+        let events = session.take_events().unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        session.open().unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        for _ in 0..if primary_only { 1 } else { 2 } {
+            assert!(matches!(
+                next(),
+                Event::Data {
+                    request_id: None,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(session.standard_gatt_enabled(), !primary_only);
+        assert_eq!(
+            fake.standard_reads.lock().unwrap().len(),
+            usize::from(!primary_only)
+        );
+        if primary_only {
+            assert!(session.read_ble_monitor(EXTRA).is_err());
+        } else {
+            let request = session.read_ble_monitor(EXTRA).unwrap();
+            assert!(
+                matches!(next(),Event::Data{packet,..} if packet.route==EXTRA.into() && packet.payload.as_ref()==[99])
+            );
+            assert!(
+                matches!(next(),Event::CommandCompleted{request_id,result:Ok(())} if request_id==request)
+            );
+        }
+        let send = session.send(SendRequest::bytes(vec![1, 2])).unwrap();
+        assert!(
+            matches!(next(),Event::Data{packet,request_id:Some(id)} if packet.route==TX.into() && id==send)
+        );
+        session.close().unwrap();
+        assert_eq!(next(), Event::Closing);
+        assert!(matches!(next(), Event::Closed { .. }));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn standard_pending_read_is_cancelled_without_a_late_packet() {
+    use crate::session::{Event, Transport as _};
+    let (started, read_started) = mpsc::channel();
+    let reads = Arc::new(ReadBurst {
+        started,
+        release: tokio::sync::Notify::new(),
+        fail: Default::default(),
+    });
+    let fake = Fake {
+        read_burst: Some(reads.clone()),
+        ..Default::default()
+    };
+    let mut session =
+        Session::from(BleTransport::new(fake.clone(), config()).with_standard_gatt(vec![RX]));
+    let events = session.take_events().unwrap();
+    let wait = Duration::from_secs(3);
+    let next = || events.recv_timeout(wait).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    assert_eq!(read_started.recv_timeout(wait).unwrap(), RX);
+    reads.release.notify_one();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        if let Event::Data { packet, .. } = next() {
+            seen.push(packet.payload.to_vec());
+        }
+    }
+    assert!(seen.contains(&vec![99]) && seen.contains(&vec![0, 255]));
+    let id = session.read_ble_monitor(RX).unwrap();
+    assert_eq!(read_started.recv_timeout(wait).unwrap(), RX);
+    session.close().unwrap();
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(),Event::CommandCompleted{request_id,result:Err(_)} if request_id==id));
+    assert!(matches!(next(), Event::Closed { .. }));
+    reads.release.notify_one();
+    assert!(events.try_recv().is_err());
+    assert!(fake.writes.lock().unwrap().is_empty());
 }

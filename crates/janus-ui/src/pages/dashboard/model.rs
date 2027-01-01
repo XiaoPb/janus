@@ -458,6 +458,8 @@ pub struct Board {
     pub slots: Vec<Slot>,
     pub sections: Vec<Section>,
     pub widgets: Vec<Widget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acquisitions: Vec<janus_services::acquisition::Definition>,
 }
 // Units may be ratios. Never flatten slashes before checking for absolute
 // paths, drive prefixes, traversal or URL components.
@@ -522,12 +524,14 @@ impl Default for Board {
                 rule: None,
             }],
             widgets: vec![],
+            acquisitions: vec![],
         }
     }
 }
 impl Board {
     pub fn is_blank(&self) -> bool {
-        self.widgets.is_empty()
+        self.acquisitions.is_empty()
+            && self.widgets.is_empty()
             && self.name.is_empty()
             && self.slots.is_empty()
             && self.sections.len() == 1
@@ -576,7 +580,21 @@ impl Board {
             return false;
         }
         let slot = |id| self.slots.iter().any(|s| s.id == id);
-        unique(self.slots.iter().map(|s| s.id))
+        self.acquisitions.len() <= janus_services::acquisition::MAX_DEFINITIONS
+            && unique(self.acquisitions.iter().map(|d| d.id))
+            && self.acquisitions.iter().enumerate().all(|(i, d)| {
+                !self.acquisitions[..i]
+                    .iter()
+                    .any(|x| x.slot == d.slot && x.action.same(&d.action))
+            })
+            && self.acquisitions.iter().all(|d| {
+                d.valid()
+                    && self
+                        .slots
+                        .iter()
+                        .any(|s| s.id == d.slot && d.action.supports(&s.protocol))
+            })
+            && unique(self.slots.iter().map(|s| s.id))
             && unique(self.sections.iter().map(|s| s.id))
             && unique(self.widgets.iter().map(|w| w.id))
             && self.slots.iter().all(|s| {

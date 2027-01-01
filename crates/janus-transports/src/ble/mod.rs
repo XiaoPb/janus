@@ -24,7 +24,9 @@ pub use bluest::DeviceId as NativeDeviceId;
 pub use lease::PendingGattRead;
 use lease::Port;
 pub use lease::{GattLease, GattNotifyPermit, PendingGattNotifications};
-pub use monitor::{BleMonitorConfig, BleMonitorTransport, MonitorChannel, discover_monitor};
+pub use monitor::{
+    BleMonitorConfig, BleMonitorTransport, MonitorChannel, discover_capabilities, discover_monitor,
+};
 pub use native::NativeBle;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -97,6 +99,8 @@ pub(crate) struct Catalog {
     port: Option<std::sync::Arc<Port>>,
     pub unavailable: Vec<Path>,
     secondary_notify: Vec<Path>,
+    pub(crate) standard_readable: Vec<Path>,
+    pub(crate) standard_enabled: bool,
 }
 pub(crate) type SharedCatalog = std::sync::Arc<parking_lot::Mutex<Catalog>>;
 impl Catalog {
@@ -258,6 +262,7 @@ impl Drop for Write {
 }
 enum Work {
     Write(Write),
+    StandardRead(RequestId, Path),
     Notify(lease::Notify),
     #[cfg(windows)]
     Read(lease::Read),
@@ -266,6 +271,7 @@ impl Work {
     fn into_write(self) -> Write {
         match self {
             Self::Write(write) => write,
+            Self::StandardRead(..) => unreachable!("failed enqueue was a write"),
             Self::Notify(_) => unreachable!("failed enqueue was a write"),
             #[cfg(windows)]
             Self::Read(_) => unreachable!("failed enqueue was a write"),
@@ -281,6 +287,7 @@ struct Worker {
 struct Output {
     catalog: SharedCatalog,
     primary_only: bool,
+    standard: Vec<Path>,
     rx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     tx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     packets: Subscribers<DataPacket>,
@@ -305,6 +312,12 @@ impl Output {
             payload,
         });
     }
+}
+fn report_optional_read(error: &Error) {
+    use janus_core::diagnostic::{self as d, Domain, Operation, Severity};
+    let mut incident = error.diagnostic(Domain::Ble, Operation::Read);
+    incident.severity = Severity::Warn;
+    d::report(incident);
 }
 async fn serve<C: Gatt, I>(
     conn: &mut C,
@@ -401,6 +414,16 @@ async fn serve<C: Gatt, I>(
             limits.insert(c.path, len);
         }
     }
+    catalog.standard_enabled = !out.primary_only && !reopened && !out.standard.is_empty();
+    if catalog.standard_enabled {
+        catalog.standard_readable = catalog
+            .channels
+            .iter()
+            .filter(|c| out.standard.contains(&c.path) && conn.readable(c.path))
+            .map(|c| c.path)
+            .collect();
+    }
+    let initial_reads = catalog.standard_readable.clone();
     port.configure(&catalog.channels, limits, |p| conn.indicates(p));
     *out.catalog.lock() = catalog;
     if !reopened {
@@ -416,9 +439,67 @@ async fn serve<C: Gatt, I>(
     let (notify_tx, mut notify_rx) = channel::channel(1);
     let mut secondary = futures_util::stream::FuturesUnordered::new();
     let writer = async {
+        // Initial reads are finite and share the ordered native I/O lane; RX notifications continue polling.
+        let initial_deadline = tokio::time::Instant::now() + LIMIT;
+        for path in initial_reads {
+            if port.leased() {
+                break;
+            }
+            let result = tokio::time::timeout_at(initial_deadline, conn.read(path))
+                .await
+                .map_err(|_| {
+                    Error::Operation("BLE initial read did not settle; reconnect the device".into())
+                })?;
+            match result {
+                Ok(bytes) if bytes.len() <= 512 => out.packet(Direction::Rx, path, bytes),
+                Ok(_) => {
+                    report_optional_read(&Error::Operation("GATT value exceeds 512 bytes".into()))
+                }
+                Err(e) => report_optional_read(&e),
+            }
+            if tokio::time::Instant::now() >= initial_deadline {
+                break;
+            }
+        }
         while let Some(work) = commands.recv().await {
             let mut req = match work {
                 Work::Write(write) => write,
+                Work::StandardRead(id, path) => {
+                    let result = if reopened
+                        || port.leased()
+                        || !out.catalog.lock().standard_readable.contains(&path)
+                    {
+                        Err(Error::Unsupported)
+                    } else {
+                        match timeout(LIMIT, conn.read(path)).await {
+                            Ok(result) => result.and_then(|bytes| {
+                                if bytes.len() > 512 {
+                                    return Err(Error::Operation(
+                                        "GATT value exceeds 512 bytes".into(),
+                                    ));
+                                }
+                                out.packet(Direction::Rx, path, bytes);
+                                Ok(())
+                            }),
+                            Err(_) => {
+                                let error = Error::Operation(
+                                    "BLE read did not settle; reconnect the device".into(),
+                                );
+                                if let Some(sender) = &out.session {
+                                    let _ = sender.send(driver::Notice::ReadCompleted(
+                                        id,
+                                        Err(error.clone()),
+                                    ));
+                                }
+                                return Err(error);
+                            }
+                        }
+                    };
+                    if let Some(sender) = &out.session {
+                        let _ = sender.send(driver::Notice::ReadCompleted(id, result));
+                    }
+                    continue;
+                }
                 Work::Notify(mut notify) => {
                     if reopened
                         || port.leased()
@@ -647,6 +728,10 @@ pub struct BleTransport<B: BleBackend = NativeBle> {
     out: Output,
 }
 impl<B: BleBackend> BleTransport<B> {
+    pub fn with_standard_gatt(mut self, routes: Vec<Path>) -> Self {
+        self.out.standard = routes;
+        self
+    }
     pub fn primary_only(mut self) -> Self {
         self.out.primary_only = true;
         self
@@ -865,6 +950,19 @@ impl<B: BleBackend> From<BleTransport<B>> for Session {
                             out.sent(id, request, Err(error));
                         }
                         Ok(())
+                    },
+                    |t, id, path, out| {
+                        let result = t.worker.as_ref().ok_or(Error::NotOpen).and_then(|w| {
+                            w.commands
+                                .try_send(Work::StandardRead(id, path))
+                                .map_err(|e| match e {
+                                    channel::error::TrySendError::Full(_) => Error::QueueFull,
+                                    channel::error::TrySendError::Closed(_) => Error::NotOpen,
+                                })
+                        });
+                        if let Err(error) = result {
+                            out.completed(id, Err(error));
+                        }
                     },
                 )
             },

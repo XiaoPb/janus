@@ -1,10 +1,12 @@
 use super::*;
+mod acquired;
 mod capture;
 pub mod dashboard;
 mod factory_ingress;
 #[cfg(feature = "ble-native")]
 mod gatt;
 pub(super) mod modbus;
+pub(in crate::app_service) mod mqtt_feed;
 mod transactions;
 pub use modbus::{ModbusPhase, ModbusStatus};
 #[cfg(all(windows, feature = "mcp-local-dev"))]
@@ -297,6 +299,9 @@ impl History {
     ) -> Option<factory_ingress::Stamp> {
         let stamp = self.ingress.stamp(device, generation, time_ms);
         let ack = self.transactions.observe(route, received, event);
+        if let Some((fields, text)) = self.transactions.take_acquired_read(route) {
+            self.record(route, time_ms, fields, text);
+        }
         self.ingress.observe(stamp, route, ack);
         self.capture_raw(stamp, route, event);
         stamp
@@ -504,24 +509,20 @@ impl AppService {
         self.replace_binding(expected, codec, protocol)
     }
     fn protocol_history(&self, expected: StreamBinding) -> Result<&History, Error> {
-        if self.stream_binding(expected.device_id)? != expected {
-            return Err(Error::InvalidConfiguration("stale binding".into()));
-        }
-        match self.connections.get(&expected.device_id) {
-            Some(Connection::Hardware { stream, .. }) => Ok(&stream.history),
-            _ => Err(Error::DeviceNotFound(expected.device_id)),
-        }
+        Ok(&self.protocol_stream(expected)?.history)
     }
     pub fn protocol_route(&self, binding: StreamBinding) -> Result<String, Error> {
-        self.protocol_history(binding)?;
-        match self.connections.get(&binding.device_id) {
-            Some(Connection::Hardware { stream, .. }) => Ok(if stream.protocol.id == "ble-gatt" {
-                "ble/gatt/rx".to_string()
-            } else {
-                stream.raw_channel(Direction::Rx)
-            }),
-            _ => Err(Error::DeviceNotFound(binding.device_id)),
+        if binding.transport == TransportType::Mqtt {
+            return self.mqtt_dashboard_route(binding);
         }
+        let stream = self.protocol_stream(binding)?;
+        Ok(if stream.protocol.id == "ble-gatt" {
+            "ble/gatt/rx".to_string()
+        } else if stream.protocol.id == "modbus-read" {
+            "modbus/read/rx".to_string()
+        } else {
+            stream.raw_channel(Direction::Rx)
+        })
     }
     pub fn gh3220_function_info(
         &self,
@@ -564,10 +565,7 @@ impl AppService {
         after: u64,
     ) -> Result<ProtocolSnapshot, Error> {
         let history = self.protocol_history(expected)?;
-        let source_order = match self.connections.get(&expected.device_id) {
-            Some(Connection::Hardware { stream, .. }) => stream.codec.numeric_source_order(),
-            _ => &[],
-        };
+        let source_order = self.protocol_stream(expected)?.codec.numeric_source_order();
         history.snapshot(expected, after, source_order)
     }
 }
@@ -679,7 +677,30 @@ impl AppService {
                     .flatten()
             })
             .collect();
-        streams.sort_by_key(|b| b.device_id);
+        let parallel: Vec<_> = streams
+            .iter()
+            .filter_map(|primary| {
+                self.standard_gatt_binding(primary.device_id)
+                    .filter(|standard| standard != primary)
+            })
+            .collect();
+        streams.extend(parallel);
+        let modbus: Vec<_> = streams
+            .iter()
+            .filter_map(|primary| {
+                (primary.protocol.id == "raw")
+                    .then(|| self.modbus_read_binding(primary.device_id))
+                    .flatten()
+            })
+            .collect();
+        streams.extend(modbus);
+        streams.sort_by_key(|b| {
+            (
+                b.device_id,
+                b.protocol.id == "ble-gatt",
+                b.protocol.id == "modbus-read",
+            )
+        });
         streams
     }
     pub fn protocol_catalog(&self) -> &'static [janus_protocols::ProtocolDescriptor] {

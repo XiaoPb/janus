@@ -113,7 +113,7 @@ fn busy() -> Error {
 }
 
 impl AppService {
-    fn modbus_target(&self, key: SessionKey, typed: bool) -> Option<ModbusTarget> {
+    pub(super) fn modbus_target(&self, key: SessionKey, typed: bool) -> Option<ModbusTarget> {
         if self.mode != ServiceMode::Hardware
             || self.session_key(key.session_id) != Some(key)
             || if typed {
@@ -816,6 +816,116 @@ impl AppService {
 mod tests {
     use super::*;
     #[test]
+    fn matched_tcp_modbus_read_feed_stays_separate_and_exact() {
+        use crate::dashboard::{Feed, Field, Group, Value};
+        use janus_protocols::modbus::ReadFunction;
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut app = AppService::new();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let key = app.session_key(id).unwrap();
+        app.dispatch_ready();
+        app.modbus_use_raw(key).unwrap();
+        let source = app.modbus_read_binding(id).expect("eligible raw sidecar");
+        let primary = app.stream_binding(id).unwrap();
+        assert_ne!(source, primary);
+        let mut feed = Feed::attach(&app, source).unwrap();
+        assert_eq!(feed.rows().count(), 0);
+        let request = ReadRequest {
+            unit: 7,
+            function: ReadFunction::HoldingRegisters,
+            address: 31,
+            quantity: 2,
+        };
+        let req = app.modbus_read(key, request, 1000).unwrap();
+        let mut wire = [0; 12];
+        peer.read_exact(&mut wire).unwrap();
+        assert_eq!(&wire[6..], &[7, 3, 0, 31, 0, 2]);
+        let reply = [wire[0], wire[1], 0, 0, 0, 7, 7, 3, 4, 0xab, 0xcd, 0, 0];
+        // Wait for the actual TX receipt (TCP write and peer read are distinct
+        // events). Then fragment the response; only the full reply projects.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !app
+            .modbus_status(key)
+            .is_some_and(|s| s.phase == ModbusPhase::Transmitted)
+        {
+            app.pump();
+            assert!(
+                Instant::now() < deadline,
+                "TX: {:?}",
+                app.modbus_status(key)
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Fragment the physical response and require exactly one matched record.
+        peer.write_all(&reply[..6]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        app.pump();
+        assert!(feed.refresh(&app));
+        assert_eq!(feed.rows().count(), 0);
+        peer.write_all(&reply[6..]).unwrap();
+        let wait = |app: &mut AppService, phase| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                app.pump();
+                if app.modbus_status(key).is_some_and(|s| s.phase == phase) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "wanted {phase:?}, got {:?}",
+                    app.modbus_status(key)
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&mut app, ModbusPhase::Matched);
+        assert_eq!(app.modbus_status(key).unwrap().request_id, Some(req));
+        assert!(feed.refresh(&app));
+        assert_eq!(feed.rows().count(), 1);
+        let values = feed.recent_samples(
+            Group::Generic,
+            &[
+                Field::Signal("modbus.u7.fc03.r31"),
+                Field::Signal("modbus.u7.fc03.r32"),
+            ],
+            4,
+        );
+        assert_eq!(
+            values[0].values,
+            vec![Some(Value::Number(43981.0)), Some(Value::Number(0.0))]
+        );
+        assert_eq!(app.protocol_summary(primary).unwrap().records, 0);
+        // Duplicate, wrong-id and unsolicited data cannot be projected again.
+        let request2 = app.modbus_read(key, request, 1000).unwrap();
+        let mut second = [0; 12];
+        peer.read_exact(&mut second).unwrap();
+        assert_ne!(&second[..2], &wire[..2]);
+        wait(&mut app, ModbusPhase::Transmitted);
+        peer.write_all(&reply).unwrap(); // old TID is discarded, not treated as the new reply.
+        thread::sleep(Duration::from_millis(20));
+        app.pump();
+        assert!(feed.refresh(&app));
+        assert_eq!(feed.rows().count(), 1);
+        // An actual exception for the current TID still cannot become a sample.
+        peer.write_all(&[second[0], second[1], 0, 0, 0, 3, 7, 0x83, 2])
+            .unwrap();
+        wait(&mut app, ModbusPhase::Exception);
+        assert_eq!(app.modbus_status(key).unwrap().request_id, Some(request2));
+        assert!(feed.refresh(&app));
+        assert_eq!(feed.rows().count(), 1);
+        app.modbus_release(key).unwrap();
+        app.bind_protocol(primary, "plain-text", 1, None).unwrap();
+        assert!(app.modbus_read_binding(id).is_none());
+        assert!(!feed.refresh(&app));
+    }
+
+    #[test]
     fn preview_expiry_exact_boundary_consumes_ticket_without_wire() {
         use std::{io::Read, net::TcpListener};
         let mut app = AppService::new();
@@ -984,6 +1094,8 @@ mod tests {
             .unwrap();
         app.modbus_use_raw(key).unwrap();
         assert_eq!(app.modbus_targets()[0].mode, Mode::Rtu);
+        let source = app.modbus_read_binding(key.session_id).unwrap();
+        let mut feed = crate::dashboard::Feed::attach(&app, source).unwrap();
         let request = ReadRequest {
             unit: 1,
             function: janus_protocols::modbus::ReadFunction::HoldingRegisters,
@@ -1027,6 +1139,12 @@ mod tests {
             app.modbus_status(key).unwrap().reply,
             Some(janus_protocols::modbus::Reply::Registers(vec![0x1234]))
         );
+        assert!(feed.refresh(&app));
+        assert_eq!(feed.rows().count(), 1);
+        assert_eq!(
+            feed.rows().next().unwrap().fields,
+            vec![("modbus.u1.fc03.r5".into(), 4660.0)]
+        );
         // Deterministic gap math is verified below and in the fake-clock runtime;
         // here wait beyond it before intentionally injecting a bad CRC.
         std::thread::sleep(Duration::from_millis(10));
@@ -1035,6 +1153,8 @@ mod tests {
         wait(&mut app, ModbusPhase::Transmitted);
         peer.write_all(&[1, 3, 2, 0x12, 0x34, 0xb5, 0x32]).unwrap();
         wait(&mut app, ModbusPhase::Failed);
+        assert!(feed.refresh(&app));
+        assert_eq!(feed.rows().count(), 1);
         let status = app.modbus_status(key).unwrap();
         assert!(status.reconnect_required && status.reply.is_none());
         assert!(app.modbus_read(key, request, 1000).is_err());

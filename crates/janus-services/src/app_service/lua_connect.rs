@@ -1286,6 +1286,7 @@ mod tests {
 
         assert!(app.modbus_read(key, req, 1000).is_err());
         assert!(app.modbus_targets().iter().all(|t| t.key != key));
+        assert!(app.modbus_read_binding(key.session_id).is_none());
         assert!(other.modbus_read(&mut app, "aux", req, 1000).is_err());
         let checks = std::cell::Cell::new(0);
         assert!(
@@ -1329,6 +1330,8 @@ mod tests {
             assert!(Instant::now() < until);
             thread::sleep(Duration::from_millis(2));
         }
+        assert!(app.modbus_read_binding(key.session_id).is_none());
+        assert_eq!(app.protocol_summary(binding).unwrap().records, 0);
         owner.shutdown(&mut app);
         assert!(owner.modbus_read(&mut app, "aux", req, 1000).is_err());
         other.shutdown(&mut app);

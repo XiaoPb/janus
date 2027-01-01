@@ -4,11 +4,11 @@ use super::*;
 use gpui_kit::{Anchor, AnyElement, IntoElement, component::popover::Popover};
 
 fn monitor_binding(app: &JanusApp, b: StreamBinding) -> bool {
-    b.protocol.id == "ble-gatt"
-        && app
-            .service
-            .session_key(b.device_id)
-            .is_some_and(|key| app.service.is_ble_monitor(key))
+    (b.protocol.id == "ble-gatt" && app.service.standard_gatt_binding(b.device_id) == Some(b))
+        || (b.protocol.id == "modbus-read"
+            && app.service.modbus_read_binding(b.device_id) == Some(b))
+        || (b.transport == janus_services::TransportType::Mqtt
+            && app.service.mqtt_dashboard_binding(b.device_id) == Some(b))
 }
 
 pub(super) fn monitor_controls(
@@ -23,8 +23,20 @@ pub(super) fn monitor_controls(
         .child(hint(
             wf(
                 app.language,
-                "标准 GATT（只读）",
-                "Standard GATT (read-only)",
+                if b.transport == janus_services::TransportType::Mqtt {
+                    "MQTT 主题解析"
+                } else if b.protocol.id == "modbus-read" {
+                    "Modbus 读取"
+                } else {
+                    "标准 GATT（只读）"
+                },
+                if b.transport == janus_services::TransportType::Mqtt {
+                    "MQTT Topic Decoder"
+                } else if b.protocol.id == "modbus-read" {
+                    "Modbus Read"
+                } else {
+                    "Standard GATT (read-only)"
+                },
             ),
             t,
         ))
@@ -489,7 +501,7 @@ pub(crate) fn protocol_sidebar(
         || !popup && draft.is_none() && waveform_supported(b.protocol.id))
         && (b.transport != janus_services::TransportType::BleNative || paths.is_some());
     let draft_id = draft.map(|d| d.pattern.entity_id());
-    card.child(
+    let card = card.child(
         regular_button(Button::new(("sidebar-apply", device_id)))
             .primary()
             .label(if popup {
@@ -506,7 +518,22 @@ pub(crate) fn protocol_sidebar(
                     apply(app, b, w, cx)
                 }
             })),
-    )
+    );
+    if let Some(gatt) = app.service.standard_gatt_binding(device_id)
+        && gatt != b
+        && app.binding_open(gatt)
+        && !popup
+    {
+        card.child(monitor_controls(app, gatt, t, cx))
+    } else if let Some(modbus) = app.service.modbus_read_binding(device_id)
+        && modbus != b
+        && app.binding_open(modbus)
+        && !popup
+    {
+        card.child(monitor_controls(app, modbus, t, cx))
+    } else {
+        card
+    }
 }
 
 #[cfg(debug_assertions)]

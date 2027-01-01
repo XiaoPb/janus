@@ -93,6 +93,17 @@ pub fn builtin(id: &str) -> Option<&'static Form> {
             fields: Vec::new(),
         }));
     }
+    if id == "modbus-read" {
+        static MODBUS: OnceLock<Form> = OnceLock::new();
+        return Some(MODBUS.get_or_init(|| Form {
+            id: "modbus-read".into(),
+            version: 1,
+            title: "Modbus 读取".into(),
+            title_en: "Modbus Read".into(),
+            function: "Modbus".into(),
+            fields: Vec::new(),
+        }));
+    }
     static CACHE: OnceLock<Option<Vec<Form>>> = OnceLock::new();
     CACHE
         .get_or_init(|| load(include_str!("simple_schema.yaml")))

@@ -193,7 +193,8 @@ pub(super) fn toolbar(
                         .into_iter()
                         .filter_map(|(target, name)| {
                             (target.binding.protocol.id == "ble-gatt"
-                                && app.service.is_ble_monitor(target.session))
+                                && app.service.standard_gatt_binding(target.session.session_id)
+                                    == Some(target.binding))
                             .then(|| {
                                 (
                                     presets::Template::GattLive(target.binding, target.session),

@@ -1,5 +1,6 @@
 //! Online read-only dashboard. Device and protocol ownership stays in AppService.
 use gpui_kit::InteractiveElement;
+mod acquisition;
 mod appearance;
 mod layout;
 mod model;
@@ -53,6 +54,7 @@ const KEEP_CANVAS: f32 = 640.;
 #[derive(Default)]
 pub(crate) struct Workspace {
     doc: Board,
+    polling: acquisition::Polling,
     others: Vec<Board>,
     saved: HashMap<Uuid, Vec<u8>>,
     // Small menu metadata from successful persisted snapshots, not live drafts.
@@ -406,6 +408,7 @@ pub(crate) fn render(
         .text_color(rgb(t.ink))
         .child(bar)
         .children(replay::toolbar(app, cx))
+        .child(acquisition::toolbar(app, cx))
         .child(main)
         .into_any_element()
 }

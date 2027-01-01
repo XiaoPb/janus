@@ -36,10 +36,21 @@ pub async fn discover_monitor<B: BleBackend>(
     backend: &B,
     id: &B::Id,
 ) -> Result<Vec<MonitorChannel>> {
-    let mut conn = bounded(backend.connect(id)).await?;
-    let result = bounded(conn.discover())
+    discover_capabilities(backend, id)
         .await
-        .map(|list| monitor_channels(&conn, list));
+        .map(|(_, monitor)| monitor)
+}
+
+/// One discovery probe returns both the raw and the standard route capabilities.
+pub async fn discover_capabilities<B: BleBackend>(
+    backend: &B,
+    id: &B::Id,
+) -> Result<(Vec<Channel>, Vec<MonitorChannel>)> {
+    let mut conn = bounded(backend.connect(id)).await?;
+    let result = bounded(conn.discover()).await.map(|list| {
+        let monitor = monitor_channels(&conn, list.clone());
+        (list, monitor)
+    });
     let closed = bounded(conn.disconnect()).await;
     result.and_then(|list| closed.map(|()| list))
 }
@@ -47,11 +58,20 @@ pub async fn discover_monitor<B: BleBackend>(
 pub struct BleMonitorTransport<B: BleBackend = NativeBle> {
     backend: B,
     cfg: BleMonitorConfig<B::Id>,
+    initial_read: bool,
 }
 
 impl<B: BleBackend> BleMonitorTransport<B> {
     pub fn new(backend: B, cfg: BleMonitorConfig<B::Id>) -> Self {
-        Self { backend, cfg }
+        Self {
+            backend,
+            cfg,
+            initial_read: false,
+        }
+    }
+    pub fn with_initial_read(mut self) -> Self {
+        self.initial_read = true;
+        self
     }
 }
 
@@ -90,33 +110,70 @@ async fn serve_monitor<C: Gatt, I>(
     commands: &flume::Receiver<Command>,
     out: &SessionOutput,
     catalog: &SharedCatalog,
+    initial_read: bool,
 ) -> Result<()> {
     let list = bounded(conn.discover()).await?;
     let channels = monitor_channels(conn, list);
-    validate_monitor(cfg, &channels)?;
+    let (notify, read) = if initial_read {
+        // On the actual link intersect the previous probe with current capabilities.
+        let notify = cfg
+            .notify
+            .iter()
+            .copied()
+            .filter(|p| channels.iter().any(|c| c.path == *p && c.notify))
+            .collect::<Vec<_>>();
+        let read = cfg
+            .read
+            .iter()
+            .copied()
+            .filter(|p| channels.iter().any(|c| c.path == *p && c.read))
+            .collect::<Vec<_>>();
+        (notify, read)
+    } else {
+        validate_monitor(cfg, &channels)?;
+        (cfg.notify.clone(), cfg.read.clone())
+    };
     let mut rx = futures_util::stream::SelectAll::new();
     let deadline = tokio::time::Instant::now() + LIMIT;
-    for &path in &cfg.notify {
-        let stream = tokio::time::timeout_at(deadline, conn.subscribe(path))
-            .await
-            .map_err(|_| Error::Operation("BLE monitor subscription timeout".into()))??;
-        let stream = stream
-            .map(move |item| (path, item))
-            .chain(futures_util::stream::once(async move {
-                (
-                    path,
-                    Err(Error::Operation("BLE monitor notifications ended".into())),
-                )
-            }));
+    let mut active = Vec::new();
+    let mut unavailable = Vec::new();
+    for &path in &notify {
+        let sub = tokio::time::timeout_at(deadline, conn.subscribe(path)).await;
+        let stream = match sub {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) if initial_read => {
+                unavailable.push(path);
+                continue;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(Error::Operation("BLE monitor subscription timeout".into())),
+        };
+        active.push(path);
+        let stream = futures_util::stream::unfold(Some(Box::pin(stream)), move |next| async move {
+            let mut stream = next?;
+            let item = stream
+                .next()
+                .await
+                .unwrap_or_else(|| Err(Error::Operation("BLE monitor notifications ended".into())));
+            let next = item.is_ok().then_some(stream);
+            Some(((path, item), next))
+        });
         rx.push(Box::pin(stream));
     }
+    if active.is_empty() && read.is_empty() {
+        return Err(Error::InvalidConfiguration(
+            "BLE standard GATT has no available data routes".into(),
+        ));
+    }
     *catalog.lock() = Catalog {
+        standard_readable: read.clone(),
+        unavailable,
         channels: channels
             .iter()
-            .filter(|c| cfg.notify.contains(&c.path) || cfg.read.contains(&c.path))
+            .filter(|c| notify.contains(&c.path) || read.contains(&c.path))
             .map(|c| Channel {
                 path: c.path,
-                notify: cfg.notify.contains(&c.path),
+                notify: active.contains(&c.path),
                 write: false,
                 write_without_response: false,
             })
@@ -124,6 +181,29 @@ async fn serve_monitor<C: Gatt, I>(
         ..Catalog::default()
     };
     out.opened();
+    if initial_read {
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        for &path in &read {
+            if out.is_closing() {
+                return Ok(());
+            }
+            let result = tokio::time::timeout_at(deadline, conn.read(path))
+                .await
+                .map_err(|_| {
+                    Error::Operation("BLE initial read did not settle; reconnect the device".into())
+                })?;
+            match result {
+                Ok(bytes) if bytes.len() <= 512 => out.rx(path.into(), bytes, false),
+                Ok(_) => {
+                    report_optional_read(&Error::Operation("GATT value exceeds 512 bytes".into()))
+                }
+                Err(e) => report_optional_read(&e),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
     let disconnected = conn.monitor_disconnected();
     futures_util::pin_mut!(disconnected);
     loop {
@@ -138,11 +218,14 @@ async fn serve_monitor<C: Gatt, I>(
                         out.completed(id, Err(Error::NotOpen));
                         continue;
                     }
-                    if !cfg.read.contains(&path) {
+                    if !read.contains(&path) {
                         out.completed(id, Err(Error::Unsupported));
                         continue;
                     }
-                    let result = bounded(conn.read(path)).await.map(|bytes| out.rx(path.into(), bytes, false));
+                    let result = match timeout(LIMIT,conn.read(path)).await {
+                        Ok(result) => result.and_then(|bytes| { if bytes.len()>512 { return Err(Error::Operation("GATT value exceeds 512 bytes".into())); } out.rx(path.into(),bytes,false); Ok(()) }),
+                        Err(_) => { let error=Error::Operation("BLE read did not settle; reconnect the device".into()); out.completed(id,Err(error.clone())); return Err(error); }
+                    };
                     out.completed(id, result);
                 }
                 Ok(Command::Send(id, request) | Command::GattWrite(id, request, _) | Command::MqttPublish(id, request, _)) => {
@@ -157,6 +240,7 @@ async fn serve_monitor<C: Gatt, I>(
             item = rx.next(), if !rx.is_empty() => {
                 match item {
                     Some((path, Ok(bytes))) => out.rx(path.into(), bytes, false),
+                    Some((path, Err(_))) if initial_read => { catalog.lock().fail(path); },
                     Some((_, Err(e))) => return Err(e),
                     None => return Err(Error::Operation("BLE monitor notifications ended".into())),
                 }
@@ -167,7 +251,11 @@ async fn serve_monitor<C: Gatt, I>(
 
 impl<B: BleBackend> From<BleMonitorTransport<B>> for Session {
     fn from(transport: BleMonitorTransport<B>) -> Self {
-        let BleMonitorTransport { backend, cfg } = transport;
+        let BleMonitorTransport {
+            backend,
+            cfg,
+            initial_read,
+        } = transport;
         let readable = cfg.read.clone();
         let rx = cfg
             .notify
@@ -192,8 +280,15 @@ impl<B: BleBackend> From<BleMonitorTransport<B>> for Session {
                     .map_err(|e| Error::OpenFailed(e.to_string()))?;
                 runtime.block_on(async {
                     let mut conn = bounded(backend.connect(&cfg.id)).await?;
-                    let result =
-                        serve_monitor(&mut conn, &cfg, &commands, &out, &shared_catalog).await;
+                    let result = serve_monitor(
+                        &mut conn,
+                        &cfg,
+                        &commands,
+                        &out,
+                        &shared_catalog,
+                        initial_read,
+                    )
+                    .await;
                     *shared_catalog.lock() = Catalog::default();
                     let close = bounded(conn.disconnect()).await;
                     result.and(close)
@@ -353,6 +448,37 @@ mod tests {
             events.recv_timeout(Duration::from_secs(3)).unwrap(),
             Event::Closed { .. }
         ));
+    }
+    #[test]
+    fn auto_monitor_reads_once_and_preserves_future_polling() {
+        let fake = Fake::default();
+        let mut session: Session = BleMonitorTransport::new(
+            fake.clone(),
+            BleMonitorConfig {
+                id: 1,
+                notify: vec![NOTIFY],
+                read: vec![READ],
+            },
+        )
+        .with_initial_read()
+        .into();
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        opened(&events);
+        packet(&events, READ, &[7, 99]);
+        packet(&events, NOTIFY, &[42]);
+        assert_eq!(session.standard_gatt_readable_paths(), vec![READ]);
+        assert!(!session.can_send());
+        assert!(session.read_ble_monitor(UNKNOWN).is_err());
+        let id = session.read_ble_monitor(READ).unwrap();
+        packet(&events, READ, &[7, 99]);
+        assert!(
+            matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),Event::CommandCompleted {request_id,result:Ok(())} if request_id==id)
+        );
+        closed(&session, &events);
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|(op, _)| *op == "connect").count(), 1);
+        assert_eq!(calls.iter().filter(|(op, _)| *op == "read").count(), 2);
     }
     #[test]
     fn read_only_pure_read_has_no_write_and_no_implicit_read() {

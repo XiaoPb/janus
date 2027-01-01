@@ -275,6 +275,7 @@ pub(super) fn reserve_named(
                 "line-regex" => "Regex",
                 "json-lines" => "JSON-Lines",
                 "ble-gatt" => "BLE-GATT",
+                "modbus-read" => "Modbus-Read",
                 _ => return Err(invalid("unknown CSV protocol")),
             };
             (form.function.clone(), label)

@@ -664,17 +664,33 @@ impl Session {
     }
     #[cfg(feature = "ble-native")]
     pub fn ble_monitor_readable_paths(&self) -> Vec<crate::ble::Path> {
-        self.ble_monitor_read.clone().unwrap_or_default()
+        if self.is_ble_monitor() {
+            self.standard_gatt_readable_paths()
+        } else {
+            Vec::new()
+        }
+    }
+    #[cfg(feature = "ble-native")]
+    pub fn standard_gatt_enabled(&self) -> bool {
+        self.is_ble_monitor()
+            || self
+                .gatt
+                .as_ref()
+                .is_some_and(|c| c.lock().standard_enabled)
+    }
+    /// Standard GATT readable paths discovered on the actual open link.
+    #[cfg(feature = "ble-native")]
+    pub fn standard_gatt_readable_paths(&self) -> Vec<crate::ble::Path> {
+        self.gatt
+            .as_ref()
+            .map(|c| c.lock().standard_readable.clone())
+            .unwrap_or_default()
     }
     /// Explicit monitor read. A successful read emits exactly one routed RX
     /// packet and one command completion, never a private Lua read.
     #[cfg(feature = "ble-native")]
     pub fn read_ble_monitor(&self, path: crate::ble::Path) -> Result<RequestId> {
-        if !self
-            .ble_monitor_read
-            .as_ref()
-            .is_some_and(|paths| paths.contains(&path))
-        {
+        if !self.standard_gatt_readable_paths().contains(&path) {
             return Err(TransportError::Unsupported);
         }
         self.submit(Operation::Control, |id| Command::BleMonitorRead(id, path))

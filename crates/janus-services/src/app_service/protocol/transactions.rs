@@ -138,6 +138,7 @@ struct Pending {
     factory_stop: bool,
     rpc_config_change: Option<Option<usize>>,
     request: TypedRequest,
+    acquisition: Option<super::acquired::AcquiredRead>,
     status: TypedStatus,
 }
 impl Pending {
@@ -407,6 +408,25 @@ impl Transactions {
             request: p.status.request_id,
             serial: self.serial,
         })
+    }
+
+    // Called immediately after observe() on the same received route. This
+    // consumes a dashboard-specific projection exactly once. Ordinary operator,
+    // factory and MCP/Lua transactions can never assign this receipt.
+    pub(super) fn take_acquired_read(
+        &mut self,
+        route: &str,
+    ) -> Option<(Vec<(String, f64)>, Vec<(String, String)>)> {
+        let p = self.pending.as_mut()?;
+        if p.status.phase != TypedPhase::Matched
+            || p.status.request_id == 0
+            || p.route != route
+            || p.local_disconnect.is_some()
+        {
+            return None;
+        }
+        let read = p.acquisition.take()?;
+        read.projection(p.status.value.as_deref()?)
     }
 
     pub(super) fn pending_measurement_start(
@@ -799,6 +819,58 @@ impl AppService {
             request,
         })
     }
+    /// Dashboard read-only acquisition. This shares the existing typed
+    /// transaction guard and wire matcher exactly; no new control authority.
+    pub fn submit_typed_acquisition(&mut self, ticket: TypedPreview) -> Result<RequestId, Error> {
+        use super::acquired::{AcquiredRead, RegisterRead};
+        let read = match (&ticket.gh3220, &ticket.gh_rpc) {
+            (Some(Gh3220Command::RegRead { addr, count }), None) => {
+                AcquiredRead::Register(RegisterRead::Gh3220 {
+                    addr: *addr,
+                    count: *count,
+                })
+            }
+            (None, Some(GhRpcCommand::RegRead { addr, count })) => {
+                AcquiredRead::Register(RegisterRead::Gh3036 {
+                    addr: *addr,
+                    count: *count,
+                })
+            }
+            (Some(Gh3220Command::LinkCheck), None) => AcquiredRead::Gh3220Link,
+            (None, Some(GhRpcCommand::LinkStatus { kind })) => {
+                AcquiredRead::Gh3036Link { kind: *kind }
+            }
+            (None, Some(GhRpcCommand::Version { kind })) => {
+                AcquiredRead::Gh3036Version { kind: *kind }
+            }
+            (None, None) if ticket.id == "gh3220.opened_func" && ticket.kind.is_none() => {
+                AcquiredRead::Gh3220Opened
+            }
+            (None, None) if ticket.id == "gh3220.version" => AcquiredRead::Gh3220Version {
+                kind: ticket.kind.ok_or_else(denied)?,
+            },
+            _ => return Err(denied()),
+        };
+        let b = ticket.binding;
+        let key = ticket.session;
+        if self.lua_owns_session(key) {
+            return Err(denied());
+        }
+        let request = self.submit_typed(ticket)?;
+        let pending = self
+            .checked_stream(b)?
+            .history
+            .transactions
+            .pending
+            .as_mut()
+            .ok_or_else(denied)?;
+        if pending.status.request_id != request || pending.session != key {
+            return Err(denied());
+        }
+        pending.acquisition = Some(read);
+        Ok(request)
+    }
+
     pub fn submit_typed(&mut self, ticket: TypedPreview) -> Result<RequestId, Error> {
         self.reject_lua_typed(ticket.session)?;
         if self.automation.active(ticket.session) {
@@ -908,6 +980,7 @@ impl AppService {
             },
             rpc_config_change,
             request: ticket.request,
+            acquisition: None,
             status: TypedStatus {
                 id: ticket.id,
                 request_id: 0,
@@ -1103,6 +1176,102 @@ mod protocol_transaction {
             thread::sleep(Duration::from_millis(2));
         }
     }
+    #[test]
+    fn gh_acquisition_only_projects_exact_matched_register_reply() {
+        use crate::dashboard::{Feed, Field, Group, Value};
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        let cmd = Gh3220Command::RegRead {
+            addr: 0x1234,
+            count: 2,
+        };
+        let expected_fields = [
+            Field::Signal("gh3220.reg.1234.0"),
+            Field::Signal("gh3220.reg.1234.1"),
+        ];
+        let mut feed = Feed::attach(&app, b).unwrap();
+        for dashboard in [false, true] {
+            let ticket = app.prepare_gh3220(b, &cmd).unwrap();
+            let wire = ticket.bytes().to_vec();
+            let request = if dashboard {
+                app.submit_typed_acquisition(ticket)
+            } else {
+                app.submit_typed(ticket)
+            }
+            .unwrap();
+            let mut rx = vec![0; wire.len()];
+            peer.read_exact(&mut rx).unwrap();
+            assert_eq!(rx, wire);
+            // Wrong address must not match, even if opcode and word count match.
+            let wrong =
+                janus_protocols::gh3220::encode_command(3, &[0, 2, 0x12, 0x35, 0xab, 0xcd, 0, 0])
+                    .unwrap();
+            peer.write_all(&wrong).unwrap();
+            thread::sleep(Duration::from_millis(15));
+            app.pump();
+            assert_ne!(app.typed_status(b).unwrap().phase, TypedPhase::Matched);
+            let reply =
+                janus_protocols::gh3220::encode_command(3, &[0, 2, 0x12, 0x34, 0xab, 0xcd, 0, 0])
+                    .unwrap();
+            peer.write_all(&reply).unwrap();
+            wait(&mut app, |a| {
+                a.typed_status(b)
+                    .is_some_and(|s| s.request_id == request && s.phase == TypedPhase::Matched)
+            });
+            assert!(feed.refresh(&app));
+            assert_eq!(feed.rows().count(), usize::from(dashboard));
+            if dashboard {
+                // Duplicate wire reply is not another data sample.
+                peer.write_all(&reply).unwrap();
+                thread::sleep(Duration::from_millis(20));
+                app.pump();
+                assert!(feed.refresh(&app));
+                assert_eq!(feed.rows().count(), 1);
+                assert_eq!(
+                    feed.recent_samples(Group::Generic, &expected_fields, 4)[0].values,
+                    vec![Some(Value::Number(43981.0)), Some(Value::Number(0.0))]
+                );
+            }
+            thread::sleep(Duration::from_millis(110));
+        }
+    }
+
+    #[test]
+    fn gh_rpc_acquisition_register_reply_preserves_word_endian() {
+        use crate::dashboard::{Feed, Field, Group, Value};
+        let (mut app, b, mut peer) = connect("gh-rpc");
+        let cmd = GhRpcCommand::RegRead {
+            addr: 0x1234,
+            count: 2,
+        };
+        let ticket = app.prepare_gh_rpc(b, &cmd).unwrap();
+        let wire = ticket.bytes().to_vec();
+        let request = app.submit_typed_acquisition(ticket).unwrap();
+        let mut rx = vec![0; wire.len()];
+        peer.read_exact(&mut rx).unwrap();
+        assert_eq!(rx, wire);
+        let key = b"GH3X_RegsReadCmd";
+        let mut frame = vec![0xaa, 0x11, 0, 0x9e, key.len() as u8];
+        frame.extend(key);
+        frame.extend([0x65, 2, 0xcd, 0xab, 0, 0]);
+        frame[2] = (frame.len() - 3) as u8;
+        frame.push(frame[3..].iter().copied().fold(0, u8::wrapping_add));
+        peer.write_all(&frame).unwrap();
+        wait(&mut app, |a| {
+            a.typed_status(b)
+                .is_some_and(|s| s.request_id == request && s.phase == TypedPhase::Matched)
+        });
+        let feed = Feed::attach(&app, b).unwrap();
+        let fields = [
+            Field::Signal("gh3036.reg.1234.0"),
+            Field::Signal("gh3036.reg.1234.1"),
+        ];
+        assert_eq!(feed.rows().count(), 1);
+        assert_eq!(
+            feed.recent_samples(Group::Generic, &fields, 4)[0].values,
+            vec![Some(Value::Number(43981.0)), Some(Value::Number(0.0))]
+        );
+    }
+
     #[test]
     fn gh3220_idle_required_before_link_or_load() {
         let (mut app, b, _peer) = connect("gh-uprotocol");

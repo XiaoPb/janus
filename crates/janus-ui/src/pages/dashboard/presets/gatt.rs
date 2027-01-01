@@ -376,7 +376,7 @@ impl Workspace {
         if self.busy
             || self.recording.is_some()
             || binding.protocol.id != "ble-gatt"
-            || !service.is_ble_monitor(session)
+            || service.standard_gatt_binding(session.session_id) != Some(binding)
         {
             return false;
         }
@@ -387,7 +387,7 @@ impl Workspace {
             return false;
         };
         let catalog = fields::collect_choices(&feed, true);
-        let channels = service.ble_channels(session);
+        let channels = service.standard_gatt_channels(session);
         let Some(board) = make_board(
             &channels,
             &catalog,
@@ -714,5 +714,175 @@ mod tests {
             app.pump();
             thread::sleep(Duration::from_millis(20));
         }
+    }
+    // Exercise the ordinary GUI opening path with no explicit RX/TX routes.
+    // Only an exact, user-designated physical fixture can be connected.
+    #[test]
+    #[ignore = "requires expressly selected physical BLE test firmware"]
+    fn gatt_template_native_auto_acquisition_fixture() {
+        use janus_services::{
+            AppEvent, EventFilter,
+            acquisition::{Action, Definition, Scheduler, Source, State},
+            scan_ble,
+        };
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let name = std::env::var("JANUS_BLE_FIXTURE_NAME").expect("explicit fixture name");
+        let address = std::env::var("JANUS_BLE_FIXTURE_ADDRESS").expect("explicit fixture address");
+        let output = std::path::PathBuf::from(
+            std::env::var("JANUS_BLE_FIXTURE_OUTPUT").expect("explicit evidence directory"),
+        );
+        let normalize = |value: &str| {
+            value
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .map(|c| c.to_ascii_lowercase())
+                .collect::<String>()
+        };
+        let expected = normalize(&address);
+        assert_eq!(expected.len(), 12);
+        let devices = scan_ble(Duration::from_secs(8))
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        let mut exact = devices
+            .into_iter()
+            .filter(|device| {
+                device.name.as_deref() == Some(name.as_str())
+                    && device
+                        .mac
+                        .as_deref()
+                        .is_some_and(|m| normalize(m) == expected)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(exact.len(), 1, "authorized fixture was not unique");
+        let (ready, rx, tx, _) = exact
+            .pop()
+            .unwrap()
+            .open_with_characteristics("", "")
+            .unwrap();
+        assert_eq!(
+            (rx, tx),
+            (0, 0),
+            "read-only fixture unexpectedly acquired a raw pair"
+        );
+        let mut app = AppService::new();
+        let id = app.attach_ble(ready).unwrap();
+        let session = app.session_key(id).unwrap();
+        let binding = app.standard_gatt_binding(id).unwrap();
+        assert!(app.is_ble_monitor(session));
+        let events = app.subscribe(EventFilter::all());
+        let model = "gatt.180a.2a24.model_number";
+        let model_count = |app: &AppService| {
+            app.protocol_snapshot(binding, 0)
+                .unwrap()
+                .records
+                .iter()
+                .filter(|row| row.text.iter().any(|(field, _)| field == model))
+                .count()
+        };
+        let until = Instant::now() + Duration::from_secs(8);
+        while model_count(&app) == 0 || app.protocol_summary(binding).unwrap().records < 8 {
+            assert!(
+                Instant::now() < until,
+                "initial GATT reads/notifications missing"
+            );
+            app.pump();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let initial = model_count(&app);
+        assert_eq!(
+            initial, 1,
+            "read-only model should be read exactly once at initial connection"
+        );
+        std::fs::create_dir_all(&output).unwrap();
+        app.start_simple_protocol_csv(binding, &output, &name)
+            .unwrap();
+        let mut scheduler = Scheduler::default();
+        let definition = Definition {
+            id: 1,
+            slot: 1,
+            interval_ms: 300,
+            action: Action::BleRead {
+                service: format!("{:032x}", ble_gatt::uuid16(0x180a)),
+                characteristic: format!("{:032x}", ble_gatt::uuid16(0x2a24)),
+            },
+        };
+        assert!(scheduler.start(definition, Source { session, binding }, Instant::now()));
+        let until = Instant::now() + Duration::from_secs(12);
+        while model_count(&app) < initial + 4 {
+            assert!(
+                Instant::now() < until,
+                "periodic GATT read did not complete"
+            );
+            app.pump();
+            for event in events.try_iter() {
+                if let AppEvent::Transport {
+                    session: key,
+                    event,
+                    ..
+                } = event
+                {
+                    scheduler.observe(key, &event, Instant::now());
+                }
+            }
+            scheduler.tick(&mut app, Instant::now(), |_, _| true);
+            assert_ne!(scheduler.state(1), Some(State::Failed));
+            thread::sleep(Duration::from_millis(10));
+        }
+        scheduler.stop(1);
+        let until = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < until {
+            app.pump();
+            for event in events.try_iter() {
+                if let AppEvent::Transport {
+                    session: key,
+                    event,
+                    ..
+                } = event
+                {
+                    scheduler.observe(key, &event, Instant::now());
+                }
+            }
+            scheduler.tick(&mut app, Instant::now(), |_, _| true);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(scheduler.state(1), Some(State::Stopped));
+        let final_count = model_count(&app);
+        assert!(
+            (initial + 4..=initial + 5).contains(&final_count),
+            "unexpected duplicate/late read"
+        );
+        assert_eq!(app.live_session(session).unwrap().tx_bytes, 0);
+        assert_eq!(app.protocol_snapshot(binding, 0).unwrap().errors, 0);
+        let mut w = Workspace::default();
+        assert!(w.open_gatt_template(&app, binding, session, false));
+        assert!(w.doc.valid());
+        std::fs::write(
+            output.join("dashboard.json"),
+            storage::encode(&w.doc).unwrap(),
+        )
+        .unwrap();
+        app.stop_protocol_csv(binding).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.protocol_csv_status(binding).unwrap().finished {
+            assert!(Instant::now() < deadline);
+            app.pump();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let status = app.protocol_csv_status(binding).unwrap();
+        assert!(status.error.is_none());
+        let csv = std::fs::read_to_string(&status.files[0]).unwrap();
+        assert!(csv.contains(model));
+        println!(
+            "NATIVE_AUTO_GATT initial={initial} final={final_count} records={} widgets={} csv_lines={} tx=0",
+            app.protocol_summary(binding).unwrap().records,
+            w.doc.widgets.len(),
+            csv.lines().count()
+        );
+        app.disconnect(id).unwrap();
     }
 }

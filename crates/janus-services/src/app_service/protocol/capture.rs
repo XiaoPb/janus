@@ -83,7 +83,7 @@ impl AppService {
                 return Err(Error::Operation("RTT reset is closing this session".into()));
             }
         }
-        self.require_idle_csv(binding.device_id)?;
+        self.require_idle_csv_binding(binding)?;
         let profile = self.bound_profile(binding)?;
         if !self
             .session_key(binding.device_id)
@@ -104,7 +104,7 @@ impl AppService {
         self.checked_stream(binding)?.history.csv = Some(sink);
         self.csv_monitors
             .retain(|_, m| !m.finished() || self.connections.contains_key(&m.binding.device_id));
-        self.csv_monitors.insert(binding.device_id, monitor);
+        self.csv_monitors.insert(csv_key(binding), monitor);
         Ok(())
     }
     /// The same bounded writer and publication path as device-protocol CSV.
@@ -121,7 +121,7 @@ impl AppService {
                 return Err(Error::Operation("RTT reset is closing this session".into()));
             }
         }
-        self.require_idle_csv(binding.device_id)?;
+        self.require_idle_csv_binding(binding)?;
         if !self
             .session_key(binding.device_id)
             .and_then(|k| self.live_session(k))
@@ -129,7 +129,7 @@ impl AppService {
         {
             return Err(Error::Disconnected(binding.device_id));
         }
-        let stream = self.checked_stream(binding)?;
+        let stream = self.passive_protocol_stream_mut(binding)?;
         // The binding already skips its previous partial line when needed.
         let partial = match &stream.codec {
             Session::Structured(codec) => match codec.as_ref() {
@@ -146,15 +146,15 @@ impl AppService {
             partial,
         )
         .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
-        self.checked_stream(binding)?.history.csv = Some(sink);
+        self.passive_protocol_stream_mut(binding)?.history.csv = Some(sink);
         self.csv_monitors
             .retain(|_, m| !m.finished() || self.connections.contains_key(&m.binding.device_id));
-        self.csv_monitors.insert(binding.device_id, monitor);
+        self.csv_monitors.insert(csv_key(binding), monitor);
         Ok(())
     }
 
     pub fn stop_protocol_csv(&mut self, binding: StreamBinding) -> Result<(), Error> {
-        let stream = self.checked_stream(binding)?;
+        let stream = self.passive_protocol_stream_mut(binding)?;
         if let Some(mut sink) = stream.history.csv.take() {
             sink.stop(None)
         }
@@ -162,12 +162,31 @@ impl AppService {
     }
     pub fn protocol_csv_status(&self, binding: StreamBinding) -> Option<ProtocolCsvStatus> {
         self.csv_monitors
-            .get(&binding.device_id)
+            .get(&csv_key(binding))
             .filter(|m| m.binding == binding)
             .map(Monitor::status)
     }
+    pub(in crate::app_service) fn require_idle_csv_binding(
+        &self,
+        binding: StreamBinding,
+    ) -> Result<(), Error> {
+        if self
+            .csv_monitors
+            .get(&csv_key(binding))
+            .is_some_and(|m| !m.finished())
+        {
+            return Err(Error::Operation(
+                "Stop CSV recording and wait for final sync".into(),
+            ));
+        }
+        Ok(())
+    }
     pub(in crate::app_service) fn require_idle_csv(&self, id: DeviceId) -> Result<(), Error> {
-        if self.csv_monitors.get(&id).is_some_and(|m| !m.finished()) {
+        if self
+            .csv_monitors
+            .iter()
+            .any(|((device, _), m)| *device == id && !m.finished())
+        {
             return Err(Error::Operation(
                 "Stop CSV recording and wait for final sync".into(),
             ));
@@ -178,6 +197,16 @@ impl AppService {
         for connection in self.connections.values_mut() {
             if let Connection::Hardware { stream, .. } = connection {
                 stream.history.csv.take();
+                #[cfg(feature = "ble-native")]
+                if let Some(gatt) = stream.standard_gatt.as_mut() {
+                    gatt.history.csv.take();
+                }
+                if let Some(modbus) = stream.modbus_read.as_mut() {
+                    modbus.history.csv.take();
+                }
+                if let Some(mqtt) = stream.mqtt_feed.as_mut() {
+                    mqtt.stream.history.csv.take();
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -185,4 +214,13 @@ impl AppService {
             thread::sleep(Duration::from_millis(5))
         }
     }
+}
+
+fn csv_key(binding: StreamBinding) -> (DeviceId, &'static str) {
+    let branch = match binding.protocol.id {
+        "ble-gatt" => "ble-gatt",
+        "modbus-read" => "modbus-read",
+        _ => "primary",
+    };
+    (binding.device_id, branch)
 }

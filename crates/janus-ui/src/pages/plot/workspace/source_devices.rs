@@ -57,7 +57,13 @@ impl Source {
         app.devices_ui
             .tabs(kind, app.language)
             .into_iter()
-            .find_map(|(key, name)| (key == id).then_some(name))
+            .find_map(|(key, name)| {
+                (key == id).then_some(match self.binding.protocol.id {
+                    "ble-gatt" => format!("{name} · GATT"),
+                    "modbus-read" => format!("{name} · Modbus"),
+                    _ => name,
+                })
+            })
     }
 
     fn fields(&self, app: &JanusApp) -> Vec<String> {

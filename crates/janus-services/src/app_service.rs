@@ -142,6 +142,14 @@ struct PlainStream {
     paths: Option<[crate::ble::Path; 2]>,
     #[cfg(feature = "ble-native")]
     ble_lines: Box<BleLineState>,
+    // An independent protocol feed, not a second physical connection. It has
+    // no command capability and survives a rebind of the custom byte stream.
+    #[cfg(feature = "ble-native")]
+    standard_gatt: Option<Box<PlainStream>>,
+    // Matched, read-only Modbus replies for the exact Raw binding.
+    modbus_read: Option<Box<PlainStream>>,
+    // One explicitly configured concrete MQTT topic view; never a byte stream.
+    mqtt_feed: Option<Box<protocol::mqtt_feed::MqttFeed>>,
     source: &'static str,
     diagnostic_domain: janus_core::diagnostic::Domain,
     diagnostic_receipts: std::collections::VecDeque<janus_core::diagnostic::Incident>,
@@ -169,6 +177,10 @@ impl PlainStream {
             paths: None,
             #[cfg(feature = "ble-native")]
             ble_lines: Default::default(),
+            #[cfg(feature = "ble-native")]
+            standard_gatt: None,
+            modbus_read: None,
+            mqtt_feed: None,
             source,
             diagnostic_domain: match source {
                 "serial" => janus_core::diagnostic::Domain::Uart,
@@ -580,7 +592,7 @@ pub struct AppService {
     #[cfg(all(test, windows))]
     fixture_uart_registry: HashMap<DeviceId, (crate::SessionKey, Arc<AtomicBool>)>,
     retired_queries: std::collections::VecDeque<(StreamBinding, TypedStatus)>,
-    csv_monitors: HashMap<DeviceId, crate::protocol_csv::Monitor>,
+    csv_monitors: HashMap<(DeviceId, &'static str), crate::protocol_csv::Monitor>,
     pub(crate) mqtt_views: crate::mqtt_workspace::Views,
     mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
@@ -1027,6 +1039,10 @@ impl AppService {
             stream.reset();
             stream.rpc = None;
             stream.history.clear();
+            stream.modbus_read = None;
+            if *stream.protocol == binding::RAW && matches!(stream.source, "serial" | "tcp") {
+                stream.ensure_modbus_read_feed();
+            }
             self.pipeline.remove_stream(stream.source, device_id);
         }
         Ok(connection.generation().fetch_add(1, Ordering::AcqRel) + 1)
@@ -1342,6 +1358,9 @@ impl AppService {
                 }
             }
         }
+        let ordinary_session = self
+            .session_key(device_id)
+            .is_some_and(|key| !self.lua_owns_session(key));
         let Some(Connection::Hardware { stream, generation }) =
             self.connections.get_mut(&device_id)
         else {
@@ -1374,10 +1393,14 @@ impl AppService {
                     .modbus
                     .initialize(session, stream.started);
                 stream.history.transactions.transport(session, &event);
+                if ordinary_session && self.devices.key(device_id) == Some(session) {
+                    stream.project_modbus_read(session, &event);
+                }
                 stream.diagnose_event(session, &mut event);
                 self.rtt_resets.observe(session, &event);
                 if stream.source == "mqtt" {
                     self.mqtt_views.observe(session, sequence, &event);
+                    self.observe_mqtt_dashboard(session, &event);
                     self.handle_mqtt_event(session, &event);
                 } else if stream.source == "udp" {
                     if let crate::TransportEvent::Data { packet, .. } = &event {
@@ -1385,11 +1408,26 @@ impl AppService {
                     }
                 } else {
                     #[cfg(feature = "ble-native")]
-                    if stream.protocol.id == "ble-gatt"
-                        && self.devices.key(device_id) == Some(session)
+                    if self.devices.key(device_id) == Some(session)
                         && let crate::TransportEvent::Data { packet, .. } = &event
                     {
-                        stream.receive_standard_gatt(packet);
+                        if stream.protocol.id == "ble-gatt" {
+                            stream.receive_standard_gatt(packet);
+                        } else if let Some(gatt) = stream.standard_gatt.as_mut()
+                            && let crate::Route::Gatt {
+                                service,
+                                characteristic,
+                            } = packet.route
+                            && janus_protocols::ble_gatt::characteristic_info(
+                                service,
+                                characteristic,
+                            )
+                            .is_some()
+                        {
+                            // Process only the authoritative L0 event, never its
+                            // duplicate legacy GattPacket projection.
+                            gatt.receive_standard_gatt(packet);
+                        }
                     }
                 }
                 self.event_bus.publish(AppEvent::Transport {
@@ -1535,6 +1573,28 @@ impl AppService {
                 stream.history.transactions.cancel();
                 stream.history.gap();
                 stream.history.error();
+                #[cfg(feature = "ble-native")]
+                if let Some(gatt) = stream.standard_gatt.as_mut() {
+                    if let Some(mut sink) = gatt.history.csv.take() {
+                        sink.transport_gap();
+                    }
+                    gatt.history.gap();
+                    gatt.history.error();
+                }
+                if let Some(modbus) = stream.modbus_read.as_mut() {
+                    if let Some(mut sink) = modbus.history.csv.take() {
+                        sink.transport_gap();
+                    }
+                    modbus.history.gap();
+                    modbus.history.error();
+                }
+                if let Some(mqtt) = stream.mqtt_feed.as_mut() {
+                    if let Some(mut sink) = mqtt.stream.history.csv.take() {
+                        sink.transport_gap();
+                    }
+                    mqtt.stream.history.gap();
+                    mqtt.stream.history.error();
+                }
                 let error = if let Some(id) = stream.terminal_diagnostic.take() {
                     match error {
                         Error::Operation(message) => Error::Operation(format!("{message} [{id}]")),

@@ -44,6 +44,8 @@ struct Pending {
     decoder: ReplyDecoder,
     transmitted_at: Option<Instant>,
     fresh_claim: bool,
+    read_projected: bool,
+    matched_at: Option<Instant>,
 }
 
 impl Pending {
@@ -122,6 +124,29 @@ impl ModbusRuntime {
         self.claim = None;
         self.pending = None;
         true
+    }
+
+    // Take only a validated read result once. Private sessions never call this.
+    pub(in crate::app_service) fn take_matched_read(
+        &mut self,
+        key: SessionKey,
+        received: Instant,
+    ) -> Option<ModbusStatus> {
+        if self.key != Some(key) {
+            return None;
+        }
+        let p = self.pending.as_mut()?;
+        if p.read_projected
+            || p.matched_at != Some(received)
+            || p.status.phase != ModbusPhase::Matched
+            || self.closing.is_some()
+            || !matches!(p.status.request, Operation::Read(_))
+            || p.status.request_id.is_none()
+        {
+            return None;
+        }
+        p.read_projected = true;
+        Some(p.status.clone())
     }
 
     pub(in crate::app_service) fn deadline_due(&self, now: Instant) -> bool {
@@ -234,6 +259,8 @@ impl ModbusRuntime {
             decoder,
             transmitted_at: None,
             fresh_claim,
+            read_projected: false,
+            matched_at: None,
         });
         Ok(frame)
     }
@@ -418,6 +445,9 @@ impl ModbusRuntime {
                                 };
                                 p.status.reply = Some(reply);
                                 p.finish(phase, at, None);
+                                if phase == ModbusPhase::Matched {
+                                    p.matched_at = Some(at);
+                                }
                                 if phase == ModbusPhase::Exception {
                                     p.report(key, Reason::ProtocolException);
                                 }

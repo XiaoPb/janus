@@ -652,6 +652,7 @@ mod ble {
     pub struct PreparedBle {
         handle: DeviceHandle,
         pub(crate) paths: Option<[Path; 2]>,
+        pub(crate) standard_enabled: bool,
         pub(crate) peer: String,
         pub(crate) started: std::time::Instant,
     }
@@ -703,17 +704,30 @@ mod ble {
             backend: B,
             cfg: BleMonitorConfig<B::Id>,
         ) -> Result<Self, Error> {
+            Self::open_monitor_scoped(backend, cfg, false)
+        }
+        pub(crate) fn open_monitor_scoped<B: BleBackend>(
+            backend: B,
+            cfg: BleMonitorConfig<B::Id>,
+            initial_read: bool,
+        ) -> Result<Self, Error> {
             let started = std::time::Instant::now();
             let peer = backend.address(&cfg.id);
-            let handle = DeviceHandle::open(Session::from(BleMonitorTransport::new(backend, cfg)))
-                .map_err(|e| {
-                    Error::Operation(
-                        report_transport_io(janus_core::diagnostic::Domain::Ble, e).to_string(),
-                    )
-                })?;
+            let transport = BleMonitorTransport::new(backend, cfg);
+            let handle = DeviceHandle::open(Session::from(if initial_read {
+                transport.with_initial_read()
+            } else {
+                transport
+            }))
+            .map_err(|e| {
+                Error::Operation(
+                    report_transport_io(janus_core::diagnostic::Domain::Ble, e).to_string(),
+                )
+            })?;
             Ok(Self {
                 handle,
                 paths: None,
+                standard_enabled: true,
                 peer,
                 started,
             })
@@ -728,6 +742,19 @@ mod ble {
             let paths = [cfg.rx, cfg.tx];
             let peer = backend.address(&cfg.id);
             let transport = BleTransport::new(backend, cfg);
+            let transport = if primary_only {
+                transport
+            } else {
+                transport.with_standard_gatt(
+                    janus_protocols::ble_gatt::CHARACTERISTICS
+                        .iter()
+                        .map(|c| Path {
+                            service: janus_protocols::ble_gatt::uuid16(c.service),
+                            characteristic: janus_protocols::ble_gatt::uuid16(c.characteristic),
+                        })
+                        .collect(),
+                )
+            };
             let handle = DeviceHandle::open(Session::from(if primary_only {
                 transport.primary_only()
             } else {
@@ -741,6 +768,7 @@ mod ble {
             Ok(Self {
                 handle,
                 paths: Some(paths),
+                standard_enabled: !primary_only,
                 peer,
                 started,
             })

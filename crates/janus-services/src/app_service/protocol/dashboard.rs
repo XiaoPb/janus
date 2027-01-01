@@ -296,15 +296,14 @@ impl AppService {
         if !self
             .live_session(session)
             .is_some_and(|s| s.state == TransportState::Open)
-            || self.stream_binding(binding.device_id).ok() != Some(binding)
+            || !self.binding_is_current(binding)
         {
             return false;
         }
-        matches!(
-            self.connections.get(&binding.device_id),
-            Some(super::super::Connection::Hardware { stream, .. })
-                if stream.dashboard_raw_route().is_some()
-        )
+        binding.protocol.id != "modbus-read"
+            && self
+                .protocol_stream(binding)
+                .is_ok_and(|stream| stream.dashboard_raw_route().is_some())
     }
 
     /// Cheap indication of exact binding RX progress for the dashboard scheduler.
@@ -317,11 +316,7 @@ impl Feed {
     pub fn attach(app: &AppService, binding: StreamBinding) -> Option<Self> {
         let session = app.session_key(binding.device_id)?;
         let route = app.protocol_route(binding).ok()?;
-        let super::super::Connection::Hardware { stream, .. } =
-            app.connections.get(&binding.device_id)?
-        else {
-            return None;
-        };
+        let stream = app.protocol_stream(binding).ok()?;
         let mut feed = Self {
             origin: FeedOrigin::Live {
                 session,
@@ -331,7 +326,8 @@ impl Feed {
             started: stream.started,
             window: Window::default(),
             raw: RawWindow::default(),
-            raw_supported: stream.dashboard_raw_route().is_some(),
+            raw_supported: binding.protocol.id != "modbus-read"
+                && stream.dashboard_raw_route().is_some(),
             paused: false,
             closed: false,
             projection_cursor: None,
