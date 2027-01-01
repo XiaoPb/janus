@@ -96,6 +96,88 @@ fn rpc_integer_round_trip_layout_and_crash_tail_salvage() {
     fs::remove_dir(dir).unwrap();
 }
 #[test]
+fn rpc_interleaved_functions_keep_source_and_rows_separate() {
+    let dir = temp("rpc-interleaved");
+    let mut b = binding();
+    b.device_id = 2;
+    let sources = ["TCP-127.0.0.1-p9000", "TCP-127.0.0.1-p9001"];
+    let (mut first, a) = Sink::start_with_session(
+        &dir,
+        binding(),
+        None,
+        profile(),
+        &[0, 1, 2, 3],
+        "Sensor",
+        Some(sources[0]),
+    )
+    .unwrap();
+    let (mut second, b) = Sink::start_with_session(
+        &dir,
+        b,
+        None,
+        profile(),
+        &[0, 1, 2, 3],
+        "Sensor",
+        Some(sources[1]),
+    )
+    .unwrap();
+    for cycle in 0..3 {
+        for id in [1, 3, 2, 0] {
+            for (index, sink) in [&mut first, &mut second].into_iter().enumerate() {
+                sink.offer(
+                    &StructuredEvent::RpcSample(Sample {
+                        id: Some(id),
+                        frame_cnt: 100 * (index as u32 + 1) + 10 * u32::from(id) + cycle,
+                        timestamp: Some(u64::from(cycle)),
+                        rawdata: vec![42],
+                        ..Default::default()
+                    }),
+                    u64::from(cycle),
+                );
+            }
+        }
+    }
+    first.stop(None);
+    second.stop(None);
+    let results = [finish(&a), finish(&b)];
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result.error, None);
+        assert_eq!((result.files.len(), result.synced), (4, 12));
+        for (id, name) in ["ADT", "HR", "SPO2", "HRV"].into_iter().enumerate() {
+            assert_eq!(result.by_function[&(id as u8)], 3);
+            let path = result
+                .files
+                .iter()
+                .find(|p| p.parent() == Some(dir.join(name).as_path()))
+                .unwrap();
+            let filename = path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                filename.starts_with(&format!("{name}-Sensor-GH-RPC-{}-", sources[index])),
+                "{filename}"
+            );
+            assert!(!filename.contains("-s0002"));
+            let contents = fs::read_to_string(path).unwrap();
+            let frames: Vec<u32> = contents
+                .lines()
+                .skip(2)
+                .map(|line| line.split(',').nth(1).unwrap().parse().unwrap())
+                .collect();
+            let start = 100 * (index as u32 + 1) + 10 * id as u32;
+            assert_eq!(frames, [start, start + 1, start + 2]);
+        }
+    }
+    for result in results {
+        for path in result.files {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    for name in ["ADT", "HR", "SPO2", "HRV"] {
+        fs::remove_dir(dir.join(name)).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn saturated_channel_closes_at_first_gap_and_never_blocks() {
     let (tx, rx) = flume::bounded(1);
     let state = Arc::new(Mutex::new(ProtocolCsvStatus {
