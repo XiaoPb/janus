@@ -649,9 +649,13 @@ mod indexed_import_tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new(write: impl FnOnce(&mut std::fs::File)) -> Self {
+            // Windows wall-clock resolution can repeat across concurrent
+            // tests. PID + monotonic per-process sequence avoids collisions.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "janus-indexed-import-{}-{}.csv",
+                "janus-indexed-import-{}-{}-{}.csv",
                 std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
