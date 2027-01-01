@@ -49,11 +49,7 @@ impl Workspace {
         changed
     }
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.cadence
-            .pending
-            .into_iter()
-            .chain(self.polling.deadline())
-            .min()
+        self.cadence.pending
     }
     pub(crate) fn present(
         &mut self,
@@ -190,8 +186,8 @@ impl Workspace {
         } else {
             self.undo.last()
         };
-        if let Some(before) = prior {
-            self.polling.stop_changed(before, &self.doc);
+        if let (Some(before), Some(owner)) = (prior, self.tabs.id(self.doc.board_id)) {
+            self.polling.stop_changed(owner, before, &self.doc);
         }
         self.charts.retain_views(|id| {
             let Some((old, current)) = prior.and_then(|p| p.get(id)).zip(self.doc.get(id)) else {

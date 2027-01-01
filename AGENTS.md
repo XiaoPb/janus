@@ -299,3 +299,5 @@
 - Dashboard tabs own complete board UUIDs, not individual widget IDs. The saved library is the reusable template source: only successful persisted snapshots enter My templates, and cloning creates a fresh board identity without runtime bindings. Opening the same board focuses its existing tab; closing a saved tab must never remove its persisted snapshot. Same-name labels must remain distinguishable without using display text as identity. Inactive live caches are bounded; report genuine history gaps, never silently fabricate a paused view on resume. Test independent same-source and different-source boards, dirty close decisions, and real restart recovery.
 
 - BLE 自动 RX/TX 选路不能把 GAP/GATT 基础设施（0x1800/0x1801，例如 Service Changed 与 Client Supported Features）误当成应用收发通道，避免 Windows 系统接管的特征导致连接失败；标准 GATT 解析与厂商原始协议按物理会话及精确服务/特征独立处理。主动采集必须显式启动、绑定代次与会话身份一致，超时或终止事件未确认时不得继续发送。
+
+- 仪表盘后台采集运行身份使用进程内单调 Tab ID + 板内规则 ID；切页仅释放显示 Feed，不撤销采集。所有已打开布局共用一个调度器，按精确会话与绑定代次校验；停止、关闭及类型化超时/取消不得提前释放未确认请求占用。离屏只保留绑定和水位，不复制整套显示数据。Windows 并行测试的临时文件名除 PID/墙钟外应包含进程内序号，避免时钟分辨率导致 create_new 重名。

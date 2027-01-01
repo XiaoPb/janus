@@ -579,6 +579,7 @@ fn choose(app: &mut JanusApp, setup_id: Uuid, format: Format, cx: &mut Context<J
             };
             let id = runtime.id;
             w.recording_setup = None;
+            w.stop_acquisition();
             w.recording = Some(runtime);
             w.hub.filtered = Default::default();
             w.projections.clear();

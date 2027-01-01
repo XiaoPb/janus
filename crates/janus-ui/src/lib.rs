@@ -433,6 +433,7 @@ impl JanusApp {
                     view.event_refresh
                         .next_deadline()
                         .into_iter()
+                        .chain(view.dashboard.acquisition_deadline())
                         .chain(
                             (view.route == Route::Dashboard)
                                 .then(|| view.dashboard.deadline())
@@ -1145,7 +1146,6 @@ impl JanusApp {
 
     pub fn goto(&mut self, route: Route) {
         if self.route == Route::Dashboard && route != self.route {
-            self.dashboard.stop_acquisition();
             self.dashboard.finish_edit();
         }
         if route != self.route {
@@ -1392,9 +1392,10 @@ impl JanusApp {
                     }
                 }
                 AppEvent::Transport { session, event, .. } => {
-                    changed |= self
+                    let acquired = self
                         .dashboard
                         .observe_acquisition(session, &event, refresh_now);
+                    changed |= acquired && self.route == Route::Dashboard;
                     let network_notice = self.devices_ui.transport_failure_notice(session, &event);
                     changed |= self.observe_serial_settings(session, &event);
                     let repeat_notice = self.devices_ui.repeat_timeout_notice(session, &event);
@@ -1433,13 +1434,14 @@ impl JanusApp {
         }
         let samples_due = self.event_refresh.take_due(refresh_now);
         let mut board_changed = false;
-        let before_poll = self.dashboard.deadline();
-        changed |= self.dashboard.tick_acquisition(
-            &mut self.service,
-            refresh_now,
-            self.route == Route::Dashboard,
-        );
-        if before_poll != self.dashboard.deadline() && self.dashboard.deadline().is_some() {
+        let before_poll = self.dashboard.acquisition_deadline();
+        let acquisition_changed = self
+            .dashboard
+            .tick_acquisition(&mut self.service, refresh_now);
+        changed |= acquisition_changed && self.route == Route::Dashboard;
+        if before_poll != self.dashboard.acquisition_deadline()
+            && self.dashboard.acquisition_deadline().is_some()
+        {
             let _ = self.event_continue.try_send(());
         }
         if self.route == Route::Dashboard {

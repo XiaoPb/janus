@@ -251,7 +251,22 @@ pub enum State {
     Stopped,
     Failed,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JobKey {
+    pub owner: u64,
+    pub definition: u32,
+}
+impl JobKey {
+    fn legacy(definition: u32) -> Self {
+        Self {
+            owner: 0,
+            definition,
+        }
+    }
+}
 struct Job {
+    key: JobKey,
+    retired: bool,
     def: Definition,
     source: Source,
     due: Instant,
@@ -268,44 +283,62 @@ pub struct Scheduler {
 }
 impl Scheduler {
     pub fn state(&self, id: u32) -> Option<State> {
+        self.state_for(JobKey::legacy(id))
+    }
+    pub fn state_for(&self, key: JobKey) -> Option<State> {
         self.jobs
             .iter()
             .rev()
-            .find(|j| j.def.id == id)
+            .find(|j| j.key == key && !j.retired)
             .map(|j| j.state)
     }
     pub fn failure(&self, id: u32) -> Option<&str> {
+        self.failure_for(JobKey::legacy(id))
+    }
+    pub fn failure_for(&self, key: JobKey) -> Option<&str> {
         self.jobs
             .iter()
             .rev()
-            .find(|j| j.def.id == id)
+            .find(|j| j.key == key && !j.retired)
             .and_then(|j| j.error.as_deref())
     }
     pub fn start(&mut self, def: Definition, source: Source, now: Instant) -> bool {
-        if !def.valid()
+        self.start_for(JobKey::legacy(def.id), def, source, now)
+    }
+    pub fn start_for(
+        &mut self,
+        key: JobKey,
+        def: Definition,
+        source: Source,
+        now: Instant,
+    ) -> bool {
+        if key.definition != def.id
+            || !def.valid()
             || source.session.session_id != source.binding.device_id
             || (source.binding.transport == TransportType::Mqtt)
                 != matches!(def.action, Action::MqttPublish { .. })
             || !def.action.supports(source.binding.protocol.id)
             || self.jobs.iter().any(|j| {
                 (j.state == State::Waiting || j.state == State::Pending || j.pending.is_some())
-                    && (j.def.id == def.id
+                    && (j.key == key
                         || (j.source.session == source.session && j.def.action.same(&def.action)))
             })
         {
             return false;
         }
-        self.jobs
-            .retain(|j| j.def.id != def.id || j.pending.is_some());
-        if self.jobs.len() >= MAX_DEFINITIONS * 2 {
+        self.jobs.retain(|j| j.key != key || j.pending.is_some());
+        let capacity = MAX_DEFINITIONS * 64 * 2;
+        if self.jobs.len() >= capacity {
             self.jobs.retain(|j| {
                 j.pending.is_some() || matches!(j.state, State::Waiting | State::Pending)
             });
         }
-        if self.jobs.len() >= MAX_DEFINITIONS * 2 {
+        if self.jobs.len() >= capacity {
             return false;
         }
         self.jobs.push(Job {
+            key,
+            retired: false,
             def,
             source,
             due: now,
@@ -317,12 +350,28 @@ impl Scheduler {
         true
     }
     pub fn stop(&mut self, id: u32) {
+        self.stop_for(JobKey::legacy(id));
+    }
+    pub fn stop_for(&mut self, key: JobKey) {
         for j in &mut self.jobs {
-            if j.def.id == id {
+            if j.key == key {
                 j.state = State::Stopped;
                 j.link_due = None;
             }
         }
+    }
+    pub fn stop_owner(&mut self, owner: u64) {
+        for j in self.jobs.iter_mut().filter(|j| j.key.owner == owner) {
+            j.state = State::Stopped;
+            j.link_due = None;
+        }
+    }
+    pub fn retire_owner(&mut self, owner: u64) {
+        self.stop_owner(owner);
+        for j in self.jobs.iter_mut().filter(|j| j.key.owner == owner) {
+            j.retired = true;
+        }
+        self.jobs.retain(|j| !j.retired || j.pending.is_some());
     }
     pub fn stop_all(&mut self) {
         for j in &mut self.jobs {
@@ -330,20 +379,27 @@ impl Scheduler {
             j.link_due = None;
         }
     }
+    pub fn active_keys(&self) -> impl Iterator<Item = JobKey> + '_ {
+        self.jobs
+            .iter()
+            .filter(|j| matches!(j.state, State::Waiting | State::Pending))
+            .map(|j| j.key)
+    }
     pub fn deadline(&self) -> Option<Instant> {
+        let busy: std::collections::HashSet<_> = self
+            .jobs
+            .iter()
+            .filter(|j| j.pending.is_some() || j.link_due.is_some())
+            .map(|j| j.source.session)
+            .collect();
         self.jobs
             .iter()
             .filter_map(|j| {
                 if let Some(at) = j.link_due {
                     Some(at)
                 } else if let Some((_, _, at)) = j.pending {
-                    (j.state != State::Failed).then_some(at)
-                } else if j.state == State::Waiting
-                    && !self.jobs.iter().any(|x| {
-                        x.source.session == j.source.session
-                            && (x.pending.is_some() || x.link_due.is_some())
-                    })
-                {
+                    (j.state == State::Pending).then_some(at)
+                } else if j.state == State::Waiting && !busy.contains(&j.source.session) {
                     Some(j.due)
                 } else {
                     None
@@ -373,7 +429,12 @@ impl Scheduler {
                 continue;
             }
             match event {
-                TransportEvent::Closing | TransportEvent::Closed { .. } => {
+                TransportEvent::Closing => {
+                    j.state = State::Stopped;
+                    j.link_due = None;
+                    changed = true;
+                }
+                TransportEvent::Closed { .. } => {
                     j.state = State::Stopped;
                     j.pending = None;
                     j.link_due = None;
@@ -407,12 +468,19 @@ impl Scheduler {
                     if j.pending.is_some_and(|p| p.0 == *request_id) =>
                 {
                     j.error = Some(error.to_string());
-                    Self::finish(j, false, now);
+                    if j.pending.is_some_and(|p| p.1 == Wait::Transport) {
+                        Self::finish(j, false, now);
+                    } else if j.state == State::Pending {
+                        // A typed write failure may be partial; no matched response
+                        // is available. Preserve the fence until proven terminal.
+                        j.state = State::Failed;
+                    }
                     changed = true;
                 }
                 _ => {}
             }
         }
+        self.jobs.retain(|j| !j.retired || j.pending.is_some());
         changed
     }
     pub fn tick(
@@ -421,24 +489,32 @@ impl Scheduler {
         now: Instant,
         active: impl Fn(&Definition, Source) -> bool,
     ) -> bool {
+        self.tick_owned(s, now, |_, d, src| active(d, src))
+    }
+    pub fn tick_owned(
+        &mut self,
+        s: &mut AppService,
+        now: Instant,
+        active: impl Fn(JobKey, &Definition, Source) -> bool,
+    ) -> bool {
         let mut changed = false;
         for j in &mut self.jobs {
-            if s.session_key(j.source.binding.device_id) != Some(j.source.session)
-                || !if j.source.binding.transport == TransportType::Mqtt {
-                    s.acquisition_mqtt_is_open(j.source.session, j.source.binding)
-                        || j.pending.is_some()
-                } else {
-                    s.live_session(j.source.session)
-                        .is_some_and(|x| x.state == TransportState::Open)
-                }
-            {
+            if s.session_key(j.source.binding.device_id) != Some(j.source.session) {
                 changed |= j.state != State::Stopped || j.pending.is_some();
                 j.state = State::Stopped;
                 j.pending = None;
                 j.link_due = None;
                 continue;
             }
-            if (!s.binding_is_current(j.source.binding) || !active(&j.def, j.source))
+            let open = if j.source.binding.transport == TransportType::Mqtt {
+                s.acquisition_mqtt_is_open(j.source.session, j.source.binding)
+            } else {
+                s.live_session(j.source.session)
+                    .is_some_and(|x| x.state == TransportState::Open)
+            };
+            if (!open
+                || !s.binding_is_current(j.source.binding)
+                || !active(j.key, &j.def, j.source))
                 && matches!(j.state, State::Waiting | State::Pending)
             {
                 j.state = State::Stopped;
@@ -456,16 +532,16 @@ impl Scheduler {
                         .filter(|x| x.request_id == id)
                         .and_then(|x| match x.phase {
                             TypedPhase::Matched => Some(true),
-                            TypedPhase::Queued | TypedPhase::Transmitted => None,
-                            _ => Some(false),
+                            TypedPhase::Rejected => Some(false),
+                            _ => None,
                         }),
                     Wait::Modbus => s
                         .modbus_status(j.source.session)
                         .filter(|x| x.request_id == Some(id))
                         .and_then(|x| match x.phase {
-                            ModbusPhase::Matched => Some(true),
-                            ModbusPhase::Queued | ModbusPhase::Transmitted => None,
-                            _ => Some(false),
+                            ModbusPhase::Matched if !x.reconnect_required => Some(true),
+                            ModbusPhase::Exception if !x.reconnect_required => Some(false),
+                            _ => None,
                         }),
                 };
                 if let Some(ok) = completed {
@@ -482,7 +558,34 @@ impl Scheduler {
                         Self::finish(j, ok, now);
                     }
                     changed = true;
-                } else if now >= deadline && j.state != State::Failed {
+                } else if (now >= deadline
+                    || match wait {
+                        Wait::Typed | Wait::Gh3220Idle => {
+                            s.typed_status(j.source.binding).is_some_and(|x| {
+                                x.request_id == id
+                                    && matches!(
+                                        x.phase,
+                                        TypedPhase::TimedOut
+                                            | TypedPhase::Cancelled
+                                            | TypedPhase::Failed
+                                    )
+                            })
+                        }
+                        Wait::Modbus => s.modbus_status(j.source.session).is_some_and(|x| {
+                            x.request_id == Some(id)
+                                && (x.reconnect_required
+                                    || matches!(
+                                        x.phase,
+                                        ModbusPhase::TimedOut
+                                            | ModbusPhase::Cancelled
+                                            | ModbusPhase::Failed
+                                            | ModbusPhase::ReconnectRequired
+                                    ))
+                        }),
+                        _ => false,
+                    })
+                    && j.state == State::Pending
+                {
                     // An uncertain terminal event is not permission to submit
                     // another operation on this session. Keep fence until close.
                     j.state = State::Failed;
@@ -512,15 +615,28 @@ impl Scheduler {
                 changed = true;
             }
         }
-        for i in 0..self.jobs.len() {
+        // Oldest deadline first; no catch-up bursts.
+        let mut busy: std::collections::HashSet<_> = self
+            .jobs
+            .iter()
+            .filter(|j| j.pending.is_some() || j.link_due.is_some())
+            .map(|j| j.source.session)
+            .collect();
+        let mut order: Vec<_> = (0..self.jobs.len())
+            .filter(|&i| self.jobs[i].state == State::Waiting)
+            .collect();
+        order.sort_by_key(|&i| self.jobs[i].due);
+        for i in order {
             let j = &self.jobs[i];
-            if j.state != State::Waiting
-                || now < j.due
-                || self.jobs.iter().any(|x| {
-                    x.source.session == j.source.session
-                        && (x.pending.is_some() || x.link_due.is_some())
-                })
+            if j.state != State::Waiting || now < j.due || busy.contains(&j.source.session) {
+                continue;
+            }
+            if matches!(j.def.action, Action::ModbusRead { .. })
+                && let Some(ready) = s.acquisition_modbus_ready_at(j.source.session, now)
+                && ready > now
             {
+                self.jobs[i].due = ready;
+                changed = true;
                 continue;
             }
             let result = dispatch(s, j.source, &j.def.action);
@@ -529,6 +645,7 @@ impl Scheduler {
                 Ok((id, wait, timeout)) => {
                     j.state = State::Pending;
                     j.pending = Some((id, wait, now + timeout));
+                    busy.insert(j.source.session);
                 }
                 Err(error) => {
                     j.state = State::Failed;
@@ -537,6 +654,7 @@ impl Scheduler {
             }
             changed = true;
         }
+        self.jobs.retain(|j| !j.retired || j.pending.is_some());
         changed
     }
 }
@@ -781,6 +899,105 @@ mod loopback {
         }
     }
     #[test]
+    fn more_than_sixty_four_distinct_rules_across_boards_can_be_admitted() {
+        let (_s, src, _peer, _events) = connect(None);
+        let mut q = Scheduler::default();
+        let now = Instant::now();
+        for owner in 1..=3 {
+            for id in 1..=32 {
+                assert!(q.start_for(
+                    JobKey {
+                        owner,
+                        definition: id
+                    },
+                    def(
+                        id,
+                        Action::RawText {
+                            payload: format!("{owner}:{id}"),
+                        }
+                    ),
+                    src,
+                    now
+                ));
+            }
+        }
+        assert_eq!(q.active_keys().count(), 96);
+        q.retire_owner(2);
+        assert_eq!(q.active_keys().count(), 64);
+        assert_eq!(
+            q.state_for(JobKey {
+                owner: 2,
+                definition: 1
+            }),
+            None
+        );
+        assert_eq!(
+            q.state_for(JobKey {
+                owner: 3,
+                definition: 1
+            }),
+            Some(State::Waiting)
+        );
+    }
+
+    #[test]
+    fn board_scoped_jobs_share_one_session_and_preserve_retired_fence() {
+        let (mut s, src, mut peer, events) = connect(None);
+        let mut q = Scheduler::default();
+        let now = Instant::now();
+        let a = JobKey {
+            owner: 1,
+            definition: 1,
+        };
+        let b = JobKey {
+            owner: 2,
+            definition: 1,
+        };
+        let d = |payload: &str| {
+            def(
+                1,
+                Action::RawText {
+                    payload: payload.into(),
+                },
+            )
+        };
+        assert!(q.start_for(a, d("A"), src, now));
+        assert!(q.start_for(b, d("B"), src, now));
+        assert!(!q.start_for(
+            JobKey {
+                owner: 3,
+                definition: 1
+            },
+            d("A"),
+            src,
+            now
+        ));
+        q.tick_owned(&mut s, now, |_, _, _| true);
+        assert_eq!(q.state_for(a), Some(State::Pending));
+        assert_eq!(q.state_for(b), Some(State::Waiting));
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"A");
+        q.retire_owner(a.owner);
+        assert_eq!(q.state_for(a), None);
+        assert!(q.jobs.iter().any(|j| j.key == a && j.pending.is_some()));
+        // Even a different owner must wait for the exact acknowledgement.
+        q.tick_owned(&mut s, now, |_, _, _| true);
+        assert_eq!(q.state_for(b), Some(State::Waiting));
+        wait(&mut s, &mut q, &events, |q| {
+            q.state_for(b) == Some(State::Pending)
+        });
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"B");
+        q.stop_owner(b.owner);
+        wait(&mut s, &mut q, &events, |q| {
+            q.jobs.iter().all(|j| j.pending.is_none())
+        });
+        assert_eq!(q.state_for(b), Some(State::Stopped));
+        assert!(!q.jobs.iter().any(|j| j.key == a));
+    }
+
+    #[test]
     fn raw_loopback_duplicate_no_overlap_stop_and_rebind() {
         let (mut s, src, mut peer, events) = connect(None);
         let mut q = Scheduler::default();
@@ -868,6 +1085,53 @@ mod loopback {
         });
         q.stop_all();
     }
+    #[test]
+    fn cancelled_typed_request_keeps_cross_board_fence_until_real_close() {
+        let (mut s, src, mut peer, events) = connect(Some("gh-rpc"));
+        let mut q = Scheduler::default();
+        let now = Instant::now();
+        let a = JobKey {
+            owner: 11,
+            definition: 1,
+        };
+        let b = JobKey {
+            owner: 22,
+            definition: 1,
+        };
+        assert!(q.start_for(a, def(1, Action::RpcLink { kind: 0 }), src, now));
+        assert!(q.start_for(b, def(1, Action::RpcVersion { kind: 32 }), src, now));
+        q.tick_owned(&mut s, now, |_, _, _| true);
+        let mut header = [0; 3];
+        peer.read_exact(&mut header).unwrap();
+        peer.read_exact(&mut vec![0; header[2] as usize + 1])
+            .unwrap();
+        step(&mut s, &mut q, &events, Instant::now());
+        s.cancel_typed(src.binding).unwrap();
+        q.tick_owned(&mut s, Instant::now(), |_, _, _| true);
+        assert_eq!(q.state_for(a), Some(State::Failed));
+        assert_eq!(q.state_for(b), Some(State::Waiting));
+        q.retire_owner(a.owner);
+        q.tick_owned(
+            &mut s,
+            Instant::now() + Duration::from_secs(61),
+            |_, _, _| true,
+        );
+        assert!(q.jobs.iter().any(|j| j.key == a && j.pending.is_some()));
+        assert_eq!(q.state_for(b), Some(State::Waiting));
+        assert_eq!(q.deadline(), None);
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(peer.read_exact(&mut [0]).is_err());
+        s.disconnect(src.session.session_id).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while q.jobs.iter().any(|j| j.key == a) {
+            step(&mut s, &mut q, &events, Instant::now());
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(q.state_for(b), Some(State::Stopped));
+    }
+
     #[test]
     fn rpc_native_loopback_matches_only_valid_reply() {
         let (mut s, src, mut peer, events) = connect(Some("gh-rpc"));

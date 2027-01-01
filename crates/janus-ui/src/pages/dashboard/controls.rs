@@ -299,6 +299,9 @@ pub(super) fn toolbar(
                 cx,
                 |w| {
                     w.paused = !w.paused;
+                    if w.paused {
+                        w.stop_acquisition();
+                    }
                     w.hub.pause(w.paused)
                 },
             )

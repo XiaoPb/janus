@@ -31,7 +31,7 @@ Open Active acquisition in the dashboard toolbar. Choose an already-bound logica
 | GH3220 / GH3036 RPC | Selected native read-only command and parameters; GH3220 link check first verifies idle functions. |
 | Modbus TCP / RTU | Unit, FC01–04, starting address, quantity and response timeout. Matched readings appear as a distinct Modbus source. |
 
-Each physical connection allows at most one scheduler request in flight; typed requests wait for their own response, not unrelated RX. Pause, changing layout or binding, disconnecting, timeout or failure stops affected acquisition. Switching dashboard tabs stops active acquisition; select Start again if appropriate. Raw payloads can change the target depending on firmware: verify the command before starting and never enter credentials into saved layouts.
+Each physical connection allows at most one scheduler request in flight; typed requests wait for their own response, not unrelated RX. Open dashboards share one scheduler; switching tabs or pages does not stop active acquisition. Explicit stop, pause, closing the corresponding layout, editing a rule or binding, disconnect, timeout or failure stops the affected tasks. Unconfirmed requests retain their connection fence until confirmed completion or closure. Resuming or reopening a layout never auto-starts requests. Raw payloads can change the target depending on firmware: verify the command before starting and never enter credentials into saved layouts.
 
 ## Layouts and templates
 

@@ -26,6 +26,9 @@ struct View {
     redo: Vec<Board>,
 }
 impl OpenTabs {
+    pub(super) fn open_boards(&self) -> impl Iterator<Item = (u64, Uuid)> + '_ {
+        self.items.iter().copied()
+    }
     pub(super) fn id(&self, board: Uuid) -> Option<u64> {
         self.items
             .iter()
@@ -102,6 +105,9 @@ impl Workspace {
     }
     pub(super) fn archived_tab(&mut self, owner: Uuid, archive: bool) {
         if !archive {
+            if let Some(id) = self.tabs.id(owner) {
+                self.polling.retire_owner(id);
+            }
             self.tabs.remove(owner);
         }
         self.register_active_tab();
@@ -254,6 +260,7 @@ impl Workspace {
             .saved
             .get(&owner)
             .and_then(|bytes| storage::decode(bytes).ok());
+        self.polling.retire_owner(id);
         self.tabs.remove(owner);
         self.parked.remove(&owner);
         self.drafts.remove(&owner);

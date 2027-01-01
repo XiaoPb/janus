@@ -17,6 +17,37 @@ pub(super) struct Parked {
     gh: HashMap<u8, u64>,
 }
 
+impl Parked {
+    pub(super) fn acquisition_source(
+        &self,
+        app: &AppService,
+        slot: &Slot,
+    ) -> Option<janus_services::acquisition::Source> {
+        let b = self.target.binding;
+        if self.slot != *slot
+            || !self.target.fits(slot)
+            || Target::read(app, b).as_ref() != Some(&self.target)
+        {
+            return None;
+        }
+        if !self.gh.is_empty()
+            && app.gh_groups(b).ok()?.iter().any(|g| {
+                self.gh.get(&g.function_id).is_some_and(|rev| {
+                    *rev != g.revision
+                        || g.session != self.target.session
+                        || g.route != self.target.route
+                })
+            })
+        {
+            return None;
+        }
+        Some(janus_services::acquisition::Source {
+            session: self.target.session,
+            binding: b,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Target {
     pub binding: StreamBinding,
@@ -449,6 +480,14 @@ impl Workspace {
             .retain_views(|key| self.doc.get(key).is_some_and(|c| !c.uses(id)));
         self.drag = None;
         self.error = None;
+        if self
+            .hub
+            .slots
+            .get(&id)
+            .is_some_and(|old| old.invalid || old.disconnected || old.target != target)
+        {
+            self.stop_acquisition_slot(id);
+        }
         self.hub.slots.insert(id, Live::new(target, feed));
         self.hub.filtered.forget(id);
         self.hub.filtered.refresh(&self.doc, &self.hub.slots, true);

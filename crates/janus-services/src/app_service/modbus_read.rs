@@ -712,6 +712,27 @@ impl AppService {
             }
         }
     }
+    pub(crate) fn acquisition_modbus_ready_at(
+        &self,
+        key: SessionKey,
+        now: Instant,
+    ) -> Option<Instant> {
+        let target = self.modbus_target(key, false)?;
+        if target.mode != Mode::Rtu {
+            return Some(now);
+        }
+        let Connection::Hardware { stream, .. } = self.connections.get(&key.session_id)? else {
+            return None;
+        };
+        let gap = stream.modbus_serial_gap?;
+        Some(
+            stream
+                .history
+                .transactions
+                .modbus
+                .ready_at(target.mode, gap, stream.started),
+        )
+    }
     pub fn modbus_status(&self, key: SessionKey) -> Option<ModbusStatus> {
         if self.lua_typed_session(key) {
             return None;

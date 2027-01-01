@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::{App, RenderOnce, WeakEntity, component::input::InputState};
-use janus_services::acquisition::{Action, Definition, Scheduler, Source, State};
+use janus_services::acquisition::{Action, Definition, JobKey, Scheduler, Source, State};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -18,18 +18,23 @@ impl Polling {
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.engine.deadline()
     }
-    pub(super) fn stop_all(&mut self) {
-        self.engine.stop_all();
+    pub(super) fn stop_owner(&mut self, owner: u64) {
+        self.engine.stop_owner(owner);
     }
-    pub(super) fn stop_changed(&mut self, before: &Board, current: &Board) {
+    pub(super) fn retire_owner(&mut self, owner: u64) {
+        self.engine.retire_owner(owner);
+    }
+    pub(super) fn stop_changed(&mut self, owner: u64, before: &Board, current: &Board) {
         for def in &before.acquisitions {
             if !current.acquisitions.contains(def) {
-                self.engine.stop(def.id);
+                self.engine.stop_for(JobKey {
+                    owner,
+                    definition: def.id,
+                });
             }
         }
     }
     pub(super) fn release_board(&mut self) {
-        self.stop_all();
         self.edit = None;
         self.draft_slot = None;
         self.draft_path = None;
@@ -53,22 +58,90 @@ fn source(w: &Workspace, def: &Definition) -> Option<Source> {
     })
 }
 impl Workspace {
+    pub(crate) fn acquisition_deadline(&self) -> Option<Instant> {
+        self.polling.deadline()
+    }
     pub(crate) fn tick_acquisition(
         &mut self,
         s: &mut janus_services::AppService,
         now: Instant,
-        visible: bool,
     ) -> bool {
-        let eligible = self.recording.is_none() && !self.paused && visible;
-        let current: Vec<_> = self
+        let active: std::collections::HashSet<_> = self.polling.engine.active_keys().collect();
+        let mut current = HashMap::new();
+        for (owner, board_id) in self.tabs.open_boards() {
+            let Some(board) = self.board_by_id(board_id) else {
+                continue;
+            };
+            for d in &board.acquisitions {
+                let key = JobKey {
+                    owner,
+                    definition: d.id,
+                };
+                if !active.contains(&key) {
+                    continue;
+                }
+                let src = if board_id == self.doc.board_id {
+                    if self.recording.is_some() || self.paused {
+                        None
+                    } else {
+                        source(self, d).filter(|src| {
+                            self.hub.slots.get(&d.slot).is_some_and(|live| {
+                                sources::Target::read(s, src.binding).as_ref() == Some(&live.target)
+                            })
+                        })
+                    }
+                } else {
+                    self.parked
+                        .get(&board_id)
+                        .and_then(|slots| slots.get(&d.slot))
+                        .and_then(|p| {
+                            p.acquisition_source(
+                                s,
+                                board.slots.iter().find(|slot| slot.id == d.slot)?,
+                            )
+                        })
+                };
+                if let Some(src) = src {
+                    current.insert(key, (d.clone(), src));
+                }
+            }
+        }
+        self.polling.engine.tick_owned(s, now, |key, d, src| {
+            current.get(&key).is_some_and(|(c, b)| c == d && *b == src)
+        })
+    }
+    fn acquisition_key(&self, id: u32) -> Option<JobKey> {
+        Some(JobKey {
+            owner: self.tabs.id(self.doc.board_id)?,
+            definition: id,
+        })
+    }
+    fn acquisition_state(&self, id: u32) -> Option<State> {
+        self.polling.engine.state_for(self.acquisition_key(id)?)
+    }
+    fn acquisition_failure(&self, id: u32) -> Option<&str> {
+        self.polling.engine.failure_for(self.acquisition_key(id)?)
+    }
+    pub(super) fn stop_acquisition_slot(&mut self, slot: u32) {
+        let ids: Vec<_> = self
             .doc
             .acquisitions
             .iter()
-            .filter_map(|d| Some((d.clone(), source(self, d)?)))
+            .filter(|d| d.slot == slot)
+            .map(|d| d.id)
             .collect();
-        self.polling.engine.tick(s, now, |d, src| {
-            eligible && current.iter().any(|(c, b)| c == d && *b == src)
-        })
+        for id in ids {
+            self.stop_acquisition_rule(id);
+        }
+    }
+    fn stop_acquisition_rule(&mut self, id: u32) {
+        if let Some(key) = self.acquisition_key(id) {
+            self.polling.engine.stop_for(key);
+        }
+    }
+    fn start_acquisition_rule(&mut self, def: Definition, src: Source, now: Instant) -> bool {
+        self.acquisition_key(def.id)
+            .is_some_and(|key| self.polling.engine.start_for(key, def, src, now))
     }
     pub(crate) fn observe_acquisition(
         &mut self,
@@ -79,7 +152,9 @@ impl Workspace {
         self.polling.observe(key, event, now)
     }
     pub(crate) fn stop_acquisition(&mut self) {
-        self.polling.stop_all();
+        if let Some(owner) = self.tabs.id(self.doc.board_id) {
+            self.polling.stop_owner(owner);
+        }
     }
 }
 fn parse(mode: u8, arg: &str, path: Option<(String, String)>) -> Option<Action> {
@@ -242,7 +317,7 @@ pub(super) fn toolbar(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
         .overflow_y_scroll();
     for d in &w.doc.acquisitions {
         let id = d.id;
-        let status = w.polling.engine.state(id).unwrap_or(State::Stopped);
+        let status = w.acquisition_state(id).unwrap_or(State::Stopped);
         let running = matches!(status, State::Waiting | State::Pending);
         let name = w
             .doc
@@ -262,9 +337,10 @@ pub(super) fn toolbar(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
             State::Stopped => tr("已停止", "Stopped"),
             State::Failed => tr("失败", "Failed"),
         };
+        let owner = w.tabs.id(w.doc.board_id);
         let def = d.clone();
         let edit_def = d.clone();
-        let tooltip = w.polling.engine.failure(id).unwrap_or("").to_string();
+        let tooltip = w.acquisition_failure(id).unwrap_or("").to_string();
         list = list.child(
             row()
                 .child(div().flex_1().min_w_0().child(format!(
@@ -285,15 +361,18 @@ pub(super) fn toolbar(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                         )
                         .on_click(cx.listener(move |a, _, _, cx| {
                             let w = &mut a.dashboard;
+                            if w.tabs.id(w.doc.board_id) != owner {
+                                return;
+                            }
                             if running {
-                                w.polling.engine.stop(id);
+                                w.stop_acquisition_rule(id);
                             } else if w.recording.is_none()
                                 && !w.paused
                                 && w.doc.acquisitions.contains(&def)
                             {
                                 if let Some(src) = source(w, &def) {
                                     w.polling.invalid =
-                                        !w.polling.engine.start(def.clone(), src, Instant::now());
+                                        !w.start_acquisition_rule(def.clone(), src, Instant::now());
                                 }
                             }
                             let _ = a.event_continue.try_send(());
@@ -305,6 +384,9 @@ pub(super) fn toolbar(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                         .label(tr("编辑", "Edit"))
                         .tooltip(description(&d.action))
                         .on_click(cx.listener(move |a, _, _, cx| {
+                            if a.dashboard.tabs.id(a.dashboard.doc.board_id) != owner {
+                                return;
+                            }
                             let p = &mut a.dashboard.polling;
                             p.draft_slot = Some(edit_def.slot);
                             p.draft_mode = mode_of(&edit_def.action);
@@ -325,10 +407,13 @@ pub(super) fn toolbar(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
                         .label(tr("删除", "Remove"))
                         .on_click(cx.listener(move |a, _, _, cx| {
                             let w = &mut a.dashboard;
+                            if w.tabs.id(w.doc.board_id) != owner {
+                                return;
+                            }
                             let mut doc = w.doc.clone();
                             doc.acquisitions.retain(|d| d.id != id);
                             if w.commit(doc) {
-                                w.polling.engine.stop(id);
+                                w.stop_acquisition_rule(id);
                                 if w.polling.edit.as_ref().is_some_and(|d| d.id == id) {
                                     w.polling.edit = None;
                                     w.polling.edit_revision =
@@ -452,7 +537,7 @@ pub(super) fn toolbar(app: &JanusApp, cx: &mut Context<JanusApp>) -> Div {
             cx,
         ));
     }
-    out.child(tr("请求保存到布局；仅显式启动才会发送。切换仪表盘会停止采集，文本/HEX 只确认发送完成，请勿填写敏感凭据。","Requests are saved with the layout and run only when explicitly started. Switching dashboards stops acquisition. Text/HEX confirms sending, not replies; do not enter credentials.")).child(Inputs {
+    out.child(tr("请求保存到布局；仅显式启动才会发送。切换标签或页面不停止采集，文本/HEX 只确认发送完成，请勿填写敏感凭据。","Requests are saved with the layout and run only when explicitly started. Acquisition continues when switching tabs or pages. Text/HEX confirms sending, not replies; do not enter credentials.")).child(Inputs {
         view: cx.entity().downgrade(),
         owner: w.doc.board_id,
         slot: selected,
@@ -657,7 +742,7 @@ impl RenderOnce for Inputs {
                                         w.polling.invalid = !unchanged && !w.commit(doc);
                                         if !w.polling.invalid {
                                             if !unchanged {
-                                                w.polling.engine.stop(id);
+                                                w.stop_acquisition_rule(id);
                                             }
                                             w.polling.edit = None;
                                             w.polling.edit_revision =
@@ -715,7 +800,7 @@ fn board_persists_definitions_without_live_execution_and_accepts_old_layouts() {
     assert_eq!(loaded.acquisitions, vec![d.clone()]);
     let mut w = Workspace::default();
     assert!(w.open(loaded));
-    assert_eq!(w.polling.engine.state(d.id), None);
+    assert_eq!(w.acquisition_state(d.id), None);
     let mut dup = d.clone();
     dup.id = 2;
     doc.acquisitions.push(dup);
@@ -723,4 +808,108 @@ fn board_persists_definitions_without_live_execution_and_accepts_old_layouts() {
     doc.acquisitions.pop();
     doc.acquisitions[0].interval_ms = 0;
     assert!(!doc.valid());
+}
+
+#[test]
+fn background_acquisition_on_open_tabs_survives_pinned_view_and_close_is_scoped() {
+    use janus_services::{AppEvent, AppService, EventFilter};
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Duration,
+    };
+    fn connect(app: &mut AppService) -> (sources::Target, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let binding = app
+            .bind_protocol(app.stream_binding(id).unwrap(), "wave-text", 1, None)
+            .unwrap();
+        (sources::Target::read(app, binding).unwrap(), peer)
+    }
+    fn drain(peer: &mut TcpStream, into: &mut Vec<u8>) {
+        let mut buf = [0u8; 64];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => into.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    let mut app = AppService::new();
+    let events = app.subscribe(EventFilter::all());
+    let (a, mut a_peer) = connect(&mut app);
+    let (b, mut b_peer) = connect(&mut app);
+    let mut w = Workspace::default();
+    let open = |w: &mut Workspace, target: sources::Target, payload: &str| {
+        assert!(w.open(Board::default()));
+        w.editing = true;
+        w.attach(&app, target, None);
+        let def = Definition {
+            id: 1,
+            slot: 1,
+            interval_ms: 100,
+            action: Action::RawText {
+                payload: payload.into(),
+            },
+        };
+        let mut doc = w.doc.clone();
+        doc.acquisitions.push(def.clone());
+        assert!(w.commit(doc));
+        let src = source(w, &def).unwrap();
+        assert!(w.start_acquisition_rule(def, src, Instant::now()));
+        w.shell_tabs(true).selected.unwrap()
+    };
+    let a_tab = open(&mut w, a, "A");
+    let b_tab = open(&mut w, b, "B");
+    assert_ne!(a_tab, b_tab);
+    w.select_shell_tab(None, &app);
+    assert!(w.shell_tabs(true).selected.is_none());
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut pump = |w: &mut Workspace, app: &mut AppService, l: &mut Vec<u8>, r: &mut Vec<u8>| {
+        app.pump();
+        for event in events.try_iter() {
+            if let AppEvent::Transport { session, event, .. } = event {
+                w.observe_acquisition(session, &event, Instant::now());
+            }
+        }
+        w.tick_acquisition(app, Instant::now());
+        drain(&mut a_peer, l);
+        drain(&mut b_peer, r);
+        thread::sleep(Duration::from_millis(5));
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    while left.len() < 3 || right.len() < 3 {
+        pump(&mut w, &mut app, &mut left, &mut right);
+        assert!(
+            Instant::now() < until,
+            "offscreen acquisition stopped: {left:?}, {right:?}"
+        );
+    }
+    assert!(left.iter().all(|x| *x == b'A') && right.iter().all(|x| *x == b'B'));
+    w.select_shell_tab(Some(b_tab), &app);
+    assert!(matches!(
+        w.acquisition_state(1),
+        Some(State::Waiting | State::Pending)
+    ));
+    assert!(w.finish_tab_close(a_tab, &app, true));
+    let until = Instant::now() + Duration::from_millis(160);
+    while Instant::now() < until {
+        pump(&mut w, &mut app, &mut left, &mut right);
+    }
+    let stopped = left.len();
+    let prior_right = right.len();
+    let until = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < until {
+        pump(&mut w, &mut app, &mut left, &mut right);
+    }
+    assert_eq!(left.len(), stopped);
+    assert!(right.len() > prior_right);
+    w.stop_acquisition();
+    assert_eq!(w.acquisition_state(1), Some(State::Stopped));
 }
