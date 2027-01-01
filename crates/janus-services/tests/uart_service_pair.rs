@@ -524,3 +524,82 @@ fn uart_flow_modes_configure_and_legacy_framing_preserves_mode() {
     app.disconnect(b.session_id).unwrap();
     assert!(app.session_key(b.session_id).is_none());
 }
+#[cfg(windows)]
+#[test]
+#[ignore = "requires JANUS_TEST_PAIR=COM9:COM10 and exclusive access"]
+fn uart_dashboard_active_acquisition_pair() {
+    use janus_services::{
+        TransportEvent, TransportState,
+        acquisition::{Action, Definition, Scheduler, Source, State},
+    };
+    assert_eq!(
+        std::env::var("JANUS_TEST_PAIR").as_deref(),
+        Ok("COM9:COM10")
+    );
+    let mut app = AppService::with_mode(ServiceMode::Hardware);
+    let events = app.subscribe(EventFilter::all());
+    let params = |port: &str| ConnectParams {
+        port_name: port.into(),
+        baud_rate: 115_200,
+        ..Default::default()
+    };
+    let a = app.connect(params("COM9")).unwrap();
+    let b = app.connect(params("COM10")).unwrap();
+    let key = app.session_key(a).unwrap();
+    let peer = app.session_key(b).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while [key, peer].iter().any(|k| {
+        !app.live_session(*k)
+            .is_some_and(|l| l.state == TransportState::Open)
+    }) {
+        app.pump();
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut scheduler = Scheduler::default();
+    let source = Source {
+        session: key,
+        binding: app.stream_binding(a).unwrap(),
+    };
+    let command = b"janus-acq\r\n";
+    let def = Definition {
+        id: 1,
+        slot: 1,
+        interval_ms: 200,
+        action: Action::RawText {
+            payload: String::from_utf8(command.to_vec()).unwrap(),
+        },
+    };
+    assert!(scheduler.start(def, source, Instant::now()));
+    let mut received = Vec::new();
+    let mut stopping = None;
+    let end = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < end {
+        app.pump();
+        for event in events.try_iter() {
+            if let AppEvent::Transport { session, event, .. } = event {
+                if let TransportEvent::Data { packet, .. } = &event {
+                    if session == peer && packet.direction == Direction::Rx {
+                        received.extend_from_slice(&packet.payload);
+                    }
+                }
+                scheduler.observe(session, &event, Instant::now());
+            }
+        }
+        if stopping.is_none() && received.len() >= command.len() * 3 {
+            scheduler.stop(1);
+            stopping = Some(Instant::now());
+        }
+        scheduler.tick(&mut app, Instant::now(), |_, _| true);
+        assert_ne!(scheduler.state(1), Some(State::Failed));
+        if stopping.is_some_and(|t| t.elapsed() > Duration::from_millis(650)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(scheduler.state(1), Some(State::Stopped));
+    assert_eq!(received, command.repeat(3));
+    app.disconnect(a).unwrap();
+    app.disconnect(b).unwrap();
+    println!("COM9 -> COM10 scheduler 3 exact TX/RX cycles, no late send after stop");
+}
